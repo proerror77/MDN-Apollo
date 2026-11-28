@@ -40,6 +40,8 @@ console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
   cli('apply',first);
   assert.throws(() => cli('apply',stale),/Stale plan/);
   for (const stage of ['staging','production']) cli('apply',plan(stage,'first'));
+  cli('apply',plan('dev','first'));
+  assert.equal(cli('status','dev').digest,sha('first'));
   writeFileSync(archive,'second');
   const second = plan('dev','second');
   writeFileSync(path('fail-before'),'');

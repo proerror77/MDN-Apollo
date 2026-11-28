@@ -11,7 +11,7 @@ chart=$(cd "$(dirname "$0")/chart" && pwd)
 k=(kubectl --context "$target" --namespace "$target")
 h=(helm --kube-context "$target" --namespace "$target")
 [[ $("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}') == "$target" ]]
-image=$(cat "$site/images/$digest")
+image=$(cat "$site/../images/$digest")
 [[ $image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
 values=(-f "$site/values.yaml" --set-string "archiveDigest=$digest" --set-string "image=$image")
 # A controller interruption can leave an independent migration Job running in the cluster.
@@ -33,7 +33,16 @@ if [[ $op == apply ]]; then
   fi
   job=$("${h[@]}" template eigos "$chart" "${values[@]}" --set migration=true |
     "${k[@]}" create -f - -o name)
-  "${k[@]}" wait --for=condition=complete "$job" --timeout=16m >&2
+  deadline=$((SECONDS + 960))
+  while ((SECONDS < deadline)); do
+    state=$("${k[@]}" get "$job" -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')
+    case " $state " in
+      *" Failed "*|*" FailureTarget "*) echo "$job failed" >&2; exit 1 ;;
+      *" Complete "*) break ;;
+    esac
+    sleep 3
+  done
+  [[ " $state " == *" Complete "* ]]
   "${h[@]}" upgrade --install eigos "$chart" "${values[@]}" --set migration=false --wait --timeout=5m >&2
 elif [[ $op != verify ]]; then
   exit 2

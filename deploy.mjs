@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
 const [command, configFile, ...args] = process.argv.slice(2);
-if (!configFile) throw Error('Usage: deploy.mjs plan|apply|verify|history CONFIG [arguments]');
+if (!configFile) throw Error('Usage: deploy.mjs plan|apply|verify|recover|status|history|events CONFIG [arguments]');
 process.umask(0o077);
 const configBytes = await readFile(configFile);
 const config = JSON.parse(configBytes);
@@ -82,6 +82,14 @@ async function execute(id) {
     return await run(row);
   } finally { lock.close(); }
 }
+function inspect(row, operation) {
+  const output = execFileSync(config.adapter, [operation,row.target,row.digest,row.archive],
+    {encoding:'utf8', stdio:['ignore','pipe','inherit']});
+  const receipt = JSON.parse(output);
+  if (receipt.target !== row.target || receipt.digest !== row.digest || !receipt.installation?.release)
+    throw Error('Target receipt does not identify the planned deployment');
+  return receipt;
+}
 async function run(row) {
   const id = row.id;
   const apply = command === 'apply';
@@ -103,11 +111,8 @@ async function run(row) {
   });
   try {
     // Site adapter serializes apply and inspection at the destination and rechecks transferred bytes.
-    const output = execFileSync(config.adapter,[apply ? 'apply' : 'verify',row.target,expected.digest,expected.archive],
-      {encoding:'utf8', stdio:['ignore','pipe','inherit']});
-    const receipt = JSON.parse(output);
-    if (receipt.target !== row.target || receipt.digest !== expected.digest || !receipt.installation?.release)
-      throw Error('Target receipt does not identify the planned deployment');
+    const previous = row.previous && one('SELECT * FROM deployment WHERE id=?',row.previous);
+    const receipt = inspect(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
     if (recovering) {
       const prior = JSON.parse(expected.receipt).installation;
       for (const key of ['instance','storage','release','projection','bindings','runtime'])
@@ -129,6 +134,13 @@ try {
     result = transaction(() => plan(stage, archive, digest));
   } else if (['apply','verify','recover'].includes(command) && args.length === 1) {
     result = await execute(args[0]);
+  } else if (command === 'status' && args.length === 1 && stages.includes(args[0])) {
+    const stage = args[0];
+    const row = latest(config.solution,stage,config.targets[stage]);
+    if (!row || row.config !== configHash) throw Error('No matching verified deployment');
+    if (one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", row.target))
+      throw Error('Target has an unresolved rollout');
+    result = inspect(row,'verify');
   } else if (command === 'events' && args.length === 1) {
     result = db.prepare('SELECT e.seq,e.at,e.state FROM deployment_event e JOIN deployment d ON d.id=e.id WHERE d.solution=? AND e.id=? ORDER BY e.seq')
       .all(config.solution,args[0]);
