@@ -27,6 +27,12 @@ volumeMounts:
 env:
   - name: EIGOS_STATE_DIR
     value: /var/lib/eigos
+  {{- if .Values.migration }}
+  - name: JOB_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['batch.kubernetes.io/job-name']
+  {{- end }}
   - name: ARCHIVE_DIGEST
     {{- if not (regexMatch "^[a-f0-9]{64}$" .Values.archiveDigest) }}{{ fail "Supply the verified VM archive digest" }}{{ end }}
     value: {{ .Values.archiveDigest | quote }}

@@ -21,7 +21,9 @@ node -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
 if [[ $op == apply ]]; then
   printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
   existing=$("${k[@]}" get deployment eigos --ignore-not-found -o name)
+  action=install
   if [[ -n $existing ]]; then
+    action=upgrade
     "$site/before-upgrade" "$digest" >&2
     "${k[@]}" scale deployment/eigos --replicas=0 >&2
     "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
@@ -31,7 +33,7 @@ if [[ $op == apply ]]; then
     fi
     "$site/backup" "$digest" >&2
   fi
-  job=$("${h[@]}" template eigos "$chart" "${values[@]}" --set migration=true |
+  job=$("${h[@]}" template eigos "$chart" "${values[@]}" --set migration=true --set-string "action=$action" |
     "${k[@]}" create -f - -o name)
   deadline=$((SECONDS + 960))
   while ((SECONDS < deadline)); do
@@ -53,6 +55,7 @@ for role in gateway worker indexer; do
   [[ $("${k[@]}" get deployment eigos -o "jsonpath={.spec.template.spec.containers[?(@.name=='$role')].image}") == "$image" ]]
 done
 [[ $("${k[@]}" exec deployment/eigos -c gateway -- cat /opt/eigos/archive-sha256) == "$digest" ]]
+"${k[@]}" exec deployment/eigos -c gateway -- test ! -e /var/lib/eigos/migration-in-progress
 "$site/health-check" "$digest" >&2
 "${k[@]}" exec deployment/eigos -c gateway -- node apps/eigos-vm.js verify |
   node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
