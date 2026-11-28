@@ -4,6 +4,8 @@ set -euo pipefail
 runner=$(cd "$(dirname "$0")" && pwd)/eigos-rollout
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
+[[ -x /usr/bin/node ]] || ln -s "$1" /usr/bin/node
+export PATH="$(dirname "$2"):$PATH"
 useradd --system --no-create-home eigos
 mkdir /etc/eigos
 printf 'fixture-dev\n' >/etc/eigos/deployment-target

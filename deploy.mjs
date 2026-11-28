@@ -15,7 +15,7 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const configHash = hash(configBytes);
 const stages = ['dev', 'staging', 'production'];
 const name = /^[a-z][a-z0-9-]{0,62}$/;
-if (!name.test(config.solution) || !isAbsolute(config.database) || !isAbsolute(config.adapter))
+if (typeof config.solution !== 'string' || !name.test(config.solution) || !isAbsolute(config.database) || !isAbsolute(config.adapter))
   throw Error('Invalid controller configuration');
 const targets = stages.map(stage => config.targets[stage]);
 if (targets.some(target => typeof target !== 'string' || !name.test(target)) || new Set(targets).size !== stages.length)
@@ -27,7 +27,13 @@ db.exec(`PRAGMA busy_timeout=5000;
  archive TEXT NOT NULL, digest TEXT NOT NULL, config TEXT NOT NULL, previous TEXT,
  state TEXT NOT NULL, receipt TEXT, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
  CREATE UNIQUE INDEX IF NOT EXISTS target_busy ON deployment(target)
- WHERE state IN ('applying','uncertain','verifying');`);
+ WHERE state IN ('applying','uncertain','verifying');
+ CREATE TABLE IF NOT EXISTS deployment_event (
+ seq INTEGER PRIMARY KEY,id TEXT NOT NULL,state TEXT NOT NULL,at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+ CREATE TRIGGER IF NOT EXISTS deployment_created AFTER INSERT ON deployment BEGIN
+ INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;
+ CREATE TRIGGER IF NOT EXISTS deployment_changed AFTER UPDATE OF state ON deployment BEGIN
+ INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;`);
 const one = (sql, ...params) => db.prepare(sql).get(...params);
 const latest = (solution, stage, target) => one(
   "SELECT * FROM deployment WHERE solution=? AND stage=? AND target=? AND state='verified' ORDER BY rowid DESC LIMIT 1",
@@ -45,6 +51,8 @@ async function checksum(path) {
 function qualify(stage, digest) {
   const index = stages.indexOf(stage);
   if (index < 0) throw Error('Unknown stage');
+  if (index && one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", targets[index-1]))
+    throw Error('Previous stage has an unresolved rollout');
   if (index && latest(config.solution, stages[index-1], targets[index-1])?.digest !== digest)
     throw Error('Previous stage must verify this exact archive first');
 }
@@ -121,6 +129,9 @@ try {
     result = transaction(() => plan(stage, archive, digest));
   } else if (['apply','verify','recover'].includes(command) && args.length === 1) {
     result = await execute(args[0]);
+  } else if (command === 'events' && args.length === 1) {
+    result = db.prepare('SELECT e.seq,e.at,e.state FROM deployment_event e JOIN deployment d ON d.id=e.id WHERE d.solution=? AND e.id=? ORDER BY e.seq')
+      .all(config.solution,args[0]);
   } else if (command === 'history' && !args.length) {
     result = db.prepare('SELECT id,stage,target,digest,previous,state,created,receipt FROM deployment WHERE solution=? ORDER BY rowid')
       .all(config.solution);

@@ -45,6 +45,7 @@ console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
   writeFileSync(path('fail-before'),'');
   assert.throws(() => cli('apply',second));
   assert.throws(() => cli('verify',second),/receipt/);
+  assert.throws(() => plan('staging','second'),/unresolved rollout/);
   cli('recover',second);
   rmSync(path('fail-before'));
   const retry = plan('dev','second');
@@ -53,6 +54,7 @@ console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
   assert.throws(() => cli('apply',plan('dev','second')),/UNIQUE/);
   assert.throws(() => cli('apply',retry),/concurrently/);
   cli('verify',retry);
+  assert.deepEqual(cli('events',retry).map(e=>e.state), ['planned','applying','uncertain','verifying','verified']);
   const history = cli('history');
   assert.equal(history.find(row=>row.id===second).state,'recovered');
   assert.equal(history.find(row=>row.id===retry).state,'verified');
