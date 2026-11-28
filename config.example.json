@@ -1,0 +1,10 @@
+{
+  "solution": "eigos",
+  "database": "/var/lib/mdn-deploy/eigos.sqlite",
+  "adapter": "/opt/mdn-foundry/deployment/eigos-ssh",
+  "targets": {
+    "dev": "eigos-dev",
+    "staging": "eigos-staging",
+    "production": "eigos-production"
+  }
+}
