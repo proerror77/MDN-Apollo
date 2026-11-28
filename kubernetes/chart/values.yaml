@@ -1,0 +1,6 @@
+image: ""
+archiveDigest: ""
+stateClaim: eigos-state
+runtimeSecret: eigos-runtime
+adminSecret: eigos-administration
+migration: false

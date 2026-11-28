@@ -1,0 +1,28 @@
+{{- if .Values.migration }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: eigos-migration-
+  labels:
+    app: eigos-migration
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  template:
+    spec:
+      {{- include "eigos.pod" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          {{- include "eigos.container" . | nindent 10 }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.adminSecret | quote }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              test "$(cat /opt/eigos/archive-sha256)" = "$ARCHIVE_DIGEST"
+              action=install
+              if test -f "$EIGOS_STATE_DIR/installation.json"; then action=upgrade; fi
+              exec node apps/eigos-vm.js "$action"
+{{- end }}

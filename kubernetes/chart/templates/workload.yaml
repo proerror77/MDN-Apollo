@@ -1,0 +1,48 @@
+{{- if not .Values.migration }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eigos
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: eigos-runtime
+  template:
+    metadata:
+      labels:
+        app: eigos-runtime
+      annotations:
+        mdn-foundry/archive: {{ .Values.archiveDigest | quote }}
+    spec:
+      {{- include "eigos.pod" . | nindent 6 }}
+      containers:
+      {{- range list "gateway" "worker" "indexer" }}
+        - name: {{ . }}
+          {{- include "eigos.container" $ | nindent 10 }}
+          envFrom:
+            - secretRef:
+                name: {{ $.Values.runtimeSecret | quote }}
+          command: [node, apps/eigos-vm.js, {{ . | quote }}]
+          {{- if eq . "gateway" }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 3
+          {{- end }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eigos
+spec:
+  selector:
+    app: eigos-runtime
+  ports:
+    - port: 3000
+      targetPort: 3000
+{{- end }}

@@ -1,0 +1,4 @@
+apiVersion: v2
+name: eigos-installation
+version: 0.1.0
+description: Single installation with a maintenance window and persistent runtime receipt
