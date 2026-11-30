@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Disposable Ubuntu CI runner only.
 set -euo pipefail
-runner=$(cd "$(dirname "$0")" && pwd)/eigos-rollout
+runner=$(cd "$(dirname "$0")/.." runner=$(cd "$(dirname "$0")" && pwd)/eigos-rolloutrunner=$(cd "$(dirname "$0")" && pwd)/eigos-rollout pwd)/eigos-rollout
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 [[ -x /usr/bin/node ]] || ln -s "$1" /usr/bin/node

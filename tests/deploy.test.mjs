@@ -25,7 +25,7 @@ console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
  installation:{instance:target,storage:'db',release:'release',projection:'projection',bindings:'bindings',runtime:'runtime'}}));
 `,{mode:0o700});
   const cli = (...args) => JSON.parse(execFileSync(process.execPath,
-    ['deployment/deploy.mjs',args[0],path('config'),...args.slice(1)],{stdio:['ignore','pipe','pipe']}));
+    ['deploy.mjs',args[0],path('config'),...args.slice(1)],{stdio:['ignore','pipe','pipe']}));
   const archive = path('archive');
   const sha = value => createHash('sha256').update(value).digest('hex');
   const plan = (stage,value) => cli('plan',stage,archive,sha(value)).id;

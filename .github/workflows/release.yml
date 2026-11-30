@@ -1,0 +1,44 @@
+name: Publish verified Apollo release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Apollo push run on this main commit
+        type: string
+        required: true
+      tag:
+        description: Existing version tag for the candidate, for example v0.1.0
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: apollo-release
+    concurrency: apollo-release
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish existing verified bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg sha "$GITHUB_SHA" \
+            '.path == ".github/workflows/check.yml" and .event == "push" and .head_branch == "main" and .head_sha == $sha and .conclusion == "success"'
+          gh run download "$RUN_ID" -n apollo-release-packs -D candidate
+          node scripts/verify-release-packs.mjs candidate "${TAG#v}" "$GITHUB_SHA"
+          gh release create "$TAG" --verify-tag --title "MDN Apollo $TAG" --generate-notes candidate/*

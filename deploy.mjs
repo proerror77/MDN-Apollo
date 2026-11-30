@@ -1,10 +1,13 @@
+#!/usr/bin/env node
 // Run on the trusted release controller. Adapter paths and target names are operator-owned.
+// Supports optional Hub Fleet Registry gate enforcement (Apollo D2): pause, recall, channel, and compatibility checks.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
+import { FleetRegistry } from './fleet.mjs';
 
 const [command, configFile, ...args] = process.argv.slice(2);
 if (!configFile) throw Error('Usage: deploy.mjs plan|apply|verify|recover|status|history|events CONFIG [arguments]');
@@ -20,6 +23,11 @@ if (typeof config.solution !== 'string' || !name.test(config.solution) || !isAbs
 const targets = stages.map(stage => config.targets[stage]);
 if (targets.some(target => typeof target !== 'string' || !name.test(target)) || new Set(targets).size !== stages.length)
   throw Error('Configure a distinct target for each stage');
+if (config.fleet !== undefined && config.fleet !== null) {
+  if (typeof config.fleet !== 'object' || !isAbsolute(config.fleet.database)) {
+    throw Error('Invalid fleet controller configuration');
+  }
+}
 const db = new DatabaseSync(config.database);
 db.exec(`PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS deployment (
@@ -48,6 +56,41 @@ async function checksum(path) {
   for await (const bytes of createReadStream(path)) digest.update(bytes);
   return digest.digest('hex');
 }
+function fleetInstallationForStage(stage) {
+  if (!config.fleet) return null;
+  return config.fleet.installations?.[stage] ?? null;
+}
+function checkFleetGate(stage, digest) {
+  if (!config.fleet) return;
+  const registry = new FleetRegistry(config.fleet.database);
+  try {
+    const installationId = fleetInstallationForStage(stage);
+    if (installationId) {
+      registry.checkGate(installationId, { archiveDigest: digest, solution: config.solution });
+    } else {
+      // Even without a per-stage installation binding, enforce global recall blocklist.
+      const recalls = registry.listRecalls();
+      const hit = recalls.find(r => r.archiveDigest === digest);
+      if (hit) throw Error(`Promotion blocked: archive ${digest} is recalled (${hit.reason})`);
+    }
+  } finally {
+    registry.close();
+  }
+}
+function autoPauseFleetOnFailure(stage, error) {
+  if (!config.fleet?.autoPauseOnFailure) return;
+  const installationId = fleetInstallationForStage(stage);
+  if (!installationId) return;
+  const registry = new FleetRegistry(config.fleet.database);
+  try {
+    const status = registry.statusOne(installationId);
+    if (!status.paused) {
+      registry.pause(installationId, `rollout_failed: ${error?.message ?? 'apply_error'}`.slice(0, 300));
+    }
+  } finally {
+    registry.close();
+  }
+}
 function qualify(stage, digest) {
   const index = stages.indexOf(stage);
   if (index < 0) throw Error('Unknown stage');
@@ -55,6 +98,7 @@ function qualify(stage, digest) {
     throw Error('Previous stage has an unresolved rollout');
   if (index && latest(config.solution, stages[index-1], targets[index-1])?.digest !== digest)
     throw Error('Previous stage must verify this exact archive first');
+  checkFleetGate(stage, digest);
 }
 function plan(stage, archive, digest) {
   qualify(stage, digest);
@@ -102,7 +146,7 @@ async function run(row) {
   transaction(() => {
     if (apply) {
       qualify(row.stage, row.digest);
-      if ((latest(row.solution,row.stage,row.target)?.id ?? null) !== row.previous) throw Error('Stale plan');
+      if ((latest(config.solution,row.stage,row.target)?.id ?? null) !== row.previous) throw Error('Stale plan');
       transition(row,'planned',busy);
     } else {
       if (!['applying','uncertain','verifying'].includes(row.state)) throw Error('No interrupted rollout');
@@ -122,6 +166,7 @@ async function run(row) {
     return receipt;
   } catch (error) {
     db.prepare("UPDATE deployment SET state='uncertain' WHERE id=? AND state=?").run(id,busy);
+    if (apply) autoPauseFleetOnFailure(row.stage, error);
     throw error;
   }
 }

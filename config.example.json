@@ -1,10 +1,19 @@
 {
   "solution": "eigos",
-  "database": "/var/lib/mdn-deploy/eigos.sqlite",
-  "adapter": "/opt/mdn-foundry/deployment/eigos-ssh",
+  "database": "/var/lib/mdn-apollo/eigos.sqlite",
+  "adapter": "/opt/mdn-apollo/adapters/vm/mdn-ssh",
   "targets": {
     "dev": "eigos-dev",
     "staging": "eigos-staging",
     "production": "eigos-production"
+  },
+  "fleet": {
+    "database": "/var/lib/mdn-apollo/fleet.sqlite",
+    "autoPauseOnFailure": true,
+    "installations": {
+      "dev": "eigos-dev",
+      "staging": "eigos-staging",
+      "production": "eigos-production"
+    }
   }
 }

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Installed and owned by root on a single-installation MDN Foundry Solution systemd VM.
+# Defaults preserve full compatibility with existing EIGOS VM installations (/etc/eigos, /opt/eigos, /var/lib/eigos).
+set -euo pipefail
+umask 077
+op=$1 target=$2 digest=$3
+etc_dir=${MDN_ETC_DIR:-/etc/eigos}
+base=${MDN_BASE_DIR:-/opt/eigos}
+state_dir=${MDN_STATE_DIR:-/var/lib/eigos}
+unit_prefix=${MDN_UNIT_PREFIX:-eigos}
+service_user=${MDN_SERVICE_USER:-eigos}
+service_group=${MDN_SERVICE_GROUP:-$service_user}
+state_dir_name=$(basename "$state_dir")
+app_entry=${MDN_APP_ENTRY:-apps/eigos-vm.js}
+
+[[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
+dest=$base/releases/$digest
+units=("${unit_prefix}@gateway.service" "${unit_prefix}@worker.service" "${unit_prefix}@indexer.service")
+install -d -m 0755 "$base" "$base/releases"
+exec 9>"$base/.rollout-lock"
+flock -x 9
+role_command() {
+  local file=$1 action=$2
+  systemd-run --quiet --pipe --wait --collect -p "User=$service_user" -p "Group=$service_group" -p "StateDirectory=$state_dir_name" \
+    -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$dest" \
+    /usr/bin/env "EIGOS_STATE_DIR=$state_dir" /usr/bin/node "$app_entry" "$action"
+}
+if [[ $op == apply ]]; then
+  tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  cat >"$tmp/bundle"
+  printf '%s  %s\n' "$digest" "$tmp/bundle" | sha256sum --check --status
+  if [[ ! -d $dest ]]; then
+    mkdir "$tmp/package"
+    tar -xzf "$tmp/bundle" -C "$tmp/package" --no-same-owner
+    /usr/bin/node "$tmp/package/install.mjs" "$tmp/installed" >&2
+    (cd "$tmp/installed" && npm ci --omit=dev --ignore-scripts >&2)
+    chmod -R a+rX "$tmp/installed"
+    mv -T "$tmp/installed" "$dest"
+  fi
+  action=install
+  if [[ -e $base/current || -f $state_dir/installation.json ]]; then
+    # Site hook fences ingress and drains/checkpoints work before downtime.
+    "$etc_dir/before-upgrade" "$digest" >&2
+    action=upgrade
+  fi
+  systemctl stop "${units[@]}"
+  if [[ $action == upgrade ]]; then
+    # Site hook must persist a consistent recovery point with all writers stopped.
+    "$etc_dir/backup" "$digest" >&2
+  fi
+  role_command administration "$action" >&2
+  role_command installation verify >&2
+  ln -s "$dest" "$tmp/current"
+  mv -Tf "$tmp/current" "$base/current"
+  systemctl start "${units[@]}"
+elif [[ $op != verify ]]; then
+  exit 2
+fi
+[[ $(readlink -f "$base/current") == "$dest" ]]
+for unit in "${units[@]}"; do
+  systemctl is-active --quiet "$unit"
+  pid=$(systemctl show --property=MainPID --value "$unit")
+  [[ $(readlink -f "/proc/$pid/cwd") == "$dest" ]]
+done
+"$etc_dir/health-check" "$digest" >&2
+receipt=$(role_command installation verify)
+printf '%s' "$receipt" | /usr/bin/node -e '
+  const fs=require("node:fs");
+  const installation=JSON.parse(fs.readFileSync(0,"utf8"));
+  const [target,digest]=process.argv.slice(1);
+  console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"

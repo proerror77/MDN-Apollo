@@ -1,0 +1,5 @@
+dist/
+*.sqlite
+*.sqlite-*
+*.lock
+.DS_Store

@@ -1,0 +1,15 @@
+{
+  "name": "@mdn-apollo/control-plane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MDN Apollo — autonomous continuous delivery, release channel governance, recall gates, and multi-customer fleet control plane for MDN Foundry solutions",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test tests/deploy.test.mjs tests/fleet.test.mjs tests/apollo-d2.test.mjs",
+    "pack:release": "node scripts/pack-release.mjs",
+    "verify:release": "node scripts/verify-release-packs.mjs"
+  }
+}

@@ -1,0 +1,37 @@
+name: Apollo
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  unit-and-systemd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+      - run: npm test
+      - run: npm run pack:release
+      - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
+      - run: sudo bash tests/systemd-test.sh "$(command -v node)" "$(command -v npm)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: apollo-release-packs
+          path: dist/packs/
+          if-no-files-found: error
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: bash tests/kubernetes.sh
+  verify:
+    if: always()
+    needs: [unit-and-systemd, kubernetes]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          UNIT_SYSTEMD: ${{ needs.unit-and-systemd.result }}
+          KUBERNETES: ${{ needs.kubernetes.result }}
+        run: test "$UNIT_SYSTEMD" = success && test "$KUBERNETES" = success

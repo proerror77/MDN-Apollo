@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+op=$1 target=$2 digest=$3 archive=$4
+remote_helper=${MDN_REMOTE_ROLLOUT:-/usr/local/sbin/mdn-rollout}
+[[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]]
+case $op in
+  apply) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" apply "$target" "$digest" < "$archive" ;;
+  verify) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" verify "$target" "$digest" </dev/null ;;
+  *) exit 2 ;;
+esac

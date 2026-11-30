@@ -27,13 +27,13 @@ test('Apollo Fleet Registry tracks two isolated customer installations, verifies
   const digest120 = sha('mdn-crm-1.2.0');
 
   const fleet = (...args) => JSON.parse(
-    execFileSync(process.execPath, ['deployment/fleet.mjs', args[0], dbPath, ...args.slice(1)], {
+    execFileSync(process.execPath, ['fleet.mjs', args[0], dbPath, ...args.slice(1)], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }),
   );
   const makeReport = (...args) => JSON.parse(
-    execFileSync(process.execPath, ['deployment/fleet-report.mjs', ...args], {
+    execFileSync(process.execPath, ['fleet-report.mjs', ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }),
@@ -87,7 +87,7 @@ test('Apollo Fleet Registry tracks two isolated customer installations, verifies
 
   // Verify standalone report verification CLI
   const verifyOut = JSON.parse(
-    execFileSync(process.execPath, ['deployment/fleet-report.mjs', '--verify', `--report=${reportAFile}`, `--public-key=${pubA}`], {
+    execFileSync(process.execPath, ['fleet-report.mjs', '--verify', `--report=${reportAFile}`, `--public-key=${pubA}`], {
       encoding: 'utf8',
     }),
   );
