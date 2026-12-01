@@ -1,0 +1,33 @@
+[Unit]
+Description=MDN Apollo Fleet Control Plane Hub
+Documentation=https://github.com/proerror77/MDN-Apollo
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=apollo
+Group=apollo
+WorkingDirectory=/opt/mdn-apollo
+EnvironmentFile=/etc/mdn-apollo/hub.env
+# Recommended hub.env variables:
+#   APOLLO_DATABASE_URL=postgres://apollo:CHANGE_ME@127.0.0.1:5432/apollo
+#   APOLLO_PG_SCHEMA=apollo
+#   APOLLO_ARTIFACT_DIR=/var/lib/mdn-apollo/artifacts
+#   APOLLO_PRINCIPALS_FILE=/etc/mdn-apollo/principals.json
+#   APOLLO_PUBLISHER_PUBLIC_KEY=/etc/mdn-apollo/publisher.pub.pem
+#   APOLLO_HUB_HOST=0.0.0.0
+#   APOLLO_HUB_PORT=8090
+#   APOLLO_RECONCILE_INTERVAL_MS=15000
+ExecStart=/usr/bin/node /opt/mdn-apollo/hub.mjs
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mdn-apollo
+
+[Install]
+WantedBy=multi-user.target

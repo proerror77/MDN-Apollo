@@ -2,7 +2,9 @@
 # Trusted release host. Each target has its own kube context and namespace.
 set -euo pipefail
 op=$1 target=$2 digest=$3 archive=$4
+migration_mode=${MDN_MIGRATION_MODE:-maintenance}
 [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]]
+[[ $migration_mode == maintenance || $migration_mode == online ]]
 site=/etc/mdn-deploy/kubernetes/$target
 # Inherited by the adapter even if the controller exits during a remote command.
 exec 9<"$site"
@@ -13,7 +15,7 @@ h=(helm --kube-context "$target" --namespace "$target")
 [[ $("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}') == "$target" ]]
 image=$(cat "$site/../images/$digest")
 [[ $image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
-values=(-f "$site/values.yaml" --set-string "archiveDigest=$digest" --set-string "image=$image")
+values=(-f "$site/values.yaml" --set-string "archiveDigest=$digest" --set-string "image=$image" --set-string "migrationMode=$migration_mode")
 # A controller interruption can leave an independent migration Job running in the cluster.
 jobs=$("${k[@]}" get jobs -l app=eigos-migration -o json)
 node -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
@@ -25,13 +27,15 @@ if [[ $op == apply ]]; then
   if [[ -n $existing ]]; then
     action=upgrade
     "$site/before-upgrade" "$digest" >&2
-    "${k[@]}" scale deployment/eigos --replicas=0 >&2
-    "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
-    # Wait for terminating pods as well, so no old writer can outlive the backup.
-    if [[ -n $("${k[@]}" get pods -l app=eigos-runtime -o name) ]]; then
-      "${k[@]}" wait --for=delete pod -l app=eigos-runtime --timeout=5m >&2
+    if [[ $migration_mode == maintenance ]]; then
+      "${k[@]}" scale deployment/eigos --replicas=0 >&2
+      "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
+      # Wait for terminating pods as well, so no old writer can outlive the backup.
+      if [[ -n $("${k[@]}" get pods -l app=eigos-runtime -o name) ]]; then
+        "${k[@]}" wait --for=delete pod -l app=eigos-runtime --timeout=5m >&2
+      fi
+      "$site/backup" "$digest" >&2
     fi
-    "$site/backup" "$digest" >&2
   fi
   job=$("${h[@]}" template eigos "$chart" "${values[@]}" --set migration=true --set-string "action=$action" |
     "${k[@]}" create -f - -o name)
@@ -50,7 +54,7 @@ elif [[ $op != verify ]]; then
   exit 2
 fi
 "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
-[[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.replicas}') == 1 ]]
+[[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.replicas}') -ge 1 ]]
 for role in gateway worker indexer; do
   [[ $("${k[@]}" get deployment eigos -o "jsonpath={.spec.template.spec.containers[?(@.name=='$role')].image}") == "$image" ]]
 done

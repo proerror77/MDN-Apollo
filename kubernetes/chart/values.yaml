@@ -4,3 +4,5 @@ stateClaim: eigos-state
 runtimeSecret: eigos-runtime
 adminSecret: eigos-administration
 migration: false
+migrationMode: maintenance
+replicas: 1

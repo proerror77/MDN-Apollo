@@ -1,0 +1,36 @@
+[Unit]
+Description=MDN Apollo Customer Spoke Pull Agent
+Documentation=https://github.com/proerror77/MDN-Apollo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=apollo-spoke
+Group=apollo-spoke
+WorkingDirectory=/opt/mdn-apollo
+EnvironmentFile=/etc/mdn-apollo/spoke.env
+# Recommended spoke.env variables:
+#   APOLLO_HUB_URL=https://apollo.example.com
+#   APOLLO_INSTALLATION_ID=cust-prod-1
+#   APOLLO_CUSTOMER=customer-a
+#   APOLLO_STAGE=prod
+#   APOLLO_ADAPTER=/opt/mdn-apollo/adapters/vm/mdn-rollout
+#   APOLLO_RECEIPT_FILE=/var/lib/mdn-apollo/receipt.json
+#   APOLLO_ARCHIVE_CACHE=/var/lib/mdn-apollo/cache
+#   APOLLO_SPOKE_PRIVATE_KEY=/etc/mdn-apollo/spoke.key.pem
+#   APOLLO_PUBLISHER_PUBLIC_KEY=/etc/mdn-apollo/publisher.pub.pem
+#   APOLLO_POLL_INTERVAL_MS=30000
+#   APOLLO_ROLLBACK_ON_FAILURE=true
+ExecStart=/usr/bin/node /opt/mdn-apollo/spoke.mjs
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mdn-apollo
+
+[Install]
+WantedBy=multi-user.target

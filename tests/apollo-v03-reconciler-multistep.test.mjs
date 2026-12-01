@@ -218,7 +218,7 @@ console.log(JSON.stringify({
 
   // 3. Leader Lease Fencing: a second peer reconciler MUST skip while Hub's lease is active!
   const peer = new ApolloReconciler({ registry: hub.registry, hubId: 'peer-hub-2', leaseTtlMs: 30_000, nowFn });
-  const peerRes = peer.reconcileTick({ now: nowFn() });
+  const peerRes = await peer.reconcileTick({ now: nowFn() });
   assert.equal(peerRes.skipped, true);
   assert.equal(peerRes.reason, 'lease_held_by_peer');
 

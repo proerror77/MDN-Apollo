@@ -12,10 +12,10 @@ mkdirSync(stage, { recursive: true });
 mkdirSync(packsDir, { recursive: true });
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-const { version, engines } = pkg;
+const { version, engines, dependencies } = pkg;
 writeFileSync(
   resolve(stage, 'package.json'),
-  JSON.stringify({ name: 'mdn-apollo', version, type: 'module', engines }, null, 2) + '\n',
+  JSON.stringify({ name: 'mdn-apollo', version, type: 'module', engines, dependencies }, null, 2) + '\n',
 );
 
 const files = [
@@ -24,6 +24,7 @@ const files = [
   'config.example.json',
   'deploy.mjs',
   'fleet.mjs',
+  'pg-fleet.mjs',
   'fleet-report.mjs',
   'semver.mjs',
   'signing.mjs',
@@ -41,8 +42,11 @@ const files = [
 for (const file of files) {
   cpSync(file, resolve(stage, file));
 }
+mkdirSync(resolve(stage, 'scripts'), { recursive: true });
+cpSync('scripts/migrate-sqlite-to-pg.mjs', resolve(stage, 'scripts/migrate-sqlite-to-pg.mjs'));
 cpSync('adapters', resolve(stage, 'adapters'), { recursive: true });
 cpSync('kubernetes', resolve(stage, 'kubernetes'), { recursive: true });
+cpSync('deploy', resolve(stage, 'deploy'), { recursive: true });
 cpSync('ui', resolve(stage, 'ui'), { recursive: true });
 cpSync('docs', resolve(stage, 'docs'), { recursive: true });
 

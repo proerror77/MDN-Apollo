@@ -1,7 +1,9 @@
-// Observability for MDN Apollo Hub (v0.4.0):
+// Observability for MDN Apollo Hub (v0.5.0):
 // 1. Prometheus text exposition renderer (/metrics)
-// 2. Signed outbound alerting webhook dispatcher (HMAC-SHA256 X-Apollo-Signature-256 + SSRF host guard)
+// 2. Signed outbound alerting webhook dispatcher (HMAC-SHA256 X-Apollo-Signature-256 + DNS-pinned SSRF guard)
 import { createHmac } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { canonicalJson } from './fleet-report.mjs';
 
 function escLabel(val) {
@@ -63,6 +65,36 @@ export function renderPrometheusMetrics(overview, counters = {}) {
   return lines.join('\n') + '\n';
 }
 
+export function isBlockedIp(address, { allowLoopback = false } = {}) {
+  let ip = String(address).trim().toLowerCase();
+  // Unwrap IPv4-mapped IPv6 addresses (e.g., ::ffff:169.254.169.254)
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice(7);
+    if (isIP(mapped) === 4) ip = mapped;
+  }
+  const version = isIP(ip);
+  if (version === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 127) return !allowLoopback;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 Link-local & Cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+  if (version === 6) {
+    if (ip === '::1') return !allowLoopback;
+    if (ip === '::' || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb') || ip.startsWith('ff')) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function validateWebhookUrl(rawUrl, { allowLoopback = false } = {}) {
   let parsed;
   try {
@@ -71,14 +103,36 @@ export function validateWebhookUrl(rawUrl, { allowLoopback = false } = {}) {
     throw new Error(`Invalid webhook URL: ${rawUrl}`);
   }
   if (parsed.username || parsed.password) throw new Error('Webhook URL must not contain embedded credentials');
-  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
-  if (parsed.protocol !== 'https:' && !(allowLoopback && parsed.protocol === 'http:' && isLoopback)) {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  const isLoopbackHost = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  if (parsed.protocol !== 'https:' && !(allowLoopback && parsed.protocol === 'http:' && isLoopbackHost)) {
     throw new Error('Webhook URL must use https:// (http:// loopback allowed only when explicitly enabled)');
   }
-  if (!allowLoopback && isLoopback) {
+  if (!allowLoopback && isLoopbackHost) {
     throw new Error('Loopback webhook URLs are blocked by default SSRF policy');
   }
+  if (isIP(host) && isBlockedIp(host, { allowLoopback })) {
+    throw new Error(`Webhook IP address ${host} is blocked by SSRF policy`);
+  }
   return parsed.toString();
+}
+
+export async function assertSafeWebhookUrl(rawUrl, { allowLoopback = false, lookupFn = lookup } = {}) {
+  const normalized = validateWebhookUrl(rawUrl, { allowLoopback });
+  const parsed = new URL(normalized);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!isIP(host)) {
+    const records = await lookupFn(host, { all: true });
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new Error(`Webhook host ${host} failed DNS resolution`);
+    }
+    for (const rec of records) {
+      if (isBlockedIp(rec.address, { allowLoopback })) {
+        throw new Error(`Webhook host ${host} resolved to blocked private/metadata IP ${rec.address}`);
+      }
+    }
+  }
+  return normalized;
 }
 
 export function signWebhookPayload(bodyText, secret) {
@@ -86,7 +140,8 @@ export function signWebhookPayload(bodyText, secret) {
 }
 
 export async function dispatchEventWebhooks({ registry, event, allowLoopback = false, counters = null }) {
-  const hooks = registry.listWebhooks({ enabledOnly: true }).filter(
+  const allHooks = await registry.listWebhooks({ enabledOnly: true });
+  const hooks = allHooks.filter(
     h => h.events.includes('*') || h.events.includes(event.kind),
   );
   if (hooks.length === 0) return [];
@@ -108,7 +163,7 @@ export async function dispatchEventWebhooks({ registry, event, allowLoopback = f
     let ok = false;
     let errorMsg = null;
     try {
-      validateWebhookUrl(hook.url, { allowLoopback });
+      await assertSafeWebhookUrl(hook.url, { allowLoopback });
       const signature = signWebhookPayload(body, hook.secret);
       const res = await fetch(hook.url, {
         method: 'POST',
@@ -131,7 +186,7 @@ export async function dispatchEventWebhooks({ registry, event, allowLoopback = f
       if (ok) counters.webhooksOk = (counters.webhooksOk ?? 0) + 1;
       else counters.webhooksErr = (counters.webhooksErr ?? 0) + 1;
     }
-    const delivery = registry.recordWebhookDelivery({
+    const delivery = await registry.recordWebhookDelivery({
       webhookId: hook.id,
       eventSeq: event.seq,
       eventKind: event.kind,

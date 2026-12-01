@@ -7,7 +7,7 @@
 //    to the local adapter, and supports automatic local rollback to the last verified archive on failure.
 import { createPrivateKey, sign as cryptoSign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { buildFleetReport } from './fleet-report.mjs';
@@ -93,6 +93,32 @@ async function pullAndVerifyArtifact({
   return destPath;
 }
 
+/**
+ * Prunes older cached archives while preserving pinned digests (e.g. current + previous verified version).
+ */
+export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedArchives = 5) {
+  if (!archiveCacheDir || !existsSync(archiveCacheDir)) return [];
+  const cap = Math.max(2, Number(maxCachedArchives) || 5);
+  const keep = new Set(keepDigests.filter(Boolean).map(d => `${d}.tar.gz`));
+  const files = readdirSync(archiveCacheDir)
+    .filter(name => /^[a-f0-9]{64}\.tar\.gz$/.test(name))
+    .map(name => ({ name, path: join(archiveCacheDir, name), mtimeMs: statSync(join(archiveCacheDir, name)).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const removed = [];
+  const pinnedCount = files.filter(f => keep.has(f.name)).length;
+  let unpinnedBudget = Math.max(0, cap - pinnedCount);
+  for (const file of files) {
+    if (keep.has(file.name)) continue;
+    if (unpinnedBudget > 0) {
+      unpinnedBudget -= 1;
+      continue;
+    }
+    rmSync(file.path, { force: true });
+    removed.push(file.name);
+  }
+  return removed;
+}
+
 export async function reconcileOnce(config) {
   const {
     hubUrl,
@@ -106,6 +132,7 @@ export async function reconcileOnce(config) {
     requirePublisherSignature = false,
     rollbackOnFailure = false,
     archiveCacheDir = null,
+    maxCachedArchives = 5,
     keyId = 'spoke-default',
     now = () => new Date(),
   } = config;
@@ -310,10 +337,14 @@ export async function reconcileOnce(config) {
     if (!postRes.ok) {
       throw new Error(`Post-rollout heartbeat failed (${postRes.status}): ${postBody.error ?? 'unknown'}`);
     }
+    const prunedCacheFiles = archiveCacheDir
+      ? pruneArchiveCache(archiveCacheDir, [directive.archiveDigest, state.archiveDigest], maxCachedArchives)
+      : [];
     return {
       action: directive.action === 'apply_plan' ? 'applied_plan' : 'applied',
       receipt: finalReceipt,
       appliedReceipts,
+      prunedCacheFiles,
       postReport,
       hubResponse: postBody,
     };

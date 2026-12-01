@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+ARG NODE_IMAGE=node:22.22.3-bookworm-slim
+FROM ${NODE_IMAGE}
+
+WORKDIR /opt/mdn-apollo
+
+COPY package.json ./
+COPY spoke.mjs signing.mjs fleet-report.mjs ./
+COPY adapters ./adapters
+
+RUN mkdir -p /var/lib/mdn-apollo/cache \
+  && chown -R node:node /opt/mdn-apollo /var/lib/mdn-apollo
+
+USER node
+ENV NODE_ENV=production \
+    APOLLO_ARCHIVE_CACHE=/var/lib/mdn-apollo/cache \
+    APOLLO_RECEIPT_FILE=/var/lib/mdn-apollo/receipt.json \
+    APOLLO_ROLLBACK_ON_FAILURE=true
+
+ENTRYPOINT ["node", "/opt/mdn-apollo/spoke.mjs"]

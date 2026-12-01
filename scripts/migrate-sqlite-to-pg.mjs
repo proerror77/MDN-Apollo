@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+// Migrates an existing single-host SQLite Apollo Fleet Registry (`fleet.sqlite`) into
+// a PostgreSQL HA Apollo Hub schema atomically and verifies audit chain integrity post-migration.
+import { DatabaseSync } from 'node:sqlite';
+import { isAbsolute } from 'node:path';
+import { PgFleetRegistry } from '../pg-fleet.mjs';
+
+export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema = 'apollo' }) {
+  if (!sqlitePath || !isAbsolute(sqlitePath)) throw new Error('sqlitePath must be an absolute path');
+  const sqlite = new DatabaseSync(sqlitePath, { readOnly: true });
+  const pgReg = new PgFleetRegistry(databaseUrl, { schema });
+  await pgReg.initialize();
+  const s = pgReg.schema;
+
+  const counts = {};
+  try {
+    await pgReg._withTx(async (client) => {
+      const copy = async (table, cols, transformRow = r => cols.map(c => r[c] ?? null), conflictCol = null) => {
+        let rows;
+        try {
+          rows = sqlite.prepare(`SELECT * FROM ${table}`).all();
+        } catch {
+          counts[table] = 0;
+          return;
+        }
+        const placeholders = cols.map((_, i) => `$${i + 1}`).join(',');
+        const onConflict = conflictCol ? `ON CONFLICT (${conflictCol}) DO NOTHING` : 'ON CONFLICT DO NOTHING';
+        for (const row of rows) {
+          await client.query(
+            `INSERT INTO "${s}".${table} (${cols.join(',')}) VALUES (${placeholders}) ${onConflict}`,
+            transformRow(row),
+          );
+        }
+        counts[table] = rows.length;
+      };
+
+      const toBool = v => Boolean(v);
+      const toIso = v => (v ? new Date(Date.parse(v.includes('T') ? v : v.replace(' ', 'T') + 'Z')).toISOString() : null);
+
+      await copy('fleet_installations', [
+        'installation_id', 'customer', 'stage', 'channel', 'desired_solution', 'desired_solution_version', 'desired_archive_digest',
+        'paused', 'pause_reason', 'auto_pause_on_unhealthy', 'require_approval', 'min_approvals',
+        'maintenance_window_json', 'components_json', 'desired_overlay_digest', 'desired_overlay_config_digest',
+        'heartbeat_timeout_seconds', 'stale_notified_at', 'public_key_pem', 'secondary_public_key_pem', 'created_at', 'updated_at',
+      ], r => [
+        r.installation_id, r.customer, r.stage, r.channel, r.desired_solution, r.desired_solution_version, r.desired_archive_digest,
+        toBool(r.paused), r.pause_reason ?? null, toBool(r.auto_pause_on_unhealthy), toBool(r.require_approval), r.min_approvals ?? 1,
+        r.maintenance_window_json ?? null, r.components_json ?? null, r.desired_overlay_digest ?? null, r.desired_overlay_config_digest ?? null,
+        r.heartbeat_timeout_seconds ?? null, toIso(r.stale_notified_at), r.public_key_pem ?? null, r.secondary_public_key_pem ?? null,
+        toIso(r.created_at), toIso(r.updated_at),
+      ], 'installation_id');
+
+      await copy('fleet_reports', [
+        'id', 'installation_id', 'reported_at', 'reported_at_ms', 'actual_json', 'health_status',
+        'last_verified_at', 'blocked_reason', 'report_digest', 'signature_valid', 'received_at',
+      ], r => [
+        r.id, r.installation_id, toIso(r.reported_at), r.reported_at_ms, r.actual_json, r.health_status,
+        toIso(r.last_verified_at), r.blocked_reason ?? null, r.report_digest, toBool(r.signature_valid), toIso(r.received_at),
+      ], 'id');
+
+      await copy('fleet_releases', [
+        'archive_digest', 'solution', 'solution_version', 'kind', 'channel', 'foundry_version',
+        'dependencies_json', 'compatibility_json', 'migration_json', 'signature_json', 'registered_at',
+      ], r => [
+        r.archive_digest, r.solution, r.solution_version, r.kind ?? 'solution', r.channel, r.foundry_version ?? null,
+        r.dependencies_json ?? null, r.compatibility_json ?? null, r.migration_json ?? null, r.signature_json ?? null, toIso(r.registered_at),
+      ], 'archive_digest');
+
+      await copy('fleet_recalls', [
+        'archive_digest', 'solution', 'solution_version', 'reason', 'recalled_at', 'cleared_at',
+      ], r => [
+        r.archive_digest, r.solution ?? null, r.solution_version ?? null, r.reason, toIso(r.recalled_at), toIso(r.cleared_at),
+      ], 'archive_digest');
+
+      await copy('fleet_freezes', [
+        'id', 'scope', 'reason', 'created_by', 'starts_at', 'ends_at', 'active', 'created_at', 'lifted_at',
+      ], r => [
+        r.id, r.scope, r.reason, r.created_by ?? 'operator', toIso(r.starts_at), toIso(r.ends_at), toBool(r.active), toIso(r.created_at), toIso(r.lifted_at),
+      ], 'id');
+
+      await copy('fleet_change_requests', [
+        'id', 'installation_id', 'solution', 'archive_digest', 'reason', 'requested_by',
+        'min_approvals', 'prevent_self_approval', 'state', 'rejected_by', 'rejection_reason', 'expires_at', 'created_at', 'updated_at',
+      ], r => [
+        r.id, r.installation_id, r.solution, r.archive_digest, r.reason, r.requested_by,
+        r.min_approvals ?? 1, toBool(r.prevent_self_approval ?? 1), r.state, r.rejected_by ?? null,
+        r.rejection_reason ?? null, toIso(r.expires_at), toIso(r.created_at), toIso(r.updated_at),
+      ], 'id');
+
+      await copy('fleet_change_approvals', ['change_request_id', 'approver', 'comment', 'approved_at'], r => [
+        r.change_request_id, r.approver, r.comment ?? null, toIso(r.approved_at),
+      ]);
+
+      await copy('fleet_waves', [
+        'id', 'solution', 'solution_version', 'archive_digest', 'channel', 'stage',
+        'batch_sizes_json', 'soak_seconds', 'auto_recall_on_canary_failure', 'current_batch', 'state', 'halt_reason', 'created_at', 'updated_at',
+      ], r => [
+        r.id, r.solution, r.solution_version, r.archive_digest, r.channel ?? null, r.stage ?? null,
+        r.batch_sizes_json, r.soak_seconds, toBool(r.auto_recall_on_canary_failure), r.current_batch, r.state, r.halt_reason ?? null,
+        toIso(r.created_at), toIso(r.updated_at),
+      ], 'id');
+
+      await copy('fleet_wave_targets', ['wave_id', 'installation_id', 'batch_index', 'state', 'healthy_since_ms', 'detail', 'updated_at'], r => [
+        r.wave_id, r.installation_id, r.batch_index, r.state, r.healthy_since_ms ?? null, r.detail ?? null, toIso(r.updated_at),
+      ]);
+
+      await copy('fleet_channel_rules', ['id', 'solution', 'from_channel', 'to_channel', 'min_healthy_installations', 'soak_seconds', 'enabled', 'created_at'], r => [
+        r.id, r.solution, r.from_channel, r.to_channel, r.min_healthy_installations, r.soak_seconds, toBool(r.enabled), toIso(r.created_at),
+      ], 'id');
+
+      await copy('fleet_publisher_keys', ['key_id', 'public_key_pem', 'status', 'revoke_reason', 'created_at', 'revoked_at'], r => [
+        r.key_id, r.public_key_pem, r.status, r.revoke_reason ?? null, toIso(r.created_at), toIso(r.revoked_at),
+      ], 'key_id');
+
+      await copy('fleet_webhooks', ['id', 'url', 'events_json', 'secret', 'enabled', 'created_at'], r => [
+        r.id, r.url, r.events_json, r.secret, toBool(r.enabled), toIso(r.created_at),
+      ], 'id');
+
+      await copy('fleet_webhook_deliveries', ['id', 'webhook_id', 'event_seq', 'event_kind', 'status_code', 'ok', 'error', 'delivered_at'], r => [
+        r.id, r.webhook_id, r.event_seq ?? null, r.event_kind, r.status_code ?? null, toBool(r.ok), r.error ?? null, toIso(r.delivered_at),
+      ], 'id');
+
+      await copy('fleet_events', ['seq', 'installation_id', 'kind', 'detail', 'actor', 'prev_hash', 'event_hash', 'at'], r => [
+        r.seq, r.installation_id, r.kind, r.detail ?? null, r.actor ?? 'system', r.prev_hash ?? null, r.event_hash ?? null, toIso(r.at),
+      ], 'seq');
+
+      await client.query(`
+        SELECT setval(
+          pg_get_serial_sequence('"${s}".fleet_reports', 'id'),
+          GREATEST(COALESCE((SELECT MAX(id) FROM "${s}".fleet_reports), 1), 1),
+          (SELECT COUNT(*) > 0 FROM "${s}".fleet_reports)
+        )
+      `);
+      await client.query(`
+        SELECT setval(
+          pg_get_serial_sequence('"${s}".fleet_events', 'seq'),
+          GREATEST(COALESCE((SELECT MAX(seq) FROM "${s}".fleet_events), 1), 1),
+          (SELECT COUNT(*) > 0 FROM "${s}".fleet_events)
+        )
+      `);
+    });
+
+    const auditChain = await pgReg.verifyAuditChain();
+    if (!auditChain.valid) {
+      throw new Error(`Post-migration audit chain verification failed at seq ${auditChain.brokenAtSeq}: ${auditChain.reason}`);
+    }
+    return { migrated: true, schema: s, counts, auditChain };
+  } finally {
+    sqlite.close();
+    await pgReg.close();
+  }
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const [sqlitePath, databaseUrl, schema] = process.argv.slice(2);
+  if (!sqlitePath || !databaseUrl) {
+    throw new Error('Usage: migrate-sqlite-to-pg.mjs /abs/path/fleet.sqlite postgres://... [schema]');
+  }
+  console.log(JSON.stringify(await migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema: schema ?? 'apollo' }), null, 2));
+}

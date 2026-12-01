@@ -62,17 +62,26 @@ else if(cmd==='gateway') require('http').createServer((req,res)=>res.end('ok')).
 else setInterval(()=>{},60000);
 JS
 bundle=eigos-vm-linux-x64.tar.gz
-for action in install upgrade; do
-  echo "$action" > fixture/version
+for step in install upgrade online-upgrade; do
+  echo "$step" > fixture/version
   tar czf "$bundle" -C fixture .
   digest=$(sha256sum "$bundle" | cut -d' ' -f1)
-  tag=localhost:5100/eigos:$action
+  tag=localhost:5100/eigos:$step
   docker build -t "$tag" --build-arg NODE_IMAGE="$base" --build-arg ARCHIVE_SHA256="$digest" -f "$root/kubernetes/Dockerfile" .
   docker push "$tag"
   docker inspect "$tag" --format '{{index .RepoDigests 0}}' >"$site/../images/$digest"
   adapter=$root/kubernetes/eigos-kubernetes
-  "$adapter" apply "$target" "$digest" "$bundle" >result
-  jq -e --arg cmd "$action" '.installation.release==$cmd' result
+  expected_cmd=$step
+  mode=maintenance
+  if [[ $step == online-upgrade ]]; then
+    expected_cmd=upgrade
+    mode=online
+  fi
+  MDN_MIGRATION_MODE="$mode" "$adapter" apply "$target" "$digest" "$bundle" >result
+  jq -e --arg cmd "$expected_cmd" '.installation.release==$cmd' result
+  if [[ $step == online-upgrade ]]; then
+    [[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.strategy.type}') == RollingUpdate ]]
+  fi
   "$adapter" verify "$target" "$digest" "$bundle" >observed
   cmp result observed
 done

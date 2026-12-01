@@ -22,43 +22,22 @@ export class ApolloReconciler {
     this._timer = null;
   }
 
-  acquireLease(nowMs) {
-    const db = this.registry.db;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const existing = db.prepare("SELECT holder_id, expires_at_ms FROM fleet_hub_leases WHERE lease_key='reconciler'").get();
-      if (existing && existing.holder_id !== this.hubId && existing.expires_at_ms > nowMs) {
-        db.exec('COMMIT');
-        return false;
-      }
-      db.prepare(`
-        INSERT INTO fleet_hub_leases (lease_key, holder_id, expires_at_ms, updated_at)
-        VALUES ('reconciler', ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(lease_key) DO UPDATE SET
-          holder_id = excluded.holder_id,
-          expires_at_ms = excluded.expires_at_ms,
-          updated_at = CURRENT_TIMESTAMP
-      `).run(this.hubId, nowMs + this.leaseTtlMs);
-      db.exec('COMMIT');
-      return true;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+  async acquireLease(nowMs) {
+    return await this.registry.acquireReconcilerLease(this.hubId, this.leaseTtlMs, nowMs);
   }
 
-  releaseLease() {
+  async releaseLease() {
     try {
-      this.registry.db.prepare("DELETE FROM fleet_hub_leases WHERE lease_key='reconciler' AND holder_id=?").run(this.hubId);
+      await this.registry.releaseReconcilerLease(this.hubId);
     } catch {
       // Ignore if DB is already closed or unlinked during teardown.
     }
   }
 
-  reconcileTick({ now = this.nowFn() } = {}) {
+  async reconcileTick({ now = this.nowFn() } = {}) {
     const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
     const nowMs = nowDate.getTime();
-    if (!this.acquireLease(nowMs)) {
+    if (!(await this.acquireLease(nowMs))) {
       return { skipped: true, reason: 'lease_held_by_peer', hubId: this.hubId };
     }
 
@@ -73,7 +52,7 @@ export class ApolloReconciler {
     };
 
     // 1. Stale Spoke Detection
-    const installations = this.registry.status();
+    const installations = await this.registry.status();
     const staleSet = new Set();
     for (const inst of installations) {
       const timeoutSec = inst.heartbeatTimeoutSeconds ?? this.defaultHeartbeatTimeoutSeconds;
@@ -88,53 +67,56 @@ export class ApolloReconciler {
           ageSeconds: Math.round(ageSec),
           timeoutSeconds: timeoutSec,
         });
-        this.registry.recordStaleObservation(inst.installationId, Math.round(ageSec), timeoutSec);
+        await this.registry.recordStaleObservation(inst.installationId, Math.round(ageSec), timeoutSec);
       }
     }
 
     // 2. Expire overdue pending Change Requests
-    summary.expiredChangeRequests = this.registry.expirePendingChangeRequests(nowDate);
+    summary.expiredChangeRequests = await this.registry.expirePendingChangeRequests(nowDate);
 
     // 3. Advance active waves (and halt any rolling wave whose active target went stale)
     const activeWaves = [
-      ...this.registry.listWaves({ state: 'pending' }),
-      ...this.registry.listWaves({ state: 'rolling' }),
-      ...this.registry.listWaves({ state: 'soaking' }),
+      ...(await this.registry.listWaves({ state: 'pending' })),
+      ...(await this.registry.listWaves({ state: 'rolling' })),
+      ...(await this.registry.listWaves({ state: 'soaking' })),
     ];
     for (const wave of activeWaves) {
       const staleActiveTarget = wave.targets.find(
         t => t.batchIndex === wave.currentBatch && ['rolling', 'soaking'].includes(t.state) && staleSet.has(t.installationId),
       );
       if (staleActiveTarget) {
-        const halted = this.registry.haltWave(wave.id, `stale_spoke:${staleActiveTarget.installationId}`);
+        const halted = await this.registry.haltWave(wave.id, `stale_spoke:${staleActiveTarget.installationId}`);
         summary.advancedWaves.push({ id: wave.id, state: halted.state, haltReason: halted.haltReason });
         continue;
       }
-      const next = this.registry.tickWave(wave.id, { now: nowDate });
+      const next = await this.registry.tickWave(wave.id, { now: nowDate });
       summary.advancedWaves.push({ id: wave.id, state: next.state, currentBatch: next.currentBatch });
     }
 
     // 4. Evaluate Release Channel Auto-Promotion Rules
-    const rules = this.registry.listChannelRules({ enabledOnly: true });
-    const allReleases = this.registry.listReleases();
+    const rules = await this.registry.listChannelRules({ enabledOnly: true });
+    const allReleases = await this.registry.listReleases();
     for (const rule of rules) {
       const candidates = allReleases.filter(
         r => r.solution === rule.solution && r.channel === rule.fromChannel && !r.recalled,
       );
       for (const rel of candidates) {
-        const healthyOnChannel = installations.filter(inst => {
-          if (inst.desired.solution !== rule.solution || inst.channel !== rule.fromChannel) return false;
-          if (inst.paused || staleSet.has(inst.installationId)) return false;
-          if (inst.actual?.archiveDigest !== rel.archiveDigest || inst.healthStatus !== 'healthy') return false;
+        const healthyOnChannel = [];
+        for (const inst of installations) {
+          if (inst.desired.solution !== rule.solution || inst.channel !== rule.fromChannel) continue;
+          if (inst.paused || staleSet.has(inst.installationId)) continue;
+          if (inst.actual?.archiveDigest !== rel.archiveDigest || inst.healthStatus !== 'healthy') continue;
           const verifiedAt = inst.lastVerifiedAt ?? inst.lastReportedAt;
-          if (!verifiedAt) return false;
+          if (!verifiedAt) continue;
           // Check earliest continuous healthy report for this archive digest on this installation
-          const healthySinceMs = this.registry.getContinuousHealthySinceMs(inst.installationId, rel.archiveDigest);
-          if (!healthySinceMs) return false;
-          return (nowMs - healthySinceMs) / 1000 >= rule.soakSeconds;
-        });
+          const healthySinceMs = await this.registry.getContinuousHealthySinceMs(inst.installationId, rel.archiveDigest);
+          if (!healthySinceMs) continue;
+          if ((nowMs - healthySinceMs) / 1000 >= rule.soakSeconds) {
+            healthyOnChannel.push(inst);
+          }
+        }
         if (healthyOnChannel.length >= rule.minHealthyInstallations) {
-          const promoted = this.registry.promoteReleaseChannel(rel.archiveDigest, rule.toChannel, {
+          const promoted = await this.registry.promoteReleaseChannel(rel.archiveDigest, rule.toChannel, {
             reason: `auto_promoted_by_rule:${rule.id} (${healthyOnChannel.length} healthy on ${rule.fromChannel} for >=${rule.soakSeconds}s)`,
           });
           summary.autoPromotedReleases.push({
@@ -155,20 +137,18 @@ export class ApolloReconciler {
   start(intervalMs = 15_000) {
     if (this._timer) return;
     this._timer = setInterval(() => {
-      try {
-        this.reconcileTick();
-      } catch {
+      void this.reconcileTick().catch(() => {
         // Reconciler errors are non-fatal to the Hub process; next tick retries.
-      }
+      });
     }, Math.max(250, intervalMs));
     this._timer.unref?.();
   }
 
-  stop() {
+  async stop() {
     if (this._timer) {
       clearInterval(this._timer);
       this._timer = null;
     }
-    this.releaseLease();
+    await this.releaseLease();
   }
 }

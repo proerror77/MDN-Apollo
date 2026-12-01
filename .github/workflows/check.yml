@@ -5,12 +5,29 @@ permissions:
 jobs:
   unit-and-systemd:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic-only
+          POSTGRES_DB: apollo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d apollo_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.3
-      - run: npm test
+      - run: npm ci --no-audit --no-fund
+      - env:
+          APOLLO_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/apollo_test
+        run: npm test
       - run: npm run pack:release
       - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
       - run: sudo bash tests/systemd-test.sh "$(command -v node)" "$(command -v npm)"
