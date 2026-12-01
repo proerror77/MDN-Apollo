@@ -1,14 +1,14 @@
 {
   "name": "@mdn-apollo/control-plane",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "MDN Apollo — autonomous continuous delivery, Hub/Spoke pull control plane, reconciler, dependency solver, release governance, autonomous waves, air-gapped sync, and Fleet Console UI for MDN Foundry solutions",
+  "description": "MDN Apollo — enterprise autonomous continuous delivery, RBAC Hub/Spoke pull control plane, reconciler, keyring rotation, alerting webhooks, tamper-evident audit chain, Prometheus metrics, dependency solver, autonomous waves, air-gapped sync, and Fleet Console UI",
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
-    "test": "node --test tests/deploy.test.mjs tests/fleet.test.mjs tests/apollo-d2.test.mjs tests/apollo-governance-solver.test.mjs tests/apollo-hub-spoke-waves.test.mjs tests/apollo-v03-reconciler-multistep.test.mjs",
+    "test": "node --test tests/deploy.test.mjs tests/fleet.test.mjs tests/apollo-d2.test.mjs tests/apollo-governance-solver.test.mjs tests/apollo-hub-spoke-waves.test.mjs tests/apollo-v03-reconciler-multistep.test.mjs tests/apollo-v04-rbac-keyring-webhooks-audit.test.mjs",
     "start:hub": "node hub.mjs",
     "pack:release": "node scripts/pack-release.mjs",
     "verify:release": "node scripts/verify-release-packs.mjs"

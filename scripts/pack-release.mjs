@@ -29,6 +29,8 @@ const files = [
   'signing.mjs',
   'solver.mjs',
   'governance.mjs',
+  'auth.mjs',
+  'observability.mjs',
   'hub.mjs',
   'reconciler.mjs',
   'spoke.mjs',

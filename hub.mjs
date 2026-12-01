@@ -1,15 +1,17 @@
 #!/usr/bin/env node
-// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host.
+// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.4.0).
 // Zero third-party dependencies (Node.js >=22.13.0 built-ins only).
-// - /api/v1/* : Operator control plane APIs authenticated via Bearer token (timing-safe).
+// - /api/v1/* & /metrics : Multi-principal RBAC (viewer/operator/approver/admin) via Bearer token (SHA-256 + timing-safe).
 // - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures bound to each installation's registered public key.
 // - / & /console/* : Strict-CSP Fleet Console Web UI.
 import { createServer } from 'node:http';
-import { createPublicKey, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
+import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ApolloAuthenticator } from './auth.mjs';
 import { FleetRegistry } from './fleet.mjs';
+import { dispatchEventWebhooks, renderPrometheusMetrics, validateWebhookUrl } from './observability.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
 import { fileSha256 } from './signing.mjs';
 
@@ -71,15 +73,6 @@ function readJsonBody(req) {
   });
 }
 
-function verifyBearerToken(req, expectedToken) {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return false;
-  const provided = Buffer.from(header.slice(7), 'utf8');
-  const expected = Buffer.from(expectedToken, 'utf8');
-  if (provided.length !== expected.length) return false;
-  return timingSafeEqual(provided, expected);
-}
-
 export function verifySpokeArtifactRequest(req, digest, registry, nowMs = Date.now()) {
   const installationId = req.headers['x-apollo-installation'];
   const timestamp = req.headers['x-apollo-timestamp'];
@@ -105,21 +98,36 @@ export function verifySpokeArtifactRequest(req, digest, registry, nowMs = Date.n
 export function createApolloHubServer({
   dbPath,
   artifactDir = null,
-  operatorToken,
+  operatorToken = null,
+  principals = [],
   publisherPublicKeys = null,
   uiDir = join(__dirname, 'ui'),
   reconcileIntervalMs = 0,
   defaultHeartbeatTimeoutSeconds = 0,
+  allowLoopbackWebhooks = false,
   nowFn = () => new Date(),
 }) {
-  if (!operatorToken || typeof operatorToken !== 'string' || operatorToken.length < 16) {
-    throw new Error('Apollo Hub requires an operatorToken of at least 16 characters');
-  }
+  const authenticator = new ApolloAuthenticator({ operatorToken, principals });
   if (artifactDir && !isAbsolute(artifactDir)) {
     throw new Error('artifactDir must be an absolute path');
   }
 
-  const registry = new FleetRegistry(dbPath, { publisherPublicKeys });
+  const counters = { heartbeats: 0, webhooksOk: 0, webhooksErr: 0 };
+  const pendingWebhooks = new Set();
+
+  const registry = new FleetRegistry(dbPath, {
+    publisherPublicKeys,
+    onEvent(event) {
+      const p = dispatchEventWebhooks({
+        registry,
+        event,
+        allowLoopback: allowLoopbackWebhooks,
+        counters,
+      }).finally(() => pendingWebhooks.delete(p));
+      pendingWebhooks.add(p);
+    },
+  });
+
   const reconciler = new ApolloReconciler({
     registry,
     defaultHeartbeatTimeoutSeconds,
@@ -154,7 +162,6 @@ export function createApolloHubServer({
         now,
       });
       const release = registry.getRelease(desiredDigest);
-      // If release declares dependencies, compute a multi-step topological plan when >1 step is needed.
       if (release && release.dependencies && Object.keys(release.dependencies).length > 0) {
         const solved = registry.solvePlan(installationId, {
           targetProduct: entry.desired.solution,
@@ -201,30 +208,57 @@ export function createApolloHubServer({
     }
   }
 
-  function buildOverview() {
+  function buildOverview(principal = null) {
     const installations = registry.status();
     const releases = registry.listReleases();
     const recalls = registry.listRecalls();
     const freezes = registry.listFreezes();
     const changeRequests = registry.listChangeRequests();
     const waves = registry.listWaves();
+    const channelRules = registry.listChannelRules();
+    const publisherKeys = registry.listPublisherKeys();
+    const webhooks = registry.listWebhooks({ redactSecret: true });
+    const auditChain = registry.verifyAuditChain();
     const events = registry.listEvents({ limit: 50 });
     const summary = {
       totalInstallations: installations.length,
       inSync: installations.filter(i => i.drift === 'in_sync').length,
-      outdated: installations.filter(i => i.drift === 'outdated').length,
+      outdated: installations.filter(i => i.drift === 'outdated' || i.drift === 'overlay_outdated').length,
       paused: installations.filter(i => i.paused).length,
+      stale: installations.filter(i => Boolean(i.staleNotifiedAt)).length,
       unhealthyOrBlocked: installations.filter(i => i.drift === 'unhealthy' || i.drift === 'blocked' || i.drift === 'recalled').length,
       activeRecalls: recalls.length,
       activeFreezes: freezes.length,
       pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
       activeWaves: waves.filter(w => ['pending', 'rolling', 'soaking'].includes(w.state)).length,
     };
-    return { summary, installations, releases, recalls, freezes, changeRequests, waves, events };
+    return {
+      principal,
+      summary,
+      installations,
+      releases,
+      recalls,
+      freezes,
+      changeRequests,
+      waves,
+      channelRules,
+      publisherKeys,
+      webhooks,
+      auditChain,
+      events,
+    };
+  }
+
+  function requirePerm(principal, perm, res) {
+    if (!authenticator.authorize(principal, perm)) {
+      sendJson(res, 403, { error: `Forbidden: role '${principal.role}' lacks '${perm}' permission` });
+      return false;
+    }
+    return true;
   }
 
   function serveUi(pathname, res) {
-    let rel = pathname === '/' || pathname === '/console' || pathname === '/console/' ? 'index.html' : pathname.replace(/^\/console\//, '').replace(/^\//, '');
+    const rel = pathname === '/' || pathname === '/console' || pathname === '/console/' ? 'index.html' : pathname.replace(/^\/console\//, '').replace(/^\//, '');
     if (rel.includes('..') || rel.includes('\0')) {
       res.writeHead(400);
       return res.end('Bad path');
@@ -256,12 +290,13 @@ export function createApolloHubServer({
       const method = req.method ?? 'GET';
 
       if (method === 'GET' && path === '/health') {
-        return sendJson(res, 200, { ok: true, service: 'mdn-apollo-hub', now: nowFn().toISOString() });
+        return sendJson(res, 200, { ok: true, service: 'mdn-apollo-hub', version: '0.4.0', now: nowFn().toISOString() });
       }
 
       // --- Spoke Pull Agent Endpoints (Ed25519 authenticated) ---
       if (method === 'POST' && path === '/spoke/v1/heartbeat') {
         const report = await readJsonBody(req);
+        counters.heartbeats += 1;
         const ingested = registry.ingestReport(report);
         const directive = evaluateSpokeDirective(report.installationId, nowFn());
         return sendJson(res, 200, { ingested, directive });
@@ -274,6 +309,10 @@ export function createApolloHubServer({
         if (!auth.ok) return sendJson(res, 401, { error: auth.reason });
         const recall = registry.listRecalls().find(r => r.archiveDigest === digest);
         if (recall) return sendJson(res, 409, { error: `Archive ${digest} is recalled (${recall.reason})` });
+        const rel = registry.getRelease(digest);
+        if (rel?.signature?.signature?.keyId && registry._isPublisherKeyRevoked(rel.signature.signature.keyId)) {
+          return sendJson(res, 409, { error: `Archive ${digest} signed by revoked publisher key ${rel.signature.signature.keyId}` });
+        }
         const filePath = resolveArtifactPath(digest);
         if (!filePath) return sendJson(res, 404, { error: 'Artifact not found' });
         const actualSha = await fileSha256(filePath);
@@ -293,37 +332,57 @@ export function createApolloHubServer({
         return serveUi(path, res);
       }
 
-      // --- Operator Control Plane APIs (Bearer token authenticated) ---
+      // --- Prometheus Metrics (viewer+) ---
+      if (method === 'GET' && path === '/metrics') {
+        const principal = authenticator.authenticate(req);
+        if (!principal) return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' });
+        if (!requirePerm(principal, 'read', res)) return;
+        const text = renderPrometheusMetrics(buildOverview(principal), counters);
+        res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
+        return res.end(text);
+      }
+
+      // --- RBAC Operator Control Plane APIs ---
       if (path.startsWith('/api/v1/')) {
-        if (!verifyBearerToken(req, operatorToken)) {
-          return sendJson(res, 401, { error: 'Unauthorized: invalid operator bearer token' });
+        const principal = authenticator.authenticate(req);
+        if (!principal) {
+          return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' });
         }
 
+        if (method === 'GET' && path === '/api/v1/whoami') {
+          return sendJson(res, 200, principal);
+        }
         if (method === 'GET' && path === '/api/v1/overview') {
-          return sendJson(res, 200, buildOverview());
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, buildOverview(principal));
         }
         if (method === 'GET' && path === '/api/v1/installations') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.status({
             customer: url.searchParams.get('customer') ?? undefined,
             channel: url.searchParams.get('channel') ?? undefined,
           }));
         }
         if (method === 'POST' && path === '/api/v1/installations') {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 201, registry.registerInstallation(body));
         }
 
         const instPause = /^\/api\/v1\/installations\/([^/]+)\/pause$/.exec(path);
         if (method === 'POST' && instPause) {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.pause(decodeURIComponent(instPause[1]), body.reason));
         }
         const instResume = /^\/api\/v1\/installations\/([^/]+)\/resume$/.exec(path);
         if (method === 'POST' && instResume) {
+          if (!requirePerm(principal, 'operate', res)) return;
           return sendJson(res, 200, registry.resume(decodeURIComponent(instResume[1])));
         }
         const instDesired = /^\/api\/v1\/installations\/([^/]+)\/desired$/.exec(path);
         if (method === 'PUT' && instDesired) {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.setDesired({
             installationId: decodeURIComponent(instDesired[1]),
@@ -333,11 +392,13 @@ export function createApolloHubServer({
         }
         const instWindow = /^\/api\/v1\/installations\/([^/]+)\/window$/.exec(path);
         if (method === 'PUT' && instWindow) {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.setMaintenanceWindow(decodeURIComponent(instWindow[1]), body.window ?? null));
         }
         const instOverlay = /^\/api\/v1\/installations\/([^/]+)\/overlay$/.exec(path);
         if (method === 'PUT' && instOverlay) {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.setDesiredOverlay({
             installationId: decodeURIComponent(instOverlay[1]),
@@ -347,23 +408,28 @@ export function createApolloHubServer({
         }
 
         if (method === 'GET' && path === '/api/v1/channel-rules') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listChannelRules());
         }
         if (method === 'POST' && path === '/api/v1/channel-rules') {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 201, registry.setChannelRule(body));
         }
         const ruleDel = /^\/api\/v1\/channel-rules\/([^/]+)$/.exec(path);
         if (method === 'DELETE' && ruleDel) {
+          if (!requirePerm(principal, 'operate', res)) return;
           return sendJson(res, 200, registry.deleteChannelRule(decodeURIComponent(ruleDel[1])));
         }
 
         if (method === 'POST' && path === '/api/v1/reconcile') {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, reconciler.reconcileTick({ now: body.now ?? nowFn() }));
         }
 
         if (method === 'GET' && path === '/api/v1/releases') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listReleases({
             solution: url.searchParams.get('solution') ?? undefined,
             kind: url.searchParams.get('kind') ?? undefined,
@@ -371,74 +437,93 @@ export function createApolloHubServer({
           }));
         }
         if (method === 'POST' && path === '/api/v1/releases') {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 201, registry.registerRelease(body));
         }
 
         if (method === 'GET' && path === '/api/v1/recalls') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listRecalls({ includeCleared: url.searchParams.get('all') === 'true' }));
         }
         if (method === 'POST' && path === '/api/v1/recalls') {
+          if (!requirePerm(principal, 'recall', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, registry.recallRelease(body));
+          return sendJson(res, 201, registry.recallRelease({ ...body, actor: principal.id }));
         }
         const recallDel = /^\/api\/v1\/recalls\/([a-f0-9]{64})$/.exec(path);
         if (method === 'DELETE' && recallDel) {
+          if (!requirePerm(principal, 'recall', res)) return;
           return sendJson(res, 200, registry.clearRecall(recallDel[1]));
         }
 
         if (method === 'GET' && path === '/api/v1/freezes') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listFreezes({ includeInactive: url.searchParams.get('all') === 'true' }));
         }
         if (method === 'POST' && path === '/api/v1/freezes') {
+          if (!requirePerm(principal, 'freeze', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, registry.createFreeze(body));
+          return sendJson(res, 201, registry.createFreeze({ ...body, createdBy: principal.id === 'default-admin' ? (body.createdBy ?? principal.id) : principal.id }));
         }
         const freezeDel = /^\/api\/v1\/freezes\/([^/]+)$/.exec(path);
         if (method === 'DELETE' && freezeDel) {
+          if (!requirePerm(principal, 'freeze', res)) return;
           return sendJson(res, 200, registry.liftFreeze(decodeURIComponent(freezeDel[1])));
         }
 
         if (method === 'GET' && path === '/api/v1/change-requests') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listChangeRequests({
             installationId: url.searchParams.get('installationId') ?? undefined,
             state: url.searchParams.get('state') ?? undefined,
           }));
         }
         if (method === 'POST' && path === '/api/v1/change-requests') {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, registry.createChangeRequest(body));
+          const requestedBy = principal.id === 'default-admin' ? (body.requestedBy ?? principal.id) : principal.id;
+          return sendJson(res, 201, registry.createChangeRequest({ ...body, requestedBy }));
         }
         const crApprove = /^\/api\/v1\/change-requests\/([^/]+)\/approve$/.exec(path);
         if (method === 'POST' && crApprove) {
+          if (!requirePerm(principal, 'approve', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 200, registry.approveChangeRequest(decodeURIComponent(crApprove[1]), body));
+          const approver = principal.id === 'default-admin' ? (body.approver ?? principal.id) : principal.id;
+          return sendJson(res, 200, registry.approveChangeRequest(decodeURIComponent(crApprove[1]), { approver, comment: body.comment ?? null }));
         }
         const crReject = /^\/api\/v1\/change-requests\/([^/]+)\/reject$/.exec(path);
         if (method === 'POST' && crReject) {
+          if (!requirePerm(principal, 'approve', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 200, registry.rejectChangeRequest(decodeURIComponent(crReject[1]), body));
+          const approver = principal.id === 'default-admin' ? (body.approver ?? principal.id) : principal.id;
+          return sendJson(res, 200, registry.rejectChangeRequest(decodeURIComponent(crReject[1]), { approver, reason: body.reason }));
         }
 
         if (method === 'GET' && path === '/api/v1/waves') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listWaves({ state: url.searchParams.get('state') ?? undefined }));
         }
         if (method === 'POST' && path === '/api/v1/waves') {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 201, registry.createWave({ ...body, now: body.now ?? nowFn() }));
         }
         const waveTick = /^\/api\/v1\/waves\/([^/]+)\/tick$/.exec(path);
         if (method === 'POST' && waveTick) {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.tickWave(decodeURIComponent(waveTick[1]), { now: body.now ?? nowFn() }));
         }
         const waveHalt = /^\/api\/v1\/waves\/([^/]+)\/halt$/.exec(path);
         if (method === 'POST' && waveHalt) {
+          if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.haltWave(decodeURIComponent(waveHalt[1]), body.reason));
         }
 
         if (method === 'POST' && path === '/api/v1/solve') {
+          if (!requirePerm(principal, 'read', res)) return;
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.solvePlan(body.installationId, {
             targetProduct: body.targetProduct,
@@ -447,7 +532,66 @@ export function createApolloHubServer({
           }));
         }
 
+        // --- Publisher Keyring & Rotation (admin for write, viewer+ for read) ---
+        if (method === 'GET' && path === '/api/v1/publisher-keys') {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, registry.listPublisherKeys());
+        }
+        if (method === 'POST' && path === '/api/v1/publisher-keys') {
+          if (!requirePerm(principal, 'admin', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 201, registry.addPublisherKey({ ...body, actor: principal.id }));
+        }
+        const keyRevoke = /^\/api\/v1\/publisher-keys\/([^/]+)\/revoke$/.exec(path);
+        if (method === 'POST' && keyRevoke) {
+          if (!requirePerm(principal, 'admin', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, registry.revokePublisherKey(decodeURIComponent(keyRevoke[1]), { reason: body.reason, actor: principal.id }));
+        }
+
+        // --- Alerting Webhooks (admin for write, viewer+ for read) ---
+        if (method === 'GET' && path === '/api/v1/webhooks') {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, registry.listWebhooks({ redactSecret: true }));
+        }
+        if (method === 'POST' && path === '/api/v1/webhooks') {
+          if (!requirePerm(principal, 'admin', res)) return;
+          const body = await readJsonBody(req);
+          validateWebhookUrl(body.url, { allowLoopback: allowLoopbackWebhooks });
+          return sendJson(res, 201, registry.registerWebhook({ ...body, actor: principal.id }));
+        }
+        const hookDel = /^\/api\/v1\/webhooks\/([^/]+)$/.exec(path);
+        if (method === 'DELETE' && hookDel) {
+          if (!requirePerm(principal, 'admin', res)) return;
+          return sendJson(res, 200, registry.deleteWebhook(decodeURIComponent(hookDel[1]), { actor: principal.id }));
+        }
+        if (method === 'GET' && path === '/api/v1/webhooks/deliveries') {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, registry.listWebhookDeliveries({
+            limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 50,
+          }));
+        }
+
+        // --- Tamper-Evident Audit Chain Verification & Compliance Export ---
+        if (method === 'GET' && path === '/api/v1/audit/verify') {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, registry.verifyAuditChain());
+        }
+        if (method === 'GET' && path === '/api/v1/audit/export') {
+          if (!requirePerm(principal, 'read', res)) return;
+          const bundle = registry.exportAuditBundle({
+            fromSeq: url.searchParams.get('fromSeq') ? Number(url.searchParams.get('fromSeq')) : 0,
+            limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 1000,
+          });
+          if (url.searchParams.get('format') === 'ndjson') {
+            res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' });
+            return res.end(bundle.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+          }
+          return sendJson(res, 200, bundle);
+        }
+
         if (method === 'GET' && path === '/api/v1/events') {
+          if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, registry.listEvents({
             installationId: url.searchParams.get('installationId') ?? undefined,
             limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 100,
@@ -468,6 +612,9 @@ export function createApolloHubServer({
     server,
     registry,
     reconciler,
+    async flushWebhooks() {
+      await Promise.all([...pendingWebhooks]);
+    },
     start(port = 8090, host = '127.0.0.1') {
       return new Promise((resolvePromise, rejectPromise) => {
         server.once('error', rejectPromise);
@@ -478,8 +625,9 @@ export function createApolloHubServer({
         });
       });
     },
-    close() {
+    async close() {
       reconciler.stop();
+      await Promise.all([...pendingWebhooks]);
       server.closeAllConnections?.();
       return new Promise(resolvePromise => {
         server.close(() => {
@@ -509,13 +657,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const flags = parseFlags(process.argv.slice(2));
   const dbPath = flags.db ?? process.env.APOLLO_HUB_DB;
   const artifactDir = flags.artifacts ?? process.env.APOLLO_ARTIFACT_DIR ?? null;
-  const operatorToken = process.env.APOLLO_OPERATOR_TOKEN;
+  const operatorToken = process.env.APOLLO_OPERATOR_TOKEN ?? null;
+  const principalsFile = flags['principals-file'] ?? process.env.APOLLO_PRINCIPALS_FILE;
+  const principals = principalsFile ? JSON.parse(readFileSync(principalsFile, 'utf8')) : [];
   const host = flags.host ?? process.env.APOLLO_HUB_HOST ?? '127.0.0.1';
   const port = Number(flags.port ?? process.env.APOLLO_HUB_PORT ?? 8090);
+  const reconcileIntervalMs = Number(flags['reconcile-interval-ms'] ?? process.env.APOLLO_RECONCILE_INTERVAL_MS ?? 15000);
   const publisherKeyFile = flags['publisher-public-key'] ?? process.env.APOLLO_PUBLISHER_PUBLIC_KEY;
   const publisherPublicKeys = publisherKeyFile ? readFileSync(publisherKeyFile, 'utf8') : null;
   if (!dbPath) throw new Error('Apollo Hub requires --db=/abs/path/fleet.sqlite or APOLLO_HUB_DB');
-  const hub = createApolloHubServer({ dbPath, artifactDir, operatorToken, publisherPublicKeys });
+  const hub = createApolloHubServer({ dbPath, artifactDir, operatorToken, principals, publisherPublicKeys, reconcileIntervalMs });
   const listening = await hub.start(port, host);
-  console.log(JSON.stringify({ service: 'mdn-apollo-hub', listening, dbPath, artifactDir }));
+  console.log(JSON.stringify({ service: 'mdn-apollo-hub', version: '0.4.0', listening, dbPath, artifactDir, reconcileIntervalMs }));
 }

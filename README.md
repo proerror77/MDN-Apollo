@@ -4,9 +4,11 @@
 
 ## Three-Repository Architecture Boundary
 
-- **MDN Apollo (`proerror77/MDN-Apollo`)** — Operator control plane (`v0.2.0`):
-  - **Hub HTTP Control Plane & Fleet Console UI** (`hub.mjs`, `ui/`) — Bearer-authenticated operator APIs, Ed25519-authenticated Spoke pull/heartbeat APIs, and strict-CSP Web Console (`/console/`).
-  - **Spoke Pull Agent** (`spoke.mjs`) — Outbound-only customer-side agent for VPC/NAT environments (no inbound SSH required); verifies SHA-256 + Ed25519 publisher signatures before running local rollout adapters.
+- **MDN Apollo (`proerror77/MDN-Apollo`)** — Enterprise operator control plane (`v0.4.0`):
+  - **Hub HTTP Control Plane & Fleet Console UI** (`hub.mjs`, `auth.mjs`, `ui/`) — Multi-principal RBAC (`viewer`/`operator`/`approver`/`admin`), Ed25519-authenticated Spoke pull/heartbeat APIs, Prometheus `/metrics`, and strict-CSP Web Console (`/console/`).
+  - **Autonomous Reconciler** (`reconciler.mjs`) — Lease-fenced leader loop for wave advancement, stale-spoke detection & wave protection, CR TTL expiration, and `dev -> rc -> release` channel auto-promotion rules.
+  - **Spoke Pull Agent** (`spoke.mjs`) — Outbound-only customer-side agent supporting single (`apply`) and multi-step topological plans (`apply_plan`), `MDN_MIGRATION_MODE=online|maintenance`, live component telemetry, and automatic local rollback (`rollbackOnFailure`).
+  - **Publisher Keyring, Alerting Webhooks & Tamper-Evident Audit Chain** (`signing.mjs`, `observability.mjs`, `fleet.mjs`) — Ed25519 key rotation & instant revocation, HMAC-SHA256 signed outbound webhooks with SSRF guard, SHA-256 hash-chained audit events (`verifyAuditChain`), and JSON/NDJSON compliance export.
   - **Fleet Registry, Release Catalog & Recalls** (`fleet.mjs`, `fleet-report.mjs`) — Multi-customer installation tracking, Ed25519-signed `mdn-fleet-report-v1` telemetry, `dev < rc < release` channels, instant global Recall blocklists, and health auto-pause.
   - **Declarative Governance** (`governance.mjs`) — Timezone-aware Maintenance Windows (including cross-midnight wrap and `online` vs `maintenance` migration differentiation), scoped Release Freezes (`global`, `customer:<id>`, `installation:<id>`), and multi-approver Change Requests (self-approval prevention & distinct-approver enforcement).
   - **Multi-Product Dependency Constraint Solver** (`solver.mjs`, `semver.mjs`) — Topologically orders upgrades across `engine`, `solution`, `overlay`, `function` (WASM), and `bundle` (`CandidateBundle`) products while skipping recalled releases and detecting cycles/conflicts.

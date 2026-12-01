@@ -11,13 +11,15 @@
     <div class="brand">
       <span class="brand-mark">∞</span>
       <div>
-        <h1>MDN Apollo</h1>
+        <h1>MDN Apollo <span class="badge">v0.4</span></h1>
         <p class="subtitle">Autonomous Continuous Delivery &amp; Fleet Control Plane</p>
       </div>
     </div>
     <form id="auth-form" class="auth-bar">
-      <input id="operator-token" type="password" placeholder="Operator Bearer Token" autocomplete="off" />
+      <span id="principal-badge" class="badge hidden"></span>
+      <input id="operator-token" type="password" placeholder="RBAC Bearer Token" autocomplete="off" />
       <button type="submit" class="btn primary">Connect</button>
+      <button type="button" id="reconcile-btn" class="btn">Reconcile</button>
       <button type="button" id="refresh-btn" class="btn">Refresh</button>
     </form>
   </header>
@@ -29,9 +31,10 @@
 
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="fleet" role="tab">Fleet Matrix</button>
-      <button class="tab" data-tab="releases" role="tab">Releases &amp; Recalls</button>
+      <button class="tab" data-tab="releases" role="tab">Releases &amp; Channels</button>
       <button class="tab" data-tab="waves" role="tab">Autonomous Waves</button>
       <button class="tab" data-tab="governance" role="tab">Governance &amp; Approvals</button>
+      <button class="tab" data-tab="security" role="tab">Keys &amp; Webhooks</button>
       <button class="tab" data-tab="solver" role="tab">Dependency Solver</button>
       <button class="tab" data-tab="events" role="tab">Audit Log</button>
     </nav>
@@ -82,6 +85,10 @@
           <tbody id="releases-tbody"></tbody>
         </table>
       </div>
+      <div class="panel-header">
+        <h2>Channel Auto-Promotion Rules</h2>
+      </div>
+      <div id="rules-list" class="card-list"></div>
     </section>
 
     <section id="panel-waves" class="panel">
@@ -113,6 +120,23 @@
       </div>
     </section>
 
+    <section id="panel-security" class="panel">
+      <div class="grid-two">
+        <div>
+          <div class="panel-header">
+            <h2>Publisher Keyring (Ed25519)</h2>
+          </div>
+          <div id="keys-list" class="card-list"></div>
+        </div>
+        <div>
+          <div class="panel-header">
+            <h2>Alerting Webhooks (HMAC-SHA256)</h2>
+          </div>
+          <div id="webhooks-list" class="card-list"></div>
+        </div>
+      </div>
+    </section>
+
     <section id="panel-solver" class="panel">
       <div class="panel-header">
         <h2>Multi-Product Dependency Constraint Solver</h2>
@@ -128,7 +152,11 @@
 
     <section id="panel-events" class="panel">
       <div class="panel-header">
-        <h2>Immutable Control Plane Audit Log</h2>
+        <h2>Tamper-Evident Chained Audit Log</h2>
+        <div class="inline-form">
+          <span id="chain-badge" class="badge">chain: unknown</span>
+          <button type="button" id="export-audit-btn" class="btn small">Export JSON</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -136,8 +164,10 @@
             <tr>
               <th>Seq</th>
               <th>Timestamp</th>
+              <th>Actor</th>
               <th>Target</th>
               <th>Event</th>
+              <th>Hash</th>
               <th>Detail</th>
             </tr>
           </thead>

@@ -4,10 +4,10 @@
 // recall blocklists, release channels, compatibility & dependency solving, maintenance windows,
 // release freezes, multi-approver change requests, health auto-pause, and autonomous waves.
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
+import { canonicalJson, reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
 import { verifyReleaseAttestation } from './signing.mjs';
@@ -160,15 +160,48 @@ function openFleetDb(dbPath) {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE (solution, from_channel, to_channel)
     );
+    CREATE TABLE IF NOT EXISTS fleet_publisher_keys (
+      key_id TEXT PRIMARY KEY,
+      public_key_pem TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'verify_only', 'revoked')),
+      revoke_reason TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      revoked_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS fleet_webhooks (
+      id TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      events_json TEXT NOT NULL,
+      secret TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS fleet_webhook_deliveries (
+      id TEXT PRIMARY KEY,
+      webhook_id TEXT NOT NULL REFERENCES fleet_webhooks(id) ON DELETE CASCADE,
+      event_seq INTEGER,
+      event_kind TEXT NOT NULL,
+      status_code INTEGER,
+      ok INTEGER NOT NULL,
+      error TEXT,
+      delivered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
     CREATE TABLE IF NOT EXISTS fleet_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       installation_id TEXT NOT NULL,
       kind TEXT NOT NULL,
       detail TEXT,
+      actor TEXT NOT NULL DEFAULT 'system',
+      prev_hash TEXT,
+      event_hash TEXT,
       at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );`);
 
-  // Non-destructive upgrade for pre-existing Apollo D1/D2 SQLite databases.
+  // Non-destructive upgrade for pre-existing Apollo D1/D2/D3 SQLite databases.
+  const evCols = new Set(db.prepare('PRAGMA table_info(fleet_events)').all().map(col => col.name));
+  if (!evCols.has('actor')) db.exec("ALTER TABLE fleet_events ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'");
+  if (!evCols.has('prev_hash')) db.exec('ALTER TABLE fleet_events ADD COLUMN prev_hash TEXT');
+  if (!evCols.has('event_hash')) db.exec('ALTER TABLE fleet_events ADD COLUMN event_hash TEXT');
   const instCols = new Set(db.prepare('PRAGMA table_info(fleet_installations)').all().map(col => col.name));
   if (!instCols.has('auto_pause_on_unhealthy')) {
     db.exec('ALTER TABLE fleet_installations ADD COLUMN auto_pause_on_unhealthy INTEGER NOT NULL DEFAULT 0');
@@ -338,10 +371,214 @@ export class FleetRegistry {
   constructor(dbPath, options = {}) {
     this.db = openFleetDb(dbPath);
     this.publisherPublicKeys = options.publisherPublicKeys ?? null;
+    this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
   }
 
   close() {
     this.db.close();
+  }
+
+  _emitEvent(installationId, kind, detailObj = {}, actor = 'system') {
+    const detailJson = JSON.stringify(detailObj ?? {});
+    const prev = this.db.prepare('SELECT event_hash FROM fleet_events WHERE event_hash IS NOT NULL ORDER BY seq DESC LIMIT 1').get();
+    const prevHash = prev?.event_hash ?? 'GENESIS';
+    const eventHash = createHash('sha256')
+      .update(`${prevHash}|${installationId}|${kind}|${canonicalJson(detailObj ?? {})}|${actor}`, 'utf8')
+      .digest('hex');
+    const info = this.db.prepare(
+      'INSERT INTO fleet_events(installation_id, kind, detail, actor, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(installationId, kind, detailJson, actor, prevHash, eventHash);
+    const seq = Number(info.lastInsertRowid);
+    const event = {
+      seq,
+      installationId,
+      kind,
+      detail: detailObj ?? {},
+      actor,
+      prevHash,
+      eventHash,
+      at: new Date().toISOString(),
+    };
+    if (this.onEvent) {
+      try {
+        this.onEvent(event);
+      } catch {
+        // Non-fatal listener error
+      }
+    }
+    return event;
+  }
+
+  // --- Publisher Keyring & Rotation (v0.4.0) ---
+
+  addPublisherKey({ keyId, publicKeyPem, status = 'active', actor = 'admin' }) {
+    requireId(keyId, 'keyId');
+    if (typeof publicKeyPem !== 'string' || !publicKeyPem.includes('BEGIN PUBLIC KEY')) {
+      throw new Error('Invalid Ed25519 SPKI publicKeyPem');
+    }
+    if (!['active', 'verify_only'].includes(status)) {
+      throw new Error(`Invalid publisher key status: ${status}`);
+    }
+    return transaction(this.db, () => {
+      const existing = this.db.prepare('SELECT status FROM fleet_publisher_keys WHERE key_id=?').get(keyId);
+      if (existing && existing.status === 'revoked') {
+        throw new Error(`Publisher key ${keyId} was revoked and cannot be reactivated; generate a new keyId`);
+      }
+      this.db.prepare(`
+        INSERT INTO fleet_publisher_keys (key_id, public_key_pem, status)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key_id) DO UPDATE SET
+          public_key_pem = excluded.public_key_pem,
+          status = excluded.status
+      `).run(keyId, publicKeyPem, status);
+      this._emitEvent('__security__', 'publisher_key_registered', { keyId, status }, actor);
+      return this.listPublisherKeys().find(k => k.keyId === keyId);
+    });
+  }
+
+  revokePublisherKey(keyId, { reason = 'key_compromised_or_rotated', actor = 'admin' } = {}) {
+    requireId(keyId, 'keyId');
+    if (typeof reason !== 'string' || !reason.trim()) throw new Error('Revocation requires a non-empty reason');
+    return transaction(this.db, () => {
+      const res = this.db.prepare(`
+        UPDATE fleet_publisher_keys SET status='revoked', revoke_reason=?, revoked_at=CURRENT_TIMESTAMP
+        WHERE key_id=? AND status != 'revoked'
+      `).run(reason.trim(), keyId);
+      if (!res.changes) throw new Error(`Unknown or already revoked publisher key: ${keyId}`);
+      this._emitEvent('__security__', 'publisher_key_revoked', { keyId, reason: reason.trim() }, actor);
+      return this.listPublisherKeys().find(k => k.keyId === keyId);
+    });
+  }
+
+  listPublisherKeys() {
+    return this.db.prepare('SELECT * FROM fleet_publisher_keys ORDER BY created_at DESC, key_id').all().map(r => ({
+      keyId: r.key_id,
+      publicKeyPem: r.public_key_pem,
+      status: r.status,
+      revokeReason: r.revoke_reason,
+      createdAt: r.created_at,
+      revokedAt: r.revoked_at,
+    }));
+  }
+
+  getActivePublisherKeyring() {
+    const keyring = {};
+    if (this.publisherPublicKeys && typeof this.publisherPublicKeys === 'object') {
+      Object.assign(keyring, this.publisherPublicKeys);
+    }
+    for (const row of this.db.prepare("SELECT key_id, public_key_pem FROM fleet_publisher_keys WHERE status IN ('active', 'verify_only')").all()) {
+      keyring[row.key_id] = row.public_key_pem;
+    }
+    return keyring;
+  }
+
+  _isPublisherKeyRevoked(keyId) {
+    if (!keyId) return false;
+    const row = this.db.prepare("SELECT status, revoke_reason FROM fleet_publisher_keys WHERE key_id=?").get(keyId);
+    return row?.status === 'revoked' ? (row.revoke_reason ?? 'revoked') : false;
+  }
+
+  // --- Alerting Webhooks (v0.4.0) ---
+
+  registerWebhook({ url, events = ['*'], secret, enabled = true, actor = 'admin' }) {
+    if (typeof url !== 'string' || !url.trim()) throw new Error('Webhook requires url');
+    if (typeof secret !== 'string' || secret.length < 12) throw new Error('Webhook requires secret (>=12 chars)');
+    if (!Array.isArray(events) || events.length === 0) throw new Error('Webhook requires non-empty events array');
+    const id = randomUUID();
+    return transaction(this.db, () => {
+      this.db.prepare(`
+        INSERT INTO fleet_webhooks (id, url, events_json, secret, enabled) VALUES (?, ?, ?, ?, ?)
+      `).run(id, url.trim(), JSON.stringify(events), secret, enabled ? 1 : 0);
+      this._emitEvent('__observability__', 'webhook_registered', { id, url: url.trim(), events }, actor);
+      return this.listWebhooks({ redactSecret: true }).find(w => w.id === id);
+    });
+  }
+
+  listWebhooks({ enabledOnly = false, redactSecret = false } = {}) {
+    const sql = enabledOnly ? 'SELECT * FROM fleet_webhooks WHERE enabled=1 ORDER BY created_at DESC' : 'SELECT * FROM fleet_webhooks ORDER BY created_at DESC';
+    return this.db.prepare(sql).all().map(r => ({
+      id: r.id,
+      url: r.url,
+      events: JSON.parse(r.events_json),
+      ...(redactSecret ? { secretConfigured: true } : { secret: r.secret }),
+      enabled: Boolean(r.enabled),
+      createdAt: r.created_at,
+    }));
+  }
+
+  deleteWebhook(id, { actor = 'admin' } = {}) {
+    return transaction(this.db, () => {
+      const res = this.db.prepare('DELETE FROM fleet_webhooks WHERE id=?').run(id);
+      if (!res.changes) throw new Error(`Unknown webhook: ${id}`);
+      this._emitEvent('__observability__', 'webhook_deleted', { id }, actor);
+      return { id, deleted: true };
+    });
+  }
+
+  recordWebhookDelivery({ webhookId, eventSeq, eventKind, statusCode, ok, error }) {
+    const id = randomUUID();
+    this.db.prepare(`
+      INSERT INTO fleet_webhook_deliveries (id, webhook_id, event_seq, event_kind, status_code, ok, error)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, webhookId, eventSeq ?? null, eventKind, statusCode ?? null, ok ? 1 : 0, error ?? null);
+    return { id, webhookId, eventSeq: eventSeq ?? null, eventKind, statusCode: statusCode ?? null, ok: Boolean(ok), error: error ?? null };
+  }
+
+  listWebhookDeliveries({ limit = 50 } = {}) {
+    const cap = Math.max(1, Math.min(500, Number(limit) || 50));
+    return this.db.prepare('SELECT * FROM fleet_webhook_deliveries ORDER BY delivered_at DESC, rowid DESC LIMIT ?').all(cap).map(r => ({
+      id: r.id,
+      webhookId: r.webhook_id,
+      eventSeq: r.event_seq,
+      eventKind: r.event_kind,
+      statusCode: r.status_code,
+      ok: Boolean(r.ok),
+      error: r.error,
+      deliveredAt: r.delivered_at,
+    }));
+  }
+
+  // --- Tamper-Evident Audit Chain Verification & Export (v0.4.0) ---
+
+  verifyAuditChain() {
+    const rows = this.db.prepare('SELECT seq, installation_id, kind, detail, actor, prev_hash, event_hash FROM fleet_events WHERE event_hash IS NOT NULL ORDER BY seq ASC').all();
+    let expectedPrev = 'GENESIS';
+    for (const row of rows) {
+      if (row.prev_hash !== expectedPrev) {
+        return { valid: false, checked: rows.length, brokenAtSeq: row.seq, reason: 'prev_hash_mismatch' };
+      }
+      const parsedDetail = row.detail ? JSON.parse(row.detail) : {};
+      const recomputed = createHash('sha256')
+        .update(`${row.prev_hash}|${row.installation_id}|${row.kind}|${canonicalJson(parsedDetail)}|${row.actor ?? 'system'}`, 'utf8')
+        .digest('hex');
+      if (recomputed !== row.event_hash) {
+        return { valid: false, checked: rows.length, brokenAtSeq: row.seq, reason: 'event_hash_tampered' };
+      }
+      expectedPrev = row.event_hash;
+    }
+    return { valid: true, checked: rows.length, headHash: expectedPrev };
+  }
+
+  exportAuditBundle({ fromSeq = 0, limit = 1000 } = {}) {
+    const cap = Math.max(1, Math.min(5000, Number(limit) || 1000));
+    const events = this.db.prepare(
+      'SELECT seq, installation_id, kind, detail, actor, prev_hash, event_hash, at FROM fleet_events WHERE seq >= ? ORDER BY seq ASC LIMIT ?',
+    ).all(Number(fromSeq) || 0, cap).map(r => ({
+      seq: r.seq,
+      installationId: r.installation_id,
+      kind: r.kind,
+      detail: r.detail ? JSON.parse(r.detail) : null,
+      actor: r.actor ?? 'system',
+      prevHash: r.prev_hash ?? null,
+      eventHash: r.event_hash ?? null,
+      at: r.at,
+    }));
+    return {
+      format: 'mdn-apollo-audit-export-v1',
+      exportedAt: new Date().toISOString(),
+      chainVerification: this.verifyAuditChain(),
+      events,
+    };
   }
 
   _activeRecallsSet() {
@@ -404,12 +641,19 @@ export class FleetRegistry {
       if (signatureEnvelope.archiveDigest !== archiveDigest || signatureEnvelope.solution !== solution) {
         throw new Error('Release signature envelope does not match release archiveDigest/solution');
       }
-      const verifierKey = input.publisherPublicKeys ?? this.publisherPublicKeys;
+      const keyId = signatureEnvelope.signature?.keyId;
+      const revokedReason = this._isPublisherKeyRevoked(keyId);
+      if (revokedReason) {
+        throw new Error(`Release signature rejected: publisher key ${keyId} is revoked (${revokedReason})`);
+      }
+      const dbKeyring = this.getActivePublisherKeyring();
+      const hasDbKeys = Object.keys(dbKeyring).length > 0;
+      const verifierKey = input.publisherPublicKeys ?? (hasDbKeys ? dbKeyring : this.publisherPublicKeys);
       if (verifierKey) {
         const res = verifyReleaseAttestation(signatureEnvelope, verifierKey);
         if (!res.valid) throw new Error(`Release signature verification failed: ${res.reason}`);
       }
-    } else if (this.publisherPublicKeys && input.requireSignature) {
+    } else if ((this.publisherPublicKeys || Object.keys(this.getActivePublisherKeyring()).length > 0) && input.requireSignature) {
       throw new Error('Release registration requires a valid Ed25519 signature envelope');
     }
 
@@ -493,8 +737,7 @@ export class FleetRegistry {
           recalled_at = CURRENT_TIMESTAMP,
           cleared_at = NULL
       `).run(archiveDigest, solution, solutionVersion, input.reason.trim());
-      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__catalog__', 'release_recalled', ?)`)
-        .run(JSON.stringify({ archiveDigest, solution, solutionVersion, reason: input.reason.trim() }));
+      this._emitEvent('__catalog__', 'release_recalled', { archiveDigest, solution, solutionVersion, reason: input.reason.trim() }, input.actor ?? 'operator');
       return this._getActiveRecall(archiveDigest);
     });
   }
@@ -559,8 +802,7 @@ export class FleetRegistry {
         INSERT INTO fleet_freezes (id, scope, reason, created_by, starts_at, ends_at, active)
         VALUES (?, ?, ?, ?, ?, ?, 1)
       `).run(id, scope, input.reason.trim(), createdBy, startsAt, endsAt);
-      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__governance__', 'freeze_created', ?)`)
-        .run(JSON.stringify({ id, scope, reason: input.reason.trim(), createdBy, startsAt, endsAt }));
+      this._emitEvent('__governance__', 'freeze_created', { id, scope, reason: input.reason.trim(), createdBy, startsAt, endsAt }, createdBy);
       return this.listFreezes({ includeInactive: true }).find(f => f.id === id);
     });
   }
@@ -638,8 +880,7 @@ export class FleetRegistry {
           id, installation_id, solution, archive_digest, reason, requested_by, min_approvals, prevent_self_approval, state, expires_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
       `).run(id, installationId, input.solution ?? inst.desired_solution, archiveDigest, input.reason.trim(), requestedBy, minApprovals, preventSelf, expiresAt);
-      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'change_request_created', ?)`)
-        .run(installationId, JSON.stringify({ id, archiveDigest, requestedBy, minApprovals }));
+      this._emitEvent(installationId, 'change_request_created', { id, archiveDigest, requestedBy, minApprovals }, requestedBy);
       return this.getChangeRequest(id);
     });
   }
@@ -680,8 +921,7 @@ export class FleetRegistry {
       const count = this.db.prepare('SELECT COUNT(*) AS n FROM fleet_change_approvals WHERE change_request_id=?').get(id).n;
       const nextState = count >= cr.min_approvals ? 'approved' : 'pending';
       this.db.prepare('UPDATE fleet_change_requests SET state=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').run(nextState, id);
-      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'change_request_approved', ?)`)
-        .run(cr.installation_id, JSON.stringify({ id, approver: actor, approvals: count, minApprovals: cr.min_approvals, state: nextState }));
+      this._emitEvent(cr.installation_id, 'change_request_approved', { id, approver: actor, approvals: count, minApprovals: cr.min_approvals, state: nextState }, actor);
       return this.getChangeRequest(id);
     });
   }
@@ -894,8 +1134,7 @@ export class FleetRegistry {
         this.db.prepare(`
           UPDATE fleet_installations SET paused=1, pause_reason=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
         `).run(autoReason, report.installationId);
-        this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'auto_paused', ?)`)
-          .run(report.installationId, JSON.stringify({ reason: autoReason, reportId: id }));
+        this._emitEvent(report.installationId, 'auto_paused', { reason: autoReason, reportId: id }, 'system');
         autoPaused = true;
       }
 
@@ -951,6 +1190,12 @@ export class FleetRegistry {
         throw new Error(`Promotion blocked: archive ${digest} is recalled (${recall.reason})`);
       }
       const catalogRelease = this.getRelease(digest);
+      if (catalogRelease?.signature?.signature?.keyId) {
+        const rev = this._isPublisherKeyRevoked(catalogRelease.signature.signature.keyId);
+        if (rev) {
+          throw new Error(`Promotion blocked: archive ${digest} was signed by revoked publisher key ${catalogRelease.signature.signature.keyId} (${rev})`);
+        }
+      }
       const releaseMeta = catalogRelease ?? (options.releaseManifest ? {
         solution: options.solution ?? options.releaseManifest.solutionId ?? options.releaseManifest.solution ?? entry.desired.solution,
         solutionVersion: options.releaseManifest.solutionVersion,
@@ -1257,16 +1502,14 @@ export class FleetRegistry {
               UPDATE fleet_installations SET paused=1, pause_reason=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
             `).run(`wave_halted: ${reason}`, t.installation_id);
           }
-          this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__wave__', 'wave_auto_halted', ?)`)
-            .run(JSON.stringify({ id: waveId, batch: activeBatch, installationId: t.installation_id, reason }));
+          this._emitEvent('__wave__', 'wave_auto_halted', { id: waveId, batch: activeBatch, installationId: t.installation_id, reason }, 'reconciler');
           if (activeBatch === 0 && wave.auto_recall_on_canary_failure) {
             this.db.prepare(`
               INSERT INTO fleet_recalls (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, NULL)
               ON CONFLICT(archive_digest) DO UPDATE SET reason=excluded.reason, recalled_at=CURRENT_TIMESTAMP, cleared_at=NULL
             `).run(wave.archive_digest, wave.solution, wave.solution_version, `canary_auto_recall: ${reason}`);
-            this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__catalog__', 'canary_auto_recalled', ?)`)
-              .run(JSON.stringify({ waveId, archiveDigest: wave.archive_digest, reason }));
+            this._emitEvent('__catalog__', 'canary_auto_recalled', { waveId, archiveDigest: wave.archive_digest, reason }, 'reconciler');
           }
           return this.getWave(waveId);
         }
@@ -1416,8 +1659,7 @@ export class FleetRegistry {
         throw new Error(`Target channel ${target} is not higher than current channel ${existing.channel}`);
       }
       this.db.prepare('UPDATE fleet_releases SET channel=? WHERE archive_digest=?').run(target, archiveDigest);
-      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__catalog__', 'channel_auto_promoted', ?)`)
-        .run(JSON.stringify({ archiveDigest, solution: existing.solution, solutionVersion: existing.solution_version, fromChannel: existing.channel, toChannel: target, reason }));
+      this._emitEvent('__catalog__', 'channel_auto_promoted', { archiveDigest, solution: existing.solution, solutionVersion: existing.solution_version, fromChannel: existing.channel, toChannel: target, reason }, 'reconciler');
       return this.getRelease(archiveDigest);
     });
   }
@@ -1443,8 +1685,7 @@ export class FleetRegistry {
       const inst = this.db.prepare('SELECT stale_notified_at FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!inst || inst.stale_notified_at) return false;
       this.db.prepare('UPDATE fleet_installations SET stale_notified_at=CURRENT_TIMESTAMP WHERE installation_id=?').run(installationId);
-      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'spoke_stale', ?)`)
-        .run(installationId, JSON.stringify({ ageSeconds, timeoutSeconds }));
+      this._emitEvent(installationId, 'spoke_stale', { ageSeconds, timeoutSeconds }, 'reconciler');
       return true;
     });
   }
@@ -1534,9 +1775,17 @@ export class FleetRegistry {
   listEvents({ installationId = null, limit = 100 } = {}) {
     const cap = Math.max(1, Math.min(500, Number(limit) || 100));
     const rows = installationId
-      ? this.db.prepare('SELECT seq, installation_id, kind, detail, at FROM fleet_events WHERE installation_id=? ORDER BY seq DESC LIMIT ?').all(installationId, cap)
-      : this.db.prepare('SELECT seq, installation_id, kind, detail, at FROM fleet_events ORDER BY seq DESC LIMIT ?').all(cap);
-    return rows.map(row => ({ seq: row.seq, installationId: row.installation_id, kind: row.kind, detail: row.detail ? JSON.parse(row.detail) : null, at: row.at }));
+      ? this.db.prepare('SELECT seq, installation_id, kind, detail, actor, event_hash, at FROM fleet_events WHERE installation_id=? ORDER BY seq DESC LIMIT ?').all(installationId, cap)
+      : this.db.prepare('SELECT seq, installation_id, kind, detail, actor, event_hash, at FROM fleet_events ORDER BY seq DESC LIMIT ?').all(cap);
+    return rows.map(row => ({
+      seq: row.seq,
+      installationId: row.installation_id,
+      kind: row.kind,
+      detail: row.detail ? JSON.parse(row.detail) : null,
+      actor: row.actor ?? 'system',
+      eventHash: row.event_hash ?? null,
+      at: row.at,
+    }));
   }
 }
 
