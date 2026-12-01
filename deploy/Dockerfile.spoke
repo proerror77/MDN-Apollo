@@ -15,6 +15,7 @@ USER node
 ENV NODE_ENV=production \
     APOLLO_ARCHIVE_CACHE=/var/lib/mdn-apollo/cache \
     APOLLO_RECEIPT_FILE=/var/lib/mdn-apollo/receipt.json \
-    APOLLO_ROLLBACK_ON_FAILURE=true
+    APOLLO_ROLLBACK_ON_FAILURE=true \
+    APOLLO_DAEMON=true
 
 ENTRYPOINT ["node", "/opt/mdn-apollo/spoke.mjs"]

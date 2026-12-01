@@ -139,12 +139,17 @@ export function buildFleetReport(options) {
   const receipt = options.receiptFile ? JSON.parse(readFileSync(options.receiptFile, 'utf8')) : {};
   const release = options.releaseFile ? JSON.parse(readFileSync(options.releaseFile, 'utf8')) : {};
   const checks = options.healthFile ? JSON.parse(readFileSync(options.healthFile, 'utf8')) : (options.checks ?? {});
+  const reportedAt = options.reportedAt ?? new Date().toISOString();
+  const healthStatus = options.healthStatus ?? 'unknown';
+  const lastVerifiedAt = options.lastVerifiedAt !== undefined
+    ? options.lastVerifiedAt
+    : (healthStatus === 'healthy' ? reportedAt : null);
   const report = {
     format: FLEET_REPORT_FORMAT,
     installationId: options.installationId ?? receipt.instance ?? receipt.installationId,
     customer: options.customer,
     stage: options.stage ?? 'production',
-    reportedAt: options.reportedAt ?? new Date().toISOString(),
+    reportedAt,
     actual: {
       solution: options.solution ?? release.solution ?? receipt.solution,
       solutionVersion: options.solutionVersion ?? release.solutionVersion ?? receipt.solutionVersion ?? 'unknown',
@@ -158,8 +163,8 @@ export function buildFleetReport(options) {
       ...(options.components !== undefined ? { components: options.components } : {}),
     },
     health: {
-      status: options.healthStatus ?? 'unknown',
-      lastVerifiedAt: options.lastVerifiedAt ?? new Date().toISOString(),
+      status: healthStatus,
+      lastVerifiedAt,
       checks,
     },
     blockedReason: options.blockedReason ?? null,
@@ -218,7 +223,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     receiptFile: flags['receipt-file'],
     releaseFile: flags['release-file'],
     healthFile: flags['health-file'],
-    healthStatus: flags['health-status'] ?? 'healthy',
+    healthStatus: flags['health-status'] ?? 'unknown',
     lastVerifiedAt: flags['last-verified-at'],
     blockedReason: flags['blocked-reason'] ?? null,
     reportedAt: flags['reported-at'],

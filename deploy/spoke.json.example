@@ -1,0 +1,28 @@
+{
+  "hubUrl": "https://apollo.example.com",
+  "installationId": "cust-prod-1",
+  "customer": "customer-a",
+  "stage": "production",
+  "target": "cust-prod-1",
+  "solution": "eigos",
+  "adapter": "/opt/mdn-apollo/adapters/vm/mdn-rollout",
+  "receiptFile": "/var/lib/mdn-apollo/receipt.json",
+  "archiveCacheDir": "/var/lib/mdn-apollo/cache",
+  "maxCachedArchives": 5,
+  "privateKeyFile": "/etc/mdn-apollo/spoke.key.pem",
+  "publisherPublicKeyFile": "/etc/mdn-apollo/publisher.pub.pem",
+  "requirePublisherSignature": true,
+  "rollbackOnFailure": true,
+  "intervalMs": 30000,
+  "healthProbes": {
+    "http": [
+      {
+        "name": "gateway",
+        "url": "http://127.0.0.1:8080/health",
+        "timeoutMs": 5000,
+        "expectOntologyRelease": false
+      }
+    ],
+    "commands": []
+  }
+}

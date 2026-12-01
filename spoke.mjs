@@ -24,14 +24,44 @@ function signArtifactHeaders(installationId, digest, privateKeyPem, now = new Da
   };
 }
 
-function readLocalState(config) {
-  if (typeof config.readState === 'function') return config.readState();
+export function readLocalState(config) {
+  if (typeof config.readState === 'function') {
+    const custom = config.readState();
+    return {
+      ...custom,
+      lastVerifiedAt: custom.lastVerifiedAt !== undefined
+        ? custom.lastVerifiedAt
+        : (custom.healthStatus === 'healthy' ? undefined : null),
+    };
+  }
   const receipt = config.receiptFile && existsSync(config.receiptFile)
     ? JSON.parse(readFileSync(config.receiptFile, 'utf8'))
     : {};
   const release = config.releaseFile && existsSync(config.releaseFile)
     ? JSON.parse(readFileSync(config.releaseFile, 'utf8'))
     : {};
+  const priorVerifiedAt = receipt.health?.lastVerifiedAt ?? receipt.lastVerifiedAt ?? null;
+  const receiptHealth = receipt.health?.status ?? receipt.healthStatus ?? null;
+  const receiptBlocked = receipt.blockedReason ?? null;
+
+  let healthStatus = 'unknown';
+  let lastVerifiedAt = priorVerifiedAt;
+  let blockedReason = null;
+
+  if (config.healthStatus !== undefined) {
+    healthStatus = config.healthStatus;
+    lastVerifiedAt = config.lastVerifiedAt !== undefined
+      ? config.lastVerifiedAt
+      : (healthStatus === 'healthy' ? undefined : priorVerifiedAt);
+    blockedReason = config.blockedReason ?? receiptBlocked ?? null;
+  } else if (receiptHealth === 'unhealthy' || receiptBlocked) {
+    healthStatus = receiptHealth === 'degraded' ? 'degraded' : 'unhealthy';
+    blockedReason = receiptBlocked;
+  } else if (receiptHealth === 'degraded') {
+    healthStatus = 'degraded';
+    blockedReason = receiptBlocked;
+  }
+
   return {
     solution: config.solution ?? release.solutionId ?? receipt.solution,
     solutionVersion: receipt.solutionVersion ?? release.solutionVersion ?? '0.0.0',
@@ -42,14 +72,152 @@ function readLocalState(config) {
     overlayDigest: receipt.overlayDigest ?? null,
     overlayConfigDigest: receipt.overlayConfigDigest ?? null,
     components: receipt.components ?? null,
-    healthStatus: config.healthStatus ?? 'healthy',
-    blockedReason: null,
+    healthStatus,
+    lastVerifiedAt,
+    checks: receipt.health?.checks ?? {},
+    blockedReason,
   };
+}
+
+export async function runConfiguredProbes(config, state, now = () => new Date()) {
+  const probeCfg = config.healthProbes
+    ?? config.probes
+    ?? (config.healthUrl ? { http: [{ name: 'default', url: config.healthUrl }] } : null);
+  if (!probeCfg || typeof probeCfg !== 'object') return null;
+
+  const httpProbes = Array.isArray(probeCfg.http) ? probeCfg.http : [];
+  const commandProbes = Array.isArray(probeCfg.commands) ? probeCfg.commands : [];
+  if (httpProbes.length === 0 && commandProbes.length === 0) return null;
+
+  const checks = {};
+  const failures = [];
+
+  for (let i = 0; i < httpProbes.length; i++) {
+    const p = httpProbes[i];
+    const name = p.name ?? `http_${i}`;
+    try {
+      const res = await fetch(p.url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(Math.max(100, Number(p.timeoutMs) || 5000)),
+        headers: { accept: 'application/json' },
+      });
+      const text = await res.text();
+      let parsed = null;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
+      if (!res.ok) {
+        checks[name] = { ok: false, kind: 'http', statusCode: res.status, error: `HTTP ${res.status}` };
+        failures.push(`${name}:HTTP_${res.status}`);
+        continue;
+      }
+      if (parsed && typeof parsed === 'object' && (parsed.ok === false || parsed.status === 'error' || parsed.status === 'unhealthy')) {
+        const reason = parsed.error ?? parsed.status ?? 'unhealthy_payload';
+        checks[name] = { ok: false, kind: 'http', statusCode: res.status, error: String(reason) };
+        failures.push(`${name}:${reason}`);
+        continue;
+      }
+      if (p.expectOntologyRelease && state.ontologyRelease) {
+        const observed = parsed?.ontologyRelease ?? parsed?.release ?? parsed?.ontology?.release ?? parsed?.ontology?.version ?? null;
+        if (observed !== state.ontologyRelease) {
+          checks[name] = {
+            ok: false,
+            kind: 'http',
+            statusCode: res.status,
+            error: `ontology_release_mismatch: expected ${state.ontologyRelease}, got ${observed ?? 'null'}`,
+          };
+          failures.push(`${name}:ontology_release_mismatch`);
+          continue;
+        }
+      }
+      checks[name] = { ok: true, kind: 'http', statusCode: res.status };
+    } catch (err) {
+      checks[name] = { ok: false, kind: 'http', error: err.message };
+      failures.push(`${name}:${err.message}`);
+    }
+  }
+
+  for (let i = 0; i < commandProbes.length; i++) {
+    const c = commandProbes[i];
+    const name = c.name ?? `command_${i}`;
+    try {
+      execFileSync(c.command, Array.isArray(c.args) ? c.args : [], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: Math.max(100, Number(c.timeoutMs) || 5000),
+      });
+      checks[name] = { ok: true, kind: 'command' };
+    } catch (err) {
+      checks[name] = { ok: false, kind: 'command', error: err.message };
+      failures.push(`${name}:${err.message}`);
+    }
+  }
+
+  const probeAt = now().toISOString();
+  if (failures.length === 0) {
+    checks._binding = {
+      verifiedAt: probeAt,
+      verifiedDigest: state.archiveDigest ?? null,
+      verifiedRelease: state.ontologyRelease ?? null,
+    };
+    return {
+      ok: true,
+      healthStatus: 'healthy',
+      lastVerifiedAt: probeAt,
+      checks,
+      blockedReason: null,
+    };
+  }
+
+  return {
+    ok: false,
+    healthStatus: 'unhealthy',
+    lastVerifiedAt: state.lastVerifiedAt ?? null,
+    checks,
+    blockedReason: `health_probe_failed: ${failures.join('; ')}`.slice(0, 480),
+  };
+}
+
+function assertStepMatchesReleaseSignature(step, releaseSignature) {
+  if (!releaseSignature) return;
+  if (step.archiveDigest !== releaseSignature.archiveDigest) {
+    throw new Error(
+      `Refusing rollout: directive archiveDigest (${step.archiveDigest}) diverges from publisher signature (${releaseSignature.archiveDigest})`,
+    );
+  }
+  if (step.product !== releaseSignature.solution) {
+    throw new Error(
+      `Refusing rollout: directive product (${step.product}) diverges from publisher signature solution (${releaseSignature.solution})`,
+    );
+  }
+  if (String(step.toVersion ?? '').trim() !== String(releaseSignature.solutionVersion ?? '').trim()) {
+    throw new Error(
+      `Refusing rollout: directive version (${step.toVersion}) diverges from publisher signature solutionVersion (${releaseSignature.solutionVersion})`,
+    );
+  }
+  const stepKind = step.kind ?? 'solution';
+  const sigKind = releaseSignature.kind ?? 'solution';
+  if (stepKind !== sigKind) {
+    throw new Error(
+      `Refusing rollout: directive kind (${stepKind}) diverges from publisher signature kind (${sigKind})`,
+    );
+  }
+  const isHotAddon = sigKind === 'overlay' || sigKind === 'function';
+  const expectedMigrationMode = releaseSignature.migration?.mode ?? (isHotAddon ? 'online' : 'maintenance');
+  const actualMigrationMode = step.migrationMode ?? (isHotAddon ? 'online' : 'maintenance');
+  if (actualMigrationMode !== expectedMigrationMode) {
+    throw new Error(
+      `Refusing rollout: directive migrationMode (${actualMigrationMode}) diverges from publisher signature migration mode (${expectedMigrationMode})`,
+    );
+  }
 }
 
 async function pullAndVerifyArtifact({
   baseUrl,
   installationId,
+  step,
   archiveDigest,
   artifactPath,
   releaseSignature,
@@ -60,6 +228,12 @@ async function pullAndVerifyArtifact({
   archiveCacheDir,
   now,
 }) {
+  if ((publisherPublicKeys || requirePublisherSignature) && !releaseSignature) {
+    throw new Error('Refusing rollout: Hub directive missing publisher Ed25519 release signature');
+  }
+  if (releaseSignature && step) {
+    assertStepMatchesReleaseSignature(step, releaseSignature);
+  }
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
   const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
   const dlRes = await fetch(`${baseUrl}${artifactPath}`, { headers });
@@ -76,12 +250,12 @@ async function pullAndVerifyArtifact({
   }
 
   if (publisherPublicKeys || requirePublisherSignature) {
-    if (!releaseSignature) {
-      throw new Error('Refusing rollout: Hub directive missing publisher Ed25519 release signature');
-    }
     const verified = await verifySignedArchive(destPath, releaseSignature, publisherPublicKeys);
     if (!verified.valid) {
       throw new Error(`Refusing rollout: publisher signature invalid (${verified.reason})`);
+    }
+    if (step) {
+      assertStepMatchesReleaseSignature(step, releaseSignature);
     }
   }
 
@@ -143,6 +317,41 @@ export async function reconcileOnce(config) {
 
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
+  const probeResult = await runConfiguredProbes(config, state, now);
+  const heartbeatAt = now().toISOString();
+
+  let effectiveHealthStatus;
+  let effectiveLastVerifiedAt;
+  let effectiveChecks;
+  let effectiveBlockedReason;
+
+  if (probeResult) {
+    effectiveHealthStatus = probeResult.healthStatus;
+    effectiveLastVerifiedAt = probeResult.lastVerifiedAt;
+    effectiveChecks = probeResult.checks;
+    effectiveBlockedReason = probeResult.ok ? null : probeResult.blockedReason;
+    if (config.receiptFile && existsSync(config.receiptFile)) {
+      const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+      writeFileSync(config.receiptFile, JSON.stringify({
+        ...prevReceipt,
+        lastVerifiedAt: effectiveLastVerifiedAt,
+        health: {
+          status: effectiveHealthStatus,
+          lastVerifiedAt: effectiveLastVerifiedAt,
+          checks: effectiveChecks,
+        },
+        blockedReason: effectiveBlockedReason,
+      }, null, 2) + '\n');
+    }
+  } else {
+    effectiveHealthStatus = state.healthStatus ?? 'unknown';
+    effectiveLastVerifiedAt = state.lastVerifiedAt !== undefined
+      ? state.lastVerifiedAt
+      : (effectiveHealthStatus === 'healthy' ? heartbeatAt : null);
+    effectiveChecks = state.checks ?? {};
+    effectiveBlockedReason = state.blockedReason ?? null;
+  }
+
   const initialReport = buildFleetReport({
     installationId,
     customer,
@@ -156,10 +365,11 @@ export async function reconcileOnce(config) {
     overlayDigest: state.overlayDigest ?? undefined,
     overlayConfigDigest: state.overlayConfigDigest ?? undefined,
     components: state.components ?? undefined,
-    healthStatus: state.healthStatus ?? 'healthy',
-    blockedReason: state.blockedReason ?? null,
-    reportedAt: now().toISOString(),
-    lastVerifiedAt: now().toISOString(),
+    healthStatus: effectiveHealthStatus,
+    checks: effectiveChecks,
+    blockedReason: effectiveBlockedReason,
+    reportedAt: heartbeatAt,
+    lastVerifiedAt: effectiveLastVerifiedAt,
     privateKeyPem,
     keyId,
   });
@@ -205,6 +415,7 @@ export async function reconcileOnce(config) {
       const archivePath = await pullAndVerifyArtifact({
         baseUrl,
         installationId,
+        step,
         archiveDigest: step.archiveDigest,
         artifactPath: step.artifactPath,
         releaseSignature: step.releaseSignature,
@@ -263,6 +474,24 @@ export async function reconcileOnce(config) {
         ...(finalReceipt?.installation?.components ?? {}),
       };
 
+      const postTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
+      const postOntologyRelease = finalReceipt?.installation?.release ?? state.ontologyRelease ?? null;
+      const postProbe = await runConfiguredProbes(
+        config,
+        {
+          ...state,
+          archiveDigest: reportedArchiveDigest,
+          ontologyRelease: postOntologyRelease,
+          lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+        },
+        () => postTime,
+      );
+      if (postProbe && !postProbe.ok) {
+        throw new Error(postProbe.blockedReason ?? 'post_apply_health_probe_failed');
+      }
+      const verifiedAtIso = postProbe?.lastVerifiedAt ?? postTime.toISOString();
+      const verifiedChecks = postProbe?.checks ?? { adapterApplyVerified: true };
+
       if (config.receiptFile && finalReceipt) {
         mkdirSync(join(config.receiptFile, '..'), { recursive: true });
         writeFileSync(config.receiptFile, JSON.stringify({
@@ -273,10 +502,16 @@ export async function reconcileOnce(config) {
           ...(reportedOverlayDigest ? { overlayDigest: reportedOverlayDigest } : {}),
           ...(reportedOverlayConfigDigest ? { overlayConfigDigest: reportedOverlayConfigDigest } : {}),
           components: mergedComponents,
+          lastVerifiedAt: verifiedAtIso,
+          health: {
+            status: 'healthy',
+            lastVerifiedAt: verifiedAtIso,
+            checks: verifiedChecks,
+          },
+          blockedReason: null,
         }, null, 2) + '\n');
       }
 
-      const postTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
       postReport = buildFleetReport({
         installationId,
         customer,
@@ -285,15 +520,16 @@ export async function reconcileOnce(config) {
         solutionVersion: reportedSolutionVersion,
         archiveDigest: reportedArchiveDigest,
         foundryVersion: mergedComponents['mdn-foundry']?.version ?? finalReceipt?.installation?.foundry?.version ?? state.foundryVersion,
-        ontologyRelease: finalReceipt?.installation?.release ?? state.ontologyRelease ?? null,
+        ontologyRelease: postOntologyRelease,
         projectionFingerprint: finalReceipt?.installation?.projection ?? state.projectionFingerprint ?? null,
         overlayDigest: reportedOverlayDigest ?? undefined,
         overlayConfigDigest: reportedOverlayConfigDigest ?? undefined,
         components: mergedComponents,
         healthStatus: 'healthy',
+        checks: verifiedChecks,
         blockedReason: null,
         reportedAt: postTime.toISOString(),
-        lastVerifiedAt: postTime.toISOString(),
+        lastVerifiedAt: verifiedAtIso,
         privateKeyPem,
         keyId,
       });
@@ -319,6 +555,27 @@ export async function reconcileOnce(config) {
       }
 
       const failTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
+      const failStatus = rolledBack ? 'degraded' : 'unhealthy';
+      const failBlockedReason = `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480);
+      const failVerifiedAt = rolledBack ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);
+
+      if (config.receiptFile && existsSync(config.receiptFile)) {
+        try {
+          const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+          writeFileSync(config.receiptFile, JSON.stringify({
+            ...prevReceipt,
+            lastVerifiedAt: failVerifiedAt,
+            health: {
+              status: failStatus,
+              lastVerifiedAt: failVerifiedAt,
+            },
+            blockedReason: failBlockedReason,
+          }, null, 2) + '\n');
+        } catch {
+          // Ignore receipt persistence errors during failure reporting
+        }
+      }
+
       postReport = buildFleetReport({
         installationId,
         customer,
@@ -330,10 +587,10 @@ export async function reconcileOnce(config) {
         ontologyRelease: state.ontologyRelease,
         projectionFingerprint: state.projectionFingerprint,
         components: state.components ?? undefined,
-        healthStatus: rolledBack ? 'degraded' : 'unhealthy',
-        blockedReason: `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480),
+        healthStatus: failStatus,
+        blockedReason: failBlockedReason,
         reportedAt: failTime.toISOString(),
-        lastVerifiedAt: failTime.toISOString(),
+        lastVerifiedAt: failVerifiedAt,
         privateKeyPem,
         keyId,
       });
@@ -387,18 +644,72 @@ function parseFlags(argv) {
   return out;
 }
 
+export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
+  const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG ?? null;
+  const cfg = configPath ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
+  const hubUrl = cfg.hubUrl ?? env.APOLLO_HUB_URL ?? null;
+  const installationId = cfg.installationId ?? env.APOLLO_INSTALLATION_ID ?? null;
+  const customer = cfg.customer ?? env.APOLLO_CUSTOMER ?? null;
+  const stage = cfg.stage ?? env.APOLLO_STAGE ?? 'production';
+  const target = cfg.target ?? env.APOLLO_TARGET ?? installationId;
+  const solution = cfg.solution ?? env.APOLLO_SOLUTION ?? undefined;
+  const adapter = cfg.adapter ?? env.APOLLO_ADAPTER ?? undefined;
+  const receiptFile = cfg.receiptFile ?? env.APOLLO_RECEIPT_FILE ?? undefined;
+  const releaseFile = cfg.releaseFile ?? env.APOLLO_RELEASE_FILE ?? undefined;
+  const archiveCacheDir = cfg.archiveCacheDir ?? env.APOLLO_ARCHIVE_CACHE ?? null;
+  const maxCachedArchives = cfg.maxCachedArchives ?? (env.APOLLO_MAX_CACHED_ARCHIVES ? Number(env.APOLLO_MAX_CACHED_ARCHIVES) : 5);
+  const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY ?? null;
+  const privateKeyPem = cfg.privateKeyPem ?? (privateKeyFile ? readFileSync(privateKeyFile, 'utf8') : null);
+  const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY ?? null;
+  const publisherPublicKeys = cfg.publisherPublicKeys ?? (publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : null);
+  const requirePublisherSignature = cfg.requirePublisherSignature !== undefined
+    ? Boolean(cfg.requirePublisherSignature)
+    : (env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE !== undefined
+      ? env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE === 'true'
+      : Boolean(publisherPublicKeys));
+  const rollbackOnFailure = cfg.rollbackOnFailure !== undefined
+    ? Boolean(cfg.rollbackOnFailure)
+    : env.APOLLO_ROLLBACK_ON_FAILURE === 'true';
+  const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL ?? null;
+  const healthProbes = cfg.healthProbes ?? cfg.probes ?? (env.APOLLO_HEALTH_PROBES ? JSON.parse(env.APOLLO_HEALTH_PROBES) : undefined);
+  const intervalMs = Math.max(100, Number(flags['interval-ms'] ?? cfg.intervalMs ?? env.APOLLO_POLL_INTERVAL_MS ?? 30000));
+  const daemon = Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
+
+  if (!hubUrl || !installationId || !customer || !privateKeyPem) {
+    throw new Error(
+      'Usage: spoke.mjs --config=/etc/mdn-apollo/spoke.json [--daemon] [--interval-ms=30000] (or set APOLLO_HUB_URL, APOLLO_INSTALLATION_ID, APOLLO_CUSTOMER, APOLLO_SPOKE_PRIVATE_KEY)',
+    );
+  }
+
+  return {
+    ...cfg,
+    hubUrl,
+    installationId,
+    customer,
+    stage,
+    target,
+    ...(solution !== undefined ? { solution } : {}),
+    ...(adapter !== undefined ? { adapter } : {}),
+    ...(receiptFile !== undefined ? { receiptFile } : {}),
+    ...(releaseFile !== undefined ? { releaseFile } : {}),
+    archiveCacheDir,
+    maxCachedArchives,
+    privateKeyPem,
+    publisherPublicKeys,
+    requirePublisherSignature,
+    rollbackOnFailure,
+    ...(healthUrl ? { healthUrl } : {}),
+    ...(healthProbes !== undefined ? { healthProbes } : {}),
+    intervalMs,
+    daemon,
+  };
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   process.umask(0o077);
   const flags = parseFlags(process.argv.slice(2));
-  if (!flags.config) throw new Error('Usage: spoke.mjs --config=/abs/spoke.json [--daemon] [--interval-ms=30000]');
-  const cfg = JSON.parse(readFileSync(flags.config, 'utf8'));
-  const runtimeCfg = {
-    ...cfg,
-    privateKeyPem: readFileSync(cfg.privateKeyFile, 'utf8'),
-    publisherPublicKeys: cfg.publisherPublicKeyFile ? readFileSync(cfg.publisherPublicKeyFile, 'utf8') : null,
-  };
-  if (flags.daemon) {
-    const intervalMs = Math.max(1000, Number(flags['interval-ms'] ?? cfg.intervalMs ?? 30000));
+  const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
+  if (runtimeCfg.daemon) {
     const loop = async () => {
       try {
         console.log(JSON.stringify(await reconcileOnce(runtimeCfg)));
@@ -407,7 +718,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       }
     };
     await loop();
-    setInterval(loop, intervalMs);
+    const timer = setInterval(loop, runtimeCfg.intervalMs);
+    const shutdown = () => {
+      clearInterval(timer);
+      process.exit(0);
+    };
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
   } else {
     console.log(JSON.stringify(await reconcileOnce(runtimeCfg), null, 2));
   }

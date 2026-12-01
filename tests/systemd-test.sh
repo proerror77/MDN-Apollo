@@ -67,6 +67,15 @@ MDN_MIGRATION_MODE=online "$runner" apply fixture-dev "$sha" <bundle >result
 cmp result observed
 node -e 'const r=JSON.parse(require("fs").readFileSync("result"));if (r.installation.release!=="upgrade" || r.installation.migrationMode!=="online" || r.digest!==process.argv[1]) process.exit(1)' "$sha"
 
+# Verify Spoke-compatible positional $4 archive path contract (stdio stdin ignored).
+echo "upgrade-spoke-arg4" >fixture/version
+tar czf bundle-arg4.tar.gz -C fixture .
+arg4_sha=$(sha256sum bundle-arg4.tar.gz | cut -d' ' -f1)
+MDN_MIGRATION_MODE=online "$runner" apply fixture-dev "$arg4_sha" "$PWD/bundle-arg4.tar.gz" </dev/null >arg4_result
+"$runner" verify fixture-dev "$arg4_sha" "$PWD/bundle-arg4.tar.gz" </dev/null >arg4_observed
+cmp arg4_result arg4_observed
+node -e 'const r=JSON.parse(require("fs").readFileSync("arg4_result"));if (r.installation.migrationMode!=="online" || r.digest!==process.argv[1]) process.exit(1)' "$arg4_sha"
+
 # Verify zero-downtime hot-apply for Overlay and WASM Function small packages WITHOUT restarting any service PID!
 pid_before=$(systemctl show --property=MainPID --value eigos@gateway.service)
 echo '{"format":"mdn-solution-overlay-v1","customerId":"acme"}' >overlay.json

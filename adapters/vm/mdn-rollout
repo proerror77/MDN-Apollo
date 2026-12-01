@@ -13,8 +13,16 @@ service_user=${MDN_SERVICE_USER:-eigos}
 service_group=${MDN_SERVICE_GROUP:-$service_user}
 state_dir_name=$(basename "$state_dir")
 app_entry=${MDN_APP_ENTRY:-apps/eigos-vm.js}
-migration_mode=${4:-${MDN_MIGRATION_MODE:-maintenance}}
-product_kind=${5:-${MDN_PRODUCT_KIND:-solution}}
+node_bin=${MDN_NODE_BIN:-$(command -v node || echo /usr/bin/node)}
+archive_input=""
+if [[ -z ${4:-} || ${4:-} == maintenance || ${4:-} == online ]]; then
+  migration_mode=${4:-${MDN_MIGRATION_MODE:-maintenance}}
+  product_kind=${5:-${MDN_PRODUCT_KIND:-solution}}
+else
+  archive_input=$4
+  migration_mode=${5:-${MDN_MIGRATION_MODE:-maintenance}}
+  product_kind=${6:-${MDN_PRODUCT_KIND:-solution}}
+fi
 
 [[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
@@ -30,7 +38,7 @@ role_command() {
   shift 2
   systemd-run --quiet --pipe --wait --collect -p "User=$service_user" -p "Group=$service_group" -p "StateDirectory=$state_dir_name" \
     -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$workdir" \
-    /usr/bin/env "EIGOS_STATE_DIR=$state_dir" "MDN_MIGRATION_MODE=$migration_mode" /usr/bin/node "$app_entry" "$@"
+    /usr/bin/env "EIGOS_STATE_DIR=$state_dir" "MDN_MIGRATION_MODE=$migration_mode" "$node_bin" "$app_entry" "$@"
 }
 if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function ) ]]; then
   # Zero-downtime hot-apply & verification channel for independent Overlay / WASM Function small packages:
@@ -41,7 +49,12 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     tmp=$(mktemp -d "$base/.hot.XXXXXXXX")
     trap 'rm -rf -- "$tmp"' EXIT
     chmod 0755 "$tmp"
-    cat >"$tmp/package.tar.gz"
+    if [[ -n $archive_input ]]; then
+      [[ -f $archive_input ]]
+      cp -- "$archive_input" "$tmp/package.tar.gz"
+    else
+      cat >"$tmp/package.tar.gz"
+    fi
     printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status
     chmod 0644 "$tmp/package.tar.gz"
     role_command administration "$active_dir" "apply-$product_kind" "$tmp/package.tar.gz" >&2
@@ -53,7 +66,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
   done
   "$etc_dir/health-check" "$digest" >&2
   receipt=$(role_command installation "$active_dir" verify)
-  printf '%s' "$receipt" | /usr/bin/node -e '
+  printf '%s' "$receipt" | "$node_bin" -e '
     const fs=require("node:fs");
     const installation=JSON.parse(fs.readFileSync(0,"utf8"));
     const [target,digest,kind]=process.argv.slice(1);
@@ -71,12 +84,17 @@ fi
 if [[ $op == apply ]]; then
   tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
   trap 'rm -rf -- "$tmp"' EXIT
-  cat >"$tmp/bundle"
+  if [[ -n $archive_input ]]; then
+    [[ -f $archive_input ]]
+    cp -- "$archive_input" "$tmp/bundle"
+  else
+    cat >"$tmp/bundle"
+  fi
   printf '%s  %s\n' "$digest" "$tmp/bundle" | sha256sum --check --status
   if [[ ! -d $dest ]]; then
     mkdir "$tmp/package"
     tar -xzf "$tmp/bundle" -C "$tmp/package" --no-same-owner
-    /usr/bin/node "$tmp/package/install.mjs" "$tmp/installed" >&2
+    "$node_bin" "$tmp/package/install.mjs" "$tmp/installed" >&2
     (cd "$tmp/installed" && npm ci --omit=dev --ignore-scripts >&2)
     chmod -R a+rX "$tmp/installed"
     mv -T "$tmp/installed" "$dest"
@@ -121,7 +139,7 @@ for unit in "${units[@]}"; do
 done
 "$etc_dir/health-check" "$digest" >&2
 receipt=$(role_command installation "$dest" verify)
-printf '%s' "$receipt" | /usr/bin/node -e '
+printf '%s' "$receipt" | "$node_bin" -e '
   const fs=require("node:fs");
   const installation=JSON.parse(fs.readFileSync(0,"utf8"));
   const [target,digest]=process.argv.slice(1);

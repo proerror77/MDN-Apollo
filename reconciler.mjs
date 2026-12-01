@@ -106,8 +106,7 @@ export class ApolloReconciler {
           if (inst.desired.solution !== rule.solution || inst.channel !== rule.fromChannel) continue;
           if (inst.paused || staleSet.has(inst.installationId)) continue;
           if (inst.actual?.archiveDigest !== rel.archiveDigest || inst.healthStatus !== 'healthy') continue;
-          const verifiedAt = inst.lastVerifiedAt ?? inst.lastReportedAt;
-          if (!verifiedAt) continue;
+          if (!inst.lastVerifiedAt) continue;
           // Check earliest continuous healthy report for this archive digest on this installation
           const healthySinceMs = await this.registry.getContinuousHealthySinceMs(inst.installationId, rel.archiveDigest);
           if (!healthySinceMs) continue;

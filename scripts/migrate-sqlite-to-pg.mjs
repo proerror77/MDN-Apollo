@@ -79,10 +79,10 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
       ], 'id');
 
       await copy('fleet_change_requests', [
-        'id', 'installation_id', 'solution', 'archive_digest', 'reason', 'requested_by',
+        'id', 'installation_id', 'solution', 'archive_digest', 'plan_digest', 'reason', 'requested_by',
         'min_approvals', 'prevent_self_approval', 'state', 'rejected_by', 'rejection_reason', 'expires_at', 'created_at', 'updated_at',
       ], r => [
-        r.id, r.installation_id, r.solution, r.archive_digest, r.reason, r.requested_by,
+        r.id, r.installation_id, r.solution, r.archive_digest, r.plan_digest ?? null, r.reason, r.requested_by,
         r.min_approvals ?? 1, toBool(r.prevent_self_approval ?? 1), r.state, r.rejected_by ?? null,
         r.rejection_reason ?? null, toIso(r.expires_at), toIso(r.created_at), toIso(r.updated_at),
       ], 'id');

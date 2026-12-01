@@ -116,6 +116,7 @@ export function createApolloHubServer({
   operatorToken = null,
   principals = [],
   publisherPublicKeys = null,
+  requireSignature = false,
   uiDir = join(__dirname, 'ui'),
   hubId = undefined,
   leaseTtlMs = 30_000,
@@ -147,8 +148,8 @@ export function createApolloHubServer({
 
   const storageBackend = databaseUrl ? 'postgresql' : 'sqlite';
   const registry = databaseUrl
-    ? new PgFleetRegistry(databaseUrl, { schema: pgSchema, publisherPublicKeys, onEvent })
-    : new FleetRegistry(dbPath, { publisherPublicKeys, onEvent });
+    ? new PgFleetRegistry(databaseUrl, { schema: pgSchema, publisherPublicKeys, requireSignature, onEvent })
+    : new FleetRegistry(dbPath, { publisherPublicKeys, requireSignature, onEvent });
 
   const reconciler = new ApolloReconciler({
     registry,
@@ -176,7 +177,10 @@ export function createApolloHubServer({
     if (!desiredDigest) {
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
-    if (entry.actual?.archiveDigest === desiredDigest && entry.healthStatus === 'healthy') {
+    if (entry.actual?.archiveDigest === desiredDigest) {
+      if (entry.healthStatus === 'unhealthy' || entry.blockedReason) {
+        return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
+      }
       // Base solution is in sync; check if an independent customer overlay hot-update is desired and staged.
       if (entry.drift === 'overlay_outdated' && entry.desired?.overlayDigest) {
         const ovDigest = entry.desired.overlayDigest;
@@ -213,18 +217,23 @@ export function createApolloHubServer({
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     try {
-      const gate = await registry.checkGate(installationId, {
+      await registry.checkGate(installationId, {
         archiveDigest: desiredDigest,
         solution: entry.desired.solution,
         now,
+        bypassWindow: true,
+        bypassApproval: true,
       });
       const release = await registry.getRelease(desiredDigest);
+      let singleStepPlanDigest = null;
       if (release && release.dependencies && Object.keys(release.dependencies).length > 0) {
         const solved = await registry.solvePlan(installationId, {
           targetProduct: entry.desired.solution,
           targetDigest: desiredDigest,
         });
-        if (solved.steps.length > 1) {
+        singleStepPlanDigest = solved.planDigest ?? null;
+        if (solved.steps.length > 1 || (solved.steps.length === 1 && solved.steps[0].archiveDigest !== desiredDigest)) {
+          const planGate = await registry.checkPlanGate(installationId, solved, { now });
           const allStaged = solved.steps.every(s => Boolean(resolveArtifactPath(s.archiveDigest)));
           const steps = [];
           for (const s of solved.steps) {
@@ -241,17 +250,25 @@ export function createApolloHubServer({
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
             archiveDigest: desiredDigest,
-            requiresMaintenanceWindow: solved.requiresMaintenanceWindow,
+            planDigest: solved.planDigest,
+            requiresMaintenanceWindow: planGate.requiresMaintenanceWindow,
             steps,
           };
         }
       }
+      const gate = await registry.checkGate(installationId, {
+        archiveDigest: desiredDigest,
+        planDigest: singleStepPlanDigest,
+        solution: entry.desired.solution,
+        now,
+      });
       const hasArtifact = Boolean(resolveArtifactPath(desiredDigest));
       return {
         action: hasArtifact ? 'apply' : 'blocked',
         reason: hasArtifact ? 'rollout_permitted' : 'artifact_not_staged_on_hub',
         kind: release?.kind ?? 'solution',
-        product: entry.desired.solution,
+        product: release?.solution ?? entry.desired.solution,
+        productVersion: release?.solutionVersion ?? entry.desired.solutionVersion,
         solution: entry.desired.solution,
         solutionVersion: entry.desired.solutionVersion,
         archiveDigest: desiredDigest,
@@ -369,7 +386,7 @@ export function createApolloHubServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
-          version: '0.6.1',
+          version: '0.7.0',
           storageBackend,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
@@ -533,7 +550,11 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/releases') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, await registry.registerRelease(body));
+          const { publisherPublicKeys: _untrustedKeys, requireSignature: _untrustedReqSig, ...safeBody } = body ?? {};
+          return sendJson(res, 201, await registry.registerRelease({
+            ...safeBody,
+            actor: principal.id,
+          }));
         }
 
         if (method === 'GET' && path === '/api/v1/recalls') {
@@ -764,6 +785,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const reconcileIntervalMs = Number(flags['reconcile-interval-ms'] ?? process.env.APOLLO_RECONCILE_INTERVAL_MS ?? 15000);
   const publisherKeyFile = flags['publisher-public-key'] ?? process.env.APOLLO_PUBLISHER_PUBLIC_KEY;
   const publisherPublicKeys = publisherKeyFile ? readFileSync(publisherKeyFile, 'utf8') : null;
+  const requireSignature = Boolean(flags['require-signature'] || process.env.APOLLO_REQUIRE_SIGNATURE === 'true');
   if (!databaseUrl && !dbPath) {
     throw new Error('Apollo Hub requires --database-url / APOLLO_DATABASE_URL (PostgreSQL) or --db / APOLLO_HUB_DB (SQLite)');
   }
@@ -775,13 +797,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     operatorToken,
     principals,
     publisherPublicKeys,
+    requireSignature,
     hubId,
     reconcileIntervalMs,
   });
   const listening = await hub.start(port, host);
   console.log(JSON.stringify({
     service: 'mdn-apollo-hub',
-    version: '0.6.1',
+    version: '0.7.0',
     storageBackend: hub.storageBackend,
     hubId: hub.reconciler.hubId,
     listening,

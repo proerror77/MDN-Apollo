@@ -1,5 +1,7 @@
 // Multi-component product dependency graph & constraint solver for MDN Apollo.
 // Supports engine, solution, overlay, function (WASM), and bundle (CandidateBundle) products.
+import { createHash } from 'node:crypto';
+import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 
 export const PRODUCT_KINDS = new Set(['engine', 'solution', 'overlay', 'function', 'bundle']);
@@ -180,6 +182,22 @@ export function solveUpgradePlan({
     });
   }
 
+  const planDigest = createHash('sha256')
+    .update(
+      canonicalJson(
+        steps.map(s => ({
+          order: s.order,
+          product: s.product,
+          kind: s.kind,
+          toVersion: s.toVersion,
+          archiveDigest: s.archiveDigest,
+          migrationMode: s.migrationMode,
+        })),
+      ),
+      'utf8',
+    )
+    .digest('hex');
+
   return {
     target: {
       product: rootRelease.solution,
@@ -188,6 +206,7 @@ export function solveUpgradePlan({
       kind: rootRelease.kind ?? 'solution',
     },
     channel,
+    planDigest,
     upToDate: steps.length === 0,
     requiresMaintenanceWindow: steps.some(s => s.migrationMode === 'maintenance'),
     steps,
