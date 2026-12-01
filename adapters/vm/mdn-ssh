@@ -9,6 +9,6 @@ product_kind=${MDN_PRODUCT_KIND:-solution}
 [[ $product_kind == solution || $product_kind == engine || $product_kind == overlay || $product_kind == function || $product_kind == bundle ]]
 case $op in
   apply) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" apply "$target" "$digest" "$migration_mode" "$product_kind" < "$archive" ;;
-  verify) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" verify "$target" "$digest" </dev/null ;;
+  verify) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" verify "$target" "$digest" "$migration_mode" "$product_kind" </dev/null ;;
   *) exit 2 ;;
 esac

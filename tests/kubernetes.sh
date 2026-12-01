@@ -100,6 +100,9 @@ tar czf overlay.tar.gz overlay.json
 ov_sha=$(sha256sum overlay.tar.gz | cut -d' ' -f1)
 MDN_PRODUCT_KIND=overlay "$adapter" apply "$target" "$ov_sha" overlay.tar.gz >ov_result
 jq -e --arg sha "$ov_sha" '.installation.overlayDigest==$sha and .digest==$sha' ov_result
+MDN_PRODUCT_KIND=overlay "$adapter" verify "$target" "$ov_sha" overlay.tar.gz >ov_verified
+cmp ov_result ov_verified
+! MDN_PRODUCT_KIND=overlay "$adapter" verify "$target" "0000000000000000000000000000000000000000000000000000000000000000" overlay.tar.gz >/dev/null 2>&1
 pod_uid_after_ov=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
 [[ $pod_uid_before == "$pod_uid_after_ov" ]]
 
@@ -108,5 +111,8 @@ tar czf fn.tar.gz component.wasm
 fn_sha=$(sha256sum fn.tar.gz | cut -d' ' -f1)
 MDN_PRODUCT_KIND=function "$adapter" apply "$target" "$fn_sha" fn.tar.gz >fn_result
 jq -e --arg sha "$fn_sha" '.installation.functionDigest==$sha and .digest==$sha' fn_result
+MDN_PRODUCT_KIND=function "$adapter" verify "$target" "$fn_sha" fn.tar.gz >fn_verified
+cmp fn_result fn_verified
+! MDN_PRODUCT_KIND=function "$adapter" verify "$target" "0000000000000000000000000000000000000000000000000000000000000000" fn.tar.gz >/dev/null 2>&1
 pod_uid_after_fn=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
 [[ $pod_uid_before == "$pod_uid_after_fn" ]]

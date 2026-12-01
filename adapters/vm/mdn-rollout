@@ -32,28 +32,40 @@ role_command() {
     -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$workdir" \
     /usr/bin/env "EIGOS_STATE_DIR=$state_dir" "MDN_MIGRATION_MODE=$migration_mode" /usr/bin/node "$app_entry" "$@"
 }
-if [[ $op == apply && ( $product_kind == overlay || $product_kind == function ) ]]; then
-  # Zero-downtime hot-apply channel for independent Overlay / WASM Function small packages:
-  # activates directly against the live $base/current release with ZERO service stops or restarts.
+if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function ) ]]; then
+  # Zero-downtime hot-apply & verification channel for independent Overlay / WASM Function small packages:
+  # operates directly against the live $base/current release with ZERO service stops or restarts.
   [[ -L $base/current ]]
   active_dir=$(readlink -f "$base/current")
-  tmp=$(mktemp -d "$base/.hot.XXXXXXXX")
-  trap 'rm -rf -- "$tmp"' EXIT
-  chmod 0755 "$tmp"
-  cat >"$tmp/package.tar.gz"
-  printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status
-  chmod 0644 "$tmp/package.tar.gz"
-  role_command administration "$active_dir" "apply-$product_kind" "$tmp/package.tar.gz" >&2
+  if [[ $op == apply ]]; then
+    tmp=$(mktemp -d "$base/.hot.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    chmod 0755 "$tmp"
+    cat >"$tmp/package.tar.gz"
+    printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status
+    chmod 0644 "$tmp/package.tar.gz"
+    role_command administration "$active_dir" "apply-$product_kind" "$tmp/package.tar.gz" >&2
+  fi
   for unit in "${units[@]}"; do
     systemctl is-active --quiet "$unit"
+    pid=$(systemctl show --property=MainPID --value "$unit")
+    [[ $(readlink -f "/proc/$pid/cwd") == "$active_dir" ]]
   done
   "$etc_dir/health-check" "$digest" >&2
   receipt=$(role_command installation "$active_dir" verify)
   printf '%s' "$receipt" | /usr/bin/node -e '
     const fs=require("node:fs");
     const installation=JSON.parse(fs.readFileSync(0,"utf8"));
-    const [target,digest]=process.argv.slice(1);
-    console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"
+    const [target,digest,kind]=process.argv.slice(1);
+    const directField = kind === "overlay" ? installation.overlayDigest : installation.functionDigest;
+    const components = installation.components && typeof installation.components === "object"
+      ? Object.values(installation.components) : [];
+    const matched = directField === digest || components.some(c => c && c.kind === kind && c.archiveDigest === digest);
+    if (!matched) {
+      process.stderr.write(`Active installation receipt does not contain ${kind} digest ${digest}\n`);
+      process.exit(1);
+    }
+    console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" "$product_kind"
   exit 0
 fi
 if [[ $op == apply ]]; then

@@ -76,6 +76,9 @@ MDN_PRODUCT_KIND=overlay "$runner" apply fixture-dev "$ov_sha" <overlay.tar.gz >
 pid_after_ov=$(systemctl show --property=MainPID --value eigos@gateway.service)
 [[ $pid_before == "$pid_after_ov" ]]
 node -e 'const r=JSON.parse(require("fs").readFileSync("ov_result"));if (r.installation.overlayDigest!==process.argv[1] || r.digest!==process.argv[1]) process.exit(1)' "$ov_sha"
+MDN_PRODUCT_KIND=overlay "$runner" verify fixture-dev "$ov_sha" >ov_verified
+cmp ov_result ov_verified
+! MDN_PRODUCT_KIND=overlay "$runner" verify fixture-dev "0000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1
 
 printf '\0asm\x01\x00\x00\x00' >component.wasm
 tar czf fn.tar.gz component.wasm
@@ -84,3 +87,6 @@ MDN_PRODUCT_KIND=function "$runner" apply fixture-dev "$fn_sha" <fn.tar.gz >fn_r
 pid_after_fn=$(systemctl show --property=MainPID --value eigos@gateway.service)
 [[ $pid_before == "$pid_after_fn" ]]
 node -e 'const r=JSON.parse(require("fs").readFileSync("fn_result"));if (r.installation.functionDigest!==process.argv[1] || r.digest!==process.argv[1]) process.exit(1)' "$fn_sha"
+MDN_PRODUCT_KIND=function "$runner" verify fixture-dev "$fn_sha" >fn_verified
+cmp fn_result fn_verified
+! MDN_PRODUCT_KIND=function "$runner" verify fixture-dev "0000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1

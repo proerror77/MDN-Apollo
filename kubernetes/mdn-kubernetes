@@ -15,32 +15,45 @@ chart=$(cd "$(dirname "$0")/chart" && pwd)
 k=(kubectl --context "$target" --namespace "$target")
 h=(helm --kube-context "$target" --namespace "$target")
 [[ $("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}') == "$target" ]]
-if [[ $op == apply && ( $product_kind == overlay || $product_kind == function ) ]]; then
-  # Zero-downtime hot-apply for Overlay / WASM Function small packages under adminSecret:
+if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function ) ]]; then
+  # Zero-downtime hot-apply & verification for Overlay / WASM Function small packages under adminSecret:
   # stages verified package into the shared PVC and executes an in-place apply Job without restarting workload pods.
-  printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
-  active_digest=$("${k[@]}" exec deployment/eigos -c gateway -- cat /opt/eigos/archive-sha256)
-  [[ $active_digest =~ ^[a-f0-9]{64}$ ]]
-  active_image=$(cat "$site/../images/$active_digest")
-  [[ $active_image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
-  hot_values=(-f "$site/values.yaml" --set-string "archiveDigest=$active_digest" --set-string "image=$active_image" --set-string "migrationMode=online" --set-string "packageDigest=$digest")
-  "${k[@]}" exec -i deployment/eigos -c gateway -- sh -ec 'mkdir -p "$EIGOS_STATE_DIR/.incoming" && cat > "$EIGOS_STATE_DIR/.incoming/$1.tar.gz"' -- "$digest" <"$archive"
-  job=$("${h[@]}" template eigos "$chart" "${hot_values[@]}" --set migration=true --set-string "action=apply-$product_kind" |
-    "${k[@]}" create -f - -o name)
-  deadline=$((SECONDS + 300))
-  while ((SECONDS < deadline)); do
-    state=$("${k[@]}" get "$job" -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')
-    case " $state " in
-      *" Failed "*|*" FailureTarget "*) echo "$job failed" >&2; exit 1 ;;
-      *" Complete "*) break ;;
-    esac
-    sleep 2
-  done
-  [[ " $state " == *" Complete "* ]]
+  if [[ $op == apply ]]; then
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
+    active_digest=$("${k[@]}" exec deployment/eigos -c gateway -- cat /opt/eigos/archive-sha256)
+    [[ $active_digest =~ ^[a-f0-9]{64}$ ]]
+    active_image=$(cat "$site/../images/$active_digest")
+    [[ $active_image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
+    hot_values=(-f "$site/values.yaml" --set-string "archiveDigest=$active_digest" --set-string "image=$active_image" --set-string "migrationMode=online" --set-string "packageDigest=$digest")
+    "${k[@]}" exec -i deployment/eigos -c gateway -- sh -ec 'mkdir -p "$EIGOS_STATE_DIR/.incoming" && cat > "$EIGOS_STATE_DIR/.incoming/$1.tar.gz"' -- "$digest" <"$archive"
+    job=$("${h[@]}" template eigos "$chart" "${hot_values[@]}" --set migration=true --set-string "action=apply-$product_kind" |
+      "${k[@]}" create -f - -o name)
+    deadline=$((SECONDS + 300))
+    while ((SECONDS < deadline)); do
+      state=$("${k[@]}" get "$job" -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')
+      case " $state " in
+        *" Failed "*|*" FailureTarget "*) echo "$job failed" >&2; exit 1 ;;
+        *" Complete "*) break ;;
+      esac
+      sleep 2
+    done
+    [[ " $state " == *" Complete "* ]]
+  fi
+  "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
+  [[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.replicas}') -ge 1 ]]
   "$site/health-check" "$digest" >&2
   "${k[@]}" exec deployment/eigos -c gateway -- node apps/eigos-vm.js verify |
     node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
-      const [target,digest]=process.argv.slice(1); console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"
+      const [target,digest,kind]=process.argv.slice(1);
+      const directField = kind === "overlay" ? installation.overlayDigest : installation.functionDigest;
+      const components = installation.components && typeof installation.components === "object"
+        ? Object.values(installation.components) : [];
+      const matched = directField === digest || components.some(c => c && c.kind === kind && c.archiveDigest === digest);
+      if (!matched) {
+        process.stderr.write(`Active installation receipt does not contain ${kind} digest ${digest}\n`);
+        process.exit(1);
+      }
+      console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" "$product_kind"
   exit 0
 fi
 image=$(cat "$site/../images/$digest")
