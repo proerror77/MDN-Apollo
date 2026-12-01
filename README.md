@@ -1,8 +1,8 @@
 # MDN Apollo
 
-**MDN Apollo** is the standalone autonomous continuous delivery, Hub/Spoke pull control plane, multi-product dependency solver, release governance, autonomous wave rollout, air-gapped sync, and Fleet Console UI for solutions built on [MDN Man Do Nothing Foundry](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry) (such as [EIGOS](https://github.com/proerror77/eigos)).
+**MDN Apollo** is the standalone autonomous continuous delivery, Hub/Spoke pull control plane, multi-product dependency solver, release governance, autonomous wave rollout, air-gapped sync, and Fleet Console UI for solutions built on [MDN Foundry](https://github.com/proerror77/MDN-Foundry) and [MDN Agents](https://github.com/proerror77/MDN-Agents) (such as [EIGOS](https://github.com/proerror77/eigos)).
 
-## Three-Repository Architecture Boundary
+## Four-Repository Architecture Boundary
 
 - **MDN Apollo (`proerror77/MDN-Apollo`)** — Enterprise operator control plane (`v0.4.0`):
   - **Hub HTTP Control Plane & Fleet Console UI** (`hub.mjs`, `auth.mjs`, `ui/`) — Multi-principal RBAC (`viewer`/`operator`/`approver`/`admin`), Ed25519-authenticated Spoke pull/heartbeat APIs, Prometheus `/metrics`, and strict-CSP Web Console (`/console/`).
@@ -16,7 +16,8 @@
   - **Supply-Chain Signing & Air-Gapped Bundle Sync** (`signing.mjs`, `airgap.mjs`) — Ed25519 release attestations (`mdn-apollo-release-signature-v1`) and tamper-evident offline transfer bundles (`mdn-apollo-airgap-v1`) with sneakernet signed receipts.
   - **Push Rollout Controller & Site Adapters** (`deploy.mjs`, `adapters/vm/mdn-rollout`, `adapters/vm/mdn-ssh`, `kubernetes/mdn-kubernetes`, plus `eigos-*` compatibility wrappers).
   - **Zero runtime dependency on Foundry source code or third-party npm packages** (pure Node.js >=22.13.0 built-ins).
-- **MDN Foundry (`proerror77/MDN-Man-Do-Nothing-Foundry`)** — Generic data-plane & Ontology runtime engine.
+- **MDN Foundry (`proerror77/MDN-Foundry`)** — Generic data-plane & Ontology runtime engine.
+- **MDN Agents (`proerror77/MDN-Agents`)** — Agent OS runtime, harness, Evals/Evolve, and proposal-only AI FDE platform.
 - **Solutions (e.g. `proerror77/eigos`)** — Domain Ontologies, external connectors, business Workbench extensions, and verified VM/container bundles conforming to [`docs/contracts.md`](docs/contracts.md).
 
 ## Palantir Apollo Alignment
