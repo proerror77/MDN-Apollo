@@ -377,7 +377,7 @@ test('Apollo v0.5.0: PostgreSQL 17 HA Multi-Hub (shared schema, lease failover, 
   // Register webhook on Hub A, release on Hub A, read back on Hub B!
   const whRes = await fetchHub(urlA, '/api/v1/webhooks', {
     method: 'POST',
-    body: JSON.stringify({ url: hookUrl, events: ['recall', 'installation_registered'], secret: 'pg-webhook-secret-12345' }),
+    body: JSON.stringify({ url: hookUrl, events: ['recall', 'registered'], secret: 'pg-webhook-secret-12345' }),
   });
   assert.equal(whRes.status, 201);
 
@@ -406,7 +406,7 @@ test('Apollo v0.5.0: PostgreSQL 17 HA Multi-Hub (shared schema, lease failover, 
   });
   assert.equal(instRes.status, 201);
   await hubA.flushWebhooks();
-  assert.ok(receivedHooks.some(h => h.event === 'installation_registered'));
+  assert.ok(receivedHooks.some(h => h.event === 'registered'));
 
   // Verify Hub B immediately sees the installation & release written via Hub A
   const ovB = await fetchHub(urlB, '/api/v1/overview');
