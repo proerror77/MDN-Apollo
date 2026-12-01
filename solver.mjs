@@ -1,6 +1,32 @@
 // Multi-component product dependency graph & constraint solver for MDN Apollo.
 // Supports engine, solution, overlay, function (WASM), and bundle (CandidateBundle) products.
+import { createHash } from 'node:crypto';
+import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
+import { defaultMigrationMode } from './signing.mjs';
+
+export { defaultMigrationMode };
+
+export function computePlanDigest(steps) {
+  return createHash('sha256')
+    .update(
+      canonicalJson(
+        steps.map(s => {
+          const kind = s.kind ?? 'solution';
+          return {
+            order: s.order,
+            product: s.product,
+            kind,
+            toVersion: s.toVersion,
+            archiveDigest: s.archiveDigest,
+            migrationMode: s.migrationMode ?? defaultMigrationMode(kind),
+          };
+        }),
+      ),
+      'utf8',
+    )
+    .digest('hex');
+}
 
 export const PRODUCT_KINDS = new Set(['engine', 'solution', 'overlay', 'function', 'bundle']);
 const CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
@@ -156,7 +182,7 @@ export function solveUpgradePlan({
     if (current?.archiveDigest && current.archiveDigest === rel.archiveDigest) {
       continue;
     }
-    if (!current?.archiveDigest && current?.version === rel.solutionVersion) {
+    if (!current?.archiveDigest && current?.version === rel.solutionVersion && targetDigest !== rel.archiveDigest) {
       continue;
     }
     if (rel.migration?.minFromVersion && current?.version && parseSemver(current.version)) {
@@ -166,19 +192,22 @@ export function solveUpgradePlan({
         );
       }
     }
+    const stepKind = rel.kind ?? 'solution';
     steps.push({
       order: steps.length + 1,
       product: rel.solution,
-      kind: rel.kind ?? 'solution',
+      kind: stepKind,
       fromVersion: current?.version ?? null,
       toVersion: rel.solutionVersion,
       archiveDigest: rel.archiveDigest,
       channel: rel.channel,
-      migrationMode: rel.migration?.mode ?? 'maintenance',
+      migrationMode: rel.migration?.mode ?? defaultMigrationMode(stepKind),
       reversible: Boolean(rel.migration?.reversible),
       dependencies: rel.dependencies ?? {},
     });
   }
+
+  const planDigest = computePlanDigest(steps);
 
   return {
     target: {
@@ -188,6 +217,7 @@ export function solveUpgradePlan({
       kind: rootRelease.kind ?? 'solution',
     },
     channel,
+    planDigest,
     upToDate: steps.length === 0,
     requiresMaintenanceWindow: steps.some(s => s.migrationMode === 'maintenance'),
     steps,

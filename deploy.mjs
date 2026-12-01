@@ -3,7 +3,7 @@
 // Supports optional Hub Fleet Registry gate enforcement (Apollo D2): pause, recall, channel, and compatibility checks.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
@@ -141,7 +141,8 @@ async function run(row) {
   const recovering = command === 'recover';
   const expected = recovering && row.previous
     ? one("SELECT * FROM deployment WHERE id=? AND state='verified'", row.previous) : row;
-  if (recovering && expected === row) throw Error('No prior verified deployment to reconcile');
+  const canReconcileInitial = recovering && expected === row && config.reconcileOnRecover !== false && existsSync(row.archive);
+  if (recovering && expected === row && !canReconcileInitial) throw Error('No prior verified deployment to reconcile');
   const busy = apply ? 'applying' : 'verifying';
   transaction(() => {
     if (apply) {
@@ -156,11 +157,29 @@ async function run(row) {
   try {
     // Site adapter serializes apply and inspection at the destination and rechecks transferred bytes.
     const previous = row.previous && one('SELECT * FROM deployment WHERE id=?',row.previous);
-    const receipt = inspect(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
+    let receipt;
     if (recovering) {
-      const prior = JSON.parse(expected.receipt).installation;
-      for (const key of ['instance','storage','release','projection','bindings','runtime'])
-        if (!prior[key] || receipt.installation[key] !== prior[key]) throw Error('Restored installation differs: ' + key);
+      try {
+        receipt = inspect(expected, 'verify');
+      } catch (verifyError) {
+        if (config.reconcileOnRecover !== false && existsSync(expected.archive) && await checksum(expected.archive) === expected.digest) {
+          if (expected === row) {
+            qualify(expected.stage, expected.digest);
+          } else {
+            checkFleetGate(expected.stage, expected.digest);
+          }
+          receipt = inspect(expected, 'apply');
+        } else {
+          throw verifyError;
+        }
+      }
+      if (expected !== row) {
+        const prior = JSON.parse(expected.receipt).installation;
+        for (const key of ['instance','storage','release','projection','bindings','runtime'])
+          if (!prior[key] || receipt.installation[key] !== prior[key]) throw Error('Restored installation differs: ' + key);
+      }
+    } else {
+      receipt = inspect(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
     }
     transition(row,busy,recovering ? 'recovered' : 'verified',JSON.stringify(receipt));
     return receipt;

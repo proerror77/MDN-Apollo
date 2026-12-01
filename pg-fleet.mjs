@@ -8,7 +8,7 @@ import { CHANNEL_ORDER } from './fleet.mjs';
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { verifyReleaseAttestation } from './signing.mjs';
-import { PRODUCT_KINDS, solveUpgradePlan } from './solver.mjs';
+import { computePlanDigest, defaultMigrationMode, PRODUCT_KINDS, solveUpgradePlan } from './solver.mjs';
 
 const channels = new Set(Object.keys(CHANNEL_ORDER));
 const idRegex = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
@@ -32,9 +32,9 @@ function requireChannel(value) {
   return ch;
 }
 
-function optionalDigest(value) {
+function optionalDigest(value, label = 'archive') {
   if (value === undefined || value === null || value === '') return null;
-  if (typeof value !== 'string' || !sha256Regex.test(value)) throw new Error('Invalid archive SHA-256 digest');
+  if (typeof value !== 'string' || !sha256Regex.test(value)) throw new Error(`Invalid ${label} SHA-256 digest`);
   return value;
 }
 
@@ -89,7 +89,9 @@ function computeDrift(installation, latestReport, activeRecalls) {
   if (actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
   if (installation.desired_overlay_digest && actual.overlayDigest !== installation.desired_overlay_digest) return 'overlay_outdated';
   if (installation.desired_overlay_config_digest && actual.overlayConfigDigest !== installation.desired_overlay_config_digest) return 'overlay_outdated';
+  if (latestReport.health_status === 'unknown') return 'unknown';
   if (latestReport.health_status !== 'healthy') return 'unhealthy';
+  if (!latestReport.last_verified_at) return 'unknown';
   return 'in_sync';
 }
 
@@ -132,6 +134,7 @@ export class PgFleetRegistry {
     this.schema = schema;
     this.poolMax = Math.max(2, Number(options.poolMax ?? 10));
     this.publisherPublicKeys = options.publisherPublicKeys ?? null;
+    this.requireSignature = Boolean(options.requireSignature);
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
     this.pool = null;
     this._initialized = false;
@@ -230,6 +233,7 @@ export class PgFleetRegistry {
         installation_id TEXT NOT NULL REFERENCES "${s}".fleet_installations(installation_id) ON DELETE CASCADE,
         solution TEXT NOT NULL,
         archive_digest TEXT NOT NULL,
+        plan_digest TEXT,
         reason TEXT NOT NULL,
         requested_by TEXT NOT NULL,
         min_approvals INTEGER NOT NULL DEFAULT 1,
@@ -327,6 +331,7 @@ export class PgFleetRegistry {
         event_hash TEXT,
         at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
     `);
     this._initialized = true;
   }
@@ -655,54 +660,149 @@ export class PgFleetRegistry {
   }
 
   async registerRelease(input) {
-    const archiveDigest = requireDigest(input.archiveDigest);
-    const solution = requireId(input.solution, 'solution');
-    if (typeof input.solutionVersion !== 'string' || !input.solutionVersion.trim()) throw new Error('Invalid solutionVersion');
-    const kind = input.kind ?? 'solution';
-    if (!PRODUCT_KINDS.has(kind)) throw new Error(`Invalid product kind: ${kind}`);
-    const channel = requireChannel(input.channel);
-    const foundryVersion = input.foundryVersion ? String(input.foundryVersion).trim() : null;
-    const dependencies = validateDependencies(input.dependencies);
-    const compatibility = validateCompatibility(input.compatibility);
-    const migration = validateMigration(input.migration);
-
+    if (input.publisherPublicKeys !== undefined && input.publisherPublicKeys !== null) {
+      throw new Error('Untrusted caller publisherPublicKeys override is not permitted; configure publisher keys on PgFleetRegistry');
+    }
+    const mustSign = Boolean(this.requireSignature || input.requireSignature);
     const signatureEnvelope = input.signatureEnvelope ?? null;
-    if (signatureEnvelope) {
-      if (signatureEnvelope.archiveDigest !== archiveDigest || signatureEnvelope.solution !== solution) {
-        throw new Error('Release signature envelope does not match release archiveDigest/solution');
-      }
-      const keyId = signatureEnvelope.signature?.keyId;
-      const rev = await this._isPublisherKeyRevoked(keyId);
-      if (rev) throw new Error(`Release signature rejected: publisher key ${keyId} is revoked (${rev})`);
-      const dbKeyring = await this.getActivePublisherKeyring();
-      const verifierKey = input.publisherPublicKeys ?? (Object.keys(dbKeyring).length ? dbKeyring : this.publisherPublicKeys);
-      if (verifierKey) {
-        const res = verifyReleaseAttestation(signatureEnvelope, verifierKey);
-        if (!res.valid) throw new Error(`Release signature verification failed: ${res.reason}`);
-      }
-    } else if ((this.publisherPublicKeys || Object.keys(await this.getActivePublisherKeyring()).length > 0) && input.requireSignature) {
+    if (mustSign && !signatureEnvelope) {
       throw new Error('Release registration requires a valid Ed25519 signature envelope');
     }
 
+    let archiveDigest;
+    let solution;
+    let solutionVersion;
+    let kind;
+    let channel;
+    let foundryVersion;
+    let dependencies;
+    let compatibility;
+    let migration;
+
+    if (signatureEnvelope) {
+      const keyId = signatureEnvelope?.signature?.keyId;
+      const rev = await this._isPublisherKeyRevoked(keyId);
+      if (rev) throw new Error(`Release signature rejected: publisher key ${keyId} is revoked (${rev})`);
+      const dbKeyring = await this.getActivePublisherKeyring();
+      const hasDbKeys = Object.keys(dbKeyring).length > 0;
+      const verifierKey = hasDbKeys
+        ? (dbKeyring[keyId] ? dbKeyring : (typeof this.publisherPublicKeys === 'string' ? this.publisherPublicKeys : dbKeyring))
+        : this.publisherPublicKeys;
+      if (!verifierKey) {
+        throw new Error('Release signature verification failed: no trusted publisher public keys configured');
+      }
+      const res = verifyReleaseAttestation(signatureEnvelope, verifierKey);
+      if (!res.valid) throw new Error(`Release signature verification failed: ${res.reason}`);
+
+      const sigDigest = requireDigest(signatureEnvelope.archiveDigest);
+      if (input.archiveDigest !== undefined && input.archiveDigest !== sigDigest) {
+        throw new Error('Release signature envelope does not match release archiveDigest');
+      }
+      const sigSolution = requireId(signatureEnvelope.solution, 'solution');
+      if (input.solution !== undefined && input.solution !== sigSolution) {
+        throw new Error('Release signature envelope does not match release solution');
+      }
+      const sigVersion = String(signatureEnvelope.solutionVersion ?? '').trim();
+      if (!sigVersion) throw new Error('Invalid solutionVersion');
+      if (input.solutionVersion !== undefined && String(input.solutionVersion).trim() !== sigVersion) {
+        throw new Error('Release signature envelope does not match release solutionVersion');
+      }
+      const sigKind = signatureEnvelope.kind ?? 'solution';
+      if (!PRODUCT_KINDS.has(sigKind)) throw new Error(`Invalid product kind: ${sigKind}`);
+      if (input.kind !== undefined && input.kind !== sigKind) {
+        throw new Error(`Release kind (${input.kind}) does not match signed attestation kind (${sigKind})`);
+      }
+      const sigFoundry = signatureEnvelope.foundryVersion ? String(signatureEnvelope.foundryVersion).trim() : null;
+      if (input.foundryVersion !== undefined) {
+        const inFoundry = input.foundryVersion ? String(input.foundryVersion).trim() : null;
+        if (inFoundry !== sigFoundry) {
+          throw new Error(`Release foundryVersion (${inFoundry}) does not match signed attestation foundryVersion (${sigFoundry})`);
+        }
+      }
+      const sigDepsObj = validateDependencies(signatureEnvelope.dependencies) ?? {};
+      if (input.dependencies !== undefined) {
+        const inDepsObj = validateDependencies(input.dependencies) ?? {};
+        if (canonicalJson(inDepsObj) !== canonicalJson(sigDepsObj)) {
+          throw new Error('Release dependencies do not match signed attestation dependencies');
+        }
+      }
+      const sigCompat = validateCompatibility(signatureEnvelope.compatibility);
+      if (input.compatibility !== undefined) {
+        const inCompat = validateCompatibility(input.compatibility);
+        if (canonicalJson(inCompat) !== canonicalJson(sigCompat)) {
+          throw new Error('Release compatibility does not match signed attestation compatibility');
+        }
+      }
+      const sigMig = validateMigration(signatureEnvelope.migration);
+      if (input.migration !== undefined) {
+        const inMig = validateMigration(input.migration);
+        if (canonicalJson(inMig) !== canonicalJson(sigMig)) {
+          throw new Error('Release migration metadata does not match signed attestation migration');
+        }
+      }
+
+      archiveDigest = sigDigest;
+      solution = sigSolution;
+      solutionVersion = sigVersion;
+      kind = sigKind;
+      channel = requireChannel(input.channel ?? signatureEnvelope.channel);
+      foundryVersion = sigFoundry;
+      dependencies = Object.keys(sigDepsObj).length > 0 ? sigDepsObj : null;
+      compatibility = sigCompat;
+      migration = sigMig;
+    } else {
+      archiveDigest = requireDigest(input.archiveDigest);
+      solution = requireId(input.solution, 'solution');
+      if (typeof input.solutionVersion !== 'string' || !input.solutionVersion.trim()) throw new Error('Invalid solutionVersion');
+      solutionVersion = input.solutionVersion.trim();
+      kind = input.kind ?? 'solution';
+      if (!PRODUCT_KINDS.has(kind)) throw new Error(`Invalid product kind: ${kind}`);
+      channel = requireChannel(input.channel);
+      foundryVersion = input.foundryVersion ? String(input.foundryVersion).trim() : null;
+      const validDeps = validateDependencies(input.dependencies);
+      dependencies = validDeps && Object.keys(validDeps).length > 0 ? validDeps : null;
+      compatibility = validateCompatibility(input.compatibility);
+      migration = validateMigration(input.migration);
+    }
+
     await this._withTx(async (client, events) => {
-      const ex = await client.query(`SELECT solution, solution_version FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`, [archiveDigest]);
-      if (ex.rows[0] && (ex.rows[0].solution !== solution || ex.rows[0].solution_version !== input.solutionVersion.trim())) {
-        throw new Error(`Archive digest ${archiveDigest} is already registered for ${ex.rows[0].solution}@${ex.rows[0].solution_version}`);
+      const exRes = await client.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1 FOR UPDATE`, [archiveDigest]);
+      const existing = exRes.rows[0];
+      if (existing) {
+        if (existing.solution !== solution || existing.solution_version !== solutionVersion) {
+          throw new Error(`Archive digest ${archiveDigest} is already registered for ${existing.solution}@${existing.solution_version}`);
+        }
+        if ((existing.kind ?? 'solution') !== kind) {
+          throw new Error(`Cannot mutate immutable release kind for ${archiveDigest}`);
+        }
+        if ((existing.foundry_version ?? null) !== (foundryVersion ?? null)) {
+          throw new Error(`Cannot mutate immutable release foundryVersion for ${archiveDigest}`);
+        }
+        const exDeps = parseMaybeJson(existing.dependencies_json, {});
+        if (canonicalJson(exDeps ?? {}) !== canonicalJson(dependencies ?? {})) {
+          throw new Error(`Cannot mutate immutable release dependencies for ${archiveDigest}`);
+        }
+        const exCompat = parseMaybeJson(existing.compatibility_json, null);
+        if (canonicalJson(exCompat) !== canonicalJson(compatibility ?? null)) {
+          throw new Error(`Cannot mutate immutable release compatibility for ${archiveDigest}`);
+        }
+        const exMig = parseMaybeJson(existing.migration_json, null);
+        if (canonicalJson(exMig) !== canonicalJson(migration ?? null)) {
+          throw new Error(`Cannot mutate immutable release migration for ${archiveDigest}`);
+        }
+        if (existing.signature_json && !signatureEnvelope) {
+          throw new Error(`Cannot downgrade signed release ${archiveDigest} to unsigned`);
+        }
       }
       await client.query(
         `INSERT INTO ${this._t('fleet_releases')} (
            archive_digest, solution, solution_version, kind, channel, foundry_version, dependencies_json, compatibility_json, migration_json, signature_json
          ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb)
          ON CONFLICT (archive_digest) DO UPDATE SET
-           kind = EXCLUDED.kind,
            channel = EXCLUDED.channel,
-           foundry_version = COALESCE(EXCLUDED.foundry_version, ${this._t('fleet_releases')}.foundry_version),
-           dependencies_json = COALESCE(EXCLUDED.dependencies_json, ${this._t('fleet_releases')}.dependencies_json),
-           compatibility_json = COALESCE(EXCLUDED.compatibility_json, ${this._t('fleet_releases')}.compatibility_json),
-           migration_json = COALESCE(EXCLUDED.migration_json, ${this._t('fleet_releases')}.migration_json),
            signature_json = COALESCE(EXCLUDED.signature_json, ${this._t('fleet_releases')}.signature_json)`,
         [
-          archiveDigest, solution, input.solutionVersion.trim(), kind, channel, foundryVersion,
+          archiveDigest, solution, solutionVersion, kind, channel, foundryVersion,
           dependencies ? JSON.stringify(dependencies) : null,
           compatibility ? JSON.stringify(compatibility) : null,
           migration ? JSON.stringify(migration) : null,
@@ -710,7 +810,7 @@ export class PgFleetRegistry {
         ],
       );
       await this._emitEvent(client, events, '__catalog__', 'release_registered', {
-        archiveDigest, solution, solutionVersion: input.solutionVersion.trim(), kind, channel, foundryVersion, signed: Boolean(signatureEnvelope),
+        archiveDigest, solution, solutionVersion, kind, channel, foundryVersion, signed: Boolean(signatureEnvelope),
       }, input.actor ?? 'operator');
     });
     return this.getRelease(archiveDigest);
@@ -865,6 +965,7 @@ export class PgFleetRegistry {
       installationId: row.installation_id,
       solution: row.solution,
       archiveDigest: row.archive_digest,
+      planDigest: row.plan_digest ?? null,
       reason: row.reason,
       requestedBy: row.requested_by,
       minApprovals: row.min_approvals,
@@ -881,7 +982,8 @@ export class PgFleetRegistry {
 
   async createChangeRequest(input) {
     const installationId = requireId(input.installationId, 'installationId');
-    const archiveDigest = requireDigest(input.archiveDigest);
+    const planDigest = optionalDigest(input.planDigest, 'planDigest');
+    const archiveDigest = input.archiveDigest ? requireDigest(input.archiveDigest) : (planDigest ?? requireDigest(input.archiveDigest));
     if (typeof input.reason !== 'string' || !input.reason.trim()) throw new Error('Change request requires a non-empty reason');
     const requestedBy = requireId(input.requestedBy ?? 'operator', 'requestedBy');
     const id = randomUUID();
@@ -896,11 +998,18 @@ export class PgFleetRegistry {
       const expiresAt = input.expiresAt ? new Date(Date.parse(input.expiresAt)).toISOString() : null;
       await client.query(
         `INSERT INTO ${this._t('fleet_change_requests')} (
-           id, installation_id, solution, archive_digest, reason, requested_by, min_approvals, prevent_self_approval, state, expires_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9)`,
-        [id, installationId, input.solution ?? inst.desired_solution, archiveDigest, input.reason.trim(), requestedBy, minApprovals, preventSelf, expiresAt],
+           id, installation_id, solution, archive_digest, plan_digest, reason, requested_by, min_approvals, prevent_self_approval, state, expires_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10)`,
+        [id, installationId, input.solution ?? inst.desired_solution, archiveDigest, planDigest, input.reason.trim(), requestedBy, minApprovals, preventSelf, expiresAt],
       );
-      await this._emitEvent(client, events, installationId, 'change_request_created', { id, archiveDigest, requestedBy, minApprovals }, requestedBy);
+      await this._emitEvent(
+        client,
+        events,
+        installationId,
+        'change_request_created',
+        { id, archiveDigest, ...(planDigest ? { planDigest } : {}), requestedBy, minApprovals },
+        requestedBy,
+      );
     });
     return this.getChangeRequest(id);
   }
@@ -915,6 +1024,7 @@ export class PgFleetRegistry {
     const params = [];
     if (filter.installationId) { params.push(filter.installationId); clauses.push(`installation_id=$${params.length}`); }
     if (filter.state) { params.push(filter.state); clauses.push(`state=$${params.length}`); }
+    if (filter.planDigest) { params.push(filter.planDigest); clauses.push(`plan_digest=$${params.length}`); }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await this.pool.query(`SELECT * FROM ${this._t('fleet_change_requests')} ${where} ORDER BY created_at DESC`, params);
     const out = [];
@@ -1238,6 +1348,9 @@ export class PgFleetRegistry {
       const recall = await this._getActiveRecall(digest);
       if (recall) throw new Error(`Promotion blocked: archive ${digest} is recalled (${recall.reason})`);
       const catalogRelease = await this.getRelease(digest);
+      if (this.requireSignature && (!catalogRelease || !catalogRelease.signed)) {
+        throw new Error(`Promotion blocked: archive ${digest} lacks required publisher signature`);
+      }
       if (catalogRelease?.signature?.signature?.keyId) {
         const rev = await this._isPublisherKeyRevoked(catalogRelease.signature.signature.keyId);
         if (rev) {
@@ -1247,6 +1360,7 @@ export class PgFleetRegistry {
       const releaseMeta = catalogRelease ?? (options.releaseManifest ? {
         solution: options.solution ?? options.releaseManifest.solutionId ?? options.releaseManifest.solution ?? entry.desired.solution,
         solutionVersion: options.releaseManifest.solutionVersion,
+        kind: options.releaseManifest.kind ?? options.kind ?? 'solution',
         channel: options.releaseManifest.channel ?? null,
         foundryVersion: options.releaseManifest.foundry?.version ?? null,
         compatibility: options.releaseManifest.compatibility ?? null,
@@ -1257,7 +1371,8 @@ export class PgFleetRegistry {
       }
       const compatError = evaluateCompatibility(entry, releaseMeta);
       if (compatError) throw new Error(`Promotion blocked: ${compatError}`);
-      const migrationMode = releaseMeta?.migration?.mode ?? 'maintenance';
+      const effectiveKind = releaseMeta?.kind ?? options.kind ?? 'solution';
+      const migrationMode = releaseMeta?.migration?.mode ?? defaultMigrationMode(effectiveKind);
       if (entry.maintenanceWindow && !options.bypassWindow) {
         const mustCheck = entry.maintenanceWindow.enforceForAll || migrationMode === 'maintenance';
         if (mustCheck && !isWithinMaintenanceWindow(entry.maintenanceWindow, now)) {
@@ -1265,10 +1380,26 @@ export class PgFleetRegistry {
         }
       }
       if (entry.requireApproval && !options.bypassApproval) {
-        const crRes = await this.pool.query(
-          `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND archive_digest=$2 AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
-          [installationId, digest],
-        );
+        const effectivePlanDigest = options.planDigest
+          ?? (releaseMeta?.solution && releaseMeta?.solutionVersion
+            ? computePlanDigest([{
+              order: 1,
+              product: releaseMeta.solution,
+              kind: effectiveKind,
+              toVersion: releaseMeta.solutionVersion,
+              archiveDigest: digest,
+              migrationMode,
+            }])
+            : null);
+        const crRes = effectivePlanDigest
+          ? await this.pool.query(
+            `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND (archive_digest=$2 OR plan_digest=$3) AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
+            [installationId, digest, effectivePlanDigest],
+          )
+          : await this.pool.query(
+            `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND archive_digest=$2 AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
+            [installationId, digest],
+          );
         if (crRes.rowCount === 0) {
           throw new Error(`Promotion blocked: installation ${installationId} requires an approved change request for archive ${digest}`);
         }
@@ -1276,6 +1407,103 @@ export class PgFleetRegistry {
       return { allowed: true, installationId, channel: entry.channel, drift: entry.drift, archiveDigest: digest, migrationMode };
     }
     return { allowed: true, installationId, channel: entry.channel, drift: entry.drift };
+  }
+
+  async checkPlanGate(installationId, solved, options = {}) {
+    const now = options.now ?? new Date();
+    const entry = await this.statusOne(installationId);
+    if (entry.paused) {
+      throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
+    }
+    const activeFreezes = await this.listFreezes();
+    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
+    if (hitFreeze) {
+      throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
+    }
+    if (!solved || !Array.isArray(solved.steps) || solved.steps.length === 0) {
+      return { allowed: true, installationId, channel: entry.channel, drift: entry.drift, planDigest: solved?.planDigest ?? null };
+    }
+
+    let anyStepRequiresWindow = Boolean(solved.requiresMaintenanceWindow);
+    for (const step of solved.steps) {
+      requireDigest(step.archiveDigest);
+      const recall = await this._getActiveRecall(step.archiveDigest);
+      if (recall) {
+        throw new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) is recalled (${recall.reason})`);
+      }
+      const stepRel = await this.getRelease(step.archiveDigest);
+      if (!stepRel) {
+        throw new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) is not registered in catalog`);
+      }
+      if (this.requireSignature && !stepRel.signed) {
+        throw new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) lacks required publisher signature`);
+      }
+      if (stepRel.signature?.signature?.keyId) {
+        const rev = await this._isPublisherKeyRevoked(stepRel.signature.signature.keyId);
+        if (rev) {
+          throw new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) was signed by revoked publisher key ${stepRel.signature.signature.keyId} (${rev})`);
+        }
+      }
+      if (stepRel.channel && CHANNEL_ORDER[stepRel.channel] < CHANNEL_ORDER[entry.channel]) {
+        throw new Error(`Promotion blocked: plan step ${step.product} channel ${stepRel.channel} cannot promote to ${entry.channel} channel installation`);
+      }
+      if (stepRel.compatibility?.foundry && stepRel.foundryVersion) {
+        if (!satisfiesRange(stepRel.foundryVersion, stepRel.compatibility.foundry)) {
+          throw new Error(`Promotion blocked: plan step ${step.product} foundryVersion ${stepRel.foundryVersion} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`);
+        }
+      }
+      const currentCompVer = step.fromVersion
+        ?? entry.components?.[step.product]?.version
+        ?? (step.product === entry.actual?.solution ? entry.actual?.solutionVersion : null);
+      if (stepRel.migration?.minFromVersion && currentCompVer && parseSemver(currentCompVer)) {
+        if (compareSemver(currentCompVer, stepRel.migration.minFromVersion) < 0) {
+          throw new Error(`Promotion blocked: plan step ${step.product} current version ${currentCompVer} is below migration.minFromVersion ${stepRel.migration.minFromVersion}`);
+        }
+      }
+      const stepKind = stepRel.kind ?? step.kind ?? 'solution';
+      const stepMode = stepRel.migration?.mode ?? step.migrationMode ?? defaultMigrationMode(stepKind);
+      if (stepMode === 'maintenance') anyStepRequiresWindow = true;
+    }
+
+    if (entry.maintenanceWindow && !options.bypassWindow) {
+      const mustCheckWindow = Boolean(entry.maintenanceWindow.enforceForAll || anyStepRequiresWindow);
+      if (mustCheckWindow && !isWithinMaintenanceWindow(entry.maintenanceWindow, now)) {
+        throw new Error(`Promotion blocked: multi-step plan requires maintenance window for installation ${installationId}`);
+      }
+    }
+
+    if (entry.requireApproval && !options.bypassApproval) {
+      let planApproved = false;
+      if (solved.planDigest) {
+        const planCr = await this.pool.query(
+          `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND plan_digest=$2 AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
+          [installationId, solved.planDigest],
+        );
+        planApproved = planCr.rowCount > 0;
+      }
+      if (!planApproved) {
+        for (const step of solved.steps) {
+          const stepCr = await this.pool.query(
+            `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND archive_digest=$2 AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
+            [installationId, step.archiveDigest],
+          );
+          if (stepCr.rowCount === 0) {
+            throw new Error(
+              `Promotion blocked: installation ${installationId} requires an approved change request for plan ${solved.planDigest} or step ${step.product}@${step.toVersion} (${step.archiveDigest})`,
+            );
+          }
+        }
+      }
+    }
+
+    return {
+      allowed: true,
+      installationId,
+      channel: entry.channel,
+      drift: entry.drift,
+      planDigest: solved.planDigest,
+      requiresMaintenanceWindow: anyStepRequiresWindow,
+    };
   }
 
   async solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null } = {}) {
@@ -1507,9 +1735,22 @@ export class PgFleetRegistry {
           }
           return;
         }
-        const reached = status.actual?.archiveDigest === w.archive_digest && status.healthStatus === 'healthy';
-        if (!reached) { allSoaked = false; continue; }
-        const healthySinceMs = t.healthy_since_ms ? Number(t.healthy_since_ms) : (status.lastReportedAt ? Date.parse(status.lastReportedAt) : nowMs);
+        const reached =
+          status.actual?.archiveDigest === w.archive_digest &&
+          status.healthStatus === 'healthy' &&
+          Boolean(status.lastVerifiedAt);
+        if (!reached) {
+          if (t.healthy_since_ms) {
+            await client.query(
+              `UPDATE ${this._t('fleet_wave_targets')} SET state='rolling', healthy_since_ms=NULL, updated_at=NOW() WHERE wave_id=$1 AND installation_id=$2`,
+              [waveId, t.installation_id],
+            );
+          }
+          allSoaked = false;
+          continue;
+        }
+        const verifiedAtMs = Date.parse(status.lastVerifiedAt);
+        const healthySinceMs = t.healthy_since_ms ? Number(t.healthy_since_ms) : (!Number.isNaN(verifiedAtMs) ? verifiedAtMs : nowMs);
         if (!t.healthy_since_ms) {
           await client.query(
             `UPDATE ${this._t('fleet_wave_targets')} SET state='soaking', healthy_since_ms=$1, updated_at=NOW() WHERE wave_id=$2 AND installation_id=$3`,
@@ -1624,14 +1865,14 @@ export class PgFleetRegistry {
 
   async getContinuousHealthySinceMs(installationId, archiveDigest) {
     const res = await this.pool.query(
-      `SELECT reported_at_ms, actual_json, health_status, blocked_reason FROM ${this._t('fleet_reports')}
+      `SELECT reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason FROM ${this._t('fleet_reports')}
        WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 50`,
       [installationId],
     );
     let earliest = null;
     for (const r of res.rows) {
       const actual = parseMaybeJson(r.actual_json, {});
-      if (actual.archiveDigest === archiveDigest && r.health_status === 'healthy' && !r.blocked_reason) {
+      if (actual.archiveDigest === archiveDigest && r.health_status === 'healthy' && Boolean(r.last_verified_at) && !r.blocked_reason) {
         earliest = Number(r.reported_at_ms);
       } else break;
     }
@@ -1695,7 +1936,9 @@ export class PgFleetRegistry {
       actual: latest ? parseMaybeJson(latest.actual_json, null) : null,
       healthStatus: latest ? latest.health_status : 'unknown',
       lastReportedAt: latest ? new Date(latest.reported_at).toISOString() : null,
+      lastHeartbeatAt: latest ? new Date(latest.reported_at).toISOString() : null,
       lastVerifiedAt: latest?.last_verified_at ? new Date(latest.last_verified_at).toISOString() : null,
+      lastSuccessfulProbeAt: latest?.last_verified_at ? new Date(latest.last_verified_at).toISOString() : null,
       blockedReason: latest ? latest.blocked_reason : null,
       signatureVerified: latest ? Boolean(latest.signature_valid) : false,
       paused: Boolean(inst.paused),

@@ -9,6 +9,10 @@ import { canonicalJson } from './fleet-report.mjs';
 export const RELEASE_SIGNATURE_FORMAT = 'mdn-apollo-release-signature-v1';
 const sha256Regex = /^[a-f0-9]{64}$/;
 
+export function defaultMigrationMode(kind = 'solution') {
+  return kind === 'overlay' || kind === 'function' ? 'online' : 'maintenance';
+}
+
 export async function fileSha256(filePath) {
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(filePath)) digest.update(chunk);
