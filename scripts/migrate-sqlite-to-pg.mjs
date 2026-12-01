@@ -126,13 +126,6 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
 
       await client.query(`
         SELECT setval(
-          pg_get_serial_sequence('"${s}".fleet_reports', 'id'),
-          GREATEST(COALESCE((SELECT MAX(id) FROM "${s}".fleet_reports), 1), 1),
-          (SELECT COUNT(*) > 0 FROM "${s}".fleet_reports)
-        )
-      `);
-      await client.query(`
-        SELECT setval(
           pg_get_serial_sequence('"${s}".fleet_events', 'seq'),
           GREATEST(COALESCE((SELECT MAX(seq) FROM "${s}".fleet_events), 1), 1),
           (SELECT COUNT(*) > 0 FROM "${s}".fleet_events)
