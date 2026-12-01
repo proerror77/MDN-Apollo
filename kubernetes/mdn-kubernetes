@@ -3,8 +3,10 @@
 set -euo pipefail
 op=$1 target=$2 digest=$3 archive=$4
 migration_mode=${MDN_MIGRATION_MODE:-maintenance}
+product_kind=${MDN_PRODUCT_KIND:-solution}
 [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
+[[ $product_kind == solution || $product_kind == engine || $product_kind == overlay || $product_kind == function || $product_kind == bundle ]]
 site=/etc/mdn-deploy/kubernetes/$target
 # Inherited by the adapter even if the controller exits during a remote command.
 exec 9<"$site"
@@ -13,6 +15,34 @@ chart=$(cd "$(dirname "$0")/chart" && pwd)
 k=(kubectl --context "$target" --namespace "$target")
 h=(helm --kube-context "$target" --namespace "$target")
 [[ $("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}') == "$target" ]]
+if [[ $op == apply && ( $product_kind == overlay || $product_kind == function ) ]]; then
+  # Zero-downtime hot-apply for Overlay / WASM Function small packages under adminSecret:
+  # stages verified package into the shared PVC and executes an in-place apply Job without restarting workload pods.
+  printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
+  active_digest=$("${k[@]}" exec deployment/eigos -c gateway -- cat /opt/eigos/archive-sha256)
+  [[ $active_digest =~ ^[a-f0-9]{64}$ ]]
+  active_image=$(cat "$site/../images/$active_digest")
+  [[ $active_image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
+  hot_values=(-f "$site/values.yaml" --set-string "archiveDigest=$active_digest" --set-string "image=$active_image" --set-string "migrationMode=online" --set-string "packageDigest=$digest")
+  "${k[@]}" exec -i deployment/eigos -c gateway -- sh -ec 'mkdir -p "$EIGOS_STATE_DIR/.incoming" && cat > "$EIGOS_STATE_DIR/.incoming/$1.tar.gz"' -- "$digest" <"$archive"
+  job=$("${h[@]}" template eigos "$chart" "${hot_values[@]}" --set migration=true --set-string "action=apply-$product_kind" |
+    "${k[@]}" create -f - -o name)
+  deadline=$((SECONDS + 300))
+  while ((SECONDS < deadline)); do
+    state=$("${k[@]}" get "$job" -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')
+    case " $state " in
+      *" Failed "*|*" FailureTarget "*) echo "$job failed" >&2; exit 1 ;;
+      *" Complete "*) break ;;
+    esac
+    sleep 2
+  done
+  [[ " $state " == *" Complete "* ]]
+  "$site/health-check" "$digest" >&2
+  "${k[@]}" exec deployment/eigos -c gateway -- node apps/eigos-vm.js verify |
+    node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+      const [target,digest]=process.argv.slice(1); console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"
+  exit 0
+fi
 image=$(cat "$site/../images/$digest")
 [[ $image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
 values=(-f "$site/values.yaml" --set-string "archiveDigest=$digest" --set-string "image=$image" --set-string "migrationMode=$migration_mode")

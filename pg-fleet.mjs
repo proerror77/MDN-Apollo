@@ -95,7 +95,8 @@ function computeDrift(installation, latestReport, activeRecalls) {
 
 function evaluateCompatibility(entry, releaseMeta) {
   if (!releaseMeta) return null;
-  if (releaseMeta.solution && releaseMeta.solution !== entry.desired.solution) {
+  const isAddonProduct = releaseMeta.kind === 'overlay' || releaseMeta.kind === 'function';
+  if (!isAddonProduct && releaseMeta.solution && releaseMeta.solution !== entry.desired.solution) {
     return `Release solution ${releaseMeta.solution} does not match installation solution ${entry.desired.solution}`;
   }
   if (releaseMeta.channel && CHANNEL_ORDER[releaseMeta.channel] < CHANNEL_ORDER[entry.channel]) {

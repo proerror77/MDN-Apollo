@@ -183,16 +183,17 @@ export async function reconcileOnce(config) {
     throw new Error('Spoke apply requires an absolute path to rollout adapter');
   }
 
+  const isHotSmallPackage = directive.action === 'apply' && (directive.kind === 'overlay' || directive.kind === 'function');
   const steps = directive.action === 'apply_plan'
     ? directive.steps
     : [{
       order: 1,
-      product: directive.solution,
-      kind: 'solution',
+      product: directive.product ?? directive.solution,
+      kind: directive.kind ?? 'solution',
       toVersion: directive.solutionVersion,
       archiveDigest: directive.archiveDigest,
       artifactPath: directive.artifactPath,
-      migrationMode: directive.migrationMode ?? 'maintenance',
+      migrationMode: directive.migrationMode ?? (isHotSmallPackage ? 'online' : 'maintenance'),
       releaseSignature: directive.releaseSignature ?? null,
     }];
 
@@ -247,14 +248,31 @@ export async function reconcileOnce(config) {
         finalReceipt = receipt;
       }
 
+      const reportedArchiveDigest = isHotSmallPackage
+        ? (state.archiveDigest ?? finalReceipt?.installation?.digest ?? directive.archiveDigest)
+        : directive.archiveDigest;
+      const reportedSolutionVersion = isHotSmallPackage
+        ? (state.solutionVersion ?? directive.solutionVersion)
+        : directive.solutionVersion;
+      const reportedOverlayDigest = finalReceipt?.installation?.overlayDigest
+        ?? (directive.kind === 'overlay' ? directive.archiveDigest : state.overlayDigest ?? null);
+      const reportedOverlayConfigDigest = finalReceipt?.installation?.overlayConfigDigest
+        ?? state.overlayConfigDigest ?? null;
+      const mergedComponents = {
+        ...(finalReceipt?.installation?.components ?? {}),
+        ...updatedComponents,
+      };
+
       if (config.receiptFile && finalReceipt) {
         mkdirSync(join(config.receiptFile, '..'), { recursive: true });
         writeFileSync(config.receiptFile, JSON.stringify({
           ...finalReceipt.installation,
           solution: directive.solution,
-          solutionVersion: directive.solutionVersion,
-          digest: directive.archiveDigest,
-          components: updatedComponents,
+          solutionVersion: reportedSolutionVersion,
+          digest: reportedArchiveDigest,
+          ...(reportedOverlayDigest ? { overlayDigest: reportedOverlayDigest } : {}),
+          ...(reportedOverlayConfigDigest ? { overlayConfigDigest: reportedOverlayConfigDigest } : {}),
+          components: mergedComponents,
         }, null, 2) + '\n');
       }
 
@@ -264,12 +282,14 @@ export async function reconcileOnce(config) {
         customer,
         stage,
         solution: directive.solution,
-        solutionVersion: directive.solutionVersion,
-        archiveDigest: directive.archiveDigest,
-        foundryVersion: updatedComponents['mdn-foundry']?.version ?? finalReceipt?.installation?.foundry?.version ?? state.foundryVersion,
-        ontologyRelease: finalReceipt?.installation?.release ?? null,
-        projectionFingerprint: finalReceipt?.installation?.projection ?? null,
-        components: updatedComponents,
+        solutionVersion: reportedSolutionVersion,
+        archiveDigest: reportedArchiveDigest,
+        foundryVersion: mergedComponents['mdn-foundry']?.version ?? finalReceipt?.installation?.foundry?.version ?? state.foundryVersion,
+        ontologyRelease: finalReceipt?.installation?.release ?? state.ontologyRelease ?? null,
+        projectionFingerprint: finalReceipt?.installation?.projection ?? state.projectionFingerprint ?? null,
+        overlayDigest: reportedOverlayDigest ?? undefined,
+        overlayConfigDigest: reportedOverlayConfigDigest ?? undefined,
+        components: mergedComponents,
         healthStatus: 'healthy',
         blockedReason: null,
         reportedAt: postTime.toISOString(),
@@ -342,6 +362,7 @@ export async function reconcileOnce(config) {
       : [];
     return {
       action: directive.action === 'apply_plan' ? 'applied_plan' : 'applied',
+      directive,
       receipt: finalReceipt,
       appliedReceipts,
       prunedCacheFiles,

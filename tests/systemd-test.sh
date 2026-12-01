@@ -32,12 +32,20 @@ writeFileSync(join(dir,'package.json'),'{"name":"fixture","version":"1.0.0"}');
 writeFileSync(join(dir,'package-lock.json'),JSON.stringify({name:'fixture',version:'1.0.0',lockfileVersion:3,packages:{'':{name:'fixture',version:'1.0.0'}}}));
 writeFileSync(join(dir,'apps/eigos-vm.js'),`
 const {existsSync,readFileSync,writeFileSync}=require('fs');
+const {createHash}=require('crypto');
 const file=process.env.EIGOS_STATE_DIR+'/installation.json';
 const action=process.argv[2];
 if(action==='verify') console.log(readFileSync(file,'utf8'));
-else {
+else if(action==='apply-overlay'||action==='apply-function') {
+  const pkgPath=process.argv[3];
+  const cur=JSON.parse(readFileSync(file,'utf8'));
+  const pkgSha=createHash('sha256').update(readFileSync(pkgPath)).digest('hex');
+  if(action==='apply-overlay') cur.overlayDigest=pkgSha;
+  else cur.functionDigest=pkgSha;
+  writeFileSync(file,JSON.stringify(cur));
+} else {
   if ((action==='upgrade')!==existsSync(file)) process.exit(2);
-  writeFileSync(file,JSON.stringify({release:action}));
+  writeFileSync(file,JSON.stringify({release:action,migrationMode:process.env.MDN_MIGRATION_MODE||'maintenance'}));
 }
 `);
 JS
@@ -57,4 +65,22 @@ sha=$(sha256sum bundle | cut -d' ' -f1)
 MDN_MIGRATION_MODE=online "$runner" apply fixture-dev "$sha" <bundle >result
 "$runner" verify fixture-dev "$sha" >observed
 cmp result observed
-node -e 'const r=JSON.parse(require("fs").readFileSync("result"));if (r.installation.release!=="upgrade" || r.digest!==process.argv[1]) process.exit(1)' "$sha"
+node -e 'const r=JSON.parse(require("fs").readFileSync("result"));if (r.installation.release!=="upgrade" || r.installation.migrationMode!=="online" || r.digest!==process.argv[1]) process.exit(1)' "$sha"
+
+# Verify zero-downtime hot-apply for Overlay and WASM Function small packages WITHOUT restarting any service PID!
+pid_before=$(systemctl show --property=MainPID --value eigos@gateway.service)
+echo '{"format":"mdn-solution-overlay-v1","customerId":"acme"}' >overlay.json
+tar czf overlay.tar.gz overlay.json
+ov_sha=$(sha256sum overlay.tar.gz | cut -d' ' -f1)
+MDN_PRODUCT_KIND=overlay "$runner" apply fixture-dev "$ov_sha" <overlay.tar.gz >ov_result
+pid_after_ov=$(systemctl show --property=MainPID --value eigos@gateway.service)
+[[ $pid_before == "$pid_after_ov" ]]
+node -e 'const r=JSON.parse(require("fs").readFileSync("ov_result"));if (r.installation.overlayDigest!==process.argv[1] || r.digest!==process.argv[1]) process.exit(1)' "$ov_sha"
+
+printf '\0asm\x01\x00\x00\x00' >component.wasm
+tar czf fn.tar.gz component.wasm
+fn_sha=$(sha256sum fn.tar.gz | cut -d' ' -f1)
+MDN_PRODUCT_KIND=function "$runner" apply fixture-dev "$fn_sha" <fn.tar.gz >fn_result
+pid_after_fn=$(systemctl show --property=MainPID --value eigos@gateway.service)
+[[ $pid_before == "$pid_after_fn" ]]
+node -e 'const r=JSON.parse(require("fs").readFileSync("fn_result"));if (r.installation.functionDigest!==process.argv[1] || r.digest!==process.argv[1]) process.exit(1)' "$fn_sha"

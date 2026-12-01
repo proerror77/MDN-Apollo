@@ -32,6 +32,12 @@ env:
     valueFrom:
       fieldRef:
         fieldPath: metadata.labels['batch.kubernetes.io/job-name']
+  - name: MDN_MIGRATION_MODE
+    value: {{ .Values.migrationMode | default "maintenance" | quote }}
+  {{- if .Values.packageDigest }}
+  - name: PACKAGE_DIGEST
+    value: {{ .Values.packageDigest | quote }}
+  {{- end }}
   {{- end }}
   - name: ARCHIVE_DIGEST
     {{- if not (regexMatch "^[a-f0-9]{64}$" .Values.archiveDigest) }}{{ fail "Supply the verified VM archive digest" }}{{ end }}

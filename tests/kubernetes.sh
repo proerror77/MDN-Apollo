@@ -52,10 +52,18 @@ writeFileSync(d+'/package-lock.json','{"name":"fixture","version":"1.0.0","lockf
 JS
 cat >fixture/app.cjs <<'JS'
 const fs=require('node:fs');
+const crypto=require('node:crypto');
 const file=process.env.EIGOS_STATE_DIR+'/installation.json',cmd=process.argv[2];
 if (['install','upgrade'].includes(cmd)) {
   if(process.env.PROFILE!=='admin'||(cmd==='upgrade')!==fs.existsSync(file)) process.exit(2);
-  fs.writeFileSync(file,JSON.stringify({release:cmd}));
+  fs.writeFileSync(file,JSON.stringify({release:cmd,migrationMode:process.env.MDN_MIGRATION_MODE||'maintenance'}));
+} else if (cmd==='apply-overlay'||cmd==='apply-function') {
+  if(process.env.PROFILE!=='admin'||!fs.existsSync(file)) process.exit(2);
+  const cur=JSON.parse(fs.readFileSync(file,'utf8'));
+  const sha=crypto.createHash('sha256').update(fs.readFileSync(process.argv[3])).digest('hex');
+  if(cmd==='apply-overlay') cur.overlayDigest=sha;
+  else cur.functionDigest=sha;
+  fs.writeFileSync(file,JSON.stringify(cur));
 } else if (process.env.PROFILE!=='runtime') process.exit(3);
 else if(cmd==='verify') console.log(fs.readFileSync(file,'utf8'));
 else if(cmd==='gateway') require('http').createServer((req,res)=>res.end('ok')).listen(3000);
@@ -78,10 +86,27 @@ for step in install upgrade online-upgrade; do
     mode=online
   fi
   MDN_MIGRATION_MODE="$mode" "$adapter" apply "$target" "$digest" "$bundle" >result
-  jq -e --arg cmd "$expected_cmd" '.installation.release==$cmd' result
+  jq -e --arg cmd "$expected_cmd" --arg mode "$mode" '.installation.release==$cmd and .installation.migrationMode==$mode' result
   if [[ $step == online-upgrade ]]; then
     [[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.strategy.type}') == RollingUpdate ]]
   fi
   "$adapter" verify "$target" "$digest" "$bundle" >observed
   cmp result observed
 done
+# Verify zero-downtime hot-apply for Overlay and WASM Function small packages WITHOUT restarting the runtime Pod!
+pod_uid_before=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
+echo '{"format":"mdn-solution-overlay-v1","customerId":"acme"}' >overlay.json
+tar czf overlay.tar.gz overlay.json
+ov_sha=$(sha256sum overlay.tar.gz | cut -d' ' -f1)
+MDN_PRODUCT_KIND=overlay "$adapter" apply "$target" "$ov_sha" overlay.tar.gz >ov_result
+jq -e --arg sha "$ov_sha" '.installation.overlayDigest==$sha and .digest==$sha' ov_result
+pod_uid_after_ov=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
+[[ $pod_uid_before == "$pod_uid_after_ov" ]]
+
+printf '\0asm\x01\x00\x00\x00' >component.wasm
+tar czf fn.tar.gz component.wasm
+fn_sha=$(sha256sum fn.tar.gz | cut -d' ' -f1)
+MDN_PRODUCT_KIND=function "$adapter" apply "$target" "$fn_sha" fn.tar.gz >fn_result
+jq -e --arg sha "$fn_sha" '.installation.functionDigest==$sha and .digest==$sha' fn_result
+pod_uid_after_fn=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
+[[ $pod_uid_before == "$pod_uid_after_fn" ]]

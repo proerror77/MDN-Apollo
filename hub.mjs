@@ -177,6 +177,38 @@ export function createApolloHubServer({
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
     if (entry.actual?.archiveDigest === desiredDigest && entry.healthStatus === 'healthy') {
+      // Base solution is in sync; check if an independent customer overlay hot-update is desired and staged.
+      if (entry.drift === 'overlay_outdated' && entry.desired?.overlayDigest) {
+        const ovDigest = entry.desired.overlayDigest;
+        try {
+          const ovRel = await registry.getRelease(ovDigest);
+          await registry.checkGate(installationId, {
+            archiveDigest: ovDigest,
+            now,
+          });
+          const hasOvArtifact = Boolean(resolveArtifactPath(ovDigest));
+          return {
+            action: hasOvArtifact ? 'apply' : 'blocked',
+            reason: hasOvArtifact ? 'overlay_hot_update_permitted' : 'overlay_artifact_not_staged_on_hub',
+            kind: 'overlay',
+            product: ovRel?.solution ?? `overlay:${entry.customer}`,
+            solution: entry.desired.solution,
+            solutionVersion: entry.desired.solutionVersion,
+            archiveDigest: ovDigest,
+            artifactPath: hasOvArtifact ? `/spoke/v1/artifacts/${ovDigest}` : null,
+            migrationMode: ovRel?.migration?.mode ?? 'online',
+            releaseSignature: ovRel?.signature ?? null,
+          };
+        } catch (error) {
+          const isRecalled = /recalled/i.test(error.message);
+          return {
+            action: isRecalled ? 'recalled' : 'blocked',
+            reason: error.message,
+            kind: 'overlay',
+            archiveDigest: ovDigest,
+          };
+        }
+      }
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     try {
@@ -217,6 +249,8 @@ export function createApolloHubServer({
       return {
         action: hasArtifact ? 'apply' : 'blocked',
         reason: hasArtifact ? 'rollout_permitted' : 'artifact_not_staged_on_hub',
+        kind: release?.kind ?? 'solution',
+        product: entry.desired.solution,
         solution: entry.desired.solution,
         solutionVersion: entry.desired.solutionVersion,
         archiveDigest: desiredDigest,
@@ -334,7 +368,7 @@ export function createApolloHubServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
-          version: '0.5.0',
+          version: '0.6.0',
           storageBackend,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
@@ -746,7 +780,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const listening = await hub.start(port, host);
   console.log(JSON.stringify({
     service: 'mdn-apollo-hub',
-    version: '0.5.0',
+    version: '0.6.0',
     storageBackend: hub.storageBackend,
     hubId: hub.reconciler.hubId,
     listening,

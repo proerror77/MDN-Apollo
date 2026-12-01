@@ -25,9 +25,16 @@ spec:
               action={{ required "Supply the planned maintenance action" .Values.action | quote }}
               case "$action" in
                 install) test ! -e "$EIGOS_STATE_DIR/installation.json" ;;
-                upgrade) test -f "$EIGOS_STATE_DIR/installation.json" ;;
+                upgrade|apply-overlay|apply-function) test -f "$EIGOS_STATE_DIR/installation.json" ;;
                 *) exit 2 ;;
               esac
+              if [ "$action" = "apply-overlay" ] || [ "$action" = "apply-function" ]; then
+                pkg="$EIGOS_STATE_DIR/.incoming/$PACKAGE_DIGEST.tar.gz"
+                test -f "$pkg"
+                node apps/eigos-vm.js "$action" "$pkg"
+                rm -f "$pkg"
+                exit 0
+              fi
               # A duplicate Job pod or a replacement after node loss must reconcile first.
               mkdir "$EIGOS_STATE_DIR/migration-in-progress"
               # K8s supplies one generated Job name to every pod of the same attempt.

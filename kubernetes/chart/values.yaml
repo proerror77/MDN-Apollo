@@ -5,4 +5,5 @@ runtimeSecret: eigos-runtime
 adminSecret: eigos-administration
 migration: false
 migrationMode: maintenance
+packageDigest: ""
 replicas: 1

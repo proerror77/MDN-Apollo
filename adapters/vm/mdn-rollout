@@ -14,9 +14,11 @@ service_group=${MDN_SERVICE_GROUP:-$service_user}
 state_dir_name=$(basename "$state_dir")
 app_entry=${MDN_APP_ENTRY:-apps/eigos-vm.js}
 migration_mode=${MDN_MIGRATION_MODE:-maintenance}
+product_kind=${MDN_PRODUCT_KIND:-solution}
 
 [[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
+[[ $product_kind == solution || $product_kind == engine || $product_kind == overlay || $product_kind == function || $product_kind == bundle ]]
 dest=$base/releases/$digest
 units=("${unit_prefix}@gateway.service" "${unit_prefix}@worker.service" "${unit_prefix}@indexer.service")
 rolling_order=("${unit_prefix}@indexer.service" "${unit_prefix}@worker.service" "${unit_prefix}@gateway.service")
@@ -24,11 +26,36 @@ install -d -m 0755 "$base" "$base/releases"
 exec 9>"$base/.rollout-lock"
 flock -x 9
 role_command() {
-  local file=$1 action=$2
+  local file=$1 workdir=$2
+  shift 2
   systemd-run --quiet --pipe --wait --collect -p "User=$service_user" -p "Group=$service_group" -p "StateDirectory=$state_dir_name" \
-    -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$dest" \
-    /usr/bin/env "EIGOS_STATE_DIR=$state_dir" /usr/bin/node "$app_entry" "$action"
+    -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$workdir" \
+    /usr/bin/env "EIGOS_STATE_DIR=$state_dir" "MDN_MIGRATION_MODE=$migration_mode" /usr/bin/node "$app_entry" "$@"
 }
+if [[ $op == apply && ( $product_kind == overlay || $product_kind == function ) ]]; then
+  # Zero-downtime hot-apply channel for independent Overlay / WASM Function small packages:
+  # activates directly against the live $base/current release with ZERO service stops or restarts.
+  [[ -L $base/current ]]
+  active_dir=$(readlink -f "$base/current")
+  tmp=$(mktemp -d "$base/.hot.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  chmod 0755 "$tmp"
+  cat >"$tmp/package.tar.gz"
+  printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status
+  chmod 0644 "$tmp/package.tar.gz"
+  role_command administration "$active_dir" "apply-$product_kind" "$tmp/package.tar.gz" >&2
+  for unit in "${units[@]}"; do
+    systemctl is-active --quiet "$unit"
+  done
+  "$etc_dir/health-check" "$digest" >&2
+  receipt=$(role_command installation "$active_dir" verify)
+  printf '%s' "$receipt" | /usr/bin/node -e '
+    const fs=require("node:fs");
+    const installation=JSON.parse(fs.readFileSync(0,"utf8"));
+    const [target,digest]=process.argv.slice(1);
+    console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"
+  exit 0
+fi
 if [[ $op == apply ]]; then
   tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
   trap 'rm -rf -- "$tmp"' EXIT
@@ -51,8 +78,8 @@ if [[ $op == apply ]]; then
   if [[ $action == upgrade && $migration_mode == online ]]; then
     # Zero-downtime online rolling mode: expand-and-contract migration runs while services stay up,
     # symlink flips atomically, then roles restart sequentially (indexer -> worker -> gateway).
-    role_command administration "$action" >&2
-    role_command installation verify >&2
+    role_command administration "$dest" "$action" >&2
+    role_command installation "$dest" verify >&2
     ln -s "$dest" "$tmp/current"
     mv -Tf "$tmp/current" "$base/current"
     for unit in "${rolling_order[@]}"; do
@@ -65,8 +92,8 @@ if [[ $op == apply ]]; then
       # Site hook must persist a consistent recovery point with all writers stopped.
       "$etc_dir/backup" "$digest" >&2
     fi
-    role_command administration "$action" >&2
-    role_command installation verify >&2
+    role_command administration "$dest" "$action" >&2
+    role_command installation "$dest" verify >&2
     ln -s "$dest" "$tmp/current"
     mv -Tf "$tmp/current" "$base/current"
     systemctl start "${units[@]}"
@@ -81,7 +108,7 @@ for unit in "${units[@]}"; do
   [[ $(readlink -f "/proc/$pid/cwd") == "$dest" ]]
 done
 "$etc_dir/health-check" "$digest" >&2
-receipt=$(role_command installation verify)
+receipt=$(role_command installation "$dest" verify)
 printf '%s' "$receipt" | /usr/bin/node -e '
   const fs=require("node:fs");
   const installation=JSON.parse(fs.readFileSync(0,"utf8"));

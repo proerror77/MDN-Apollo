@@ -1,4 +1,4 @@
-# MDN Apollo Cross-Repository Contracts (`v0.5.0`)
+# MDN Apollo Cross-Repository Contracts (`v0.6.0`)
 
 MDN Apollo operates strictly through versioned, content-addressed JSON and CLI/HTTP contracts. It never imports runtime code from `MDN-Foundry`, `MDN-Agents`, or any Solution repository.
 
@@ -76,6 +76,8 @@ Contains `bundle-manifest.json` (Ed25519-signed by publisher), `release-signatur
 ## 6. Site Rollout Adapter CLI Contract
 
 Invoked as `<adapter> <apply|verify> <target> <archive-sha256> <archive-path>`.
-- Environment: `MDN_MIGRATION_MODE=maintenance|online` (both VM `mdn-rollout` and Kubernetes `mdn-kubernetes` support `online` zero-downtime rolling mode for expand-only migrations).
-- **stdout**: Single JSON receipt `{ target, digest, installation: { instance, storage, release, projection, bindings, runtime } }`.
+- Environment:
+  - `MDN_MIGRATION_MODE=maintenance|online` (forwarded to `apps/eigos-vm.js upgrade`; both VM `mdn-rollout` and Kubernetes `mdn-kubernetes` support `online` zero-downtime rolling mode for expand-only migrations).
+  - `MDN_PRODUCT_KIND=solution|engine|overlay|function|bundle` (`overlay` and `function` route through the zero-downtime hot-apply channel `apps/eigos-vm.js apply-overlay|apply-function <tar.gz>` without stopping or restarting `gateway`/`worker`/`indexer` processes or workload Pods).
+- **stdout**: Single JSON receipt `{ target, digest, installation: { instance, storage, release, projection, bindings, runtime, overlayDigest?, overlayConfigDigest?, components? } }`.
 - **stderr**: Operator diagnostics only (no secrets).
