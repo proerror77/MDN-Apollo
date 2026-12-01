@@ -1,0 +1,264 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApolloHubServer } from '../hub.mjs';
+import { ApolloReconciler } from '../reconciler.mjs';
+import { reconcileOnce } from '../spoke.mjs';
+import { signReleaseAttestation } from '../signing.mjs';
+
+const sha = s => createHash('sha256').update(s).digest('hex');
+
+test('Apollo v0.3.0: Autonomous Reconciler (lease fencing, stale spoke wave halt, CR expiry, channel auto-promotion), multi-step Spoke plan, overlay drift, and local auto-rollback', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-v03-'));
+  let hub;
+  t.after(async () => {
+    if (hub) await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const dbPath = join(dir, 'fleet.sqlite');
+  const artifactDir = join(dir, 'artifacts');
+  const cacheDir = join(dir, 'spoke-cache');
+  mkdirSync(artifactDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+
+  const operatorToken = 'apollo-v03-operator-secret-token-2026';
+  const pubKp = generateKeyPairSync('ed25519');
+  const pubPriv = pubKp.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const pubPub = pubKp.publicKey.export({ type: 'spki', format: 'pem' });
+  const spokeKp = generateKeyPairSync('ed25519');
+  const spokePriv = spokeKp.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const spokePub = spokeKp.publicKey.export({ type: 'spki', format: 'pem' });
+
+  // Stage archives: mdn-foundry 0.12.0 (engine), eigos 0.3.0 (solution depending on foundry), eigos 0.4.0 (failing rollback test)
+  const dFoundry = sha('mdn-foundry-0.12.0');
+  const dEigosV1 = sha('eigos-0.2.0');
+  const dEigosV2 = sha('eigos-0.3.0');
+  const dEigosBad = sha('eigos-0.4.0-bad');
+  for (const [digest, content] of [
+    [dFoundry, 'mdn-foundry-0.12.0'],
+    [dEigosV1, 'eigos-0.2.0'],
+    [dEigosV2, 'eigos-0.3.0'],
+    [dEigosBad, 'eigos-0.4.0-bad'],
+  ]) {
+    writeFileSync(join(artifactDir, `${digest}.tar.gz`), content);
+  }
+  // Pre-seed cache with v1 so auto-rollback can restore it cleanly
+  copyFileSync(join(artifactDir, `${dEigosV1}.tar.gz`), join(cacheDir, `${dEigosV1}.tar.gz`));
+
+  let fakeNowMs = Date.parse('2026-12-01T03:00:00Z');
+  const nowFn = () => new Date(fakeNowMs);
+
+  hub = createApolloHubServer({
+    dbPath,
+    artifactDir,
+    operatorToken,
+    publisherPublicKeys: pubPub,
+    defaultHeartbeatTimeoutSeconds: 120,
+    nowFn,
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  const opFetch = async (path, init = {}) => {
+    const res = await fetch(`${hubUrl}${path}`, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${operatorToken}`,
+        'content-type': 'application/json',
+        ...(init.headers || {}),
+      },
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // Register signed multi-component releases (dev channel initially to test auto-promotion!)
+  const regRelease = (meta) => opFetch('/api/v1/releases', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...meta,
+      signatureEnvelope: signReleaseAttestation({ ...meta, signedAt: nowFn().toISOString() }, pubPriv, 'ci'),
+    }),
+  });
+
+  await regRelease({
+    archiveDigest: dFoundry,
+    solution: 'mdn-foundry',
+    solutionVersion: '0.12.0',
+    kind: 'engine',
+    channel: 'dev',
+    migration: { mode: 'maintenance', reversible: false },
+  });
+  await regRelease({
+    archiveDigest: dEigosV2,
+    solution: 'eigos',
+    solutionVersion: '0.3.0',
+    kind: 'solution',
+    channel: 'dev',
+    dependencies: { 'mdn-foundry': '>=0.12.0 <1.0.0' },
+    migration: { mode: 'online', reversible: true },
+  });
+  await regRelease({
+    archiveDigest: dEigosBad,
+    solution: 'eigos',
+    solutionVersion: '0.4.0',
+    kind: 'solution',
+    channel: 'dev',
+    migration: { mode: 'online', reversible: true },
+  });
+
+  // Register dev installation initially on foundry 0.11.1 + eigos 0.2.0
+  await opFetch('/api/v1/installations', {
+    method: 'POST',
+    body: JSON.stringify({
+      installationId: 'cust-dev',
+      customer: 'customer-a',
+      stage: 'dev',
+      channel: 'dev',
+      desiredSolution: 'eigos',
+      desiredSolutionVersion: '0.3.0',
+      desiredArchiveDigest: dEigosV2,
+      components: { 'mdn-foundry': { version: '0.11.1' }, eigos: { version: '0.2.0' } },
+      heartbeatTimeoutSeconds: 120,
+      autoPauseOnUnhealthy: true,
+      publicKeyPem: spokePub,
+    }),
+  });
+
+  // Local adapter records ordered steps & migration modes and simulates failure on dEigosBad
+  const logFile = join(dir, 'adapter-log.txt');
+  const adapter = join(dir, 'adapter');
+  writeFileSync(adapter, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [op, target, digest] = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, [op, process.env.MDN_PRODUCT_NAME || '', process.env.MDN_MIGRATION_MODE || '', process.env.MDN_ROLLBACK || '', digest].join('|') + '\\n');
+if (digest === ${JSON.stringify(dEigosBad)}) {
+  console.error('simulated_v04_boot_crash');
+  process.exit(1);
+}
+console.log(JSON.stringify({
+  target,
+  digest,
+  installation: {
+    instance: target,
+    storage: 'pg',
+    release: 'rel-' + digest.slice(0, 8),
+    projection: 'proj-1',
+    bindings: 'bind-1',
+    runtime: 'rt-1',
+  },
+}));
+`, { mode: 0o700 });
+
+  const receiptFile = join(dir, 'receipt.json');
+  writeFileSync(receiptFile, JSON.stringify({
+    solution: 'eigos',
+    solutionVersion: '0.2.0',
+    digest: dEigosV1,
+    release: 'rel-v1',
+    projection: 'proj-1',
+    components: { 'mdn-foundry': { version: '0.11.1' }, eigos: { version: '0.2.0' } },
+  }));
+
+  // 1. Multi-Step Spoke Pull Plan: Hub computes 2-step topological plan (mdn-foundry -> eigos) and Spoke applies both in order!
+  const stepResult = await reconcileOnce({
+    hubUrl,
+    installationId: 'cust-dev',
+    customer: 'customer-a',
+    stage: 'dev',
+    adapter,
+    receiptFile,
+    archiveCacheDir: cacheDir,
+    rollbackOnFailure: true,
+    privateKeyPem: spokePriv,
+    publisherPublicKeys: pubPub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(stepResult.action, 'applied_plan');
+  assert.equal(stepResult.appliedReceipts.length, 2);
+  const logLines = readFileSync(logFile, 'utf8').trim().split('\n');
+  assert.match(logLines[0], /^apply\|mdn-foundry\|maintenance\|\|/);
+  assert.match(logLines[1], /^apply\|eigos\|online\|\|/);
+
+  // 2. Channel Auto-Promotion Rule: dev -> rc after 1 healthy installation soaked >= 60s
+  const ruleRes = await opFetch('/api/v1/channel-rules', {
+    method: 'POST',
+    body: JSON.stringify({
+      solution: 'eigos',
+      fromChannel: 'dev',
+      toChannel: 'rc',
+      minHealthyInstallations: 1,
+      soakSeconds: 60,
+    }),
+  });
+  assert.equal(ruleRes.status, 201);
+
+  // Also test Change Request TTL expiry via reconciler!
+  const cr = hub.registry.createChangeRequest({
+    installationId: 'cust-dev',
+    archiveDigest: dEigosBad,
+    reason: 'short lived CR',
+    requestedBy: 'alice',
+    expiresAt: new Date(fakeNowMs + 30_000).toISOString(),
+  });
+  assert.equal(cr.state, 'pending');
+
+  // Reconcile at +70s: CR expires AND eigos@0.3.0 auto-promotes dev -> rc!
+  fakeNowMs += 70_000;
+  const rec = await opFetch('/api/v1/reconcile', { method: 'POST', body: '{}' });
+  assert.equal(rec.status, 200);
+  assert.deepEqual(rec.body.expiredChangeRequests, [cr.id]);
+  assert.equal(rec.body.autoPromotedReleases.length, 1);
+  assert.equal(rec.body.autoPromotedReleases[0].toChannel, 'rc');
+  assert.equal(hub.registry.getRelease(dEigosV2).channel, 'rc');
+
+  // 3. Leader Lease Fencing: a second peer reconciler MUST skip while Hub's lease is active!
+  const peer = new ApolloReconciler({ registry: hub.registry, hubId: 'peer-hub-2', leaseTtlMs: 30_000, nowFn });
+  const peerRes = peer.reconcileTick({ now: nowFn() });
+  assert.equal(peerRes.skipped, true);
+  assert.equal(peerRes.reason, 'lease_held_by_peer');
+
+  // 4. Customer Overlay Drift (Foundry D4a parity)
+  const overlayDigest = sha('cust-a-overlay-v2');
+  const overlayCfgDigest = sha('cust-a-overlay-cfg-v2');
+  const ovRes = await opFetch('/api/v1/installations/cust-dev/overlay', {
+    method: 'PUT',
+    body: JSON.stringify({ overlayDigest, overlayConfigDigest: overlayCfgDigest }),
+  });
+  assert.equal(ovRes.body.drift, 'overlay_outdated');
+
+  // 5. Automatic Local Rollback on Failed Apply: target dEigosBad -> Spoke fails apply -> auto-rolls back to cached dEigosV2 -> reports degraded + auto-pauses on Hub!
+  await opFetch('/api/v1/installations/cust-dev/desired', {
+    method: 'PUT',
+    body: JSON.stringify({ desiredSolutionVersion: '0.4.0', desiredArchiveDigest: dEigosBad }),
+  });
+  fakeNowMs += 5_000;
+  const rbRes = await reconcileOnce({
+    hubUrl,
+    installationId: 'cust-dev',
+    customer: 'customer-a',
+    stage: 'dev',
+    adapter,
+    receiptFile,
+    archiveCacheDir: cacheDir,
+    rollbackOnFailure: true,
+    privateKeyPem: spokePriv,
+    publisherPublicKeys: pubPub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(rbRes.action, 'rolled_back');
+  assert.equal(rbRes.postReport.health.status, 'degraded');
+  assert.match(rbRes.postReport.blockedReason, /auto_rolled_back/);
+  assert.equal(hub.registry.statusOne('cust-dev').paused, true);
+
+  // 6. Stale Spoke Detection: resume & advance clock +200s (> 120s timeout) -> reconciler detects stale spoke!
+  fakeNowMs += 200_000;
+  const staleRec = await opFetch('/api/v1/reconcile', { method: 'POST', body: '{}' });
+  assert.equal(staleRec.body.staleInstallations.length, 1);
+  assert.equal(staleRec.body.staleInstallations[0].installationId, 'cust-dev');
+});

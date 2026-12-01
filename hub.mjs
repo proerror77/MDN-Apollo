@@ -10,6 +10,7 @@ import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FleetRegistry } from './fleet.mjs';
+import { ApolloReconciler } from './reconciler.mjs';
 import { fileSha256 } from './signing.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -107,6 +108,8 @@ export function createApolloHubServer({
   operatorToken,
   publisherPublicKeys = null,
   uiDir = join(__dirname, 'ui'),
+  reconcileIntervalMs = 0,
+  defaultHeartbeatTimeoutSeconds = 0,
   nowFn = () => new Date(),
 }) {
   if (!operatorToken || typeof operatorToken !== 'string' || operatorToken.length < 16) {
@@ -117,6 +120,11 @@ export function createApolloHubServer({
   }
 
   const registry = new FleetRegistry(dbPath, { publisherPublicKeys });
+  const reconciler = new ApolloReconciler({
+    registry,
+    defaultHeartbeatTimeoutSeconds,
+    nowFn,
+  });
 
   function resolveArtifactPath(digest) {
     if (!artifactDir || !sha256Regex.test(digest)) return null;
@@ -146,6 +154,32 @@ export function createApolloHubServer({
         now,
       });
       const release = registry.getRelease(desiredDigest);
+      // If release declares dependencies, compute a multi-step topological plan when >1 step is needed.
+      if (release && release.dependencies && Object.keys(release.dependencies).length > 0) {
+        const solved = registry.solvePlan(installationId, {
+          targetProduct: entry.desired.solution,
+          targetDigest: desiredDigest,
+        });
+        if (solved.steps.length > 1) {
+          const allStaged = solved.steps.every(s => Boolean(resolveArtifactPath(s.archiveDigest)));
+          return {
+            action: allStaged ? 'apply_plan' : 'blocked',
+            reason: allStaged ? 'multi_step_rollout_permitted' : 'dependency_artifact_not_staged_on_hub',
+            solution: entry.desired.solution,
+            solutionVersion: entry.desired.solutionVersion,
+            archiveDigest: desiredDigest,
+            requiresMaintenanceWindow: solved.requiresMaintenanceWindow,
+            steps: solved.steps.map(s => {
+              const stepRel = registry.getRelease(s.archiveDigest);
+              return {
+                ...s,
+                artifactPath: `/spoke/v1/artifacts/${s.archiveDigest}`,
+                releaseSignature: stepRel?.signature ?? null,
+              };
+            }),
+          };
+        }
+      }
       const hasArtifact = Boolean(resolveArtifactPath(desiredDigest));
       return {
         action: hasArtifact ? 'apply' : 'blocked',
@@ -302,6 +336,32 @@ export function createApolloHubServer({
           const body = await readJsonBody(req);
           return sendJson(res, 200, registry.setMaintenanceWindow(decodeURIComponent(instWindow[1]), body.window ?? null));
         }
+        const instOverlay = /^\/api\/v1\/installations\/([^/]+)\/overlay$/.exec(path);
+        if (method === 'PUT' && instOverlay) {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, registry.setDesiredOverlay({
+            installationId: decodeURIComponent(instOverlay[1]),
+            overlayDigest: body.overlayDigest ?? null,
+            overlayConfigDigest: body.overlayConfigDigest ?? null,
+          }));
+        }
+
+        if (method === 'GET' && path === '/api/v1/channel-rules') {
+          return sendJson(res, 200, registry.listChannelRules());
+        }
+        if (method === 'POST' && path === '/api/v1/channel-rules') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 201, registry.setChannelRule(body));
+        }
+        const ruleDel = /^\/api\/v1\/channel-rules\/([^/]+)$/.exec(path);
+        if (method === 'DELETE' && ruleDel) {
+          return sendJson(res, 200, registry.deleteChannelRule(decodeURIComponent(ruleDel[1])));
+        }
+
+        if (method === 'POST' && path === '/api/v1/reconcile') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, reconciler.reconcileTick({ now: body.now ?? nowFn() }));
+        }
 
         if (method === 'GET' && path === '/api/v1/releases') {
           return sendJson(res, 200, registry.listReleases({
@@ -407,16 +467,20 @@ export function createApolloHubServer({
   return {
     server,
     registry,
+    reconciler,
     start(port = 8090, host = '127.0.0.1') {
       return new Promise((resolvePromise, rejectPromise) => {
         server.once('error', rejectPromise);
         server.listen(port, host, () => {
+          if (reconcileIntervalMs > 0) reconciler.start(reconcileIntervalMs);
           const addr = server.address();
           resolvePromise({ host, port: typeof addr === 'object' && addr ? addr.port : port });
         });
       });
     },
     close() {
+      reconciler.stop();
+      server.closeAllConnections?.();
       return new Promise(resolvePromise => {
         server.close(() => {
           registry.close();

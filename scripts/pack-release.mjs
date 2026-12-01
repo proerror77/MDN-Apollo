@@ -30,6 +30,7 @@ const files = [
   'solver.mjs',
   'governance.mjs',
   'hub.mjs',
+  'reconciler.mjs',
   'spoke.mjs',
   'airgap.mjs',
   'eigos-rollout',

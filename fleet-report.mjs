@@ -45,7 +45,18 @@ export function validateFleetReport(raw) {
   if (!raw.actual || typeof raw.actual !== 'object' || Array.isArray(raw.actual)) {
     throw new Error('Missing actual state object');
   }
-  const { solution, solutionVersion, archiveDigest, foundryVersion, ontologyRelease, pipelineDigests, projectionFingerprint } = raw.actual;
+  const {
+    solution,
+    solutionVersion,
+    archiveDigest,
+    foundryVersion,
+    ontologyRelease,
+    pipelineDigests,
+    projectionFingerprint,
+    overlayDigest,
+    overlayConfigDigest,
+    components,
+  } = raw.actual;
   if (typeof solution !== 'string' || !idRegex.test(solution)) throw new Error('Invalid actual.solution');
   if (typeof solutionVersion !== 'string' || !solutionVersion.trim() || solutionVersion.length > 128) {
     throw new Error('Invalid actual.solutionVersion');
@@ -64,6 +75,15 @@ export function validateFleetReport(raw) {
   }
   if (projectionFingerprint !== null && projectionFingerprint !== undefined && (typeof projectionFingerprint !== 'string' || projectionFingerprint.length > 128)) {
     throw new Error('Invalid actual.projectionFingerprint');
+  }
+  if (overlayDigest !== null && overlayDigest !== undefined && (typeof overlayDigest !== 'string' || !sha256Regex.test(overlayDigest))) {
+    throw new Error('Invalid actual.overlayDigest');
+  }
+  if (overlayConfigDigest !== null && overlayConfigDigest !== undefined && (typeof overlayConfigDigest !== 'string' || !sha256Regex.test(overlayConfigDigest))) {
+    throw new Error('Invalid actual.overlayConfigDigest');
+  }
+  if (components !== undefined && components !== null && (typeof components !== 'object' || Array.isArray(components))) {
+    throw new Error('Invalid actual.components');
   }
   if (!raw.health || typeof raw.health !== 'object' || Array.isArray(raw.health)) {
     throw new Error('Missing health object');
@@ -133,6 +153,9 @@ export function buildFleetReport(options) {
       ontologyRelease: options.ontologyRelease ?? receipt.release ?? null,
       pipelineDigests: options.pipelineDigests ?? receipt.pipelineDigests ?? {},
       projectionFingerprint: options.projectionFingerprint ?? receipt.projection ?? null,
+      ...(options.overlayDigest !== undefined ? { overlayDigest: options.overlayDigest } : {}),
+      ...(options.overlayConfigDigest !== undefined ? { overlayConfigDigest: options.overlayConfigDigest } : {}),
+      ...(options.components !== undefined ? { components: options.components } : {}),
     },
     health: {
       status: options.healthStatus ?? 'unknown',

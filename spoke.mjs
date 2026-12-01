@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// MDN Apollo Spoke Pull Agent.
+// MDN Apollo Spoke Pull Agent (v0.3.0).
 // Runs outbound-only from customer VPC/NAT installations:
-// 1. Collects read-only installation receipt & health status, signs `mdn-fleet-report-v1` with Ed25519.
-// 2. Posts signed heartbeat to Apollo Hub and receives desired rollout directive.
-// 3. When permitted (`action === 'apply'`), pulls verified archive bytes, verifies SHA-256 + publisher Ed25519 signature,
-//    executes local site adapter (`mdn-rollout` / `mdn-kubernetes`), and immediately reports post-rollout state.
+// 1. Collects read-only installation receipt, component versions & health status, signs `mdn-fleet-report-v1`.
+// 2. Posts signed heartbeat to Apollo Hub and receives single (`apply`) or multi-step (`apply_plan`) directive.
+// 3. Pulls verified archive bytes per step, verifies SHA-256 + Ed25519 publisher signature, passes MDN_MIGRATION_MODE
+//    to the local adapter, and supports automatic local rollback to the last verified archive on failure.
 import { createPrivateKey, sign as cryptoSign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { buildFleetReport } from './fleet-report.mjs';
@@ -39,9 +39,58 @@ function readLocalState(config) {
     foundryVersion: release.foundry?.version ?? receipt.foundry?.version ?? null,
     ontologyRelease: receipt.release ?? receipt.installation?.release ?? null,
     projectionFingerprint: receipt.projection ?? receipt.installation?.projection ?? null,
+    overlayDigest: receipt.overlayDigest ?? null,
+    overlayConfigDigest: receipt.overlayConfigDigest ?? null,
+    components: receipt.components ?? null,
     healthStatus: config.healthStatus ?? 'healthy',
     blockedReason: null,
   };
+}
+
+async function pullAndVerifyArtifact({
+  baseUrl,
+  installationId,
+  archiveDigest,
+  artifactPath,
+  releaseSignature,
+  privateKeyPem,
+  publisherPublicKeys,
+  requirePublisherSignature,
+  workDir,
+  archiveCacheDir,
+  now,
+}) {
+  const destPath = join(workDir, `${archiveDigest}.tar.gz`);
+  const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
+  const dlRes = await fetch(`${baseUrl}${artifactPath}`, { headers });
+  if (!dlRes.ok) {
+    const errText = await dlRes.text();
+    throw new Error(`Artifact pull failed (${dlRes.status}): ${errText}`);
+  }
+  const bytes = Buffer.from(await dlRes.arrayBuffer());
+  writeFileSync(destPath, bytes, { mode: 0o600 });
+
+  const downloadedSha = await fileSha256(destPath);
+  if (downloadedSha !== archiveDigest) {
+    throw new Error(`Downloaded archive SHA-256 mismatch: expected ${archiveDigest}, got ${downloadedSha}`);
+  }
+
+  if (publisherPublicKeys || requirePublisherSignature) {
+    if (!releaseSignature) {
+      throw new Error('Refusing rollout: Hub directive missing publisher Ed25519 release signature');
+    }
+    const verified = await verifySignedArchive(destPath, releaseSignature, publisherPublicKeys);
+    if (!verified.valid) {
+      throw new Error(`Refusing rollout: publisher signature invalid (${verified.reason})`);
+    }
+  }
+
+  if (archiveCacheDir) {
+    mkdirSync(archiveCacheDir, { recursive: true });
+    const cached = join(archiveCacheDir, `${archiveDigest}.tar.gz`);
+    if (!existsSync(cached)) copyFileSync(destPath, cached);
+  }
+  return destPath;
 }
 
 export async function reconcileOnce(config) {
@@ -55,6 +104,8 @@ export async function reconcileOnce(config) {
     privateKeyPem,
     publisherPublicKeys = null,
     requirePublisherSignature = false,
+    rollbackOnFailure = false,
+    archiveCacheDir = null,
     keyId = 'spoke-default',
     now = () => new Date(),
   } = config;
@@ -75,6 +126,9 @@ export async function reconcileOnce(config) {
     foundryVersion: state.foundryVersion,
     ontologyRelease: state.ontologyRelease,
     projectionFingerprint: state.projectionFingerprint,
+    overlayDigest: state.overlayDigest ?? undefined,
+    overlayConfigDigest: state.overlayConfigDigest ?? undefined,
+    components: state.components ?? undefined,
     healthStatus: state.healthStatus ?? 'healthy',
     blockedReason: state.blockedReason ?? null,
     reportedAt: now().toISOString(),
@@ -94,7 +148,7 @@ export async function reconcileOnce(config) {
   }
 
   const directive = hbBody.directive;
-  if (!directive || directive.action !== 'apply') {
+  if (!directive || (directive.action !== 'apply' && directive.action !== 'apply_plan')) {
     return { action: directive?.action ?? 'noop', reason: directive?.reason ?? 'none', report: initialReport, directive };
   }
 
@@ -102,53 +156,81 @@ export async function reconcileOnce(config) {
     throw new Error('Spoke apply requires an absolute path to rollout adapter');
   }
 
+  const steps = directive.action === 'apply_plan'
+    ? directive.steps
+    : [{
+      order: 1,
+      product: directive.solution,
+      kind: 'solution',
+      toVersion: directive.solutionVersion,
+      archiveDigest: directive.archiveDigest,
+      artifactPath: directive.artifactPath,
+      migrationMode: directive.migrationMode ?? 'maintenance',
+      releaseSignature: directive.releaseSignature ?? null,
+    }];
+
   const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-spoke-'));
   try {
-    const archivePath = join(workDir, `${directive.archiveDigest}.tar.gz`);
-    const headers = signArtifactHeaders(installationId, directive.archiveDigest, privateKeyPem, now());
-    const dlRes = await fetch(`${baseUrl}${directive.artifactPath}`, { headers });
-    if (!dlRes.ok) {
-      const errText = await dlRes.text();
-      throw new Error(`Artifact pull failed (${dlRes.status}): ${errText}`);
-    }
-    const bytes = Buffer.from(await dlRes.arrayBuffer());
-    writeFileSync(archivePath, bytes, { mode: 0o600 });
-
-    const downloadedSha = await fileSha256(archivePath);
-    if (downloadedSha !== directive.archiveDigest) {
-      throw new Error(`Downloaded archive SHA-256 mismatch: expected ${directive.archiveDigest}, got ${downloadedSha}`);
-    }
-
-    if (publisherPublicKeys || requirePublisherSignature) {
-      if (!directive.releaseSignature) {
-        throw new Error('Refusing rollout: Hub directive missing publisher Ed25519 release signature');
-      }
-      const verified = await verifySignedArchive(archivePath, directive.releaseSignature, publisherPublicKeys);
-      if (!verified.valid) {
-        throw new Error(`Refusing rollout: publisher signature invalid (${verified.reason})`);
-      }
-    }
-
-    let postReport;
-    let appliedReceipt = null;
-    try {
-      const out = execFileSync(adapter, ['apply', target, directive.archiveDigest, archivePath], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
+    // Stage and verify ALL step archives BEFORE mutating anything on the host.
+    const stagedSteps = [];
+    for (const step of steps) {
+      const archivePath = await pullAndVerifyArtifact({
+        baseUrl,
+        installationId,
+        archiveDigest: step.archiveDigest,
+        artifactPath: step.artifactPath,
+        releaseSignature: step.releaseSignature,
+        privateKeyPem,
+        publisherPublicKeys,
+        requirePublisherSignature,
+        workDir,
+        archiveCacheDir,
+        now,
       });
-      appliedReceipt = JSON.parse(out);
-      if (appliedReceipt.target !== target || appliedReceipt.digest !== directive.archiveDigest) {
-        throw new Error('Local adapter receipt does not match target/digest');
+      stagedSteps.push({ ...step, archivePath });
+    }
+
+    const updatedComponents = { ...(state.components ?? {}) };
+    const appliedReceipts = [];
+    let finalReceipt = null;
+    let postReport;
+
+    try {
+      for (const step of stagedSteps) {
+        const out = execFileSync(adapter, ['apply', target, step.archiveDigest, step.archivePath], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            MDN_MIGRATION_MODE: step.migrationMode ?? 'maintenance',
+            MDN_PRODUCT_NAME: step.product,
+            MDN_PRODUCT_KIND: step.kind ?? 'solution',
+          },
+        });
+        const receipt = JSON.parse(out);
+        if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
+          throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
+        }
+        updatedComponents[step.product] = {
+          version: step.toVersion,
+          archiveDigest: step.archiveDigest,
+          kind: step.kind ?? 'solution',
+        };
+        appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
+        finalReceipt = receipt;
       }
-      if (config.receiptFile) {
+
+      if (config.receiptFile && finalReceipt) {
         mkdirSync(join(config.receiptFile, '..'), { recursive: true });
         writeFileSync(config.receiptFile, JSON.stringify({
-          ...appliedReceipt.installation,
+          ...finalReceipt.installation,
           solution: directive.solution,
           solutionVersion: directive.solutionVersion,
-          digest: appliedReceipt.digest,
+          digest: directive.archiveDigest,
+          components: updatedComponents,
         }, null, 2) + '\n');
       }
+
       const postTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
       postReport = buildFleetReport({
         installationId,
@@ -157,9 +239,10 @@ export async function reconcileOnce(config) {
         solution: directive.solution,
         solutionVersion: directive.solutionVersion,
         archiveDigest: directive.archiveDigest,
-        foundryVersion: appliedReceipt.installation?.foundry?.version ?? state.foundryVersion,
-        ontologyRelease: appliedReceipt.installation?.release ?? null,
-        projectionFingerprint: appliedReceipt.installation?.projection ?? null,
+        foundryVersion: updatedComponents['mdn-foundry']?.version ?? finalReceipt?.installation?.foundry?.version ?? state.foundryVersion,
+        ontologyRelease: finalReceipt?.installation?.release ?? null,
+        projectionFingerprint: finalReceipt?.installation?.projection ?? null,
+        components: updatedComponents,
         healthStatus: 'healthy',
         blockedReason: null,
         reportedAt: postTime.toISOString(),
@@ -168,6 +251,26 @@ export async function reconcileOnce(config) {
         keyId,
       });
     } catch (rolloutError) {
+      let rolledBack = false;
+      if (rollbackOnFailure && state.archiveDigest && archiveCacheDir) {
+        const priorArchive = join(archiveCacheDir, `${state.archiveDigest}.tar.gz`);
+        if (existsSync(priorArchive)) {
+          try {
+            const rbOut = execFileSync(adapter, ['apply', target, state.archiveDigest, priorArchive], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              env: { ...process.env, MDN_MIGRATION_MODE: 'maintenance', MDN_ROLLBACK: 'true' },
+            });
+            const rbReceipt = JSON.parse(rbOut);
+            if (rbReceipt.target === target && rbReceipt.digest === state.archiveDigest) {
+              rolledBack = true;
+            }
+          } catch {
+            rolledBack = false;
+          }
+        }
+      }
+
       const failTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
       postReport = buildFleetReport({
         installationId,
@@ -179,8 +282,9 @@ export async function reconcileOnce(config) {
         foundryVersion: state.foundryVersion,
         ontologyRelease: state.ontologyRelease,
         projectionFingerprint: state.projectionFingerprint,
-        healthStatus: 'unhealthy',
-        blockedReason: `spoke_apply_failed: ${rolloutError.message}`.slice(0, 480),
+        components: state.components ?? undefined,
+        healthStatus: rolledBack ? 'degraded' : 'unhealthy',
+        blockedReason: `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480),
         reportedAt: failTime.toISOString(),
         lastVerifiedAt: failTime.toISOString(),
         privateKeyPem,
@@ -191,6 +295,9 @@ export async function reconcileOnce(config) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(postReport),
       }).catch(() => {});
+      if (rolledBack) {
+        return { action: 'rolled_back', error: rolloutError.message, postReport };
+      }
       throw rolloutError;
     }
 
@@ -203,7 +310,13 @@ export async function reconcileOnce(config) {
     if (!postRes.ok) {
       throw new Error(`Post-rollout heartbeat failed (${postRes.status}): ${postBody.error ?? 'unknown'}`);
     }
-    return { action: 'applied', receipt: appliedReceipt, postReport, hubResponse: postBody };
+    return {
+      action: directive.action === 'apply_plan' ? 'applied_plan' : 'applied',
+      receipt: finalReceipt,
+      appliedReceipts,
+      postReport,
+      hubResponse: postBody,
+    };
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Installed and owned by root on a single-installation MDN Foundry Solution systemd VM.
+# Supports both maintenance-window upgrades (default) and zero-downtime rolling upgrades (MDN_MIGRATION_MODE=online).
 # Defaults preserve full compatibility with existing EIGOS VM installations (/etc/eigos, /opt/eigos, /var/lib/eigos).
 set -euo pipefail
 umask 077
@@ -12,10 +13,13 @@ service_user=${MDN_SERVICE_USER:-eigos}
 service_group=${MDN_SERVICE_GROUP:-$service_user}
 state_dir_name=$(basename "$state_dir")
 app_entry=${MDN_APP_ENTRY:-apps/eigos-vm.js}
+migration_mode=${MDN_MIGRATION_MODE:-maintenance}
 
 [[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
+[[ $migration_mode == maintenance || $migration_mode == online ]]
 dest=$base/releases/$digest
 units=("${unit_prefix}@gateway.service" "${unit_prefix}@worker.service" "${unit_prefix}@indexer.service")
+rolling_order=("${unit_prefix}@indexer.service" "${unit_prefix}@worker.service" "${unit_prefix}@gateway.service")
 install -d -m 0755 "$base" "$base/releases"
 exec 9>"$base/.rollout-lock"
 flock -x 9
@@ -40,20 +44,33 @@ if [[ $op == apply ]]; then
   fi
   action=install
   if [[ -e $base/current || -f $state_dir/installation.json ]]; then
-    # Site hook fences ingress and drains/checkpoints work before downtime.
+    # Site hook fences ingress (maintenance) or verifies rolling readiness (online).
     "$etc_dir/before-upgrade" "$digest" >&2
     action=upgrade
   fi
-  systemctl stop "${units[@]}"
-  if [[ $action == upgrade ]]; then
-    # Site hook must persist a consistent recovery point with all writers stopped.
-    "$etc_dir/backup" "$digest" >&2
+  if [[ $action == upgrade && $migration_mode == online ]]; then
+    # Zero-downtime online rolling mode: expand-and-contract migration runs while services stay up,
+    # symlink flips atomically, then roles restart sequentially (indexer -> worker -> gateway).
+    role_command administration "$action" >&2
+    role_command installation verify >&2
+    ln -s "$dest" "$tmp/current"
+    mv -Tf "$tmp/current" "$base/current"
+    for unit in "${rolling_order[@]}"; do
+      systemctl restart "$unit"
+      systemctl is-active --quiet "$unit"
+    done
+  else
+    systemctl stop "${units[@]}"
+    if [[ $action == upgrade ]]; then
+      # Site hook must persist a consistent recovery point with all writers stopped.
+      "$etc_dir/backup" "$digest" >&2
+    fi
+    role_command administration "$action" >&2
+    role_command installation verify >&2
+    ln -s "$dest" "$tmp/current"
+    mv -Tf "$tmp/current" "$base/current"
+    systemctl start "${units[@]}"
   fi
-  role_command administration "$action" >&2
-  role_command installation verify >&2
-  ln -s "$dest" "$tmp/current"
-  mv -Tf "$tmp/current" "$base/current"
-  systemctl start "${units[@]}"
 elif [[ $op != verify ]]; then
   exit 2
 fi

@@ -50,3 +50,11 @@ for action in install upgrade; do
   cmp result observed
   node -e 'const r=JSON.parse(require("fs").readFileSync("result"));if (r.installation.release!==process.argv[1] || r.digest!==process.argv[2]) process.exit(1)' "$action" "$sha"
 done
+# Also verify zero-downtime online rolling upgrade mode (MDN_MIGRATION_MODE=online).
+echo "upgrade-online" >fixture/version
+tar czf bundle -C fixture .
+sha=$(sha256sum bundle | cut -d' ' -f1)
+MDN_MIGRATION_MODE=online "$runner" apply fixture-dev "$sha" <bundle >result
+"$runner" verify fixture-dev "$sha" >observed
+cmp result observed
+node -e 'const r=JSON.parse(require("fs").readFileSync("result"));if (r.installation.release!=="upgrade" || r.digest!==process.argv[1]) process.exit(1)' "$sha"

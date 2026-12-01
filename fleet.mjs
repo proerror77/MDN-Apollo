@@ -39,6 +39,10 @@ function openFleetDb(dbPath) {
       min_approvals INTEGER NOT NULL DEFAULT 1,
       maintenance_window_json TEXT,
       components_json TEXT,
+      desired_overlay_digest TEXT,
+      desired_overlay_config_digest TEXT,
+      heartbeat_timeout_seconds INTEGER,
+      stale_notified_at TEXT,
       public_key_pem TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -102,6 +106,7 @@ function openFleetDb(dbPath) {
       state TEXT NOT NULL DEFAULT 'pending',
       rejected_by TEXT,
       rejection_reason TEXT,
+      expires_at TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
@@ -138,6 +143,23 @@ function openFleetDb(dbPath) {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (wave_id, installation_id)
     );
+    CREATE TABLE IF NOT EXISTS fleet_hub_leases (
+      lease_key TEXT PRIMARY KEY,
+      holder_id TEXT NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS fleet_channel_rules (
+      id TEXT PRIMARY KEY,
+      solution TEXT NOT NULL,
+      from_channel TEXT NOT NULL,
+      to_channel TEXT NOT NULL,
+      min_healthy_installations INTEGER NOT NULL DEFAULT 1,
+      soak_seconds INTEGER NOT NULL DEFAULT 300,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (solution, from_channel, to_channel)
+    );
     CREATE TABLE IF NOT EXISTS fleet_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       installation_id TEXT NOT NULL,
@@ -162,6 +184,23 @@ function openFleetDb(dbPath) {
   }
   if (!instCols.has('components_json')) {
     db.exec('ALTER TABLE fleet_installations ADD COLUMN components_json TEXT');
+  }
+  if (!instCols.has('desired_overlay_digest')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN desired_overlay_digest TEXT');
+  }
+  if (!instCols.has('desired_overlay_config_digest')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN desired_overlay_config_digest TEXT');
+  }
+  if (!instCols.has('heartbeat_timeout_seconds')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN heartbeat_timeout_seconds INTEGER');
+  }
+  if (!instCols.has('stale_notified_at')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN stale_notified_at TEXT');
+  }
+
+  const crCols = new Set(db.prepare('PRAGMA table_info(fleet_change_requests)').all().map(col => col.name));
+  if (!crCols.has('expires_at')) {
+    db.exec('ALTER TABLE fleet_change_requests ADD COLUMN expires_at TEXT');
   }
 
   const relCols = new Set(db.prepare('PRAGMA table_info(fleet_releases)').all().map(col => col.name));
@@ -263,6 +302,12 @@ function computeDrift(installation, latestReport, activeRecalls) {
     return 'outdated';
   }
   if (actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
+  if (installation.desired_overlay_digest && actual.overlayDigest !== installation.desired_overlay_digest) {
+    return 'overlay_outdated';
+  }
+  if (installation.desired_overlay_config_digest && actual.overlayConfigDigest !== installation.desired_overlay_config_digest) {
+    return 'overlay_outdated';
+  }
   if (latestReport.health_status !== 'healthy') return 'unhealthy';
   return 'in_sync';
 }
@@ -568,6 +613,7 @@ export class FleetRegistry {
       approvals,
       rejectedBy: row.rejected_by,
       rejectionReason: row.rejection_reason,
+      expiresAt: row.expires_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -585,12 +631,13 @@ export class FleetRegistry {
       if (recall) throw new Error(`Cannot request change for recalled archive ${archiveDigest} (${recall.reason})`);
       const minApprovals = Math.max(1, Number(input.minApprovals ?? inst.min_approvals ?? 1));
       const preventSelf = input.preventSelfApproval === undefined ? 1 : (input.preventSelfApproval ? 1 : 0);
+      const expiresAt = input.expiresAt ? new Date(Date.parse(input.expiresAt)).toISOString() : null;
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO fleet_change_requests (
-          id, installation_id, solution, archive_digest, reason, requested_by, min_approvals, prevent_self_approval, state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-      `).run(id, installationId, input.solution ?? inst.desired_solution, archiveDigest, input.reason.trim(), requestedBy, minApprovals, preventSelf);
+          id, installation_id, solution, archive_digest, reason, requested_by, min_approvals, prevent_self_approval, state, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `).run(id, installationId, input.solution ?? inst.desired_solution, archiveDigest, input.reason.trim(), requestedBy, minApprovals, preventSelf, expiresAt);
       this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'change_request_created', ?)`)
         .run(installationId, JSON.stringify({ id, archiveDigest, requestedBy, minApprovals }));
       return this.getChangeRequest(id);
@@ -673,6 +720,11 @@ export class FleetRegistry {
     const minApprovals = Math.max(1, Number(input.minApprovals ?? 1));
     const maintenanceWindow = input.maintenanceWindow ? validateMaintenanceWindow(input.maintenanceWindow) : null;
     const componentsJson = input.components ? JSON.stringify(input.components) : null;
+    const desiredOverlayDigest = optionalDigest(input.desiredOverlayDigest);
+    const desiredOverlayConfigDigest = optionalDigest(input.desiredOverlayConfigDigest);
+    const heartbeatTimeoutSeconds = input.heartbeatTimeoutSeconds !== undefined && input.heartbeatTimeoutSeconds !== null
+      ? Math.max(0, Number(input.heartbeatTimeoutSeconds))
+      : null;
 
     return transaction(this.db, () => {
       const existing = this.db.prepare('SELECT customer, stage FROM fleet_installations WHERE installation_id=?').get(installationId);
@@ -682,8 +734,9 @@ export class FleetRegistry {
       this.db.prepare(`
         INSERT INTO fleet_installations (
           installation_id, customer, stage, channel, desired_solution, desired_solution_version, desired_archive_digest,
-          auto_pause_on_unhealthy, require_approval, min_approvals, maintenance_window_json, components_json, public_key_pem
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          auto_pause_on_unhealthy, require_approval, min_approvals, maintenance_window_json, components_json,
+          desired_overlay_digest, desired_overlay_config_digest, heartbeat_timeout_seconds, public_key_pem
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(installation_id) DO UPDATE SET
           channel = excluded.channel,
           desired_solution = excluded.desired_solution,
@@ -694,6 +747,9 @@ export class FleetRegistry {
           min_approvals = excluded.min_approvals,
           maintenance_window_json = COALESCE(excluded.maintenance_window_json, fleet_installations.maintenance_window_json),
           components_json = COALESCE(excluded.components_json, fleet_installations.components_json),
+          desired_overlay_digest = COALESCE(excluded.desired_overlay_digest, fleet_installations.desired_overlay_digest),
+          desired_overlay_config_digest = COALESCE(excluded.desired_overlay_config_digest, fleet_installations.desired_overlay_config_digest),
+          heartbeat_timeout_seconds = COALESCE(excluded.heartbeat_timeout_seconds, fleet_installations.heartbeat_timeout_seconds),
           public_key_pem = COALESCE(excluded.public_key_pem, fleet_installations.public_key_pem),
           updated_at = CURRENT_TIMESTAMP
       `).run(
@@ -709,6 +765,9 @@ export class FleetRegistry {
         minApprovals,
         maintenanceWindow ? JSON.stringify(maintenanceWindow) : null,
         componentsJson,
+        desiredOverlayDigest,
+        desiredOverlayConfigDigest,
+        heartbeatTimeoutSeconds,
         publicKeyPem,
       );
 
@@ -814,6 +873,20 @@ export class FleetRegistry {
       );
       this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'report_ingested', ?)`)
         .run(report.installationId, JSON.stringify({ id, digest, healthStatus: report.health.status, blockedReason: report.blockedReason ?? null }));
+
+      // Merge reported component versions & clear stale marker
+      const mergedComponents = {
+        ...(inst.components_json ? JSON.parse(inst.components_json) : {}),
+        ...(report.actual.components ?? {}),
+      };
+      const hasMergedComponents = Object.keys(mergedComponents).length > 0;
+      this.db.prepare(`
+        UPDATE fleet_installations
+        SET stale_notified_at = NULL,
+            components_json = COALESCE(?, components_json),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE installation_id = ?
+      `).run(hasMergedComponents ? JSON.stringify(mergedComponents) : null, report.installationId);
 
       let autoPaused = false;
       if (inst.auto_pause_on_unhealthy && !inst.paused && (report.health.status === 'unhealthy' || report.blockedReason)) {
@@ -1251,6 +1324,148 @@ export class FleetRegistry {
     });
   }
 
+  // --- Channel Auto-Promotion, Overlay Desired State, Stale & CR Expiry ---
+
+  setDesiredOverlay({ installationId, overlayDigest = null, overlayConfigDigest = null }) {
+    requireId(installationId, 'installationId');
+    const od = optionalDigest(overlayDigest);
+    const ocd = optionalDigest(overlayConfigDigest);
+    return transaction(this.db, () => {
+      const res = this.db.prepare(`
+        UPDATE fleet_installations
+        SET desired_overlay_digest = ?, desired_overlay_config_digest = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE installation_id = ?
+      `).run(od, ocd, installationId);
+      if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
+      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'desired_overlay_updated', ?)`)
+        .run(installationId, JSON.stringify({ overlayDigest: od, overlayConfigDigest: ocd }));
+      return this.statusOne(installationId);
+    });
+  }
+
+  setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true }) {
+    requireId(solution, 'solution');
+    const from = requireChannel(fromChannel);
+    const to = requireChannel(toChannel);
+    if (CHANNEL_ORDER[to] <= CHANNEL_ORDER[from]) {
+      throw new Error(`toChannel (${to}) must be higher than fromChannel (${from})`);
+    }
+    const minHealthy = Math.max(1, Number(minHealthyInstallations));
+    const soak = Math.max(0, Number(soakSeconds));
+    const id = randomUUID();
+    return transaction(this.db, () => {
+      this.db.prepare(`
+        INSERT INTO fleet_channel_rules (id, solution, from_channel, to_channel, min_healthy_installations, soak_seconds, enabled)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(solution, from_channel, to_channel) DO UPDATE SET
+          min_healthy_installations = excluded.min_healthy_installations,
+          soak_seconds = excluded.soak_seconds,
+          enabled = excluded.enabled
+      `).run(id, solution, from, to, minHealthy, soak, enabled ? 1 : 0);
+      const row = this.db.prepare(
+        'SELECT * FROM fleet_channel_rules WHERE solution=? AND from_channel=? AND to_channel=?',
+      ).get(solution, from, to);
+      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__catalog__', 'channel_rule_saved', ?)`)
+        .run(JSON.stringify({ id: row.id, solution, fromChannel: from, toChannel: to, minHealthyInstallations: minHealthy, soakSeconds: soak, enabled: Boolean(enabled) }));
+      return {
+        id: row.id,
+        solution: row.solution,
+        fromChannel: row.from_channel,
+        toChannel: row.to_channel,
+        minHealthyInstallations: row.min_healthy_installations,
+        soakSeconds: row.soak_seconds,
+        enabled: Boolean(row.enabled),
+        createdAt: row.created_at,
+      };
+    });
+  }
+
+  listChannelRules({ enabledOnly = false } = {}) {
+    const sql = enabledOnly
+      ? 'SELECT * FROM fleet_channel_rules WHERE enabled=1 ORDER BY solution, from_channel'
+      : 'SELECT * FROM fleet_channel_rules ORDER BY solution, from_channel';
+    return this.db.prepare(sql).all().map(row => ({
+      id: row.id,
+      solution: row.solution,
+      fromChannel: row.from_channel,
+      toChannel: row.to_channel,
+      minHealthyInstallations: row.min_healthy_installations,
+      soakSeconds: row.soak_seconds,
+      enabled: Boolean(row.enabled),
+      createdAt: row.created_at,
+    }));
+  }
+
+  deleteChannelRule(id) {
+    return transaction(this.db, () => {
+      const res = this.db.prepare('DELETE FROM fleet_channel_rules WHERE id=?').run(id);
+      if (!res.changes) throw new Error(`Unknown channel rule: ${id}`);
+      return { id, deleted: true };
+    });
+  }
+
+  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion' } = {}) {
+    requireDigest(archiveDigest);
+    const target = requireChannel(toChannel);
+    return transaction(this.db, () => {
+      const existing = this.db.prepare('SELECT * FROM fleet_releases WHERE archive_digest=?').get(archiveDigest);
+      if (!existing) throw new Error(`Unknown release: ${archiveDigest}`);
+      const recall = this._getActiveRecall(archiveDigest);
+      if (recall) throw new Error(`Cannot promote recalled release ${archiveDigest} (${recall.reason})`);
+      if (CHANNEL_ORDER[target] <= CHANNEL_ORDER[existing.channel]) {
+        throw new Error(`Target channel ${target} is not higher than current channel ${existing.channel}`);
+      }
+      this.db.prepare('UPDATE fleet_releases SET channel=? WHERE archive_digest=?').run(target, archiveDigest);
+      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES ('__catalog__', 'channel_auto_promoted', ?)`)
+        .run(JSON.stringify({ archiveDigest, solution: existing.solution, solutionVersion: existing.solution_version, fromChannel: existing.channel, toChannel: target, reason }));
+      return this.getRelease(archiveDigest);
+    });
+  }
+
+  getContinuousHealthySinceMs(installationId, archiveDigest) {
+    const rows = this.db.prepare(
+      'SELECT reported_at_ms, actual_json, health_status, blocked_reason FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 50',
+    ).all(installationId);
+    let earliest = null;
+    for (const r of rows) {
+      const actual = JSON.parse(r.actual_json);
+      if (actual.archiveDigest === archiveDigest && r.health_status === 'healthy' && !r.blocked_reason) {
+        earliest = r.reported_at_ms;
+      } else {
+        break;
+      }
+    }
+    return earliest;
+  }
+
+  recordStaleObservation(installationId, ageSeconds, timeoutSeconds) {
+    return transaction(this.db, () => {
+      const inst = this.db.prepare('SELECT stale_notified_at FROM fleet_installations WHERE installation_id=?').get(installationId);
+      if (!inst || inst.stale_notified_at) return false;
+      this.db.prepare('UPDATE fleet_installations SET stale_notified_at=CURRENT_TIMESTAMP WHERE installation_id=?').run(installationId);
+      this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'spoke_stale', ?)`)
+        .run(installationId, JSON.stringify({ ageSeconds, timeoutSeconds }));
+      return true;
+    });
+  }
+
+  expirePendingChangeRequests(nowDate = new Date()) {
+    const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.parse(nowDate);
+    return transaction(this.db, () => {
+      const pending = this.db.prepare("SELECT id, installation_id, expires_at FROM fleet_change_requests WHERE state='pending' AND expires_at IS NOT NULL").all();
+      const expired = [];
+      for (const cr of pending) {
+        if (Date.parse(cr.expires_at) <= nowMs) {
+          this.db.prepare("UPDATE fleet_change_requests SET state='expired', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(cr.id);
+          this.db.prepare(`INSERT INTO fleet_events(installation_id, kind, detail) VALUES (?, 'change_request_expired', ?)`)
+            .run(cr.installation_id, JSON.stringify({ id: cr.id, expiresAt: cr.expires_at }));
+          expired.push(cr.id);
+        }
+      }
+      return expired;
+    });
+  }
+
   // --- Status & Audit Views ---
 
   statusOne(installationId) {
@@ -1270,6 +1485,8 @@ export class FleetRegistry {
         solution: inst.desired_solution,
         solutionVersion: inst.desired_solution_version,
         archiveDigest: inst.desired_archive_digest,
+        overlayDigest: inst.desired_overlay_digest ?? null,
+        overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
         recalled: Boolean(desiredRecall),
       },
       actual: latest ? JSON.parse(latest.actual_json) : null,
@@ -1285,6 +1502,8 @@ export class FleetRegistry {
       minApprovals: inst.min_approvals ?? 1,
       maintenanceWindow: inst.maintenance_window_json ? JSON.parse(inst.maintenance_window_json) : null,
       components: inst.components_json ? JSON.parse(inst.components_json) : null,
+      heartbeatTimeoutSeconds: inst.heartbeat_timeout_seconds ?? null,
+      staleNotifiedAt: inst.stale_notified_at ?? null,
       drift: computeDrift(inst, latest, recalls),
     };
   }
