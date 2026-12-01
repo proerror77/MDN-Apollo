@@ -7,6 +7,7 @@ const distRoot = resolve('dist');
 const stage = resolve(distRoot, 'apollo-pkg');
 const packsDir = resolve(distRoot, 'packs');
 rmSync(stage, { recursive: true, force: true });
+rmSync(packsDir, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 mkdirSync(packsDir, { recursive: true });
 
@@ -25,6 +26,12 @@ const files = [
   'fleet.mjs',
   'fleet-report.mjs',
   'semver.mjs',
+  'signing.mjs',
+  'solver.mjs',
+  'governance.mjs',
+  'hub.mjs',
+  'spoke.mjs',
+  'airgap.mjs',
   'eigos-rollout',
   'eigos-ssh',
 ];
@@ -33,6 +40,7 @@ for (const file of files) {
 }
 cpSync('adapters', resolve(stage, 'adapters'), { recursive: true });
 cpSync('kubernetes', resolve(stage, 'kubernetes'), { recursive: true });
+cpSync('ui', resolve(stage, 'ui'), { recursive: true });
 cpSync('docs', resolve(stage, 'docs'), { recursive: true });
 
 const tarball = execFileSync(

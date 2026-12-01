@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MDN Apollo — Fleet Control Plane</title>
+  <link rel="stylesheet" href="/console/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">∞</span>
+      <div>
+        <h1>MDN Apollo</h1>
+        <p class="subtitle">Autonomous Continuous Delivery &amp; Fleet Control Plane</p>
+      </div>
+    </div>
+    <form id="auth-form" class="auth-bar">
+      <input id="operator-token" type="password" placeholder="Operator Bearer Token" autocomplete="off" />
+      <button type="submit" class="btn primary">Connect</button>
+      <button type="button" id="refresh-btn" class="btn">Refresh</button>
+    </form>
+  </header>
+
+  <main class="layout">
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <section class="kpis" id="kpi-strip" aria-label="Fleet summary"></section>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="fleet" role="tab">Fleet Matrix</button>
+      <button class="tab" data-tab="releases" role="tab">Releases &amp; Recalls</button>
+      <button class="tab" data-tab="waves" role="tab">Autonomous Waves</button>
+      <button class="tab" data-tab="governance" role="tab">Governance &amp; Approvals</button>
+      <button class="tab" data-tab="solver" role="tab">Dependency Solver</button>
+      <button class="tab" data-tab="events" role="tab">Audit Log</button>
+    </nav>
+
+    <section id="panel-fleet" class="panel active">
+      <div class="panel-header">
+        <h2>Customer Installations</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Installation</th>
+              <th>Customer / Stage</th>
+              <th>Channel</th>
+              <th>Desired</th>
+              <th>Actual</th>
+              <th>Health</th>
+              <th>Drift</th>
+              <th>Window / Approval</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="panel-releases" class="panel">
+      <div class="panel-header">
+        <h2>Release Catalog &amp; Recall Blocklist</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Product</th>
+              <th>Kind</th>
+              <th>Version</th>
+              <th>Channel</th>
+              <th>Foundry</th>
+              <th>Migration</th>
+              <th>Signed</th>
+              <th>Digest</th>
+              <th>Status / Action</th>
+            </tr>
+          </thead>
+          <tbody id="releases-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="panel-waves" class="panel">
+      <div class="panel-header">
+        <h2>Autonomous Canary &amp; Wave Rollouts</h2>
+      </div>
+      <div id="waves-list" class="card-list"></div>
+    </section>
+
+    <section id="panel-governance" class="panel">
+      <div class="grid-two">
+        <div>
+          <div class="panel-header">
+            <h2>Change Requests</h2>
+          </div>
+          <div id="crs-list" class="card-list"></div>
+        </div>
+        <div>
+          <div class="panel-header">
+            <h2>Release Freezes</h2>
+          </div>
+          <form id="freeze-form" class="inline-form">
+            <input id="freeze-scope" type="text" value="global" placeholder="global | customer:<id> | installation:<id>" required />
+            <input id="freeze-reason" type="text" placeholder="Freeze reason" required />
+            <button type="submit" class="btn danger">Freeze</button>
+          </form>
+          <div id="freezes-list" class="card-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-solver" class="panel">
+      <div class="panel-header">
+        <h2>Multi-Product Dependency Constraint Solver</h2>
+      </div>
+      <form id="solver-form" class="inline-form">
+        <input id="solver-installation" type="text" placeholder="Installation ID" required />
+        <input id="solver-product" type="text" placeholder="Target product (e.g. eigos)" required />
+        <input id="solver-version" type="text" value="*" placeholder="Version or range (e.g. ^0.3.0)" />
+        <button type="submit" class="btn primary">Solve Plan</button>
+      </form>
+      <pre id="solver-output" class="code-box">Run solver to compute topologically ordered upgrade steps.</pre>
+    </section>
+
+    <section id="panel-events" class="panel">
+      <div class="panel-header">
+        <h2>Immutable Control Plane Audit Log</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>Timestamp</th>
+              <th>Target</th>
+              <th>Event</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="events-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/console/app.js"></script>
+</body>
+</html>

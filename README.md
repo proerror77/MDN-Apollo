@@ -1,73 +1,63 @@
 # MDN Apollo
 
-**MDN Apollo** is the independent continuous delivery, release channel governance, recall gate, and multi-customer fleet control plane for solutions built on [MDN Man Do Nothing Foundry](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry) (such as [EIGOS](https://github.com/proerror77/eigos)).
+**MDN Apollo** is the standalone autonomous continuous delivery, Hub/Spoke pull control plane, multi-product dependency solver, release governance, autonomous wave rollout, air-gapped sync, and Fleet Console UI for solutions built on [MDN Man Do Nothing Foundry](https://github.com/proerror77/MDN-Man-Do-Nothing-Foundry) (such as [EIGOS](https://github.com/proerror77/eigos)).
 
 ## Three-Repository Architecture Boundary
 
-- **MDN Apollo (`proerror77/MDN-Apollo`)** — Operator control plane: immutable archive promotion (`deploy.mjs`), multi-customer Fleet Registry (`fleet.mjs`), release catalog & recall blocklists, release channel & compatibility gates, canary/wave planning, signed spoke telemetry (`fleet-report.mjs`), and VM/Kubernetes rollout adapters. **Zero runtime dependency on Foundry source code.**
-- **MDN Foundry (`proerror77/MDN-Man-Do-Nothing-Foundry`)** — Generic data-plane & Ontology runtime engine (PostgreSQL RLS, DataFusion Query Kernel, Wasmtime Function Host, D1 Pipelines, D2 CandidateBundle activation gates, D4a Solution Installer, SDK, Workbench).
-- **Solutions (e.g. `proerror77/eigos`)** — Domain Ontologies, external connectors, business Workbench extensions, and verified VM/container release bundles conforming to Apollo's [cross-repo contracts](docs/contracts.md).
+- **MDN Apollo (`proerror77/MDN-Apollo`)** — Operator control plane (`v0.2.0`):
+  - **Hub HTTP Control Plane & Fleet Console UI** (`hub.mjs`, `ui/`) — Bearer-authenticated operator APIs, Ed25519-authenticated Spoke pull/heartbeat APIs, and strict-CSP Web Console (`/console/`).
+  - **Spoke Pull Agent** (`spoke.mjs`) — Outbound-only customer-side agent for VPC/NAT environments (no inbound SSH required); verifies SHA-256 + Ed25519 publisher signatures before running local rollout adapters.
+  - **Fleet Registry, Release Catalog & Recalls** (`fleet.mjs`, `fleet-report.mjs`) — Multi-customer installation tracking, Ed25519-signed `mdn-fleet-report-v1` telemetry, `dev < rc < release` channels, instant global Recall blocklists, and health auto-pause.
+  - **Declarative Governance** (`governance.mjs`) — Timezone-aware Maintenance Windows (including cross-midnight wrap and `online` vs `maintenance` migration differentiation), scoped Release Freezes (`global`, `customer:<id>`, `installation:<id>`), and multi-approver Change Requests (self-approval prevention & distinct-approver enforcement).
+  - **Multi-Product Dependency Constraint Solver** (`solver.mjs`, `semver.mjs`) — Topologically orders upgrades across `engine`, `solution`, `overlay`, `function` (WASM), and `bundle` (`CandidateBundle`) products while skipping recalled releases and detecting cycles/conflicts.
+  - **Autonomous Canary & Wave Rollouts** (`fleet.mjs`) — Persisted multi-batch rollout state machine (`pending -> rolling -> soaking -> completed | halted`) with configurable bake/soak duration, automatic next-batch promotion, automatic halt on unhealthy/blocked targets, and automatic canary Recall.
+  - **Supply-Chain Signing & Air-Gapped Bundle Sync** (`signing.mjs`, `airgap.mjs`) — Ed25519 release attestations (`mdn-apollo-release-signature-v1`) and tamper-evident offline transfer bundles (`mdn-apollo-airgap-v1`) with sneakernet signed receipts.
+  - **Push Rollout Controller & Site Adapters** (`deploy.mjs`, `adapters/vm/mdn-rollout`, `adapters/vm/mdn-ssh`, `kubernetes/mdn-kubernetes`, plus `eigos-*` compatibility wrappers).
+  - **Zero runtime dependency on Foundry source code or third-party npm packages** (pure Node.js >=22.13.0 built-ins).
+- **MDN Foundry (`proerror77/MDN-Man-Do-Nothing-Foundry`)** — Generic data-plane & Ontology runtime engine.
+- **Solutions (e.g. `proerror77/eigos`)** — Domain Ontologies, external connectors, business Workbench extensions, and verified VM/container bundles conforming to [`docs/contracts.md`](docs/contracts.md).
 
 ## Palantir Apollo Alignment
 
 - [Apollo Core Overview](https://www.palantir.com/docs/apollo/core/overview)
-- [Apollo Products & Releases](https://www.palantir.com/docs/apollo/core/products)
+- [Apollo Products & Dependencies](https://www.palantir.com/docs/apollo/core/product-dependencies)
 - [Apollo Release Channels](https://www.palantir.com/docs/apollo/release-management/release-channels)
 - [Apollo Recalls](https://www.palantir.com/docs/apollo/release-management/recalls)
+- [Apollo Change Requests & Maintenance Windows](https://www.palantir.com/docs/apollo/change-management/change-requests)
 
 ## Quickstart
 
-Requires Node.js >= 22.13.0 (uses built-in `node:sqlite` and `node:crypto`; zero third-party runtime dependencies).
-
-### 1. Hub Fleet Registry, Release Catalog & Recalls (`fleet.mjs`)
+### Start Apollo Hub & Fleet Console UI
 
 ```sh
-# Register a verified solution archive in the catalog
-node fleet.mjs register-release /var/lib/mdn-apollo/fleet.sqlite \
-  --solution=eigos --version=0.2.0 --digest="$SHA256" \
-  --channel=release --foundry-version=0.11.1 \
-  --compatibility='{"foundry":">=0.11.0 <1.0.0","node":">=22.13.0"}' \
-  --migration='{"mode":"maintenance","reversible":false,"minFromVersion":"0.1.0"}'
-
-# Register isolated customer installations
-node fleet.mjs register-installation /var/lib/mdn-apollo/fleet.sqlite \
-  --installation-id=cust-a-prod --customer=customer-a --stage=production --channel=release \
-  --solution=eigos --desired-version=0.2.0 --desired-digest="$SHA256" \
-  --public-key=/etc/mdn-apollo/cust-a.pub.pem --auto-pause
-
-# Generate & sign read-only spoke report on installation host
-node fleet-report.mjs --installation-id=cust-a-prod --customer=customer-a --stage=production \
-  --solution=eigos --solution-version=0.2.0 --archive-digest="$SHA256" \
-  --foundry-version=0.11.1 --ontology-release="$REL" --health-status=healthy \
-  --sign-key=/etc/eigos/fleet-report.key.pem > report.json
-
-# Ingest report, inspect drift, plan canary waves, or recall a faulty archive
-node fleet.mjs ingest-report /var/lib/mdn-apollo/fleet.sqlite --report=report.json
-node fleet.mjs status /var/lib/mdn-apollo/fleet.sqlite
-node fleet.mjs plan-wave /var/lib/mdn-apollo/fleet.sqlite --solution=eigos --digest="$SHA256" --canary-limit=1
-node fleet.mjs recall-release /var/lib/mdn-apollo/fleet.sqlite --digest="$BAD_SHA" --reason="regression"
+export APOLLO_OPERATOR_TOKEN="<min-16-char-secret>"
+node hub.mjs --db=/var/lib/mdn-apollo/fleet.sqlite --artifacts=/var/lib/mdn-apollo/artifacts --host=127.0.0.1 --port=8090
+# Open http://127.0.0.1:8090/console/
 ```
 
-### 2. Single-Customer Promotion Controller (`deploy.mjs`)
+### Run Spoke Pull Agent (Customer VPC / NAT)
 
 ```sh
-node deploy.mjs plan config.json dev /registry/eigos-vm-linux-x64.tar.gz "$SHA256"
-node deploy.mjs apply config.json "$PLAN_ID"
-node deploy.mjs status config.json dev
-node deploy.mjs events config.json "$PLAN_ID"
-node deploy.mjs history config.json
+node spoke.mjs --config=/etc/mdn-apollo/spoke.json          # single reconciliation pass
+node spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon # continuous pull loop
 ```
 
-When `config.json` includes a `fleet` section (`database`, `installations`, optional `autoPauseOnFailure`), `deploy.mjs plan` and `deploy.mjs apply` automatically enforce the Hub Fleet gate: paused installations, recalled archive digests, release-channel mismatches, and compatibility violations are blocked before any target mutation occurs.
+### Air-Gapped / Disconnected Transfer
 
-If an interrupted rollout leaves a target `uncertain`, inspect the host and run `verify` (if healthy) or restore backups and run `recover` to reconcile against the previous verified receipt.
+```sh
+node airgap.mjs export --fleet-db=/var/lib/mdn-apollo/fleet.sqlite --installation-id=cust-airgap \
+  --archive=/registry/eigos.tar.gz --digest="$SHA256" --output=/mnt/transfer/bundle --sign-key=/etc/apollo/publisher.priv.pem
 
-## Adapters
+# On disconnected target host:
+node airgap.mjs apply --bundle=/mnt/transfer/bundle --installation-id=cust-airgap \
+  --adapter=/usr/local/sbin/mdn-rollout --publisher-public-key=/etc/apollo/publisher.pub.pem \
+  --spoke-sign-key=/etc/apollo/spoke.priv.pem --receipt-out=/mnt/transfer/receipt.json
 
-- **VM / systemd**: `adapters/vm/mdn-rollout` and `adapters/vm/mdn-ssh` (backward-compatible wrappers at `eigos-rollout` and `eigos-ssh`).
-- **Kubernetes / ACK**: `kubernetes/mdn-kubernetes`, `kubernetes/Dockerfile`, and `kubernetes/chart/` (backward-compatible wrapper at `kubernetes/eigos-kubernetes`).
+# Back on Hub:
+node fleet.mjs ingest-report /var/lib/mdn-apollo/fleet.sqlite --report=/mnt/transfer/receipt.json
+```
 
-## Verification & Packaging
+### Verification & Packaging
 
 ```sh
 npm test
