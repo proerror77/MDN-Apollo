@@ -190,7 +190,7 @@ export async function reconcileOnce(config) {
       order: 1,
       product: directive.product ?? directive.solution,
       kind: directive.kind ?? 'solution',
-      toVersion: directive.solutionVersion,
+      toVersion: directive.productVersion ?? directive.solutionVersion,
       archiveDigest: directive.archiveDigest,
       artifactPath: directive.artifactPath,
       migrationMode: directive.migrationMode ?? (isHotSmallPackage ? 'online' : 'maintenance'),
@@ -259,8 +259,8 @@ export async function reconcileOnce(config) {
       const reportedOverlayConfigDigest = finalReceipt?.installation?.overlayConfigDigest
         ?? state.overlayConfigDigest ?? null;
       const mergedComponents = {
-        ...(finalReceipt?.installation?.components ?? {}),
         ...updatedComponents,
+        ...(finalReceipt?.installation?.components ?? {}),
       };
 
       if (config.receiptFile && finalReceipt) {

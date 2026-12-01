@@ -192,6 +192,7 @@ export function createApolloHubServer({
             reason: hasOvArtifact ? 'overlay_hot_update_permitted' : 'overlay_artifact_not_staged_on_hub',
             kind: 'overlay',
             product: ovRel?.solution ?? `overlay:${entry.customer}`,
+            productVersion: ovRel?.solutionVersion ?? null,
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
             archiveDigest: ovDigest,
@@ -368,7 +369,7 @@ export function createApolloHubServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
-          version: '0.6.0',
+          version: '0.6.1',
           storageBackend,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
@@ -780,7 +781,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const listening = await hub.start(port, host);
   console.log(JSON.stringify({
     service: 'mdn-apollo-hub',
-    version: '0.6.0',
+    version: '0.6.1',
     storageBackend: hub.storageBackend,
     hubId: hub.reconciler.hubId,
     listening,

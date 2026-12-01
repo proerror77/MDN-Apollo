@@ -13,8 +13,8 @@ service_user=${MDN_SERVICE_USER:-eigos}
 service_group=${MDN_SERVICE_GROUP:-$service_user}
 state_dir_name=$(basename "$state_dir")
 app_entry=${MDN_APP_ENTRY:-apps/eigos-vm.js}
-migration_mode=${MDN_MIGRATION_MODE:-maintenance}
-product_kind=${MDN_PRODUCT_KIND:-solution}
+migration_mode=${4:-${MDN_MIGRATION_MODE:-maintenance}}
+product_kind=${5:-${MDN_PRODUCT_KIND:-solution}}
 
 [[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]

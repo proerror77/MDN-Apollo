@@ -176,12 +176,17 @@ console.log(JSON.stringify({ target, digest, installation }));
   assert.equal(ovApply.directive.kind, 'overlay');
   assert.equal(ovApply.directive.migrationMode, 'online');
 
-  // Verify base archiveDigest was preserved AND overlay drift cleared back to in_sync!
+  // Verify base archiveDigest was preserved AND overlay drift cleared back to in_sync
+  // AND overlay's actual version (2.0.0) is preserved (NOT overwritten by base solution version 0.2.0)!
   const afterOv = (await opFetch('/api/v1/installations')).body[0];
   assert.equal(afterOv.drift, 'in_sync');
   assert.equal(afterOv.actual.archiveDigest, dBase);
   assert.equal(afterOv.actual.overlayDigest, dOverlay);
   assert.equal(afterOv.actual.overlayConfigDigest, dOverlayCfg);
+  assert.equal(afterOv.actual.components['overlay-acme'].version, '2.0.0');
+  assert.equal(afterOv.actual.components['eigos'].version, '0.2.0');
+  const savedReceipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  assert.equal(savedReceipt.components['overlay-acme'].version, '2.0.0');
 
   const lines = readFileSync(logFile, 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
