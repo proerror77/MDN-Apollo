@@ -250,6 +250,12 @@ test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, block
       const latest = rows[rows.length - 1];
       return { rows: latest ? [latest] : [], rowCount: latest ? 1 : 0 };
     }
+    if (norm.includes('FROM "apollo"."fleet_change_requests" WHERE installation_id=$1 AND (archive_digest=$2 OR plan_digest=$3)')) {
+      const rows = state.crs.filter(
+        c => c.installation_id === params[0] && (c.archive_digest === params[1] || c.plan_digest === params[2]) && c.state === 'approved',
+      );
+      return { rows, rowCount: rows.length };
+    }
     if (norm.includes('FROM "apollo"."fleet_change_requests" WHERE installation_id=$1 AND plan_digest=$2')) {
       const rows = state.crs.filter(c => c.installation_id === params[0] && c.plan_digest === params[1] && c.state === 'approved');
       return { rows, rowCount: rows.length };
@@ -367,6 +373,41 @@ test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, block
   const allowed = await pgReg.checkPlanGate('pg-inst-1', solved, { now: '2026-12-05T02:30:00Z' });
   assert.equal(allowed.allowed, true);
   assert.equal(allowed.planDigest, solved.planDigest);
+
+  // Dependency-free single-step release + signed overlay with null migration on PgFleetRegistry:
+  const dNoDep = sha('pg-eigos-nodep-0.8.0');
+  const dOvNullMig = sha('pg-ov-null-mig-1.0.0');
+  await pgReg.registerRelease({
+    signatureEnvelope: signReleaseAttestation({
+      solution: 'eigos',
+      solutionVersion: '0.8.0',
+      kind: 'solution',
+      archiveDigest: dNoDep,
+      channel: 'release',
+      migration: { mode: 'online', reversible: true },
+    }, trusted.priv, 'ci'),
+  });
+  await pgReg.registerRelease({
+    signatureEnvelope: signReleaseAttestation({
+      solution: 'ov-acme',
+      solutionVersion: '1.0.0',
+      kind: 'overlay',
+      archiveDigest: dOvNullMig,
+      channel: 'release',
+      migration: null,
+    }, trusted.priv, 'ci'),
+  });
+  const solvedSingle = await pgReg.solvePlan('pg-inst-1', { targetProduct: 'eigos', targetDigest: dNoDep });
+  assert.equal(solvedSingle.steps.length, 1);
+  // Approve by planDigest ONLY (archive_digest set to planDigest, not dNoDep)
+  state.crs.push({ installation_id: 'pg-inst-1', archive_digest: solvedSingle.planDigest, plan_digest: solvedSingle.planDigest, state: 'approved' });
+  const singleGate = await pgReg.checkGate('pg-inst-1', { archiveDigest: dNoDep, now: '2026-12-02T12:00:00Z' });
+  assert.equal(singleGate.allowed, true);
+  assert.equal(singleGate.migrationMode, 'online');
+
+  const solvedOv = await pgReg.solvePlan('pg-inst-1', { targetProduct: 'ov-acme', targetDigest: dOvNullMig });
+  assert.equal(solvedOv.steps[0].migrationMode, 'online');
+  assert.equal(solvedOv.requiresMaintenanceWindow, false);
 });
 
 test('P1-2 (Full-Plan Governance & Spoke Verification): online root + maintenance engine blocked outside window / without full-plan CR, and Spoke rejects mutated directive params', async t => {
@@ -1277,4 +1318,376 @@ console.log(JSON.stringify({
   assert.equal(runDeploy('status', 'dev').digest, shaA);
   const hist = runDeploy('history');
   assert.equal(hist.find(r => r.id === planB.id).state, 'recovered');
+});
+
+test('PR #2 Review Regressions: (1) null-migration function/overlay solver+spoke parity, (2) post-probe failure preserves appliedState, (3) dependency-free planDigest CR, (4) deploy.mjs recover recall gate, (5) keep-alive timeout resilience across sync adapter', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-v07-pr2-review-'));
+  let hub;
+  let gatewaySrv;
+  t.after(async () => {
+    if (hub) await hub.close();
+    if (gatewaySrv) {
+      gatewaySrv.closeAllConnections?.();
+      await new Promise(r => gatewaySrv.close(r));
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const pub = makeEd25519();
+  const spoke = makeEd25519();
+  const adminToken = 'apollo-v07-pr2-review-token-0123456789';
+  const dbPath = join(dir, 'fleet.sqlite');
+  const artifactDir = join(dir, 'artifacts');
+  mkdirSync(artifactDir, { recursive: true });
+
+  const dBase060 = sha('pr2-eigos-0.6.0');
+  const dFnNullMig = sha('pr2-fn-tax-1.0.0-null-mig');
+  const dBase070 = sha('pr2-eigos-0.7.0-postprobe-fail');
+  const dBase071 = sha('pr2-eigos-0.7.1-nodep-plandigest-slow');
+  writeFileSync(join(artifactDir, `${dBase060}.tar.gz`), 'pr2-eigos-0.6.0');
+  writeFileSync(join(artifactDir, `${dFnNullMig}.tar.gz`), 'pr2-fn-tax-1.0.0-null-mig');
+  writeFileSync(join(artifactDir, `${dBase070}.tar.gz`), 'pr2-eigos-0.7.0-postprobe-fail');
+  writeFileSync(join(artifactDir, `${dBase071}.tar.gz`), 'pr2-eigos-0.7.1-nodep-plandigest-slow');
+
+  let fakeNowMs = Date.parse('2026-12-03T10:00:00Z');
+  const nowFn = () => new Date(fakeNowMs);
+
+  let gatewayHealthy = true;
+  let failWhenTargetHasDigest = null;
+  const targetDigestFile = join(dir, 'live-target-digest.txt');
+
+  gatewaySrv = createServer((req, res) => {
+    const installed = existsSync(targetDigestFile) ? readFileSync(targetDigestFile, 'utf8').trim() : '';
+    if (!gatewayHealthy || (failWhenTargetHasDigest && installed === failWhenTargetHasDigest)) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'boot_migration_degraded' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  // Aggressive 200ms keepAliveTimeout to exercise stale socket expiry during synchronous adapter execution!
+  gatewaySrv.keepAliveTimeout = 200;
+  gatewaySrv.headersTimeout = 5000;
+  await new Promise(r => gatewaySrv.listen(0, '127.0.0.1', r));
+  const gatewayUrl = `http://127.0.0.1:${gatewaySrv.address().port}/health`;
+
+  hub = createApolloHubServer({
+    dbPath,
+    artifactDir,
+    operatorToken: adminToken,
+    publisherPublicKeys: pub.pub,
+    requireSignature: true,
+    nowFn,
+  });
+  hub.server.keepAliveTimeout = 200;
+  hub.server.headersTimeout = 5000;
+  const { port } = await hub.start(0, '127.0.0.1');
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  const opFetch = async (path, init = {}) => {
+    const res = await fetch(`${hubUrl}${path}`, {
+      ...init,
+      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json', ...(init.headers || {}) },
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // Register releases:
+  // - eigos@0.6.0 (online)
+  // - fn-tax@1.0.0 (kind='function', migration: null -> omitted! Depends on eigos >=0.6.0)
+  // - eigos@0.7.0 (online, no dependencies)
+  // - eigos@0.7.1 (online, no dependencies)
+  for (const meta of [
+    { solution: 'eigos', solutionVersion: '0.6.0', kind: 'solution', archiveDigest: dBase060, channel: 'release', migration: { mode: 'online', reversible: true } },
+    { solution: 'fn-tax', solutionVersion: '1.0.0', kind: 'function', archiveDigest: dFnNullMig, channel: 'release', dependencies: { eigos: '>=0.6.0 <1.0.0' }, migration: null },
+    { solution: 'eigos', solutionVersion: '0.7.0', kind: 'solution', archiveDigest: dBase070, channel: 'release', migration: { mode: 'online', reversible: true } },
+    { solution: 'eigos', solutionVersion: '0.7.1', kind: 'solution', archiveDigest: dBase071, channel: 'release', migration: { mode: 'online', reversible: true } },
+  ]) {
+    const sig = signReleaseAttestation({ ...meta, signedAt: nowFn().toISOString() }, pub.priv, 'ci');
+    const reg = await opFetch('/api/v1/releases', { method: 'POST', body: JSON.stringify({ signatureEnvelope: sig }) });
+    assert.equal(reg.status, 201);
+  }
+
+  const applyCounterFile = join(dir, 'apply-counter.log');
+  const adapter = join(dir, 'adapter');
+  writeFileSync(adapter, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [op, target, digest] = process.argv.slice(2);
+if (op === 'apply') {
+  fs.appendFileSync(${JSON.stringify(applyCounterFile)}, digest + '|' + (process.env.MDN_MIGRATION_MODE || '') + '\\n');
+  fs.writeFileSync(${JSON.stringify(targetDigestFile)}, digest);
+  if (digest === ${JSON.stringify(dBase071)}) {
+    // Synchronously block event loop for 500ms (> 200ms keepAliveTimeout on both Hub and Gateway!)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
+}
+console.log(JSON.stringify({
+  target,
+  digest,
+  installation: { instance: target, storage: 'pg', release: 'rel-' + digest.slice(0, 8), projection: 'p1', bindings: 'b1', runtime: 'rt1' },
+}));
+`, { mode: 0o700 });
+
+  // --- Item (1): Signed function release with omitted migration (migration: null) in a 2-step plan ---
+  await opFetch('/api/v1/installations', {
+    method: 'POST',
+    body: JSON.stringify({
+      installationId: 'fn-plan-inst',
+      customer: 'acme',
+      stage: 'production',
+      channel: 'release',
+      desiredSolution: 'fn-tax',
+      desiredSolutionVersion: '1.0.0',
+      desiredArchiveDigest: dFnNullMig,
+      // Outside Saturday window -> proves solver + checkPlanGate + Spoke all agree fn-tax defaults to 'online'!
+      maintenanceWindow: { daysOfWeek: [6], startHour: 2, startMinute: 0, durationMinutes: 60, timezoneOffsetMinutes: 0, enforceForAll: false },
+      publicKeyPem: spoke.pub,
+    }),
+  });
+  const fnReceiptFile = join(dir, 'fn-receipt.json');
+  writeFileSync(fnReceiptFile, JSON.stringify({ solution: 'fn-tax', solutionVersion: '0.0.1', digest: sha('init-fn') }));
+
+  const fnApplied = await reconcileOnce({
+    hubUrl,
+    installationId: 'fn-plan-inst',
+    customer: 'acme',
+    stage: 'production',
+    adapter,
+    receiptFile: fnReceiptFile,
+    healthProbes: { http: [{ name: 'gateway', url: gatewayUrl, timeoutMs: 2000 }] },
+    privateKeyPem: spoke.priv,
+    publisherPublicKeys: pub.pub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(fnApplied.action, 'applied_plan');
+  assert.equal(fnApplied.appliedReceipts.length, 2);
+  assert.equal(fnApplied.directive.requiresMaintenanceWindow, false);
+
+  // --- Item (2): Post-probe failure preserves appliedState (when rollbackOnFailure: false) & prevents re-apply loop ---
+  await opFetch('/api/v1/installations', {
+    method: 'POST',
+    body: JSON.stringify({
+      installationId: 'sol-inst',
+      customer: 'acme',
+      stage: 'production',
+      channel: 'release',
+      desiredSolution: 'eigos',
+      desiredSolutionVersion: '0.7.0',
+      desiredArchiveDigest: dBase070,
+      requireApproval: false,
+      publicKeyPem: spoke.pub,
+    }),
+  });
+  const solReceiptFile = join(dir, 'sol-receipt.json');
+  writeFileSync(solReceiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '0.6.0', digest: dBase060, release: 'rel-060' }));
+  writeFileSync(targetDigestFile, dBase060);
+  rmSync(applyCounterFile, { force: true });
+
+  // Pre-apply probe sees dBase060 (200 OK); as soon as adapter installs dBase070, postProbe gets 503!
+  failWhenTargetHasDigest = dBase070;
+  fakeNowMs += 5_000;
+  await assert.rejects(
+    () => reconcileOnce({
+      hubUrl,
+      installationId: 'sol-inst',
+      customer: 'acme',
+      stage: 'production',
+      adapter,
+      receiptFile: solReceiptFile,
+      rollbackOnFailure: false,
+      healthProbes: { http: [{ name: 'gateway', url: gatewayUrl, timeoutMs: 2000 }] },
+      privateKeyPem: spoke.priv,
+      publisherPublicKeys: pub.pub,
+      requirePublisherSignature: true,
+      now: nowFn,
+    }),
+    /health_probe_failed: gateway:HTTP_503/,
+  );
+
+  // Local receipt AND Hub actual state MUST reflect the newly applied 0.7.0 digest (unhealthy), NOT stale 0.6.0!
+  const diskAfterPostProbeFail = JSON.parse(readFileSync(solReceiptFile, 'utf8'));
+  assert.equal(diskAfterPostProbeFail.digest, dBase070);
+  assert.equal(diskAfterPostProbeFail.solutionVersion, '0.7.0');
+  assert.equal(diskAfterPostProbeFail.health.status, 'unhealthy');
+
+  const hubAfterPostProbeFail = hub.registry.statusOne('sol-inst');
+  assert.equal(hubAfterPostProbeFail.actual.archiveDigest, dBase070);
+  assert.equal(hubAfterPostProbeFail.actual.solutionVersion, '0.7.0');
+  assert.equal(hubAfterPostProbeFail.healthStatus, 'unhealthy');
+  assert.equal(readFileSync(applyCounterFile, 'utf8').trim().split('\n').length, 1);
+
+  // Next poll while still unhealthy MUST noop (zero repeated re-application of dBase070)!
+  fakeNowMs += 5_000;
+  const secondPollWhileBroken = await reconcileOnce({
+    hubUrl,
+    installationId: 'sol-inst',
+    customer: 'acme',
+    stage: 'production',
+    adapter,
+    receiptFile: solReceiptFile,
+    rollbackOnFailure: false,
+    healthProbes: { http: [{ name: 'gateway', url: gatewayUrl, timeoutMs: 2000 }] },
+    privateKeyPem: spoke.priv,
+    publisherPublicKeys: pub.pub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(secondPollWhileBroken.action, 'noop');
+  assert.equal(secondPollWhileBroken.reason, 'unhealthy_on_desired_digest');
+  assert.equal(readFileSync(applyCounterFile, 'utf8').trim().split('\n').length, 1, 'Must not re-apply already installed digest');
+
+  // Once Gateway recovers, next poll heals to in_sync!
+  failWhenTargetHasDigest = null;
+  fakeNowMs += 5_000;
+  const healedPoll = await reconcileOnce({
+    hubUrl,
+    installationId: 'sol-inst',
+    customer: 'acme',
+    stage: 'production',
+    adapter,
+    receiptFile: solReceiptFile,
+    healthProbes: { http: [{ name: 'gateway', url: gatewayUrl, timeoutMs: 2000 }] },
+    privateKeyPem: spoke.priv,
+    publisherPublicKeys: pub.pub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(healedPoll.action, 'noop');
+  assert.equal(hub.registry.statusOne('sol-inst').drift, 'in_sync');
+
+  // --- Items (3) & (5): Dependency-free single-step release approved by planDigest ONLY + 500ms sync adapter (>200ms keepAliveTimeout) ---
+  await opFetch('/api/v1/installations', {
+    method: 'POST',
+    body: JSON.stringify({
+      installationId: 'sol-inst',
+      customer: 'acme',
+      stage: 'production',
+      channel: 'release',
+      desiredSolution: 'eigos',
+      desiredSolutionVersion: '0.7.1',
+      desiredArchiveDigest: dBase071,
+      requireApproval: true,
+      minApprovals: 1,
+      publicKeyPem: spoke.pub,
+    }),
+  });
+
+  const singleSolved = (await opFetch('/api/v1/solve', {
+    method: 'POST',
+    body: JSON.stringify({ installationId: 'sol-inst', targetProduct: 'eigos', targetDigest: dBase071 }),
+  })).body;
+  assert.equal(singleSolved.steps.length, 1);
+
+  // Create CR with planDigest ONLY (no archiveDigest -> archive_digest column gets planDigest, NOT dBase071!)
+  const planOnlyCr = (await opFetch('/api/v1/change-requests', {
+    method: 'POST',
+    body: JSON.stringify({
+      installationId: 'sol-inst',
+      planDigest: singleSolved.planDigest,
+      reason: 'Approve single-step release by planDigest',
+      requestedBy: 'alice',
+    }),
+  })).body;
+  assert.notEqual(planOnlyCr.archiveDigest, dBase071);
+  assert.equal(planOnlyCr.planDigest, singleSolved.planDigest);
+  await opFetch(`/api/v1/change-requests/${planOnlyCr.id}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ approver: 'bob' }),
+  });
+
+  // Trigger rollout: pre-apply probe opens HTTP socket -> adapter blocks synchronously 500ms (>200ms keepAliveTimeout) -> postProbe + postReport succeed!
+  fakeNowMs += 5_000;
+  const slowApplied = await reconcileOnce({
+    hubUrl,
+    installationId: 'sol-inst',
+    customer: 'acme',
+    stage: 'production',
+    adapter,
+    receiptFile: solReceiptFile,
+    healthProbes: { http: [{ name: 'gateway', url: gatewayUrl, timeoutMs: 2000 }] },
+    privateKeyPem: spoke.priv,
+    publisherPublicKeys: pub.pub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(slowApplied.action, 'applied');
+  assert.equal(slowApplied.postReport.health.status, 'healthy');
+  assert.equal(hub.registry.statusOne('sol-inst').drift, 'in_sync');
+
+  // --- Item (4): deploy.mjs recover rechecks Fleet recall & pause gates before re-applying an archive ---
+  const recDir = join(dir, 'deploy-gate-recover');
+  mkdirSync(recDir, { recursive: true });
+  const recFleetDb = join(recDir, 'fleet.sqlite');
+  const recDeployDb = join(recDir, 'deploy.sqlite');
+  const recAdapter = join(recDir, 'adapter');
+  writeFileSync(recAdapter, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [op, target, digest] = process.argv.slice(2);
+const f = __dirname + '/state-' + target;
+if (op === 'apply') {
+  if (fs.existsSync(__dirname + '/corrupt-next')) {
+    fs.writeFileSync(f, 'CORRUPTED');
+    process.exit(1);
+  }
+  fs.writeFileSync(f, digest);
+}
+const cur = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '';
+if (cur !== digest) process.exit(1);
+console.log(JSON.stringify({ target, digest: cur, installation: { instance: target, storage: 'pg', release: 'r-' + cur.slice(0, 6), projection: 'p', bindings: 'b', runtime: 'rt' } }));
+`, { mode: 0o700 });
+
+  const recCfg = join(recDir, 'config.json');
+  writeFileSync(recCfg, JSON.stringify({
+    solution: 'eigos',
+    database: recDeployDb,
+    adapter: recAdapter,
+    targets: { dev: 'g-dev', staging: 'g-stage', production: 'g-prod' },
+    fleet: {
+      database: recFleetDb,
+      installations: { dev: 'g-dev', staging: 'g-stage', production: 'g-prod' },
+    },
+  }));
+
+  const archInit = join(recDir, 'init.tgz');
+  writeFileSync(archInit, 'initial-bytes');
+  const shaInit = sha('initial-bytes');
+
+  const recReg = new FleetRegistry(recFleetDb);
+  recReg.registerInstallation({
+    installationId: 'g-dev',
+    customer: 'acme',
+    stage: 'dev',
+    channel: 'dev',
+    desiredSolution: 'eigos',
+    desiredSolutionVersion: '0.1.0',
+    desiredArchiveDigest: shaInit,
+  });
+  recReg.close();
+
+  const runDep = (...args) => JSON.parse(execFileSync(process.execPath, [
+    join(repoRoot, 'deploy.mjs'),
+    args[0],
+    recCfg,
+    ...args.slice(1),
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+
+  // Plan initial rollout, fail mid-apply, then recall shaInit BEFORE recover -> recover MUST refuse to apply recalled archive!
+  const pInit = runDep('plan', 'dev', archInit, shaInit);
+  writeFileSync(join(recDir, 'corrupt-next'), '');
+  assert.throws(() => runDep('apply', pInit.id));
+  rmSync(join(recDir, 'corrupt-next'));
+
+  const recReg2 = new FleetRegistry(recFleetDb);
+  recReg2.recallRelease({ archiveDigest: shaInit, reason: 'critical_cve_during_initial_rollout' });
+  recReg2.close();
+
+  assert.throws(() => runDep('recover', pInit.id), /recalled/i);
+
+  // Clear recall -> recover now succeeds cleanly!
+  const recReg3 = new FleetRegistry(recFleetDb);
+  recReg3.clearRecall(shaInit);
+  recReg3.close();
+  assert.equal(runDep('recover', pInit.id).digest, shaInit);
 });

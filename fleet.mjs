@@ -11,7 +11,7 @@ import { canonicalJson, reportDigest, validateFleetReport, verifyFleetReportSign
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
 import { verifyReleaseAttestation } from './signing.mjs';
-import { PRODUCT_KINDS, solveUpgradePlan } from './solver.mjs';
+import { computePlanDigest, defaultMigrationMode, PRODUCT_KINDS, solveUpgradePlan } from './solver.mjs';
 
 export const CHANNEL_ORDER = { dev: 0, rc: 1, release: 2 };
 const channels = new Set(Object.keys(CHANNEL_ORDER));
@@ -1370,6 +1370,7 @@ export class FleetRegistry {
       const releaseMeta = catalogRelease ?? (options.releaseManifest ? {
         solution: options.solution ?? options.releaseManifest.solutionId ?? options.releaseManifest.solution ?? entry.desired.solution,
         solutionVersion: options.releaseManifest.solutionVersion,
+        kind: options.releaseManifest.kind ?? options.kind ?? 'solution',
         channel: options.releaseManifest.channel ?? null,
         foundryVersion: options.releaseManifest.foundry?.version ?? null,
         compatibility: options.releaseManifest.compatibility ?? null,
@@ -1383,7 +1384,8 @@ export class FleetRegistry {
         throw new Error(`Promotion blocked: ${compatError}`);
       }
 
-      const migrationMode = releaseMeta?.migration?.mode ?? 'maintenance';
+      const effectiveKind = releaseMeta?.kind ?? options.kind ?? 'solution';
+      const migrationMode = releaseMeta?.migration?.mode ?? defaultMigrationMode(effectiveKind);
       if (entry.maintenanceWindow && !options.bypassWindow) {
         const mustCheckWindow = entry.maintenanceWindow.enforceForAll || migrationMode === 'maintenance';
         if (mustCheckWindow && !isWithinMaintenanceWindow(entry.maintenanceWindow, now)) {
@@ -1392,10 +1394,21 @@ export class FleetRegistry {
       }
 
       if (entry.requireApproval && !options.bypassApproval) {
-        const approvedCr = options.planDigest
+        const effectivePlanDigest = options.planDigest
+          ?? (releaseMeta?.solution && releaseMeta?.solutionVersion
+            ? computePlanDigest([{
+              order: 1,
+              product: releaseMeta.solution,
+              kind: effectiveKind,
+              toVersion: releaseMeta.solutionVersion,
+              archiveDigest: digest,
+              migrationMode,
+            }])
+            : null);
+        const approvedCr = effectivePlanDigest
           ? this.db.prepare(
             "SELECT id FROM fleet_change_requests WHERE installation_id=? AND (archive_digest=? OR plan_digest=?) AND state='approved' ORDER BY updated_at DESC LIMIT 1",
-          ).get(installationId, digest, options.planDigest)
+          ).get(installationId, digest, effectivePlanDigest)
           : this.db.prepare(
             "SELECT id FROM fleet_change_requests WHERE installation_id=? AND archive_digest=? AND state='approved' ORDER BY updated_at DESC LIMIT 1",
           ).get(installationId, digest);
@@ -1467,7 +1480,8 @@ export class FleetRegistry {
           throw new Error(`Promotion blocked: plan step ${step.product} current version ${currentCompVer} is below migration.minFromVersion ${stepRel.migration.minFromVersion}`);
         }
       }
-      const stepMode = stepRel.migration?.mode ?? step.migrationMode ?? 'maintenance';
+      const stepKind = stepRel.kind ?? step.kind ?? 'solution';
+      const stepMode = stepRel.migration?.mode ?? step.migrationMode ?? defaultMigrationMode(stepKind);
       if (stepMode === 'maintenance') anyStepRequiresWindow = true;
     }
 

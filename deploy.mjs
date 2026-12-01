@@ -163,6 +163,11 @@ async function run(row) {
         receipt = inspect(expected, 'verify');
       } catch (verifyError) {
         if (config.reconcileOnRecover !== false && existsSync(expected.archive) && await checksum(expected.archive) === expected.digest) {
+          if (expected === row) {
+            qualify(expected.stage, expected.digest);
+          } else {
+            checkFleetGate(expected.stage, expected.digest);
+          }
           receipt = inspect(expected, 'apply');
         } else {
           throw verifyError;

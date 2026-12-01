@@ -8,10 +8,12 @@
 import { createPrivateKey, sign as cryptoSign } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { buildFleetReport } from './fleet-report.mjs';
-import { fileSha256, verifySignedArchive } from './signing.mjs';
+import { defaultMigrationMode, fileSha256, verifySignedArchive } from './signing.mjs';
 
 function signArtifactHeaders(installationId, digest, privateKeyPem, now = new Date()) {
   const timestamp = now.toISOString();
@@ -79,6 +81,99 @@ export function readLocalState(config) {
   };
 }
 
+function isTransientSocketError(err) {
+  const code = err?.code ?? err?.cause?.code ?? '';
+  const msg = `${err?.message ?? ''} ${err?.cause?.message ?? ''}`;
+  return (
+    code === 'ECONNRESET' ||
+    code === 'UND_ERR_SOCKET' ||
+    /other side closed|socket hang up|premature close/i.test(msg)
+  );
+}
+
+async function spokeFetch(url, init = {}) {
+  const mergedInit = {
+    ...init,
+    headers: {
+      connection: 'close',
+      ...(init.headers ?? {}),
+    },
+  };
+  try {
+    return await fetch(url, mergedInit);
+  } catch (err) {
+    if (isTransientSocketError(err)) {
+      return await fetch(url, mergedInit);
+    }
+    throw err;
+  }
+}
+
+function httpGetProbeOnce(rawUrl, timeoutMs) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch (err) {
+      rejectPromise(err);
+      return;
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      rejectPromise(new Error(`Unsupported probe protocol: ${parsedUrl.protocol}`));
+      return;
+    }
+    const transport = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest;
+    let settled = false;
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(result);
+    };
+    const req = transport(
+      parsedUrl,
+      {
+        method: 'GET',
+        agent: false,
+        headers: {
+          accept: 'application/json',
+          connection: 'close',
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+          const status = res.statusCode ?? 0;
+          finish(null, {
+            ok: status >= 200 && status < 300,
+            status,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', err => finish(err));
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Probe timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+    req.on('error', err => finish(err));
+    req.end();
+  });
+}
+
+async function httpGetProbe(rawUrl, timeoutMs) {
+  try {
+    return await httpGetProbeOnce(rawUrl, timeoutMs);
+  } catch (err) {
+    if (isTransientSocketError(err)) {
+      return await httpGetProbeOnce(rawUrl, timeoutMs);
+    }
+    throw err;
+  }
+}
+
 export async function runConfiguredProbes(config, state, now = () => new Date()) {
   const probeCfg = config.healthProbes
     ?? config.probes
@@ -95,13 +190,10 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
   for (let i = 0; i < httpProbes.length; i++) {
     const p = httpProbes[i];
     const name = p.name ?? `http_${i}`;
+    const timeoutMs = Math.max(100, Number(p.timeoutMs) || 5000);
     try {
-      const res = await fetch(p.url, {
-        method: 'GET',
-        signal: AbortSignal.timeout(Math.max(100, Number(p.timeoutMs) || 5000)),
-        headers: { accept: 'application/json' },
-      });
-      const text = await res.text();
+      const res = await httpGetProbe(p.url, timeoutMs);
+      const text = res.text;
       let parsed = null;
       try {
         parsed = text ? JSON.parse(text) : null;
@@ -204,9 +296,8 @@ function assertStepMatchesReleaseSignature(step, releaseSignature) {
       `Refusing rollout: directive kind (${stepKind}) diverges from publisher signature kind (${sigKind})`,
     );
   }
-  const isHotAddon = sigKind === 'overlay' || sigKind === 'function';
-  const expectedMigrationMode = releaseSignature.migration?.mode ?? (isHotAddon ? 'online' : 'maintenance');
-  const actualMigrationMode = step.migrationMode ?? (isHotAddon ? 'online' : 'maintenance');
+  const expectedMigrationMode = releaseSignature.migration?.mode ?? defaultMigrationMode(sigKind);
+  const actualMigrationMode = step.migrationMode ?? defaultMigrationMode(stepKind);
   if (actualMigrationMode !== expectedMigrationMode) {
     throw new Error(
       `Refusing rollout: directive migrationMode (${actualMigrationMode}) diverges from publisher signature migration mode (${expectedMigrationMode})`,
@@ -236,7 +327,7 @@ async function pullAndVerifyArtifact({
   }
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
   const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
-  const dlRes = await fetch(`${baseUrl}${artifactPath}`, { headers });
+  const dlRes = await spokeFetch(`${baseUrl}${artifactPath}`, { headers });
   if (!dlRes.ok) {
     const errText = await dlRes.text();
     throw new Error(`Artifact pull failed (${dlRes.status}): ${errText}`);
@@ -374,7 +465,7 @@ export async function reconcileOnce(config) {
     keyId,
   });
 
-  const hbRes = await fetch(`${baseUrl}/spoke/v1/heartbeat`, {
+  const hbRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(initialReport),
@@ -393,17 +484,18 @@ export async function reconcileOnce(config) {
     throw new Error('Spoke apply requires an absolute path to rollout adapter');
   }
 
-  const isHotSmallPackage = directive.action === 'apply' && (directive.kind === 'overlay' || directive.kind === 'function');
+  const singleKind = directive.kind ?? 'solution';
+  const isHotSmallPackage = directive.action === 'apply' && (singleKind === 'overlay' || singleKind === 'function');
   const steps = directive.action === 'apply_plan'
     ? directive.steps
     : [{
       order: 1,
       product: directive.product ?? directive.solution,
-      kind: directive.kind ?? 'solution',
+      kind: singleKind,
       toVersion: directive.productVersion ?? directive.solutionVersion,
       archiveDigest: directive.archiveDigest,
       artifactPath: directive.artifactPath,
-      migrationMode: directive.migrationMode ?? (isHotSmallPackage ? 'online' : 'maintenance'),
+      migrationMode: directive.migrationMode ?? defaultMigrationMode(singleKind),
       releaseSignature: directive.releaseSignature ?? null,
     }];
 
@@ -432,18 +524,21 @@ export async function reconcileOnce(config) {
     const updatedComponents = { ...(state.components ?? {}) };
     const appliedReceipts = [];
     let finalReceipt = null;
+    let allStepsApplied = false;
+    let appliedState = null;
     let postReport;
 
     try {
       for (const step of stagedSteps) {
+        const stepKind = step.kind ?? 'solution';
         const out = execFileSync(adapter, ['apply', target, step.archiveDigest, step.archivePath], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
           env: {
             ...process.env,
-            MDN_MIGRATION_MODE: step.migrationMode ?? 'maintenance',
+            MDN_MIGRATION_MODE: step.migrationMode ?? defaultMigrationMode(stepKind),
             MDN_PRODUCT_NAME: step.product,
-            MDN_PRODUCT_KIND: step.kind ?? 'solution',
+            MDN_PRODUCT_KIND: stepKind,
           },
         });
         const receipt = JSON.parse(out);
@@ -453,7 +548,7 @@ export async function reconcileOnce(config) {
         updatedComponents[step.product] = {
           version: step.toVersion,
           archiveDigest: step.archiveDigest,
-          kind: step.kind ?? 'solution',
+          kind: stepKind,
         };
         appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
         finalReceipt = receipt;
@@ -473,9 +568,48 @@ export async function reconcileOnce(config) {
         ...updatedComponents,
         ...(finalReceipt?.installation?.components ?? {}),
       };
+      const postOntologyRelease = finalReceipt?.installation?.release ?? state.ontologyRelease ?? null;
+      const postProjection = finalReceipt?.installation?.projection ?? state.projectionFingerprint ?? null;
+      const postFoundryVersion = mergedComponents['mdn-foundry']?.version
+        ?? finalReceipt?.installation?.foundry?.version
+        ?? state.foundryVersion;
+
+      appliedState = {
+        solution: directive.solution,
+        solutionVersion: reportedSolutionVersion,
+        archiveDigest: reportedArchiveDigest,
+        foundryVersion: postFoundryVersion,
+        ontologyRelease: postOntologyRelease,
+        projectionFingerprint: postProjection,
+        overlayDigest: reportedOverlayDigest,
+        overlayConfigDigest: reportedOverlayConfigDigest,
+        components: mergedComponents,
+        installation: finalReceipt?.installation ?? {},
+      };
+      allStepsApplied = true;
+
+      // Persist the newly applied deployment receipt immediately so local state matches disk
+      // even if a subsequent post-rollout health probe fails without rollback.
+      if (config.receiptFile && finalReceipt) {
+        mkdirSync(join(config.receiptFile, '..'), { recursive: true });
+        writeFileSync(config.receiptFile, JSON.stringify({
+          ...finalReceipt.installation,
+          solution: appliedState.solution,
+          solutionVersion: appliedState.solutionVersion,
+          digest: appliedState.archiveDigest,
+          ...(appliedState.overlayDigest ? { overlayDigest: appliedState.overlayDigest } : {}),
+          ...(appliedState.overlayConfigDigest ? { overlayConfigDigest: appliedState.overlayConfigDigest } : {}),
+          components: appliedState.components,
+          lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+          health: {
+            status: 'unknown',
+            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+          },
+          blockedReason: null,
+        }, null, 2) + '\n');
+      }
 
       const postTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
-      const postOntologyRelease = finalReceipt?.installation?.release ?? state.ontologyRelease ?? null;
       const postProbe = await runConfiguredProbes(
         config,
         {
@@ -487,7 +621,9 @@ export async function reconcileOnce(config) {
         () => postTime,
       );
       if (postProbe && !postProbe.ok) {
-        throw new Error(postProbe.blockedReason ?? 'post_apply_health_probe_failed');
+        const probeErr = new Error(postProbe.blockedReason ?? 'post_apply_health_probe_failed');
+        probeErr.probeChecks = postProbe.checks;
+        throw probeErr;
       }
       const verifiedAtIso = postProbe?.lastVerifiedAt ?? postTime.toISOString();
       const verifiedChecks = postProbe?.checks ?? { adapterApplyVerified: true };
@@ -496,12 +632,12 @@ export async function reconcileOnce(config) {
         mkdirSync(join(config.receiptFile, '..'), { recursive: true });
         writeFileSync(config.receiptFile, JSON.stringify({
           ...finalReceipt.installation,
-          solution: directive.solution,
-          solutionVersion: reportedSolutionVersion,
-          digest: reportedArchiveDigest,
-          ...(reportedOverlayDigest ? { overlayDigest: reportedOverlayDigest } : {}),
-          ...(reportedOverlayConfigDigest ? { overlayConfigDigest: reportedOverlayConfigDigest } : {}),
-          components: mergedComponents,
+          solution: appliedState.solution,
+          solutionVersion: appliedState.solutionVersion,
+          digest: appliedState.archiveDigest,
+          ...(appliedState.overlayDigest ? { overlayDigest: appliedState.overlayDigest } : {}),
+          ...(appliedState.overlayConfigDigest ? { overlayConfigDigest: appliedState.overlayConfigDigest } : {}),
+          components: appliedState.components,
           lastVerifiedAt: verifiedAtIso,
           health: {
             status: 'healthy',
@@ -516,15 +652,15 @@ export async function reconcileOnce(config) {
         installationId,
         customer,
         stage,
-        solution: directive.solution,
-        solutionVersion: reportedSolutionVersion,
-        archiveDigest: reportedArchiveDigest,
-        foundryVersion: mergedComponents['mdn-foundry']?.version ?? finalReceipt?.installation?.foundry?.version ?? state.foundryVersion,
-        ontologyRelease: postOntologyRelease,
-        projectionFingerprint: finalReceipt?.installation?.projection ?? state.projectionFingerprint ?? null,
-        overlayDigest: reportedOverlayDigest ?? undefined,
-        overlayConfigDigest: reportedOverlayConfigDigest ?? undefined,
-        components: mergedComponents,
+        solution: appliedState.solution,
+        solutionVersion: appliedState.solutionVersion,
+        archiveDigest: appliedState.archiveDigest,
+        foundryVersion: appliedState.foundryVersion,
+        ontologyRelease: appliedState.ontologyRelease,
+        projectionFingerprint: appliedState.projectionFingerprint,
+        overlayDigest: appliedState.overlayDigest ?? undefined,
+        overlayConfigDigest: appliedState.overlayConfigDigest ?? undefined,
+        components: appliedState.components,
         healthStatus: 'healthy',
         checks: verifiedChecks,
         blockedReason: null,
@@ -535,6 +671,7 @@ export async function reconcileOnce(config) {
       });
     } catch (rolloutError) {
       let rolledBack = false;
+      let rollbackReceipt = null;
       if (rollbackOnFailure && state.archiveDigest && archiveCacheDir) {
         const priorArchive = join(archiveCacheDir, `${state.archiveDigest}.tar.gz`);
         if (existsSync(priorArchive)) {
@@ -547,6 +684,7 @@ export async function reconcileOnce(config) {
             const rbReceipt = JSON.parse(rbOut);
             if (rbReceipt.target === target && rbReceipt.digest === state.archiveDigest) {
               rolledBack = true;
+              rollbackReceipt = rbReceipt;
             }
           } catch {
             rolledBack = false;
@@ -558,16 +696,41 @@ export async function reconcileOnce(config) {
       const failStatus = rolledBack ? 'degraded' : 'unhealthy';
       const failBlockedReason = `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480);
       const failVerifiedAt = rolledBack ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);
+      const activeAfterFailure = !rolledBack && allStepsApplied && appliedState
+        ? appliedState
+        : {
+          solution: state.solution,
+          solutionVersion: state.solutionVersion,
+          archiveDigest: state.archiveDigest,
+          foundryVersion: state.foundryVersion,
+          ontologyRelease: rollbackReceipt?.installation?.release ?? state.ontologyRelease,
+          projectionFingerprint: rollbackReceipt?.installation?.projection ?? state.projectionFingerprint,
+          overlayDigest: state.overlayDigest ?? null,
+          overlayConfigDigest: state.overlayConfigDigest ?? null,
+          components: rolledBack
+            ? state.components
+            : (Object.keys(updatedComponents).length > 0 ? updatedComponents : state.components),
+          installation: rollbackReceipt?.installation ?? {},
+        };
 
-      if (config.receiptFile && existsSync(config.receiptFile)) {
+      if (config.receiptFile && (existsSync(config.receiptFile) || (!rolledBack && allStepsApplied && appliedState))) {
         try {
-          const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+          mkdirSync(join(config.receiptFile, '..'), { recursive: true });
+          const prevReceipt = existsSync(config.receiptFile) ? JSON.parse(readFileSync(config.receiptFile, 'utf8')) : {};
           writeFileSync(config.receiptFile, JSON.stringify({
             ...prevReceipt,
+            ...(activeAfterFailure.installation ?? {}),
+            solution: activeAfterFailure.solution,
+            solutionVersion: activeAfterFailure.solutionVersion,
+            digest: activeAfterFailure.archiveDigest,
+            ...(activeAfterFailure.overlayDigest ? { overlayDigest: activeAfterFailure.overlayDigest } : {}),
+            ...(activeAfterFailure.overlayConfigDigest ? { overlayConfigDigest: activeAfterFailure.overlayConfigDigest } : {}),
+            ...(activeAfterFailure.components ? { components: activeAfterFailure.components } : {}),
             lastVerifiedAt: failVerifiedAt,
             health: {
               status: failStatus,
               lastVerifiedAt: failVerifiedAt,
+              ...(rolloutError.probeChecks ? { checks: rolloutError.probeChecks } : {}),
             },
             blockedReason: failBlockedReason,
           }, null, 2) + '\n');
@@ -580,21 +743,24 @@ export async function reconcileOnce(config) {
         installationId,
         customer,
         stage,
-        solution: state.solution,
-        solutionVersion: state.solutionVersion,
-        archiveDigest: state.archiveDigest,
-        foundryVersion: state.foundryVersion,
-        ontologyRelease: state.ontologyRelease,
-        projectionFingerprint: state.projectionFingerprint,
-        components: state.components ?? undefined,
+        solution: activeAfterFailure.solution,
+        solutionVersion: activeAfterFailure.solutionVersion,
+        archiveDigest: activeAfterFailure.archiveDigest,
+        foundryVersion: activeAfterFailure.foundryVersion,
+        ontologyRelease: activeAfterFailure.ontologyRelease,
+        projectionFingerprint: activeAfterFailure.projectionFingerprint,
+        overlayDigest: activeAfterFailure.overlayDigest ?? undefined,
+        overlayConfigDigest: activeAfterFailure.overlayConfigDigest ?? undefined,
+        components: activeAfterFailure.components ?? undefined,
         healthStatus: failStatus,
+        checks: rolloutError.probeChecks ?? undefined,
         blockedReason: failBlockedReason,
         reportedAt: failTime.toISOString(),
         lastVerifiedAt: failVerifiedAt,
         privateKeyPem,
         keyId,
       });
-      await fetch(`${baseUrl}/spoke/v1/heartbeat`, {
+      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(postReport),
@@ -605,7 +771,7 @@ export async function reconcileOnce(config) {
       throw rolloutError;
     }
 
-    const postRes = await fetch(`${baseUrl}/spoke/v1/heartbeat`, {
+    const postRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(postReport),
