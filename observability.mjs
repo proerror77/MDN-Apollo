@@ -1,10 +1,14 @@
-// Observability for MDN Apollo Hub (v0.5.0):
+// Observability for MDN Apollo Hub (v0.8.0):
 // 1. Prometheus text exposition renderer (/metrics)
-// 2. Signed outbound alerting webhook dispatcher (HMAC-SHA256 X-Apollo-Signature-256 + DNS-pinned SSRF guard)
+// 2. Signed outbound alerting webhook dispatcher (HMAC-SHA256 X-Apollo-Signature-256 + socket-level DNS-pinned SSRF guard)
 import { createHmac } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { canonicalJson } from './fleet-report.mjs';
+
+const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 
 function escLabel(val) {
   return String(val ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
@@ -117,29 +121,167 @@ export function validateWebhookUrl(rawUrl, { allowLoopback = false } = {}) {
   return parsed.toString();
 }
 
-export async function assertSafeWebhookUrl(rawUrl, { allowLoopback = false, lookupFn = lookup } = {}) {
+export async function resolvePinnedWebhookAddresses(rawUrl, { allowLoopback = false, lookupFn = lookup } = {}) {
   const normalized = validateWebhookUrl(rawUrl, { allowLoopback });
   const parsed = new URL(normalized);
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (!isIP(host)) {
-    const records = await lookupFn(host, { all: true });
-    if (!Array.isArray(records) || records.length === 0) {
-      throw new Error(`Webhook host ${host} failed DNS resolution`);
+  const literalFamily = isIP(host);
+  if (literalFamily) {
+    if (isBlockedIp(host, { allowLoopback })) {
+      throw new Error(`Webhook IP address ${host} is blocked by SSRF policy`);
     }
-    for (const rec of records) {
-      if (isBlockedIp(rec.address, { allowLoopback })) {
-        throw new Error(`Webhook host ${host} resolved to blocked private/metadata IP ${rec.address}`);
-      }
-    }
+    return {
+      url: parsed,
+      host,
+      isLiteralIp: true,
+      pinnedRecords: [{ address: host, family: literalFamily }],
+    };
   }
-  return normalized;
+  const records = await lookupFn(host, { all: true });
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`Webhook host ${host} failed DNS resolution`);
+  }
+  const pinnedRecords = [];
+  for (const rec of records) {
+    const addr = String(rec?.address ?? '').trim();
+    const family = rec?.family || isIP(addr);
+    if (!family || isBlockedIp(addr, { allowLoopback })) {
+      throw new Error(`Webhook host ${host} resolved to blocked private/metadata IP ${addr}`);
+    }
+    pinnedRecords.push({ address: addr, family });
+  }
+  return {
+    url: parsed,
+    host,
+    isLiteralIp: false,
+    pinnedRecords,
+  };
+}
+
+export async function assertSafeWebhookUrl(rawUrl, { allowLoopback = false, lookupFn = lookup } = {}) {
+  const resolved = await resolvePinnedWebhookAddresses(rawUrl, { allowLoopback, lookupFn });
+  return resolved.url.toString();
 }
 
 export function signWebhookPayload(bodyText, secret) {
   return 'sha256=' + createHmac('sha256', secret).update(bodyText, 'utf8').digest('hex');
 }
 
-export async function dispatchEventWebhooks({ registry, event, allowLoopback = false, counters = null }) {
+/**
+ * Delivers a signed webhook HTTP(S) POST using a socket-level custom `lookup` callback
+ * pinned strictly to the pre-validated non-private IP address(es), eliminating DNS-rebinding TOCTOU.
+ */
+export async function deliverWebhook(
+  rawUrl,
+  {
+    method = 'POST',
+    headers = {},
+    body = '',
+    timeoutMs = 5000,
+    allowLoopback = false,
+    lookupFn = lookup,
+  } = {},
+) {
+  const { url: parsedUrl, host, isLiteralIp, pinnedRecords } = await resolvePinnedWebhookAddresses(rawUrl, {
+    allowLoopback,
+    lookupFn,
+  });
+  const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+  const transport = parsedUrl.protocol === 'https:' ? httpsRequest : httpRequest;
+
+  const pinnedLookup = (_hostname, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const wantAll = typeof opts === 'object' && opts !== null && Boolean(opts.all);
+    for (const rec of pinnedRecords) {
+      if (isBlockedIp(rec.address, { allowLoopback })) {
+        process.nextTick(callback, new Error(`Pinned IP ${rec.address} blocked by SSRF policy`));
+        return;
+      }
+    }
+    if (wantAll) {
+      process.nextTick(callback, null, pinnedRecords);
+    } else {
+      process.nextTick(callback, null, pinnedRecords[0].address, pinnedRecords[0].family);
+    }
+  };
+
+  return await new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(result);
+    };
+
+    const req = transport(
+      parsedUrl,
+      {
+        method,
+        agent: false,
+        lookup: pinnedLookup,
+        ...(parsedUrl.protocol === 'https:' && !isLiteralIp ? { servername: host } : {}),
+        headers: {
+          ...headers,
+          'content-length': String(bodyBuf.length),
+          connection: 'close',
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.destroy();
+          req.destroy();
+          finish(new Error(`Webhook redirect blocked (HTTP ${status})`));
+          return;
+        }
+        let received = 0;
+        const chunks = [];
+        res.on('data', chunk => {
+          received += chunk.length;
+          if (received <= MAX_WEBHOOK_RESPONSE_BYTES) {
+            chunks.push(chunk);
+          } else {
+            res.destroy();
+            req.destroy();
+            finish(null, {
+              status,
+              ok: status >= 200 && status < 300,
+              pinnedAddress: pinnedRecords[0].address,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          }
+        });
+        res.on('end', () => {
+          finish(null, {
+            status,
+            ok: status >= 200 && status < 300,
+            pinnedAddress: pinnedRecords[0].address,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', err => finish(err));
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Webhook delivery timeout after ${timeoutMs}ms`));
+    }, Math.max(100, Number(timeoutMs) || 5000));
+
+    req.on('error', err => finish(err));
+    req.end(bodyBuf);
+  });
+}
+
+export async function dispatchEventWebhooks({
+  registry,
+  event,
+  allowLoopback = false,
+  counters = null,
+  lookupFn = lookup,
+  timeoutMs = 5000,
+}) {
   const allHooks = await registry.listWebhooks({ enabledOnly: true });
   const hooks = allHooks.filter(
     h => h.events.includes('*') || h.events.includes(event.kind),
@@ -163,12 +305,12 @@ export async function dispatchEventWebhooks({ registry, event, allowLoopback = f
     let ok = false;
     let errorMsg = null;
     try {
-      await assertSafeWebhookUrl(hook.url, { allowLoopback });
       const signature = signWebhookPayload(body, hook.secret);
-      const res = await fetch(hook.url, {
+      const res = await deliverWebhook(hook.url, {
         method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(5000),
+        timeoutMs,
+        allowLoopback,
+        lookupFn,
         headers: {
           'content-type': 'application/json',
           'x-apollo-event': event.kind,

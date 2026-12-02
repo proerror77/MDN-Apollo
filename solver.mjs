@@ -1,11 +1,24 @@
 // Multi-component product dependency graph & constraint solver for MDN Apollo.
-// Supports engine, solution, overlay, function (WASM), and bundle (CandidateBundle) products.
+// Supports engine, solution, agent, overlay, function (WASM), agent-pack, and bundle products.
 import { createHash } from 'node:crypto';
 import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { defaultMigrationMode } from './signing.mjs';
 
 export { defaultMigrationMode };
+
+export const PRODUCT_KIND_ORDER = [
+  'engine',
+  'solution',
+  'agent',
+  'overlay',
+  'function',
+  'agent-pack',
+  'bundle',
+];
+export const PRODUCT_KINDS = new Set(PRODUCT_KIND_ORDER);
+const KIND_RANK = Object.fromEntries(PRODUCT_KIND_ORDER.map((kind, idx) => [kind, idx]));
+const CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
 
 export function computePlanDigest(steps) {
   return createHash('sha256')
@@ -19,6 +32,7 @@ export function computePlanDigest(steps) {
             kind,
             toVersion: s.toVersion,
             archiveDigest: s.archiveDigest,
+            ...(s.ociImage ? { ociImage: s.ociImage } : {}),
             migrationMode: s.migrationMode ?? defaultMigrationMode(kind),
           };
         }),
@@ -27,9 +41,6 @@ export function computePlanDigest(steps) {
     )
     .digest('hex');
 }
-
-export const PRODUCT_KINDS = new Set(['engine', 'solution', 'overlay', 'function', 'bundle']);
-const CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
 
 function selectBestCandidate(product, range, catalog, channel, recalls) {
   const minRank = CHANNEL_RANK[channel] ?? 2;
@@ -48,6 +59,8 @@ function selectBestCandidate(product, range, catalog, channel, recalls) {
 
 /**
  * Resolves a topologically ordered multi-component upgrade plan from the release catalog.
+ * Independent stages are deterministically ordered:
+ * engine -> solution -> agent -> overlay -> function -> agent-pack -> bundle.
  *
  * @param {object} params
  * @param {Record<string, { version: string, archiveDigest?: string }>} params.currentComponents
@@ -90,10 +103,11 @@ export function solveUpgradePlan({
 
   // Track chosen release per product and accumulated constraints to detect conflicts.
   const chosen = new Map(); // product -> release
+  const discoveryOrder = new Map(); // product -> integer
   const constraints = new Map(); // product -> Array<{ by, range }>
   const visiting = new Set();
   const visited = new Set();
-  const topoOrder = [];
+  let discoverySeq = 0;
 
   function recordConstraint(product, range, by) {
     if (!constraints.has(product)) constraints.set(product, []);
@@ -117,6 +131,9 @@ export function solveUpgradePlan({
 
     visiting.add(product);
     chosen.set(product, release);
+    if (!discoveryOrder.has(product)) {
+      discoveryOrder.set(product, discoverySeq++);
+    }
 
     const deps = release.dependencies ?? {};
     for (const [depProduct, depRange] of Object.entries(deps)) {
@@ -170,10 +187,56 @@ export function solveUpgradePlan({
 
     visiting.delete(product);
     visited.add(product);
-    topoOrder.push(release);
   }
 
   resolveNode(rootRelease, []);
+
+  // Deterministic topological sort (Kahn's algorithm) breaking independent-branch ties by
+  // PRODUCT_KIND_ORDER: engine -> solution -> agent -> overlay -> function -> agent-pack -> bundle.
+  const indegree = new Map();
+  const dependents = new Map();
+  for (const product of chosen.keys()) {
+    indegree.set(product, 0);
+    dependents.set(product, new Set());
+  }
+  for (const [product, rel] of chosen.entries()) {
+    for (const depProduct of Object.keys(rel.dependencies ?? {})) {
+      if (chosen.has(depProduct) && !dependents.get(depProduct).has(product)) {
+        dependents.get(depProduct).add(product);
+        indegree.set(product, indegree.get(product) + 1);
+      }
+    }
+  }
+
+  const compareProducts = (a, b) => {
+    const relA = chosen.get(a);
+    const relB = chosen.get(b);
+    const rankA = KIND_RANK[relA.kind ?? 'solution'] ?? 99;
+    const rankB = KIND_RANK[relB.kind ?? 'solution'] ?? 99;
+    if (rankA !== rankB) return rankA - rankB;
+    const ordA = discoveryOrder.get(a) ?? 0;
+    const ordB = discoveryOrder.get(b) ?? 0;
+    if (ordA !== ordB) return ordA - ordB;
+    return a.localeCompare(b);
+  };
+
+  const ready = [...chosen.keys()].filter(p => indegree.get(p) === 0).sort(compareProducts);
+  const topoOrder = [];
+  while (ready.length > 0) {
+    const nextProduct = ready.shift();
+    topoOrder.push(chosen.get(nextProduct));
+    for (const depOfNext of dependents.get(nextProduct)) {
+      const nextDeg = indegree.get(depOfNext) - 1;
+      indegree.set(depOfNext, nextDeg);
+      if (nextDeg === 0) {
+        ready.push(depOfNext);
+        ready.sort(compareProducts);
+      }
+    }
+  }
+  if (topoOrder.length !== chosen.size) {
+    throw new Error('Cyclic product dependency detected');
+  }
 
   // Verify migration.minFromVersion on every step we plan to apply
   const steps = [];
@@ -200,6 +263,7 @@ export function solveUpgradePlan({
       fromVersion: current?.version ?? null,
       toVersion: rel.solutionVersion,
       archiveDigest: rel.archiveDigest,
+      ...(rel.ociImage ? { ociImage: rel.ociImage } : {}),
       channel: rel.channel,
       migrationMode: rel.migration?.mode ?? defaultMigrationMode(stepKind),
       reversible: Boolean(rel.migration?.reversible),
@@ -215,6 +279,7 @@ export function solveUpgradePlan({
       version: rootRelease.solutionVersion,
       archiveDigest: rootRelease.archiveDigest,
       kind: rootRelease.kind ?? 'solution',
+      ...(rootRelease.ociImage ? { ociImage: rootRelease.ociImage } : {}),
     },
     channel,
     planDigest,

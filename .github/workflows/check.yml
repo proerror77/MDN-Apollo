@@ -28,6 +28,8 @@ jobs:
       - env:
           APOLLO_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/apollo_test
         run: npm test
+      - run: helm lint deploy/chart/apollo-hub
+      - run: docker build -f deploy/Dockerfile.hub -t mdn-apollo-hub:ci .
       - run: npm run pack:release
       - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
       - run: sudo bash tests/systemd-test.sh "$(command -v node)" "$(command -v npm)"

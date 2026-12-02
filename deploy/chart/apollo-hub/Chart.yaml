@@ -1,0 +1,6 @@
+apiVersion: v2
+name: apollo-hub
+description: High-Availability PostgreSQL-backed MDN Apollo Control Plane Hub
+type: application
+version: 0.8.0
+appVersion: "0.7.0"

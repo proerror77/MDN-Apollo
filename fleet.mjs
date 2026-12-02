@@ -1,23 +1,33 @@
 #!/usr/bin/env node
-// Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–D4).
-// Tracks desired vs actual versions, multi-product release catalog & Ed25519 signatures,
-// recall blocklists, release channels, compatibility & dependency solving, maintenance windows,
-// release freezes, multi-approver change requests, health auto-pause, and autonomous waves.
+// Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–v0.8).
+// Tracks desired vs actual versions, multi-product release catalog (including MDN-Agents & OCI images)
+// & Ed25519 signatures, recall blocklists, release channels, compatibility & dependency solving,
+// maintenance windows, release freezes, multi-approver change requests, health auto-pause, and autonomous waves.
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { canonicalJson, reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
-import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
+import { reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
+import {
+  assertImmutableReleaseMetadata,
+  CHANNEL_ORDER,
+  computeAuditEventHash,
+  computeDrift,
+  evaluateCompatibility,
+  normalizeReleaseRegistrationInput,
+  optionalDigest,
+  requireChannel,
+  requireDigest,
+  requireId,
+  requireSpokeSignatureError,
+  resolveInstalledAgentsVersion,
+  verifyAuditRows,
+} from './fleet-store.mjs';
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
-import { verifyReleaseAttestation } from './signing.mjs';
-import { computePlanDigest, defaultMigrationMode, PRODUCT_KINDS, solveUpgradePlan } from './solver.mjs';
+import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
+import { computePlanDigest, defaultMigrationMode, solveUpgradePlan } from './solver.mjs';
 
-export const CHANNEL_ORDER = { dev: 0, rc: 1, release: 2 };
-const channels = new Set(Object.keys(CHANNEL_ORDER));
-const idRegex = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
-const sha256Regex = /^[a-f0-9]{64}$/;
-const migrationModes = new Set(['online', 'maintenance']);
+export { CHANNEL_ORDER };
 
 function openFleetDb(dbPath) {
   if (!dbPath || !isAbsolute(dbPath)) throw new Error('Fleet registry database path must be absolute');
@@ -73,6 +83,7 @@ function openFleetDb(dbPath) {
       compatibility_json TEXT,
       migration_json TEXT,
       signature_json TEXT,
+      oci_image TEXT,
       registered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS fleet_releases_solution ON fleet_releases(solution, channel, registered_at DESC);
@@ -199,7 +210,7 @@ function openFleetDb(dbPath) {
       at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );`);
 
-  // Non-destructive upgrade for pre-existing Apollo D1/D2/D3 SQLite databases.
+  // Non-destructive upgrade for pre-existing Apollo SQLite databases.
   const evCols = new Set(db.prepare('PRAGMA table_info(fleet_events)').all().map(col => col.name));
   if (!evCols.has('actor')) db.exec("ALTER TABLE fleet_events ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'");
   if (!evCols.has('prev_hash')) db.exec('ALTER TABLE fleet_events ADD COLUMN prev_hash TEXT');
@@ -254,6 +265,9 @@ function openFleetDb(dbPath) {
   if (!relCols.has('signature_json')) {
     db.exec('ALTER TABLE fleet_releases ADD COLUMN signature_json TEXT');
   }
+  if (!relCols.has('oci_image')) {
+    db.exec('ALTER TABLE fleet_releases ADD COLUMN oci_image TEXT');
+  }
 
   return db;
 }
@@ -270,120 +284,14 @@ function transaction(db, fn) {
   }
 }
 
-function requireId(value, label) {
-  if (typeof value !== 'string' || !idRegex.test(value)) throw new Error(`Invalid ${label}`);
-  return value;
-}
-
-function requireDigest(value, label = 'archiveDigest') {
-  if (typeof value !== 'string' || !sha256Regex.test(value)) throw new Error(`Invalid ${label} SHA-256 digest`);
-  return value;
-}
-
-function requireChannel(value) {
-  const ch = value ?? 'release';
-  if (!channels.has(ch)) throw new Error(`Invalid channel: ${ch} (expected dev, rc, or release)`);
-  return ch;
-}
-
-function optionalDigest(value, label = 'desired archive') {
-  if (value === undefined || value === null || value === '') return null;
-  if (typeof value !== 'string' || !sha256Regex.test(value)) throw new Error(`Invalid ${label} SHA-256 digest`);
-  return value;
-}
-
-function validateDependencies(deps) {
-  if (deps === undefined || deps === null) return null;
-  if (typeof deps !== 'object' || Array.isArray(deps)) throw new Error('Invalid dependencies map');
-  const out = {};
-  for (const [k, v] of Object.entries(deps)) {
-    requireId(k, 'dependency product');
-    if (typeof v !== 'string' || !v.trim()) throw new Error(`Invalid dependency version range for ${k}`);
-    out[k] = v.trim();
-  }
-  return out;
-}
-
-function validateCompatibility(compat) {
-  if (compat === undefined || compat === null) return null;
-  if (typeof compat !== 'object' || Array.isArray(compat)) throw new Error('Invalid compatibility object');
-  const out = {};
-  for (const key of ['foundry', 'node', 'postgres', 'apollo']) {
-    if (compat[key] !== undefined && compat[key] !== null) {
-      if (typeof compat[key] !== 'string' || !compat[key].trim()) throw new Error(`Invalid compatibility.${key}`);
-      out[key] = compat[key].trim();
-    }
-  }
-  return out;
-}
-
-function validateMigration(migration) {
-  if (migration === undefined || migration === null) return null;
-  if (typeof migration !== 'object' || Array.isArray(migration)) throw new Error('Invalid migration object');
-  const mode = migration.mode ?? 'maintenance';
-  if (!migrationModes.has(mode)) throw new Error(`Invalid migration.mode: ${mode}`);
-  const out = { mode, reversible: Boolean(migration.reversible) };
-  if (migration.minFromVersion !== undefined && migration.minFromVersion !== null) {
-    if (typeof migration.minFromVersion !== 'string' || !parseSemver(migration.minFromVersion)) {
-      throw new Error(`Invalid migration.minFromVersion: ${migration.minFromVersion}`);
-    }
-    out.minFromVersion = migration.minFromVersion.trim();
-  }
-  return out;
-}
-
-function computeDrift(installation, latestReport, activeRecalls) {
-  if (installation.paused) return 'paused';
-  if (!latestReport) return 'unreported';
-  if (latestReport.blocked_reason) return 'blocked';
-  const actual = JSON.parse(latestReport.actual_json);
-  if (actual.archiveDigest && activeRecalls.has(actual.archiveDigest)) return 'recalled';
-  if (actual.solution !== installation.desired_solution) return 'solution_mismatch';
-  if (installation.desired_archive_digest && actual.archiveDigest !== installation.desired_archive_digest) {
-    return 'outdated';
-  }
-  if (actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
-  if (installation.desired_overlay_digest && actual.overlayDigest !== installation.desired_overlay_digest) {
-    return 'overlay_outdated';
-  }
-  if (installation.desired_overlay_config_digest && actual.overlayConfigDigest !== installation.desired_overlay_config_digest) {
-    return 'overlay_outdated';
-  }
-  if (latestReport.health_status === 'unknown') return 'unknown';
-  if (latestReport.health_status !== 'healthy') return 'unhealthy';
-  if (!latestReport.last_verified_at) return 'unknown';
-  return 'in_sync';
-}
-
-function evaluateCompatibility(entry, releaseMeta) {
-  if (!releaseMeta) return null;
-  const isAddonProduct = releaseMeta.kind === 'overlay' || releaseMeta.kind === 'function';
-  if (!isAddonProduct && releaseMeta.solution && releaseMeta.solution !== entry.desired.solution) {
-    return `Release solution ${releaseMeta.solution} does not match installation solution ${entry.desired.solution}`;
-  }
-  if (releaseMeta.channel && CHANNEL_ORDER[releaseMeta.channel] < CHANNEL_ORDER[entry.channel]) {
-    return `Release channel ${releaseMeta.channel} cannot promote to ${entry.channel} channel installation`;
-  }
-  if (releaseMeta.compatibility?.foundry && releaseMeta.foundryVersion) {
-    if (!satisfiesRange(releaseMeta.foundryVersion, releaseMeta.compatibility.foundry)) {
-      return `Release foundryVersion ${releaseMeta.foundryVersion} does not satisfy compatibility.foundry ${releaseMeta.compatibility.foundry}`;
-    }
-  }
-  if (releaseMeta.migration?.minFromVersion && entry.actual?.solutionVersion) {
-    const actualVer = parseSemver(entry.actual.solutionVersion);
-    if (actualVer && compareSemver(actualVer, releaseMeta.migration.minFromVersion) < 0) {
-      return `Actual solutionVersion ${entry.actual.solutionVersion} is below migration.minFromVersion ${releaseMeta.migration.minFromVersion}`;
-    }
-  }
-  return null;
-}
-
 export class FleetRegistry {
   constructor(dbPath, options = {}) {
     this.db = openFleetDb(dbPath);
     this.publisherPublicKeys = options.publisherPublicKeys ?? null;
     this.requireSignature = Boolean(options.requireSignature);
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
+    this._auditCheckpoint = null;
+    this._auditRowsHashed = 0;
   }
 
   close() {
@@ -391,12 +299,11 @@ export class FleetRegistry {
   }
 
   _emitEvent(installationId, kind, detailObj = {}, actor = 'system') {
-    const detailJson = JSON.stringify(detailObj ?? {});
+    const detail = detailObj ?? {};
+    const detailJson = JSON.stringify(detail);
     const prev = this.db.prepare('SELECT event_hash FROM fleet_events WHERE event_hash IS NOT NULL ORDER BY seq DESC LIMIT 1').get();
     const prevHash = prev?.event_hash ?? 'GENESIS';
-    const eventHash = createHash('sha256')
-      .update(`${prevHash}|${installationId}|${kind}|${canonicalJson(detailObj ?? {})}|${actor}`, 'utf8')
-      .digest('hex');
+    const eventHash = computeAuditEventHash({ prevHash, installationId, kind, detail, actor });
     const info = this.db.prepare(
       'INSERT INTO fleet_events(installation_id, kind, detail, actor, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(installationId, kind, detailJson, actor, prevHash, eventHash);
@@ -405,7 +312,7 @@ export class FleetRegistry {
       seq,
       installationId,
       kind,
-      detail: detailObj ?? {},
+      detail,
       actor,
       prevHash,
       eventHash,
@@ -421,7 +328,7 @@ export class FleetRegistry {
     return event;
   }
 
-  // --- Publisher Keyring & Rotation (v0.4.0) ---
+  // --- Publisher Keyring & Rotation ---
 
   addPublisherKey({ keyId, publicKeyPem, status = 'active', actor = 'admin' }) {
     requireId(keyId, 'keyId');
@@ -490,7 +397,7 @@ export class FleetRegistry {
     return row?.status === 'revoked' ? (row.revoke_reason ?? 'revoked') : false;
   }
 
-  // --- Alerting Webhooks (v0.4.0) ---
+  // --- Alerting Webhooks ---
 
   registerWebhook({ url, events = ['*'], secret, enabled = true, actor = 'admin' }) {
     if (typeof url !== 'string' || !url.trim()) throw new Error('Webhook requires url');
@@ -550,25 +457,65 @@ export class FleetRegistry {
     }));
   }
 
-  // --- Tamper-Evident Audit Chain Verification & Export (v0.4.0) ---
+  // --- Tamper-Evident Audit Chain Verification & Export (Incremental O(Δ) Checkpoint) ---
 
-  verifyAuditChain() {
-    const rows = this.db.prepare('SELECT seq, installation_id, kind, detail, actor, prev_hash, event_hash FROM fleet_events WHERE event_hash IS NOT NULL ORDER BY seq ASC').all();
-    let expectedPrev = 'GENESIS';
-    for (const row of rows) {
-      if (row.prev_hash !== expectedPrev) {
-        return { valid: false, checked: rows.length, brokenAtSeq: row.seq, reason: 'prev_hash_mismatch' };
+  verifyAuditChain({ full = false } = {}) {
+    const cp = !full ? this._auditCheckpoint : null;
+    if (cp && cp.lastSeq > 0) {
+      const deltaRows = this.db.prepare(
+        'SELECT seq, installation_id, kind, detail, actor, prev_hash, event_hash FROM fleet_events WHERE event_hash IS NOT NULL AND seq >= ? ORDER BY seq ASC',
+      ).all(cp.lastSeq);
+      const anchor = deltaRows[0];
+      if (
+        anchor &&
+        Number(anchor.seq) === cp.lastSeq &&
+        anchor.event_hash === cp.headHash &&
+        anchor.prev_hash === cp.lastPrevHash
+      ) {
+        const tailRows = deltaRows.slice(1);
+        this._auditRowsHashed += tailRows.length;
+        if (tailRows.length === 0) {
+          return { valid: true, checked: cp.checkedCount, headHash: cp.headHash };
+        }
+        const deltaRes = verifyAuditRows(tailRows, cp.headHash, cp.checkedCount);
+        if (!deltaRes.valid) {
+          return {
+            valid: false,
+            checked: deltaRes.checked,
+            brokenAtSeq: deltaRes.brokenAtSeq,
+            reason: deltaRes.reason,
+          };
+        }
+        this._auditCheckpoint = {
+          lastSeq: deltaRes.lastSeq,
+          headHash: deltaRes.headHash,
+          lastPrevHash: deltaRes.lastPrevHash,
+          checkedCount: deltaRes.checked,
+        };
+        return { valid: true, checked: deltaRes.checked, headHash: deltaRes.headHash };
       }
-      const parsedDetail = row.detail ? JSON.parse(row.detail) : {};
-      const recomputed = createHash('sha256')
-        .update(`${row.prev_hash}|${row.installation_id}|${row.kind}|${canonicalJson(parsedDetail)}|${row.actor ?? 'system'}`, 'utf8')
-        .digest('hex');
-      if (recomputed !== row.event_hash) {
-        return { valid: false, checked: rows.length, brokenAtSeq: row.seq, reason: 'event_hash_tampered' };
-      }
-      expectedPrev = row.event_hash;
+      // Anchor missing or altered — fall back to full verification from GENESIS.
+      this._auditCheckpoint = null;
     }
-    return { valid: true, checked: rows.length, headHash: expectedPrev };
+
+    const rows = this.db.prepare(
+      'SELECT seq, installation_id, kind, detail, actor, prev_hash, event_hash FROM fleet_events WHERE event_hash IS NOT NULL ORDER BY seq ASC',
+    ).all();
+    this._auditRowsHashed += rows.length;
+    const res = verifyAuditRows(rows, 'GENESIS', 0);
+    if (!res.valid) {
+      this._auditCheckpoint = null;
+      return { valid: false, checked: res.checked, brokenAtSeq: res.brokenAtSeq, reason: res.reason };
+    }
+    if (res.lastSeq > 0) {
+      this._auditCheckpoint = {
+        lastSeq: res.lastSeq,
+        headHash: res.headHash,
+        lastPrevHash: res.lastPrevHash,
+        checkedCount: res.checked,
+      };
+    }
+    return { valid: true, checked: res.checked, headHash: res.headHash };
   }
 
   exportAuditBundle({ fromSeq = 0, limit = 1000 } = {}) {
@@ -588,7 +535,7 @@ export class FleetRegistry {
     return {
       format: 'mdn-apollo-audit-export-v1',
       exportedAt: new Date().toISOString(),
-      chainVerification: this.verifyAuditChain(),
+      chainVerification: this.verifyAuditChain({ full: true }),
       events,
     };
   }
@@ -612,15 +559,19 @@ export class FleetRegistry {
     };
   }
 
-  _formatRelease(row) {
+  _formatRelease(row, recallReasonOverride = undefined) {
     if (!row) return null;
-    const recall = this._getActiveRecall(row.archive_digest);
+    const recallReason = recallReasonOverride !== undefined
+      ? recallReasonOverride
+      : (this._getActiveRecall(row.archive_digest)?.reason ?? null);
     const signature = row.signature_json ? JSON.parse(row.signature_json) : null;
+    const ociImage = row.oci_image ?? signature?.ociImage ?? null;
     return {
       archiveDigest: row.archive_digest,
       solution: row.solution,
       solutionVersion: row.solution_version,
       kind: row.kind ?? 'solution',
+      ociImage,
       channel: row.channel,
       foundryVersion: row.foundry_version,
       dependencies: row.dependencies_json ? JSON.parse(row.dependencies_json) : {},
@@ -629,8 +580,8 @@ export class FleetRegistry {
       signature,
       signed: Boolean(signature?.signature?.value),
       registeredAt: row.registered_at,
-      recalled: Boolean(recall),
-      recallReason: recall ? recall.reason : null,
+      recalled: Boolean(recallReason),
+      recallReason: recallReason ?? null,
     };
   }
 
@@ -640,20 +591,7 @@ export class FleetRegistry {
     }
     const mustSign = Boolean(this.requireSignature || input.requireSignature);
     const signatureEnvelope = input.signatureEnvelope ?? null;
-    if (mustSign && !signatureEnvelope) {
-      throw new Error('Release registration requires a valid Ed25519 signature envelope');
-    }
-
-    let archiveDigest;
-    let solution;
-    let solutionVersion;
-    let kind;
-    let channel;
-    let foundryVersion;
-    let dependencies;
-    let compatibility;
-    let migration;
-
+    let verifierKey = null;
     if (signatureEnvelope) {
       const keyId = signatureEnvelope?.signature?.keyId;
       const revokedReason = this._isPublisherKeyRevoked(keyId);
@@ -662,123 +600,37 @@ export class FleetRegistry {
       }
       const dbKeyring = this.getActivePublisherKeyring();
       const hasDbKeys = Object.keys(dbKeyring).length > 0;
-      const verifierKey = hasDbKeys
+      verifierKey = hasDbKeys
         ? (dbKeyring[keyId] ? dbKeyring : (typeof this.publisherPublicKeys === 'string' ? this.publisherPublicKeys : dbKeyring))
         : this.publisherPublicKeys;
-      if (!verifierKey) {
-        throw new Error('Release signature verification failed: no trusted publisher public keys configured');
-      }
-      const res = verifyReleaseAttestation(signatureEnvelope, verifierKey);
-      if (!res.valid) throw new Error(`Release signature verification failed: ${res.reason}`);
-
-      const sigDigest = requireDigest(signatureEnvelope.archiveDigest);
-      if (input.archiveDigest !== undefined && input.archiveDigest !== sigDigest) {
-        throw new Error('Release signature envelope does not match release archiveDigest');
-      }
-      const sigSolution = requireId(signatureEnvelope.solution, 'solution');
-      if (input.solution !== undefined && input.solution !== sigSolution) {
-        throw new Error('Release signature envelope does not match release solution');
-      }
-      const sigVersion = String(signatureEnvelope.solutionVersion ?? '').trim();
-      if (!sigVersion) throw new Error('Invalid solutionVersion');
-      if (input.solutionVersion !== undefined && String(input.solutionVersion).trim() !== sigVersion) {
-        throw new Error('Release signature envelope does not match release solutionVersion');
-      }
-      const sigKind = signatureEnvelope.kind ?? 'solution';
-      if (!PRODUCT_KINDS.has(sigKind)) throw new Error(`Invalid product kind: ${sigKind}`);
-      if (input.kind !== undefined && input.kind !== sigKind) {
-        throw new Error(`Release kind (${input.kind}) does not match signed attestation kind (${sigKind})`);
-      }
-      const sigFoundry = signatureEnvelope.foundryVersion ? String(signatureEnvelope.foundryVersion).trim() : null;
-      if (input.foundryVersion !== undefined) {
-        const inFoundry = input.foundryVersion ? String(input.foundryVersion).trim() : null;
-        if (inFoundry !== sigFoundry) {
-          throw new Error(`Release foundryVersion (${inFoundry}) does not match signed attestation foundryVersion (${sigFoundry})`);
-        }
-      }
-      const sigDepsObj = validateDependencies(signatureEnvelope.dependencies) ?? {};
-      if (input.dependencies !== undefined) {
-        const inDepsObj = validateDependencies(input.dependencies) ?? {};
-        if (canonicalJson(inDepsObj) !== canonicalJson(sigDepsObj)) {
-          throw new Error('Release dependencies do not match signed attestation dependencies');
-        }
-      }
-      const sigCompat = validateCompatibility(signatureEnvelope.compatibility);
-      if (input.compatibility !== undefined) {
-        const inCompat = validateCompatibility(input.compatibility);
-        if (canonicalJson(inCompat) !== canonicalJson(sigCompat)) {
-          throw new Error('Release compatibility does not match signed attestation compatibility');
-        }
-      }
-      const sigMig = validateMigration(signatureEnvelope.migration);
-      if (input.migration !== undefined) {
-        const inMig = validateMigration(input.migration);
-        if (canonicalJson(inMig) !== canonicalJson(sigMig)) {
-          throw new Error('Release migration metadata does not match signed attestation migration');
-        }
-      }
-
-      archiveDigest = sigDigest;
-      solution = sigSolution;
-      solutionVersion = sigVersion;
-      kind = sigKind;
-      channel = requireChannel(input.channel ?? signatureEnvelope.channel);
-      foundryVersion = sigFoundry;
-      dependencies = Object.keys(sigDepsObj).length > 0 ? sigDepsObj : null;
-      compatibility = sigCompat;
-      migration = sigMig;
-    } else {
-      archiveDigest = requireDigest(input.archiveDigest);
-      solution = requireId(input.solution, 'solution');
-      if (typeof input.solutionVersion !== 'string' || !input.solutionVersion.trim()) {
-        throw new Error('Invalid solutionVersion');
-      }
-      solutionVersion = input.solutionVersion.trim();
-      kind = input.kind ?? 'solution';
-      if (!PRODUCT_KINDS.has(kind)) throw new Error(`Invalid product kind: ${kind}`);
-      channel = requireChannel(input.channel);
-      foundryVersion = input.foundryVersion ? String(input.foundryVersion).trim() : null;
-      const validDeps = validateDependencies(input.dependencies);
-      dependencies = validDeps && Object.keys(validDeps).length > 0 ? validDeps : null;
-      compatibility = validateCompatibility(input.compatibility);
-      migration = validateMigration(input.migration);
     }
+
+    const normalized = normalizeReleaseRegistrationInput(input, { mustSign, verifierKey });
+    const {
+      archiveDigest,
+      solution,
+      solutionVersion,
+      kind,
+      ociImage,
+      channel,
+      foundryVersion,
+      dependencies,
+      compatibility,
+      migration,
+    } = normalized;
 
     return transaction(this.db, () => {
       const existing = this.db.prepare('SELECT * FROM fleet_releases WHERE archive_digest=?').get(archiveDigest);
-      if (existing) {
-        if (existing.solution !== solution || existing.solution_version !== solutionVersion) {
-          throw new Error(`Archive digest ${archiveDigest} is already registered for ${existing.solution}@${existing.solution_version}`);
-        }
-        if ((existing.kind ?? 'solution') !== kind) {
-          throw new Error(`Cannot mutate immutable release kind for ${archiveDigest}`);
-        }
-        if ((existing.foundry_version ?? null) !== (foundryVersion ?? null)) {
-          throw new Error(`Cannot mutate immutable release foundryVersion for ${archiveDigest}`);
-        }
-        const exDeps = existing.dependencies_json ? JSON.parse(existing.dependencies_json) : {};
-        if (canonicalJson(exDeps ?? {}) !== canonicalJson(dependencies ?? {})) {
-          throw new Error(`Cannot mutate immutable release dependencies for ${archiveDigest}`);
-        }
-        const exCompat = existing.compatibility_json ? JSON.parse(existing.compatibility_json) : null;
-        if (canonicalJson(exCompat) !== canonicalJson(compatibility ?? null)) {
-          throw new Error(`Cannot mutate immutable release compatibility for ${archiveDigest}`);
-        }
-        const exMig = existing.migration_json ? JSON.parse(existing.migration_json) : null;
-        if (canonicalJson(exMig) !== canonicalJson(migration ?? null)) {
-          throw new Error(`Cannot mutate immutable release migration for ${archiveDigest}`);
-        }
-        if (existing.signature_json && !signatureEnvelope) {
-          throw new Error(`Cannot downgrade signed release ${archiveDigest} to unsigned`);
-        }
-      }
+      assertImmutableReleaseMetadata(existing, normalized);
       this.db.prepare(`
         INSERT INTO fleet_releases (
-          archive_digest, solution, solution_version, kind, channel, foundry_version, dependencies_json, compatibility_json, migration_json, signature_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          archive_digest, solution, solution_version, kind, channel, foundry_version,
+          dependencies_json, compatibility_json, migration_json, signature_json, oci_image
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(archive_digest) DO UPDATE SET
           channel = excluded.channel,
-          signature_json = COALESCE(excluded.signature_json, fleet_releases.signature_json)
+          signature_json = COALESCE(excluded.signature_json, fleet_releases.signature_json),
+          oci_image = COALESCE(excluded.oci_image, fleet_releases.oci_image)
       `).run(
         archiveDigest,
         solution,
@@ -790,8 +642,23 @@ export class FleetRegistry {
         compatibility ? JSON.stringify(compatibility) : null,
         migration ? JSON.stringify(migration) : null,
         signatureEnvelope ? JSON.stringify(signatureEnvelope) : null,
+        ociImage,
       );
-      this._emitEvent('__catalog__', 'release_registered', { archiveDigest, solution, solutionVersion, kind, channel, foundryVersion, signed: Boolean(signatureEnvelope) }, input.actor ?? 'operator');
+      this._emitEvent(
+        '__catalog__',
+        'release_registered',
+        {
+          archiveDigest,
+          solution,
+          solutionVersion,
+          kind,
+          ...(ociImage ? { ociImage } : {}),
+          channel,
+          foundryVersion,
+          signed: Boolean(signatureEnvelope),
+        },
+        input.actor ?? 'operator',
+      );
       return this.getRelease(archiveDigest);
     });
   }
@@ -802,24 +669,28 @@ export class FleetRegistry {
   }
 
   listReleases(filter = {}) {
-    let sql = 'SELECT * FROM fleet_releases';
+    let sql = `
+      SELECT rel.*, rec.reason AS active_recall_reason
+      FROM fleet_releases rel
+      LEFT JOIN fleet_recalls rec ON rec.archive_digest = rel.archive_digest AND rec.cleared_at IS NULL
+    `;
     const params = [];
     const clauses = [];
     if (filter.solution) {
-      clauses.push('solution = ?');
+      clauses.push('rel.solution = ?');
       params.push(filter.solution);
     }
     if (filter.kind) {
-      clauses.push('kind = ?');
+      clauses.push('rel.kind = ?');
       params.push(filter.kind);
     }
     if (filter.channel) {
-      clauses.push('channel = ?');
+      clauses.push('rel.channel = ?');
       params.push(requireChannel(filter.channel));
     }
     if (clauses.length) sql += ' WHERE ' + clauses.join(' AND ');
-    sql += ' ORDER BY registered_at DESC, archive_digest';
-    return this.db.prepare(sql).all(...params).map(row => this._formatRelease(row));
+    sql += ' ORDER BY rel.registered_at DESC, rel.archive_digest';
+    return this.db.prepare(sql).all(...params).map(row => this._formatRelease(row, row.active_recall_reason ?? null));
   }
 
   recallRelease(input) {
@@ -1229,7 +1100,7 @@ export class FleetRegistry {
     });
   }
 
-  ingestReport(rawReport) {
+  ingestReport(rawReport, { requireSignature = false } = {}) {
     const report = validateFleetReport(rawReport);
     return transaction(this.db, () => {
       const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(report.installationId);
@@ -1243,11 +1114,16 @@ export class FleetRegistry {
       let signatureValid = 0;
       const candidateKeys = [inst.public_key_pem, inst.secondary_public_key_pem].filter(Boolean);
       if (candidateKeys.length > 0) {
+        if (requireSignature && !report.signature) {
+          throw requireSpokeSignatureError(report.installationId, 'missing Ed25519 signature');
+        }
         const matched = candidateKeys.some(pem => verifyFleetReportSignature(report, pem));
         if (!matched) {
           throw new Error('Fleet report signature verification failed');
         }
         signatureValid = 1;
+      } else if (requireSignature) {
+        throw requireSpokeSignatureError(report.installationId, 'no registered publicKeyPem');
       } else if (report.signature) {
         throw new Error('Signed report received for installation without a registered public key');
       }
@@ -1343,7 +1219,6 @@ export class FleetRegistry {
     if (entry.paused) {
       throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
     }
-    // Check active freezes (global / customer / installation)
     const activeFreezes = this.listFreezes();
     const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
     if (hitFreeze) {
@@ -1371,6 +1246,7 @@ export class FleetRegistry {
         solution: options.solution ?? options.releaseManifest.solutionId ?? options.releaseManifest.solution ?? entry.desired.solution,
         solutionVersion: options.releaseManifest.solutionVersion,
         kind: options.releaseManifest.kind ?? options.kind ?? 'solution',
+        ociImage: options.releaseManifest.ociImage ?? null,
         channel: options.releaseManifest.channel ?? null,
         foundryVersion: options.releaseManifest.foundry?.version ?? null,
         compatibility: options.releaseManifest.compatibility ?? null,
@@ -1402,6 +1278,7 @@ export class FleetRegistry {
               kind: effectiveKind,
               toVersion: releaseMeta.solutionVersion,
               archiveDigest: digest,
+              ...(releaseMeta.ociImage ? { ociImage: releaseMeta.ociImage } : {}),
               migrationMode,
             }])
             : null);
@@ -1445,6 +1322,7 @@ export class FleetRegistry {
     }
 
     let anyStepRequiresWindow = Boolean(solved.requiresMaintenanceWindow);
+    const plannedVersions = new Map();
     for (const step of solved.steps) {
       requireDigest(step.archiveDigest);
       const recall = this._getActiveRecall(step.archiveDigest);
@@ -1467,9 +1345,19 @@ export class FleetRegistry {
       if (stepRel.channel && CHANNEL_ORDER[stepRel.channel] < CHANNEL_ORDER[entry.channel]) {
         throw new Error(`Promotion blocked: plan step ${step.product} channel ${stepRel.channel} cannot promote to ${entry.channel} channel installation`);
       }
-      if (stepRel.compatibility?.foundry && stepRel.foundryVersion) {
-        if (!satisfiesRange(stepRel.foundryVersion, stepRel.compatibility.foundry)) {
-          throw new Error(`Promotion blocked: plan step ${step.product} foundryVersion ${stepRel.foundryVersion} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`);
+      if (stepRel.compatibility?.foundry) {
+        const fVer = stepRel.foundryVersion ?? plannedVersions.get('mdn-foundry') ?? entry.actual?.foundryVersion ?? entry.components?.['mdn-foundry']?.version ?? null;
+        if (fVer && !satisfiesRange(fVer, stepRel.compatibility.foundry)) {
+          throw new Error(`Promotion blocked: plan step ${step.product} foundryVersion ${fVer} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`);
+        }
+      }
+      const stepKind = stepRel.kind ?? step.kind ?? 'solution';
+      if (stepRel.compatibility?.agents && stepKind !== 'agent') {
+        const aVer = resolveInstalledAgentsVersion(entry, plannedVersions);
+        if (!aVer || !satisfiesRange(aVer, stepRel.compatibility.agents)) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} agents version ${aVer ?? 'none'} does not satisfy compatibility.agents ${stepRel.compatibility.agents}`,
+          );
         }
       }
       const currentCompVer = step.fromVersion
@@ -1480,9 +1368,10 @@ export class FleetRegistry {
           throw new Error(`Promotion blocked: plan step ${step.product} current version ${currentCompVer} is below migration.minFromVersion ${stepRel.migration.minFromVersion}`);
         }
       }
-      const stepKind = stepRel.kind ?? step.kind ?? 'solution';
       const stepMode = stepRel.migration?.mode ?? step.migrationMode ?? defaultMigrationMode(stepKind);
       if (stepMode === 'maintenance') anyStepRequiresWindow = true;
+      plannedVersions.set(step.product, step.toVersion);
+      if (stepKind === 'agent') plannedVersions.set('__kind:agent__', step.toVersion);
     }
 
     if (entry.maintenanceWindow && !options.bypassWindow) {
@@ -1549,7 +1438,7 @@ export class FleetRegistry {
     });
   }
 
-  // --- Wave Planning (Stateless) & Autonomous Waves (Persisted State Machine) ---
+  // --- Wave Planning & Autonomous Waves ---
 
   planWave(options) {
     const solution = requireId(options.solution, 'solution');
@@ -1570,6 +1459,7 @@ export class FleetRegistry {
     );
     const eligible = [];
     const skipped = [];
+
     for (const entry of all) {
       if (entry.paused) {
         skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `paused: ${entry.pauseReason}` });
@@ -1602,6 +1492,7 @@ export class FleetRegistry {
         currentDigest: entry.actual?.archiveDigest ?? null,
       });
     }
+
     return {
       solution,
       archiveDigest,
@@ -1620,8 +1511,9 @@ export class FleetRegistry {
       installationId: t.installation_id,
       batchIndex: t.batch_index,
       state: t.state,
-      healthySince: t.healthy_since_ms ? new Date(t.healthy_since_ms).toISOString() : null,
+      healthySinceMs: t.healthy_since_ms ?? null,
       detail: t.detail,
+      updatedAt: t.updated_at,
     }));
     return {
       id: row.id,
@@ -1702,7 +1594,10 @@ export class FleetRegistry {
   listWaves(filter = {}) {
     let sql = 'SELECT * FROM fleet_waves';
     const params = [];
-    if (filter.state) {
+    if (Array.isArray(filter.states) && filter.states.length > 0) {
+      sql += ` WHERE state IN (${filter.states.map(() => '?').join(',')})`;
+      params.push(...filter.states);
+    } else if (filter.state) {
       sql += ' WHERE state = ?';
       params.push(filter.state);
     }
@@ -1722,12 +1617,6 @@ export class FleetRegistry {
     });
   }
 
-  /**
-   * Advances an autonomous wave by one reconciliation tick:
-   * - Halts immediately if the target archive was recalled or if any active target is unhealthy/blocked/paused.
-   * - Optionally auto-recalls the archive if the canary batch (batch 0) fails health observation.
-   * - Promotes the next batch once every target in the active batch has reached desired digest & soaked healthy for soakSeconds.
-   */
   tickWave(waveId, { now = new Date() } = {}) {
     const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
     const wave = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
@@ -1747,7 +1636,6 @@ export class FleetRegistry {
       const activeBatch = wave.current_batch;
       const batchTargets = targets.filter(t => t.batch_index === activeBatch);
 
-      // Activate pending targets in the current batch by assigning desired version/digest
       if (wave.state === 'pending' || batchTargets.some(t => t.state === 'pending')) {
         for (const t of batchTargets) {
           if (t.state === 'pending') {
@@ -1762,7 +1650,6 @@ export class FleetRegistry {
         this.db.prepare(`UPDATE fleet_waves SET state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(waveId);
       }
 
-      // Re-read statuses for active batch targets
       let allSoaked = true;
       let anySoaking = false;
       for (const t of batchTargets) {
@@ -1992,14 +1879,7 @@ export class FleetRegistry {
 
   // --- Status & Audit Views ---
 
-  statusOne(installationId) {
-    const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(installationId);
-    if (!inst) throw new Error(`Unknown installation: ${installationId}`);
-    const latest = this.db.prepare(
-      'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
-    ).get(installationId);
-    const recalls = this._activeRecallsSet();
-    const desiredRecall = inst.desired_archive_digest ? this._getActiveRecall(inst.desired_archive_digest) : null;
+  _formatInstallationStatus(inst, latest, recalls) {
     return {
       installationId: inst.installation_id,
       customer: inst.customer,
@@ -2011,7 +1891,7 @@ export class FleetRegistry {
         archiveDigest: inst.desired_archive_digest,
         overlayDigest: inst.desired_overlay_digest ?? null,
         overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
-        recalled: Boolean(desiredRecall),
+        recalled: Boolean(inst.desired_archive_digest && recalls.has(inst.desired_archive_digest)),
       },
       actual: latest ? JSON.parse(latest.actual_json) : null,
       healthStatus: latest ? latest.health_status : 'unknown',
@@ -2035,8 +1915,18 @@ export class FleetRegistry {
     };
   }
 
+  statusOne(installationId) {
+    const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(installationId);
+    if (!inst) throw new Error(`Unknown installation: ${installationId}`);
+    const latest = this.db.prepare(
+      'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
+    ).get(installationId);
+    const recalls = this._activeRecallsSet();
+    return this._formatInstallationStatus(inst, latest, recalls);
+  }
+
   status(filter = {}) {
-    let sql = 'SELECT installation_id FROM fleet_installations';
+    let sql = 'SELECT * FROM fleet_installations';
     const params = [];
     const clauses = [];
     if (filter.customer) {
@@ -2049,7 +1939,13 @@ export class FleetRegistry {
     }
     if (clauses.length) sql += ' WHERE ' + clauses.join(' AND ');
     sql += ' ORDER BY customer, stage, installation_id';
-    return this.db.prepare(sql).all(...params).map(row => this.statusOne(row.installation_id));
+    const recalls = this._activeRecallsSet();
+    const latestStmt = this.db.prepare(
+      'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
+    );
+    return this.db.prepare(sql).all(...params).map(inst =>
+      this._formatInstallationStatus(inst, latestStmt.get(inst.installation_id), recalls),
+    );
   }
 
   history(installationId) {
@@ -2169,6 +2065,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           solution: flags.solution ?? manifest?.solutionId ?? manifest?.solution ?? signatureEnvelope?.solution,
           solutionVersion: flags.version ?? manifest?.solutionVersion ?? signatureEnvelope?.solutionVersion,
           kind: flags.kind ?? manifest?.kind,
+          ociImage: flags['oci-image'] ?? manifest?.ociImage ?? signatureEnvelope?.ociImage,
           channel: flags.channel ?? manifest?.channel ?? signatureEnvelope?.channel ?? 'dev',
           foundryVersion: flags['foundry-version'] ?? manifest?.foundry?.version,
           dependencies: flags.dependencies ? JSON.parse(flags.dependencies) : manifest?.dependencies,

@@ -1,16 +1,30 @@
 #!/usr/bin/env node
 // Supply-chain Ed25519 release signing and verification (`mdn-apollo-release-signature-v1`).
-// Covers release metadata + immutable archive SHA-256 digest using deterministic canonical JSON.
+// Covers release metadata + immutable archive SHA-256 digest (and optional OCI image digest) using deterministic canonical JSON.
 import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import { createReadStream, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { canonicalJson } from './fleet-report.mjs';
 
 export const RELEASE_SIGNATURE_FORMAT = 'mdn-apollo-release-signature-v1';
+export const OCI_IMAGE_DIGEST_REGEX =
+  /^[a-zA-Z0-9]+(?:[._-]+[a-zA-Z0-9]+)*(?::[0-9]{1,5})?(?:\/[a-zA-Z0-9]+(?:[._-]+[a-zA-Z0-9]+)*)*(?::[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$/;
 const sha256Regex = /^[a-f0-9]{64}$/;
 
 export function defaultMigrationMode(kind = 'solution') {
-  return kind === 'overlay' || kind === 'function' ? 'online' : 'maintenance';
+  return kind === 'overlay' || kind === 'function' || kind === 'agent-pack' ? 'online' : 'maintenance';
+}
+
+export function validateOciImage(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') {
+    throw new Error('Invalid ociImage: expected string matching repo@sha256:<64hex>');
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512 || !OCI_IMAGE_DIGEST_REGEX.test(trimmed)) {
+    throw new Error(`Invalid ociImage "${trimmed.slice(0, 120)}": expected immutable digest reference repo@sha256:<64hex>`);
+  }
+  return trimmed;
 }
 
 export async function fileSha256(filePath) {
@@ -38,6 +52,12 @@ export function validateReleaseSignatureEnvelope(raw) {
   if (typeof raw.archiveDigest !== 'string' || !sha256Regex.test(raw.archiveDigest)) {
     throw new Error('Invalid release signature archiveDigest');
   }
+  if (raw.ociImage !== undefined && raw.ociImage !== null) {
+    if (typeof raw.ociImage !== 'string' || !raw.ociImage.trim()) {
+      throw new Error('Invalid release signature ociImage');
+    }
+    validateOciImage(raw.ociImage);
+  }
   if (typeof raw.signedAt !== 'string' || Number.isNaN(Date.parse(raw.signedAt))) {
     throw new Error('Invalid release signature signedAt');
   }
@@ -55,12 +75,14 @@ export function validateReleaseSignatureEnvelope(raw) {
 }
 
 export function signReleaseAttestation(metadata, privateKeyPem, keyId = 'publisher-default') {
+  const ociImage = validateOciImage(metadata.ociImage);
   const payload = {
     format: RELEASE_SIGNATURE_FORMAT,
     solution: metadata.solution,
     solutionVersion: metadata.solutionVersion,
     kind: metadata.kind ?? 'solution',
     archiveDigest: metadata.archiveDigest,
+    ...(ociImage ? { ociImage } : {}),
     channel: metadata.channel ?? 'dev',
     foundryVersion: metadata.foundryVersion ?? null,
     dependencies: metadata.dependencies ?? {},
@@ -94,7 +116,9 @@ export function verifyReleaseAttestation(envelope, publicKeyOrKeyring) {
   const bytes = Buffer.from(canonicalJson(signaturePayload(valid)), 'utf8');
   try {
     const ok = cryptoVerify(null, bytes, createPublicKey(keyPem), Buffer.from(valid.signature.value, 'base64'));
-    return ok ? { valid: true, keyId: valid.signature.keyId, archiveDigest: valid.archiveDigest } : { valid: false, reason: 'invalid_signature' };
+    return ok
+      ? { valid: true, keyId: valid.signature.keyId, archiveDigest: valid.archiveDigest, ociImage: valid.ociImage ?? null }
+      : { valid: false, reason: 'invalid_signature' };
   } catch (error) {
     return { valid: false, reason: error.message };
   }
@@ -107,7 +131,7 @@ export async function verifySignedArchive(archivePath, envelope, publicKeyOrKeyr
   if (actualDigest !== envelope.archiveDigest) {
     return { valid: false, reason: `archive_digest_mismatch: expected ${envelope.archiveDigest}, got ${actualDigest}` };
   }
-  return { valid: true, keyId: sigResult.keyId, archiveDigest: actualDigest };
+  return { valid: true, keyId: sigResult.keyId, archiveDigest: actualDigest, ociImage: sigResult.ociImage ?? null };
 }
 
 function parseFlags(argv) {
@@ -138,6 +162,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         solutionVersion: flags.version,
         kind: flags.kind ?? 'solution',
         archiveDigest: digest,
+        ociImage: flags['oci-image'] ?? null,
         channel: flags.channel ?? 'dev',
         foundryVersion: flags['foundry-version'] ?? null,
         dependencies: flags.dependencies ? JSON.parse(flags.dependencies) : {},

@@ -1,0 +1,16 @@
+{{- if .Values.pdb.enabled }}
+{{- $fullName := printf "%s-apollo-hub" .Release.Name | trunc 63 | trimSuffix "-" -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullName }}
+  labels:
+    app.kubernetes.io/name: apollo-hub
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apollo-hub
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
