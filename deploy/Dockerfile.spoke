@@ -1,21 +1,51 @@
 # syntax=docker/dockerfile:1
-ARG NODE_IMAGE=node:22.22.3-bookworm-slim
-FROM ${NODE_IMAGE}
+ARG RUST_IMAGE=rust:1-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS spoke-builder
+WORKDIR /src/spoke-rs
+COPY spoke-rs/Cargo.toml spoke-rs/Cargo.lock ./
+COPY spoke-rs/src ./src
+RUN cargo build --release --locked
+
+FROM ${RUNTIME_IMAGE}
+ARG INSTALL_K8S_TOOLS=false
+ARG TARGETARCH=amd64
+ARG KUBECTL_VERSION=v1.32.2
+ARG HELM_VERSION=v3.17.1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    coreutils \
+    curl \
+    tar \
+  && if [ "${INSTALL_K8S_TOOLS}" = "true" ]; then \
+       curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
+       && chmod 0755 /usr/local/bin/kubectl \
+       && curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" | tar -xz -C /tmp \
+       && mv "/tmp/linux-${TARGETARCH}/helm" /usr/local/bin/helm \
+       && chmod 0755 /usr/local/bin/helm \
+       && rm -rf /tmp/linux-*; \
+     fi \
+  && apt-get purge -y --auto-remove curl \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd -g 10001 apollo-spoke \
+  && useradd -u 10001 -g 10001 -d /opt/mdn-apollo -s /usr/sbin/nologin apollo-spoke
 
 WORKDIR /opt/mdn-apollo
 
-COPY package.json ./
-COPY spoke.mjs signing.mjs fleet-report.mjs ./
+COPY --from=spoke-builder /src/spoke-rs/target/release/apollo-spoke /usr/local/bin/apollo-spoke
 COPY adapters ./adapters
+COPY kubernetes ./kubernetes
 
 RUN mkdir -p /var/lib/mdn-apollo/cache \
-  && chown -R node:node /opt/mdn-apollo /var/lib/mdn-apollo
+  && chown -R apollo-spoke:apollo-spoke /opt/mdn-apollo /var/lib/mdn-apollo
 
-USER node
-ENV NODE_ENV=production \
-    APOLLO_ARCHIVE_CACHE=/var/lib/mdn-apollo/cache \
+USER 10001:10001
+ENV APOLLO_ARCHIVE_CACHE=/var/lib/mdn-apollo/cache \
     APOLLO_RECEIPT_FILE=/var/lib/mdn-apollo/receipt.json \
     APOLLO_ROLLBACK_ON_FAILURE=true \
     APOLLO_DAEMON=true
 
-ENTRYPOINT ["node", "/opt/mdn-apollo/spoke.mjs"]
+ENTRYPOINT ["/usr/local/bin/apollo-spoke"]

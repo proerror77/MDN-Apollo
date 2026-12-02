@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Trusted release host. Each target has its own kube context and namespace.
+# Trusted release host or Kubernetes Spoke adapter. Each target has its own kube context and namespace.
 set -euo pipefail
-op=$1 target=$2 digest=$3 archive=$4
+op=$1 target=$2 digest=$3 archive=${4:-}
 migration_mode=${MDN_MIGRATION_MODE:-maintenance}
 product_kind=${MDN_PRODUCT_KIND:-solution}
+oci_image=${MDN_OCI_IMAGE:-}
 [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
-[[ $product_kind == solution || $product_kind == engine || $product_kind == overlay || $product_kind == function || $product_kind == bundle ]]
-site=/etc/mdn-deploy/kubernetes/$target
+[[ $product_kind == solution || $product_kind == engine || $product_kind == agent || $product_kind == overlay || $product_kind == function || $product_kind == agent-pack || $product_kind == bundle ]]
+site=${MDN_K8S_SITE_ROOT:-/etc/mdn-deploy/kubernetes}/$target
 # Inherited by the adapter even if the controller exits during a remote command.
 exec 9<"$site"
 flock -x 9
@@ -15,17 +16,43 @@ chart=$(cd "$(dirname "$0")/chart" && pwd)
 k=(kubectl --context "$target" --namespace "$target")
 h=(helm --kube-context "$target" --namespace "$target")
 [[ $("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}') == "$target" ]]
-if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function ) ]]; then
-  # Zero-downtime hot-apply & verification for Overlay / WASM Function small packages under adminSecret:
-  # stages verified package into the shared PVC and executes an in-place apply Job without restarting workload pods.
+
+gateway_deploy() {
+  if "${k[@]}" get deployment eigos-gateway >/dev/null 2>&1; then
+    echo "deployment/eigos-gateway"
+  else
+    echo "deployment/eigos"
+  fi
+}
+
+runtime_deployments() {
+  local d
+  for d in eigos-gateway eigos-worker eigos-indexer eigos; do
+    if "${k[@]}" get deployment "$d" >/dev/null 2>&1; then
+      printf '%s\n' "$d"
+    fi
+  done
+}
+
+if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function || $product_kind == agent-pack ) ]]; then
+  # Zero-downtime hot-apply & verification for Overlay / WASM Function / Agent-Pack small packages under adminSecret:
+  # stages verified package into the shared state dir and executes an in-place apply Job without restarting workload pods.
+  gw_dep=$(gateway_deploy)
   if [[ $op == apply ]]; then
+    [[ -n $archive && -f $archive ]]
     printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
-    active_digest=$("${k[@]}" exec deployment/eigos -c gateway -- cat /opt/eigos/archive-sha256)
+    active_digest=$("${k[@]}" exec "$gw_dep" -c gateway -- cat /opt/eigos/archive-sha256)
     [[ $active_digest =~ ^[a-f0-9]{64}$ ]]
-    active_image=$(cat "$site/../images/$active_digest")
+    if [[ -n $oci_image ]]; then
+      active_image=$oci_image
+    elif [[ -f "$site/../images/$active_digest" ]]; then
+      active_image=$(cat "$site/../images/$active_digest")
+    else
+      active_image=$("${k[@]}" get "$gw_dep" -o "jsonpath={.spec.template.spec.containers[?(@.name=='gateway')].image}")
+    fi
     [[ $active_image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
     hot_values=(-f "$site/values.yaml" --set-string "archiveDigest=$active_digest" --set-string "image=$active_image" --set-string "migrationMode=online" --set-string "packageDigest=$digest")
-    "${k[@]}" exec -i deployment/eigos -c gateway -- sh -ec 'mkdir -p "$EIGOS_STATE_DIR/.incoming" && cat > "$EIGOS_STATE_DIR/.incoming/$1.tar.gz"' -- "$digest" <"$archive"
+    "${k[@]}" exec -i "$gw_dep" -c gateway -- sh -ec 'mkdir -p "$EIGOS_STATE_DIR/.incoming" && cat > "$EIGOS_STATE_DIR/.incoming/$1.tar.gz"' -- "$digest" <"$archive"
     job=$("${h[@]}" template eigos "$chart" "${hot_values[@]}" --set migration=true --set-string "action=apply-$product_kind" |
       "${k[@]}" create -f - -o name)
     deadline=$((SECONDS + 300))
@@ -39,13 +66,18 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     done
     [[ " $state " == *" Complete "* ]]
   fi
-  "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
-  [[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.replicas}') -ge 1 ]]
+  while IFS= read -r dep; do
+    [[ -z $dep ]] && continue
+    "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+    [[ $("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}') -ge 1 ]]
+  done < <(runtime_deployments)
   "$site/health-check" "$digest" >&2
-  "${k[@]}" exec deployment/eigos -c gateway -- node apps/eigos-vm.js verify |
+  "${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify |
     node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
       const [target,digest,kind]=process.argv.slice(1);
-      const directField = kind === "overlay" ? installation.overlayDigest : installation.functionDigest;
+      const directField = kind === "overlay"
+        ? installation.overlayDigest
+        : (kind === "function" ? installation.functionDigest : installation.agentPackDigest);
       const components = installation.components && typeof installation.components === "object"
         ? Object.values(installation.components) : [];
       const matched = directField === digest || components.some(c => c && c.kind === kind && c.archiveDigest === digest);
@@ -56,23 +88,42 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
       console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" "$product_kind"
   exit 0
 fi
-image=$(cat "$site/../images/$digest")
+
+if [[ -n $oci_image ]]; then
+  image=$oci_image
+else
+  image=$(cat "$site/../images/$digest")
+fi
 [[ $image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
 values=(-f "$site/values.yaml" --set-string "archiveDigest=$digest" --set-string "image=$image" --set-string "migrationMode=$migration_mode")
+
 # A controller interruption can leave an independent migration Job running in the cluster.
 jobs=$("${k[@]}" get jobs -l app=eigos-migration -o json)
 node -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
   if(jobs.some(j=>!j.status?.conditions?.some(c=>["Complete","Failed"].includes(c.type)&&c.status==="True"))) process.exit(1)' <<<"$jobs"
+
 if [[ $op == apply ]]; then
-  printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
-  existing=$("${k[@]}" get deployment eigos --ignore-not-found -o name)
+  if [[ -n $archive ]]; then
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
+  elif [[ -z $oci_image ]]; then
+    echo "mdn-kubernetes apply requires an archive path when MDN_OCI_IMAGE is unset" >&2
+    exit 2
+  fi
+  existing_deploys=()
+  while IFS= read -r dep; do
+    [[ -n $dep ]] && existing_deploys+=("$dep")
+  done < <(runtime_deployments)
   action=install
-  if [[ -n $existing ]]; then
+  if (( ${#existing_deploys[@]} > 0 )); then
     action=upgrade
     "$site/before-upgrade" "$digest" >&2
     if [[ $migration_mode == maintenance ]]; then
-      "${k[@]}" scale deployment/eigos --replicas=0 >&2
-      "${k[@]}" rollout status deployment/eigos --timeout=5m >&2
+      for dep in "${existing_deploys[@]}"; do
+        "${k[@]}" scale "deployment/$dep" --replicas=0 >&2
+      done
+      for dep in "${existing_deploys[@]}"; do
+        "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+      done
       # Wait for terminating pods as well, so no old writer can outlive the backup.
       if [[ -n $("${k[@]}" get pods -l app=eigos-runtime -o name) ]]; then
         "${k[@]}" wait --for=delete pod -l app=eigos-runtime --timeout=5m >&2
@@ -96,14 +147,31 @@ if [[ $op == apply ]]; then
 elif [[ $op != verify ]]; then
   exit 2
 fi
-"${k[@]}" rollout status deployment/eigos --timeout=5m >&2
-[[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.replicas}') -ge 1 ]]
-for role in gateway worker indexer; do
-  [[ $("${k[@]}" get deployment eigos -o "jsonpath={.spec.template.spec.containers[?(@.name=='$role')].image}") == "$image" ]]
+
+active_deploys=()
+while IFS= read -r dep; do
+  [[ -n $dep ]] && active_deploys+=("$dep")
+done < <(runtime_deployments)
+[[ ${#active_deploys[@]} -ge 1 ]]
+for dep in "${active_deploys[@]}"; do
+  "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+  [[ $("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}') -ge 1 ]]
 done
-[[ $("${k[@]}" exec deployment/eigos -c gateway -- cat /opt/eigos/archive-sha256) == "$digest" ]]
-"${k[@]}" exec deployment/eigos -c gateway -- test ! -e /var/lib/eigos/migration-in-progress
+
+if "${k[@]}" get deployment eigos-gateway >/dev/null 2>&1; then
+  for role in gateway worker indexer; do
+    [[ $("${k[@]}" get deployment "eigos-$role" -o "jsonpath={.spec.template.spec.containers[?(@.name=='$role')].image}") == "$image" ]]
+  done
+else
+  for role in gateway worker indexer; do
+    [[ $("${k[@]}" get deployment eigos -o "jsonpath={.spec.template.spec.containers[?(@.name=='$role')].image}") == "$image" ]]
+  done
+fi
+
+gw_dep=$(gateway_deploy)
+[[ $("${k[@]}" exec "$gw_dep" -c gateway -- cat /opt/eigos/archive-sha256) == "$digest" ]]
+"${k[@]}" exec "$gw_dep" -c gateway -- test ! -e /var/lib/eigos/migration-in-progress
 "$site/health-check" "$digest" >&2
-"${k[@]}" exec deployment/eigos -c gateway -- node apps/eigos-vm.js verify |
+"${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify |
   node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
     const [target,digest]=process.argv.slice(1); console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"

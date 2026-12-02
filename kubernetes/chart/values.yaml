@@ -1,9 +1,13 @@
-image: ""
-archiveDigest: ""
-stateClaim: eigos-state
-runtimeSecret: eigos-runtime
 adminSecret: eigos-administration
+runtimeSecret: eigos-runtime
+stateClaim: eigos-state
+stateAccessMode: ReadWriteOnce
 migration: false
 migrationMode: maintenance
+migrationTtlSecondsAfterFinished: 3600
 packageDigest: ""
+splitWorkloads: true
 replicas: 1
+gatewayReplicas: null
+workerReplicas: null
+indexerReplicas: null

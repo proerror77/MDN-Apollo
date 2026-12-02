@@ -8,9 +8,21 @@ metadata:
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: {{ .Values.migrationTtlSecondsAfterFinished | default 3600 }}
   template:
     spec:
       {{- include "eigos.pod" . | nindent 6 }}
+      {{- if and .Values.stateClaim (eq (.Values.stateAccessMode | default "ReadWriteOnce") "ReadWriteOnce") (eq (.Values.migrationMode | default "maintenance") "online") }}
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: eigos-runtime
+      {{- end }}
       restartPolicy: Never
       containers:
         - name: migrate
@@ -25,10 +37,10 @@ spec:
               action={{ required "Supply the planned maintenance action" .Values.action | quote }}
               case "$action" in
                 install) test ! -e "$EIGOS_STATE_DIR/installation.json" ;;
-                upgrade|apply-overlay|apply-function) test -f "$EIGOS_STATE_DIR/installation.json" ;;
+                upgrade|apply-overlay|apply-function|apply-agent-pack) test -f "$EIGOS_STATE_DIR/installation.json" ;;
                 *) exit 2 ;;
               esac
-              if [ "$action" = "apply-overlay" ] || [ "$action" = "apply-function" ]; then
+              if [ "$action" = "apply-overlay" ] || [ "$action" = "apply-function" ] || [ "$action" = "apply-agent-pack" ]; then
                 pkg="$EIGOS_STATE_DIR/.incoming/$PACKAGE_DIGEST.tar.gz"
                 test -f "$pkg"
                 node apps/eigos-vm.js "$action" "$pkg"

@@ -1,4 +1,103 @@
 {{- if not .Values.migration }}
+{{- $split := true -}}
+{{- if hasKey .Values "splitWorkloads" -}}
+{{- $split = .Values.splitWorkloads -}}
+{{- end -}}
+{{- $isOnline := eq (.Values.migrationMode | default "maintenance") "online" -}}
+{{- $rwoClaim := and (ne (.Values.stateClaim | default "") "") (eq (.Values.stateAccessMode | default "ReadWriteOnce") "ReadWriteOnce") -}}
+{{- if $split }}
+{{- range $role := list "gateway" "worker" "indexer" }}
+{{- $roleReplicas := $.Values.replicas | default 1 -}}
+{{- if and (eq $role "gateway") (ne $.Values.gatewayReplicas nil) -}}
+{{- $roleReplicas = $.Values.gatewayReplicas -}}
+{{- else if and (eq $role "worker") (ne $.Values.workerReplicas nil) -}}
+{{- $roleReplicas = $.Values.workerReplicas -}}
+{{- else if and (eq $role "indexer") (ne $.Values.indexerReplicas nil) -}}
+{{- $roleReplicas = $.Values.indexerReplicas -}}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eigos-{{ $role }}
+  labels:
+    app: eigos-runtime
+    role: {{ $role }}
+spec:
+  replicas: {{ $roleReplicas }}
+  strategy:
+{{- if $isOnline }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+{{- else }}
+    type: Recreate
+{{- end }}
+  selector:
+    matchLabels:
+      app: eigos-runtime
+      role: {{ $role }}
+  template:
+    metadata:
+      labels:
+        app: eigos-runtime
+        role: {{ $role }}
+      annotations:
+        mdn-foundry/archive: {{ $.Values.archiveDigest | quote }}
+    spec:
+      {{- include "eigos.pod" $ | nindent 6 }}
+      {{- if $rwoClaim }}
+      # Co-locate RWO volume consumers & RollingUpdate surge pods on the volume holder node
+      # so multi-node clusters never deadlock on CSI Multi-Attach errors.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: eigos-runtime
+                  role: gateway
+      {{- else if eq $role "gateway" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: eigos-runtime
+                    role: gateway
+      {{- end }}
+      containers:
+        - name: {{ $role }}
+          {{- include "eigos.container" $ | nindent 10 }}
+          envFrom:
+            - secretRef:
+                name: {{ $.Values.runtimeSecret | quote }}
+          command: [node, apps/eigos-vm.js, {{ $role | quote }}]
+          {{- if eq $role "gateway" }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 3
+          {{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eigos
+spec:
+  selector:
+    app: eigos-runtime
+    role: gateway
+  ports:
+    - port: 3000
+      targetPort: 3000
+{{- else }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,7 +105,7 @@ metadata:
 spec:
   replicas: {{ .Values.replicas | default 1 }}
   strategy:
-{{- if eq (.Values.migrationMode | default "maintenance") "online" }}
+{{- if $isOnline }}
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
@@ -25,6 +124,15 @@ spec:
         mdn-foundry/archive: {{ .Values.archiveDigest | quote }}
     spec:
       {{- include "eigos.pod" . | nindent 6 }}
+      {{- if $rwoClaim }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: eigos-runtime
+      {{- end }}
       containers:
       {{- range list "gateway" "worker" "indexer" }}
         - name: {{ . }}
@@ -52,4 +160,5 @@ spec:
   ports:
     - port: 3000
       targetPort: 3000
+{{- end }}
 {{- end }}

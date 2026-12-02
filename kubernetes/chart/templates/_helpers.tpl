@@ -11,8 +11,12 @@ securityContext:
   fsGroup: 1000
 volumes:
   - name: state
+  {{- if .Values.stateClaim }}
     persistentVolumeClaim:
       claimName: {{ .Values.stateClaim | quote }}
+  {{- else }}
+    emptyDir: {}
+  {{- end }}
 {{- end -}}
 {{- define "eigos.container" -}}
 image: {{ include "eigos.image" . }}
