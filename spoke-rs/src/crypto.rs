@@ -67,6 +67,64 @@ pub fn parse_iso_millis(s: &str) -> Result<i64, String> {
         .map_err(|e| format!("Invalid ISO timestamp '{s}': {e}"))
 }
 
+/// Formats a JSON number identically to ECMAScript `Number::toString(10)` (`JSON.stringify`).
+pub fn ecmascript_number_to_string(num: &serde_json::Number) -> String {
+    if let Some(i) = num.as_i64() {
+        if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&i) {
+            return i.to_string();
+        }
+    }
+    if let Some(u) = num.as_u64() {
+        if u <= 9_007_199_254_740_991 {
+            return u.to_string();
+        }
+    }
+    let Some(val) = num.as_f64() else {
+        return num.to_string();
+    };
+    if !val.is_finite() {
+        return "null".to_string();
+    }
+    if val == 0.0 {
+        return "0".to_string();
+    }
+    let sign = if val.is_sign_negative() { "-" } else { "" };
+    let abs_val = val.abs();
+    // Rust's `{:e}` uses Dragonbox shortest roundtrip decimal representation: `<d>[.<frac>]e<exp>`.
+    let sci = format!("{abs_val:e}");
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return num.to_string();
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return num.to_string();
+    };
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = exp + 1;
+
+    if k <= n && n <= 21 {
+        let zeros = "0".repeat((n - k) as usize);
+        format!("{sign}{digits}{zeros}")
+    } else if 0 < n && n <= 21 {
+        let split_at = n as usize;
+        format!("{sign}{}.{}", &digits[..split_at], &digits[split_at..])
+    } else if -6 < n && n <= 0 {
+        let zeros = "0".repeat((-n) as usize);
+        format!("{sign}0.{zeros}{digits}")
+    } else {
+        let exp_sign = if exp >= 0 { "+" } else { "-" };
+        let exp_abs = exp.unsigned_abs();
+        if k == 1 {
+            format!("{sign}{digits}e{exp_sign}{exp_abs}")
+        } else {
+            format!("{sign}{}.{}e{exp_sign}{exp_abs}", &digits[..1], &digits[1..])
+        }
+    }
+}
+
 /// Deterministic canonical JSON serialization matching `fleet-report.mjs` (`canonicalJson`).
 /// Object keys are sorted in UTF-16 code unit order (identical to JS `Array.prototype.sort()`).
 pub fn canonical_json(value: &Value) -> String {
@@ -79,7 +137,7 @@ pub fn canonical_json(value: &Value) -> String {
                 "false".to_string()
             }
         }
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => ecmascript_number_to_string(n),
         Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
         Value::Array(items) => {
             let rendered: Vec<String> = items.iter().map(canonical_json).collect();
@@ -506,7 +564,7 @@ pub fn assert_step_matches_release_signature(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let step_oci = step.oci_image.as_deref().filter(|s| !s.is_empty());
-    if step_oci != sig_oci {
+    if step_oci.is_some() && step_oci != sig_oci {
         return Err(format!(
             "Refusing rollout: directive ociImage ({:?}) diverges from publisher signature ociImage ({:?})",
             step_oci, sig_oci

@@ -379,7 +379,7 @@ function assertStepMatchesReleaseSignature(step, releaseSignature) {
   }
   const stepOci = step.ociImage ? String(step.ociImage) : null;
   const sigOci = releaseSignature.ociImage ? String(releaseSignature.ociImage) : null;
-  if (stepOci !== sigOci) {
+  if (stepOci !== null && stepOci !== sigOci) {
     throw new Error(
       `Refusing rollout: directive ociImage (${stepOci}) diverges from publisher signature ociImage (${sigOci})`,
     );
@@ -548,7 +548,9 @@ function startRolloutKeepalive({
 }) {
   let stopped = false;
   let inFlightPromise = Promise.resolve();
+  const stopController = new AbortController();
   const interval = Math.max(50, Number(keepaliveMs) || 15000);
+  const reqTimeoutMs = Math.max(500, Math.min(10000, interval));
 
   const timer = setInterval(() => {
     if (stopped) return;
@@ -559,10 +561,12 @@ function startRolloutKeepalive({
         ...reportTemplate,
         reportedAt: kaDate.toISOString(),
       });
+      const signal = AbortSignal.any([stopController.signal, AbortSignal.timeout(reqTimeoutMs)]);
       await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(kaReport),
+        signal,
       }).catch(() => {});
     });
   }, interval);
@@ -571,6 +575,7 @@ function startRolloutKeepalive({
   return async function stopKeepalive() {
     stopped = true;
     clearInterval(timer);
+    stopController.abort();
     await inFlightPromise;
   };
 }
@@ -746,7 +751,7 @@ export async function reconcileOnce(config) {
           ...step,
           kind: stepKind,
           migrationMode: step.migrationMode ?? spokeDefaultMigrationMode(stepKind),
-          ociImage: step.ociImage ?? null,
+          ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
         };
         const archivePath = await pullAndVerifyArtifact({
           baseUrl,
@@ -860,7 +865,7 @@ export async function reconcileOnce(config) {
       }
 
       await stopKeepalive();
-      const postTime = advanceClock(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
+      const postTime = advanceClock(now().getTime());
       const postProbe = await runConfiguredProbes(
         config,
         {
@@ -947,7 +952,7 @@ export async function reconcileOnce(config) {
       }
 
       await stopKeepalive();
-      const failTime = advanceClock(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
+      const failTime = advanceClock(now().getTime());
       const failStatus = rolledBack ? 'degraded' : 'unhealthy';
       const failBlockedReason = `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480);
       const failVerifiedAt = rolledBack ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);

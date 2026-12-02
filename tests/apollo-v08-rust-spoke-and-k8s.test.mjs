@@ -189,7 +189,7 @@ test('v0.8 Rust apollo-spoke E2E against live Hub: Ed25519 heartbeat, streaming 
     kind: 'engine',
     archiveDigest: dFoundry,
     channel: 'release',
-    migration: { mode: 'online', reversible: true },
+    migration: { mode: 'online', reversible: true, backoffFactor: 0.000001, minEpsilon: 1e-7 },
   }, publisher.priv, 'pub-v08');
 
   const sigEigosV2 = signReleaseAttestation({
@@ -536,8 +536,22 @@ setTimeout(() => {
   // Activate batch 0 via reconciler tick.
   await hub.reconciler.reconcileTick();
 
-  // Launch BOTH Rust apollo-spoke AND Node startSpokeDaemon concurrently while ticking Hub reconciler every 220ms!
-  const rsRolloutPromise = execFileAsync(rustSpokeBin, ['--config', rsCfgPath, '--once']);
+  // Launch BOTH Rust apollo-spoke (--daemon --interval-ms=100) AND Node startSpokeDaemon concurrently
+  // while ticking Hub reconciler every 220ms — exercising Rust try_lock_owned() inFlight guard + immediate SIGTERM!
+  const rsDaemonProc = spawn(rustSpokeBin, ['--config', rsCfgPath, '--daemon', '--interval-ms=100'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const rsRolloutPromise = new Promise((resolvePromise, rejectPromise) => {
+    let stdoutBuf = '';
+    rsDaemonProc.stdout.on('data', chunk => {
+      stdoutBuf += chunk.toString('utf8');
+      const nl = stdoutBuf.indexOf('\n');
+      if (nl >= 0) {
+        resolvePromise({ stdout: stdoutBuf.slice(0, nl) });
+      }
+    });
+    rsDaemonProc.once('error', rejectPromise);
+  });
 
   const jsResults = [];
   const jsErrors = [];
@@ -572,6 +586,9 @@ setTimeout(() => {
 
   const [rsExec] = await Promise.all([rsRolloutPromise, jsDaemon.initialPromise, reconcilerLoop]);
   jsDaemon.stop();
+  rsDaemonProc.kill('SIGTERM');
+  const rsDaemonExit = await new Promise(r => rsDaemonProc.once('exit', r));
+  assert.equal(rsDaemonExit, 0);
 
   assert.equal(jsErrors.length, 0);
   assert.equal(JSON.parse(rsExec.stdout).action, 'applied');
@@ -1185,31 +1202,40 @@ test('v0.8 Multi-node Kubernetes Helm chart (splitWorkloads, RWO affinity, state
   assert.match(rwoRendered, /topologyKey: kubernetes\.io\/hostname/);
   assert.match(rwoRendered, /selector:\n    app: eigos-runtime\n    role: gateway/);
 
-  // 3. Multi-node cloud stateless mode (stateClaim="", independent replicas, gateway podAntiAffinity, emptyDir):
+  // 3. Multi-node cloud ReadWriteMany mode (shared stateClaim preserved across Jobs & pods, independent replicas, gateway podAntiAffinity):
   const multiNodeRendered = execFileSync('helm', [
     'template', 'eigos', chartDir,
     '--set-string', `image=${sampleImg}`,
     '--set-string', `archiveDigest=${sampleDigest}`,
-    '--set-string', 'stateClaim=',
+    '--set-string', 'stateAccessMode=ReadWriteMany',
     '--set', 'migrationMode=online',
     '--set', 'gatewayReplicas=3',
     '--set', 'workerReplicas=2',
     '--set', 'indexerReplicas=1',
   ], { encoding: 'utf8' });
 
-  assert.match(multiNodeRendered, /emptyDir: \{\}/);
-  assert.doesNotMatch(multiNodeRendered, /persistentVolumeClaim:/);
+  assert.match(multiNodeRendered, /persistentVolumeClaim:/);
   assert.doesNotMatch(multiNodeRendered, /requiredDuringSchedulingIgnoredDuringExecution:/);
   assert.match(multiNodeRendered, /podAntiAffinity:/);
   assert.match(multiNodeRendered, /replicas: 3/);
   assert.match(multiNodeRendered, /replicas: 2/);
 
-  // 4. Migration Job includes ttlSecondsAfterFinished: 3600 and supports apply-agent-pack
+  // Empty stateClaim must fail closed so migration Jobs & runtime pods never diverge onto isolated emptyDirs!
+  assert.throws(() => execFileSync('helm', [
+    'template', 'eigos', chartDir,
+    '--set-string', `image=${sampleImg}`,
+    '--set-string', `archiveDigest=${sampleDigest}`,
+    '--set-string', 'stateClaim=',
+  ], { stdio: 'pipe' }));
+
+  // 4. Migration Job includes ttlSecondsAfterFinished: 3600, supports apply-agent-pack,
+  //    and uses requiredDuringSchedulingIgnoredDuringExecution (role: gateway) for online non-install RWO Jobs!
   const migRendered = execFileSync('helm', [
     'template', 'eigos', chartDir,
     '--set-string', `image=${sampleImg}`,
     '--set-string', `archiveDigest=${sampleDigest}`,
     '--set', 'migration=true',
+    '--set', 'migrationMode=online',
     '--set-string', 'action=apply-agent-pack',
     '--set-string', `packageDigest=${'c'.repeat(64)}`,
   ], { encoding: 'utf8' });
@@ -1217,6 +1243,18 @@ test('v0.8 Multi-node Kubernetes Helm chart (splitWorkloads, RWO affinity, state
   assert.match(migRendered, /kind: Job/);
   assert.match(migRendered, /ttlSecondsAfterFinished: 3600/);
   assert.match(migRendered, /apply-agent-pack/);
+  assert.match(migRendered, /requiredDuringSchedulingIgnoredDuringExecution:/);
+  assert.match(migRendered, /role: gateway/);
+
+  const migInstallRendered = execFileSync('helm', [
+    'template', 'eigos', chartDir,
+    '--set-string', `image=${sampleImg}`,
+    '--set-string', `archiveDigest=${sampleDigest}`,
+    '--set', 'migration=true',
+    '--set', 'migrationMode=online',
+    '--set-string', 'action=install',
+  ], { encoding: 'utf8' });
+  assert.match(migInstallRendered, /preferredDuringSchedulingIgnoredDuringExecution:/);
 
   // 5. Legacy splitWorkloads=false backward-compatibility
   const legacyRendered = execFileSync('helm', [

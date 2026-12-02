@@ -9,6 +9,7 @@ use apollo_spoke::config::{load_spoke_runtime_config, parse_flags};
 use apollo_spoke::reconcile::reconcile_once;
 use serde_json::json;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 #[tokio::main]
 async fn main() {
@@ -38,9 +39,6 @@ async fn main() {
     };
 
     if runtime_cfg.daemon {
-        // Register OS signal handlers BEFORE the initial reconciliation tick so SIGTERM/SIGINT
-        // arriving during or immediately after the first tick is queued cleanly instead of
-        // terminating with the default signal disposition.
         #[cfg(unix)]
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("register SIGTERM handler");
@@ -50,52 +48,73 @@ async fn main() {
 
         let in_flight = Arc::new(Mutex::new(()));
 
-        let run_tick = |client: reqwest::Client,
-                        cfg: apollo_spoke::config::SpokeRuntimeConfig,
-                        lock: Arc<Mutex<()>>| async move {
-            let Ok(_guard) = lock.try_lock() else {
-                return;
+        let spawn_tick = |client: reqwest::Client,
+                          cfg: apollo_spoke::config::SpokeRuntimeConfig,
+                          lock: Arc<Mutex<()>>|
+         -> Option<JoinHandle<()>> {
+            let Ok(guard) = lock.try_lock_owned() else {
+                return None;
             };
-            match reconcile_once(&client, &cfg).await {
-                Ok(res) => {
-                    println!("{res}");
-                    let _ = std::io::stdout().flush();
+            Some(tokio::spawn(async move {
+                let _guard = guard;
+                match reconcile_once(&client, &cfg).await {
+                    Ok(res) => {
+                        println!("{res}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    Err(err) => {
+                        eprintln!("{}", json!({ "error": err }));
+                        let _ = std::io::stderr().flush();
+                    }
                 }
-                Err(err) => {
-                    eprintln!("{}", json!({ "error": err }));
-                    let _ = std::io::stderr().flush();
-                }
-            }
+            }))
         };
 
-        run_tick(client.clone(), runtime_cfg.clone(), in_flight.clone()).await;
+        let mut active_handle =
+            spawn_tick(client.clone(), runtime_cfg.clone(), in_flight.clone());
 
         let mut ticker = tokio::time::interval(Duration::from_millis(runtime_cfg.interval_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume immediate tick since we already ran the initial reconciliation above.
+        // Consume immediate tick since we already spawned the initial reconciliation above.
         ticker.tick().await;
 
         loop {
             #[cfg(unix)]
             tokio::select! {
                 _ = sigint.recv() => {
+                    if let Some(h) = active_handle.take() {
+                        h.abort();
+                        let _ = h.await;
+                    }
                     break;
                 }
                 _ = sigterm.recv() => {
+                    if let Some(h) = active_handle.take() {
+                        h.abort();
+                        let _ = h.await;
+                    }
                     break;
                 }
                 _ = ticker.tick() => {
-                    run_tick(client.clone(), runtime_cfg.clone(), in_flight.clone()).await;
+                    if let Some(new_handle) = spawn_tick(client.clone(), runtime_cfg.clone(), in_flight.clone()) {
+                        active_handle = Some(new_handle);
+                    }
                 }
             }
 
             #[cfg(not(unix))]
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
+                    if let Some(h) = active_handle.take() {
+                        h.abort();
+                        let _ = h.await;
+                    }
                     break;
                 }
                 _ = ticker.tick() => {
-                    run_tick(client.clone(), runtime_cfg.clone(), in_flight.clone()).await;
+                    if let Some(new_handle) = spawn_tick(client.clone(), runtime_cfg.clone(), in_flight.clone()) {
+                        active_handle = Some(new_handle);
+                    }
                 }
             }
         }

@@ -40,14 +40,15 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_matches_js_key_order_and_escaping() {
+    fn canonical_json_matches_js_key_order_escaping_and_ecmascript_numbers() {
         let input = json!({
             "z": 1,
+            "nums": [0.0, -0.0, 1.0, 0.000001, 0.0000001, 1e20, 1e21, 123.45],
             "a": { "d": true, "b": null, "c": [3, "hello\n\"world\""] }
         });
         assert_eq!(
             canonical_json(&input),
-            r#"{"a":{"b":null,"c":[3,"hello\n\"world\""],"d":true},"z":1}"#
+            r#"{"a":{"b":null,"c":[3,"hello\n\"world\""],"d":true},"nums":[0,0,1,0.000001,1e-7,100000000000000000000,1e+21,123.45],"z":1}"#
         );
     }
 

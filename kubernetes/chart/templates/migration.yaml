@@ -15,6 +15,14 @@ spec:
       {{- if and .Values.stateClaim (eq (.Values.stateAccessMode | default "ReadWriteOnce") "ReadWriteOnce") (eq (.Values.migrationMode | default "maintenance") "online") }}
       affinity:
         podAffinity:
+          {{- if ne (.Values.action | default "") "install" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: eigos-runtime
+                  role: gateway
+          {{- else }}
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
               podAffinityTerm:
@@ -22,6 +30,7 @@ spec:
                 labelSelector:
                   matchLabels:
                     app: eigos-runtime
+          {{- end }}
       {{- end }}
       restartPolicy: Never
       containers:

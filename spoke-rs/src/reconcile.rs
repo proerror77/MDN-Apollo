@@ -20,7 +20,7 @@ use crate::config::{
 use crate::crypto::{
     assert_step_matches_release_signature, build_fleet_report, default_migration_mode,
     format_millis_utc, is_hot_small_package_kind, is_sha256_hex, is_valid_oci_image,
-    parse_iso_millis, sign_artifact_headers, verify_release_attestation, FleetReportInput,
+    sign_artifact_headers, verify_release_attestation, FleetReportInput,
     PublisherKeys, RolloutStepSpec,
 };
 use crate::probes::{is_transient_reqwest_error, run_configured_probes};
@@ -475,14 +475,24 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| default_migration_mode(&kind))
                 .to_string();
-            let oci_image = obj
-                .get("ociImage")
-                .and_then(Value::as_str)
-                .map(String::from);
             let release_signature = obj
                 .get("releaseSignature")
                 .filter(|v| !v.is_null())
                 .cloned();
+            let oci_image = obj
+                .get("ociImage")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    release_signature
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|s| s.get("ociImage"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
             out.push(RolloutStepSpec {
                 order,
                 product,
@@ -528,14 +538,24 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
             .and_then(Value::as_str)
             .unwrap_or_else(|| default_migration_mode(&single_kind))
             .to_string();
-        let oci_image = directive
-            .get("ociImage")
-            .and_then(Value::as_str)
-            .map(String::from);
         let release_signature = directive
             .get("releaseSignature")
             .filter(|v| !v.is_null())
             .cloned();
+        let oci_image = directive
+            .get("ociImage")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                release_signature
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(|s| s.get("ociImage"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
 
         Ok(vec![RolloutStepSpec {
             order: 1,
@@ -778,7 +798,26 @@ pub async fn reconcile_once(
                         private_key_pem: ka_cfg.private_key_pem.clone(),
                         key_id: ka_cfg.key_id.clone(),
                     }) {
-                        let _ = spoke_post_json(&ka_client, &ka_url, &report).await;
+                        let ka_timeout = Duration::from_millis(
+                            ka_cfg.heartbeat_keepalive_ms.clamp(500, 10_000),
+                        );
+                        if let Ok(payload_str) = serde_json::to_string(&report) {
+                            let req_fut = ka_client
+                                .post(&ka_url)
+                                .header("content-type", "application/json")
+                                .header("connection", "close")
+                                .timeout(ka_timeout)
+                                .body(payload_str)
+                                .send();
+                            tokio::select! {
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = req_fut => {}
+                            }
+                        }
                     }
                 }
             }
@@ -821,8 +860,6 @@ pub async fn reconcile_once(
     let mut all_steps_applied = false;
     let mut applied_state_snapshot: Option<LocalState> = None;
     let mut applied_installation_obj = Map::new();
-
-    let initial_reported_ms = parse_iso_millis(&heartbeat_at).unwrap_or(initial_ms);
 
     let rollout_outcome: Result<Value, RolloutFailure> = async {
         for (step, archive_path) in &staged_steps {
@@ -1013,9 +1050,8 @@ pub async fn reconcile_once(
                 .map_err(RolloutFailure::from)?;
         }
 
-        // Stop & join keepalive task BEFORE computing post-rollout timestamp so heartbeats stay strictly ordered.
+        // Signal keepalive task to stop before post-rollout probe timestamping.
         let _ = stop_tx.send(true);
-        let post_candidate_ms = (initial_reported_ms + 1_000).max(Utc::now().timestamp_millis());
         let post_probe_state = LocalState {
             archive_digest: Some(reported_archive_digest),
             ontology_release: post_ontology_release,
@@ -1025,7 +1061,7 @@ pub async fn reconcile_once(
             },
             ..state.clone()
         };
-        let probe_iso = format_millis_utc(post_candidate_ms);
+        let probe_iso = format_millis_utc(Utc::now().timestamp_millis());
         let post_probe = run_configured_probes(client, config, &post_probe_state, &probe_iso).await;
         if let Some(ref p) = post_probe {
             if !p.ok {
@@ -1060,9 +1096,7 @@ pub async fn reconcile_once(
         Ok(probe_meta) => {
             let applied_state = applied_state_snapshot
                 .ok_or_else(|| "Internal missing applied state".to_string())?;
-            let post_reported_at = clock.advance_at_least(
-                (initial_reported_ms + 1_000).max(Utc::now().timestamp_millis()),
-            );
+            let post_reported_at = clock.current_iso();
             let verified_at_iso = probe_meta
                 .get("verifiedAt")
                 .and_then(Value::as_str)
@@ -1211,9 +1245,7 @@ pub async fn reconcile_once(
                 }
             }
 
-            let fail_reported_at = clock.advance_at_least(
-                (initial_reported_ms + 1_000).max(Utc::now().timestamp_millis()),
-            );
+            let fail_reported_at = clock.current_iso();
             let fail_status = if rolled_back { "degraded" } else { "unhealthy" };
             let prefix = if rolled_back {
                 "auto_rolled_back"

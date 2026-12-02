@@ -72,7 +72,20 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     [[ $("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}') -ge 1 ]]
   done < <(runtime_deployments)
   "$site/health-check" "$digest" >&2
-  "${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify |
+  raw_inst=$("${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify)
+  if command -v jq >/dev/null 2>&1; then
+    jq -ce --arg target "$target" --arg digest "$digest" --arg kind "$product_kind" '
+      (if $kind == "overlay" then .overlayDigest
+       elif $kind == "function" then .functionDigest
+       else .agentPackDigest end) as $direct
+      | ((.components // {}) | to_entries | map(.value)) as $comps
+      | if ($direct == $digest) or ($comps | any(.kind == $kind and .archiveDigest == $digest)) then
+          {target: $target, digest: $digest, installation: .}
+        else
+          ("Active installation receipt does not contain " + $kind + " digest " + $digest + "\n" | halt_error(1))
+        end
+    ' <<<"$raw_inst"
+  else
     node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
       const [target,digest,kind]=process.argv.slice(1);
       const directField = kind === "overlay"
@@ -85,7 +98,8 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
         process.stderr.write(`Active installation receipt does not contain ${kind} digest ${digest}\n`);
         process.exit(1);
       }
-      console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" "$product_kind"
+      console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" "$product_kind" <<<"$raw_inst"
+  fi
   exit 0
 fi
 
@@ -99,8 +113,12 @@ values=(-f "$site/values.yaml" --set-string "archiveDigest=$digest" --set-string
 
 # A controller interruption can leave an independent migration Job running in the cluster.
 jobs=$("${k[@]}" get jobs -l app=eigos-migration -o json)
-node -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
-  if(jobs.some(j=>!j.status?.conditions?.some(c=>["Complete","Failed"].includes(c.type)&&c.status==="True"))) process.exit(1)' <<<"$jobs"
+if command -v jq >/dev/null 2>&1; then
+  jq -e '([.items[] | select(((.status.conditions // []) | any((.type == "Complete" or .type == "Failed") and .status == "True")) | not)] | length) == 0' >/dev/null <<<"$jobs"
+else
+  node -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
+    if(jobs.some(j=>!j.status?.conditions?.some(c=>["Complete","Failed"].includes(c.type)&&c.status==="True"))) process.exit(1)' <<<"$jobs"
+fi
 
 if [[ $op == apply ]]; then
   if [[ -n $archive ]]; then
@@ -172,6 +190,10 @@ gw_dep=$(gateway_deploy)
 [[ $("${k[@]}" exec "$gw_dep" -c gateway -- cat /opt/eigos/archive-sha256) == "$digest" ]]
 "${k[@]}" exec "$gw_dep" -c gateway -- test ! -e /var/lib/eigos/migration-in-progress
 "$site/health-check" "$digest" >&2
-"${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify |
+raw_verify=$("${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify)
+if command -v jq >/dev/null 2>&1; then
+  jq -c --arg target "$target" --arg digest "$digest" '{target: $target, digest: $digest, installation: .}' <<<"$raw_verify"
+else
   node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
-    const [target,digest]=process.argv.slice(1); console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest"
+    const [target,digest]=process.argv.slice(1); console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" <<<"$raw_verify"
+fi
