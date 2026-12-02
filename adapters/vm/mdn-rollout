@@ -26,7 +26,7 @@ fi
 
 [[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
-[[ $product_kind == solution || $product_kind == engine || $product_kind == overlay || $product_kind == function || $product_kind == bundle ]]
+[[ $product_kind == solution || $product_kind == engine || $product_kind == agent || $product_kind == overlay || $product_kind == function || $product_kind == agent-pack || $product_kind == bundle ]]
 dest=$base/releases/$digest
 units=("${unit_prefix}@gateway.service" "${unit_prefix}@worker.service" "${unit_prefix}@indexer.service")
 rolling_order=("${unit_prefix}@indexer.service" "${unit_prefix}@worker.service" "${unit_prefix}@gateway.service")
@@ -40,7 +40,7 @@ role_command() {
     -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$workdir" \
     /usr/bin/env "EIGOS_STATE_DIR=$state_dir" "MDN_MIGRATION_MODE=$migration_mode" "$node_bin" "$app_entry" "$@"
 }
-if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function ) ]]; then
+if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function || $product_kind == agent-pack ) ]]; then
   # Zero-downtime hot-apply & verification channel for independent Overlay / WASM Function small packages:
   # operates directly against the live $base/current release with ZERO service stops or restarts.
   [[ -L $base/current ]]
@@ -70,7 +70,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     const fs=require("node:fs");
     const installation=JSON.parse(fs.readFileSync(0,"utf8"));
     const [target,digest,kind]=process.argv.slice(1);
-    const directField = kind === "overlay" ? installation.overlayDigest : installation.functionDigest;
+    const directField = kind === "overlay" ? installation.overlayDigest : (kind === "function" ? installation.functionDigest : installation.agentPackDigest);
     const components = installation.components && typeof installation.components === "object"
       ? Object.values(installation.components) : [];
     const matched = directField === digest || components.some(c => c && c.kind === kind && c.archiveDigest === digest);
@@ -95,7 +95,9 @@ if [[ $op == apply ]]; then
     mkdir "$tmp/package"
     tar -xzf "$tmp/bundle" -C "$tmp/package" --no-same-owner
     "$node_bin" "$tmp/package/install.mjs" "$tmp/installed" >&2
-    (cd "$tmp/installed" && npm ci --omit=dev --ignore-scripts >&2)
+    if [[ ! -d "$tmp/installed/node_modules" && -f "$tmp/installed/package.json" ]]; then
+      (cd "$tmp/installed" && npm ci --prefer-offline --omit=dev --ignore-scripts >&2)
+    fi
     chmod -R a+rX "$tmp/installed"
     mv -T "$tmp/installed" "$dest"
   fi

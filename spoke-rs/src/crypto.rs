@@ -1,0 +1,575 @@
+use std::collections::BTreeMap;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use chrono::{DateTime, SecondsFormat, Utc};
+use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+pub const FLEET_REPORT_FORMAT: &str = "mdn-fleet-report-v1";
+pub const RELEASE_SIGNATURE_FORMAT: &str = "mdn-apollo-release-signature-v1";
+
+pub fn default_migration_mode(kind: &str) -> &'static str {
+    match kind {
+        "overlay" | "function" | "agent-pack" => "online",
+        _ => "maintenance",
+    }
+}
+
+pub fn is_hot_small_package_kind(kind: &str) -> bool {
+    matches!(kind, "overlay" | "function" | "agent-pack")
+}
+
+pub fn is_valid_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'))
+}
+
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn is_valid_oci_image(s: &str) -> bool {
+    let Some((repo, digest_part)) = s.split_once("@sha256:") else {
+        return false;
+    };
+    if repo.is_empty()
+        || repo.contains('@')
+        || repo.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    is_sha256_hex(digest_part)
+}
+
+pub fn format_millis_utc(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub fn parse_iso_millis(s: &str) -> Result<i64, String> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.timestamp_millis())
+        .map_err(|e| format!("Invalid ISO timestamp '{s}': {e}"))
+}
+
+/// Formats a JSON number identically to ECMAScript `Number::toString(10)` (`JSON.stringify`).
+pub fn ecmascript_number_to_string(num: &serde_json::Number) -> String {
+    if let Some(i) = num.as_i64() {
+        if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&i) {
+            return i.to_string();
+        }
+    }
+    if let Some(u) = num.as_u64() {
+        if u <= 9_007_199_254_740_991 {
+            return u.to_string();
+        }
+    }
+    let Some(val) = num.as_f64() else {
+        return num.to_string();
+    };
+    if !val.is_finite() {
+        return "null".to_string();
+    }
+    if val == 0.0 {
+        return "0".to_string();
+    }
+    let sign = if val.is_sign_negative() { "-" } else { "" };
+    let abs_val = val.abs();
+    // Rust's `{:e}` uses Dragonbox shortest roundtrip decimal representation: `<d>[.<frac>]e<exp>`.
+    let sci = format!("{abs_val:e}");
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return num.to_string();
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return num.to_string();
+    };
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = exp + 1;
+
+    if k <= n && n <= 21 {
+        let zeros = "0".repeat((n - k) as usize);
+        format!("{sign}{digits}{zeros}")
+    } else if 0 < n && n <= 21 {
+        let split_at = n as usize;
+        format!("{sign}{}.{}", &digits[..split_at], &digits[split_at..])
+    } else if -6 < n && n <= 0 {
+        let zeros = "0".repeat((-n) as usize);
+        format!("{sign}0.{zeros}{digits}")
+    } else {
+        let exp_sign = if exp >= 0 { "+" } else { "-" };
+        let exp_abs = exp.unsigned_abs();
+        if k == 1 {
+            format!("{sign}{digits}e{exp_sign}{exp_abs}")
+        } else {
+            format!("{sign}{}.{}e{exp_sign}{exp_abs}", &digits[..1], &digits[1..])
+        }
+    }
+}
+
+/// Deterministic canonical JSON serialization matching `fleet-report.mjs` (`canonicalJson`).
+/// Object keys are sorted in UTF-16 code unit order (identical to JS `Array.prototype.sort()`).
+pub fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Value::Number(n) => ecmascript_number_to_string(n),
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        Value::Array(items) => {
+            let rendered: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", rendered.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            let rendered: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    let key_json =
+                        serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                    format!("{key_json}:{}", canonical_json(v))
+                })
+                .collect();
+            format!("{{{}}}", rendered.join(","))
+        }
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn sign_ed25519_base64(bytes: &[u8], private_key_pem: &str) -> Result<String, String> {
+    let signing_key = SigningKey::from_pkcs8_pem(private_key_pem.trim())
+        .map_err(|e| format!("Failed to parse Ed25519 PKCS#8 private key PEM: {e}"))?;
+    let sig: Signature = signing_key.sign(bytes);
+    Ok(BASE64.encode(sig.to_bytes()))
+}
+
+pub fn verify_ed25519_base64(
+    bytes: &[u8],
+    signature_b64: &str,
+    public_key_pem: &str,
+) -> Result<bool, String> {
+    let verifying_key = VerifyingKey::from_public_key_pem(public_key_pem.trim())
+        .map_err(|e| format!("Failed to parse Ed25519 SPKI public key PEM: {e}"))?;
+    let sig_bytes = BASE64
+        .decode(signature_b64.trim())
+        .map_err(|e| format!("Invalid base64 signature: {e}"))?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|e| format!("Invalid Ed25519 signature length: {e}"))?;
+    Ok(verifying_key.verify(bytes, &sig).is_ok())
+}
+
+pub fn sign_artifact_headers(
+    installation_id: &str,
+    digest: &str,
+    private_key_pem: &str,
+    timestamp_iso: &str,
+) -> Result<[(String, String); 3], String> {
+    let payload = format!("{installation_id}\n{timestamp_iso}\n{digest}");
+    let signature = sign_ed25519_base64(payload.as_bytes(), private_key_pem)?;
+    Ok([
+        (
+            "x-apollo-installation".to_string(),
+            installation_id.to_string(),
+        ),
+        ("x-apollo-timestamp".to_string(), timestamp_iso.to_string()),
+        ("x-apollo-signature".to_string(), signature),
+    ])
+}
+
+#[derive(Debug, Clone)]
+pub struct FleetReportInput {
+    pub installation_id: String,
+    pub customer: String,
+    pub stage: String,
+    pub solution: String,
+    pub solution_version: String,
+    pub archive_digest: Option<String>,
+    pub foundry_version: Option<String>,
+    pub ontology_release: Option<String>,
+    pub projection_fingerprint: Option<String>,
+    pub pipeline_digests: Map<String, Value>,
+    pub overlay_digest: Option<String>,
+    pub overlay_config_digest: Option<String>,
+    pub components: Option<Value>,
+    pub health_status: String,
+    pub checks: Value,
+    pub blocked_reason: Option<String>,
+    pub reported_at: String,
+    pub last_verified_at: Option<String>,
+    pub private_key_pem: String,
+    pub key_id: String,
+}
+
+pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
+    if !is_valid_id(&input.installation_id) {
+        return Err("Invalid installationId".to_string());
+    }
+    if !is_valid_id(&input.customer) {
+        return Err("Invalid customer".to_string());
+    }
+    if !is_valid_id(&input.stage) {
+        return Err("Invalid stage".to_string());
+    }
+    parse_iso_millis(&input.reported_at)?;
+    if !is_valid_id(&input.solution) {
+        return Err("Invalid actual.solution".to_string());
+    }
+    if input.solution_version.trim().is_empty() || input.solution_version.len() > 128 {
+        return Err("Invalid actual.solutionVersion".to_string());
+    }
+    if let Some(ref d) = input.archive_digest {
+        if !is_sha256_hex(d) {
+            return Err("Invalid actual.archiveDigest".to_string());
+        }
+    }
+    if let Some(ref d) = input.overlay_digest {
+        if !is_sha256_hex(d) {
+            return Err("Invalid actual.overlayDigest".to_string());
+        }
+    }
+    if let Some(ref d) = input.overlay_config_digest {
+        if !is_sha256_hex(d) {
+            return Err("Invalid actual.overlayConfigDigest".to_string());
+        }
+    }
+    if !matches!(
+        input.health_status.as_str(),
+        "healthy" | "degraded" | "unhealthy" | "unknown"
+    ) {
+        return Err(format!("Invalid health.status: {}", input.health_status));
+    }
+    if let Some(ref lv) = input.last_verified_at {
+        parse_iso_millis(lv)?;
+    }
+    if let Some(ref br) = input.blocked_reason {
+        if br.chars().count() > 500 {
+            return Err("Invalid blockedReason".to_string());
+        }
+    }
+
+    let mut actual = Map::new();
+    actual.insert("solution".to_string(), Value::String(input.solution.clone()));
+    actual.insert(
+        "solutionVersion".to_string(),
+        Value::String(input.solution_version.clone()),
+    );
+    actual.insert(
+        "archiveDigest".to_string(),
+        input
+            .archive_digest
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    actual.insert(
+        "foundryVersion".to_string(),
+        input
+            .foundry_version
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    actual.insert(
+        "ontologyRelease".to_string(),
+        input
+            .ontology_release
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    actual.insert(
+        "pipelineDigests".to_string(),
+        Value::Object(input.pipeline_digests.clone()),
+    );
+    actual.insert(
+        "projectionFingerprint".to_string(),
+        input
+            .projection_fingerprint
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    if let Some(ref ov) = input.overlay_digest {
+        actual.insert("overlayDigest".to_string(), Value::String(ov.clone()));
+    }
+    if let Some(ref ovc) = input.overlay_config_digest {
+        actual.insert("overlayConfigDigest".to_string(), Value::String(ovc.clone()));
+    }
+    if let Some(ref comps) = input.components {
+        if !comps.is_null() {
+            actual.insert("components".to_string(), comps.clone());
+        }
+    }
+
+    let payload = json!({
+        "format": FLEET_REPORT_FORMAT,
+        "installationId": input.installation_id,
+        "customer": input.customer,
+        "stage": input.stage,
+        "reportedAt": input.reported_at,
+        "actual": Value::Object(actual),
+        "health": {
+            "status": input.health_status,
+            "lastVerifiedAt": input.last_verified_at,
+            "checks": input.checks,
+        },
+        "blockedReason": input.blocked_reason,
+    });
+
+    let canonical_bytes = canonical_json(&payload);
+    let sig_value = sign_ed25519_base64(canonical_bytes.as_bytes(), &input.private_key_pem)?;
+
+    let mut signed_obj = payload
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "Internal report serialization error".to_string())?;
+    signed_obj.insert(
+        "signature".to_string(),
+        json!({
+            "algorithm": "ed25519",
+            "keyId": input.key_id,
+            "value": sig_value,
+        }),
+    );
+
+    Ok(Value::Object(signed_obj))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PublisherKeys {
+    SinglePem(String),
+    Keyring(BTreeMap<String, String>),
+}
+
+impl PublisherKeys {
+    pub fn resolve_key(&self, key_id: &str) -> Option<&str> {
+        match self {
+            Self::SinglePem(pem) => Some(pem.as_str()),
+            Self::Keyring(map) => map.get(key_id).map(String::as_str),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedAttestation {
+    pub key_id: String,
+    pub archive_digest: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RolloutStepSpec {
+    pub order: usize,
+    pub product: String,
+    pub kind: String,
+    pub to_version: String,
+    pub archive_digest: String,
+    pub artifact_path: Option<String>,
+    pub migration_mode: String,
+    pub oci_image: Option<String>,
+    pub release_signature: Option<Value>,
+}
+
+pub fn verify_release_attestation(
+    envelope: &Value,
+    publisher_keys: &PublisherKeys,
+) -> Result<VerifiedAttestation, String> {
+    let obj = envelope
+        .as_object()
+        .ok_or_else(|| "Release signature envelope must be a JSON object".to_string())?;
+
+    let format_str = obj
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if format_str != RELEASE_SIGNATURE_FORMAT {
+        return Err(format!("Unsupported release signature format: {format_str}"));
+    }
+
+    let solution = obj
+        .get("solution")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if solution.is_empty() {
+        return Err("Invalid release signature solution".to_string());
+    }
+
+    let solution_version = obj
+        .get("solutionVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if solution_version.is_empty() {
+        return Err("Invalid release signature solutionVersion".to_string());
+    }
+
+    let archive_digest = obj
+        .get("archiveDigest")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !is_sha256_hex(archive_digest) {
+        return Err("Invalid release signature archiveDigest".to_string());
+    }
+
+    let signed_at = obj
+        .get("signedAt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Invalid release signature signedAt".to_string())?;
+    parse_iso_millis(signed_at)?;
+
+    if let Some(oci_val) = obj.get("ociImage") {
+        if !oci_val.is_null() {
+            let oci_str = oci_val
+                .as_str()
+                .ok_or_else(|| "Invalid release signature ociImage".to_string())?;
+            if !is_valid_oci_image(oci_str) {
+                return Err("Invalid release signature ociImage".to_string());
+            }
+        }
+    }
+
+    let sig_obj = obj
+        .get("signature")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing_signature".to_string())?;
+
+    if sig_obj.get("algorithm").and_then(Value::as_str) != Some("ed25519") {
+        return Err("Invalid release signature block".to_string());
+    }
+    let key_id = sig_obj
+        .get("keyId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Invalid release signature block".to_string())?;
+    let sig_value = sig_obj
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Invalid release signature block".to_string())?;
+
+    let Some(pub_pem) = publisher_keys.resolve_key(key_id) else {
+        return Err(format!("unknown_key_id:{key_id}"));
+    };
+
+    let mut payload_map = obj.clone();
+    payload_map.remove("signature");
+    let canonical = canonical_json(&Value::Object(payload_map));
+
+    match verify_ed25519_base64(canonical.as_bytes(), sig_value, pub_pem) {
+        Ok(true) => Ok(VerifiedAttestation {
+            key_id: key_id.to_string(),
+            archive_digest: archive_digest.to_string(),
+        }),
+        Ok(false) => Err("invalid_signature".to_string()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn assert_step_matches_release_signature(
+    step: &RolloutStepSpec,
+    release_signature: &Value,
+) -> Result<(), String> {
+    let Some(sig_obj) = release_signature.as_object() else {
+        return Err("Release signature envelope must be a JSON object".to_string());
+    };
+
+    let sig_digest = sig_obj
+        .get("archiveDigest")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if step.archive_digest != sig_digest {
+        return Err(format!(
+            "Refusing rollout: directive archiveDigest ({}) diverges from publisher signature ({sig_digest})",
+            step.archive_digest
+        ));
+    }
+
+    let sig_solution = sig_obj
+        .get("solution")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if step.product != sig_solution {
+        return Err(format!(
+            "Refusing rollout: directive product ({}) diverges from publisher signature solution ({sig_solution})",
+            step.product
+        ));
+    }
+
+    let sig_version = sig_obj
+        .get("solutionVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if step.to_version.trim() != sig_version {
+        return Err(format!(
+            "Refusing rollout: directive version ({}) diverges from publisher signature solutionVersion ({sig_version})",
+            step.to_version
+        ));
+    }
+
+    let sig_kind = sig_obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("solution");
+    if step.kind != sig_kind {
+        return Err(format!(
+            "Refusing rollout: directive kind ({}) diverges from publisher signature kind ({sig_kind})",
+            step.kind
+        ));
+    }
+
+    let expected_migration_mode = sig_obj
+        .get("migration")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| default_migration_mode(sig_kind));
+    if step.migration_mode != expected_migration_mode {
+        return Err(format!(
+            "Refusing rollout: directive migrationMode ({}) diverges from publisher signature migration mode ({expected_migration_mode})",
+            step.migration_mode
+        ));
+    }
+
+    let sig_oci = sig_obj
+        .get("ociImage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let step_oci = step.oci_image.as_deref().filter(|s| !s.is_empty());
+    if step_oci.is_some() && step_oci != sig_oci {
+        return Err(format!(
+            "Refusing rollout: directive ociImage ({:?}) diverges from publisher signature ociImage ({:?})",
+            step_oci, sig_oci
+        ));
+    }
+
+    Ok(())
+}

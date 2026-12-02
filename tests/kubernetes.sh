@@ -88,13 +88,18 @@ for step in install upgrade online-upgrade; do
   MDN_MIGRATION_MODE="$mode" "$adapter" apply "$target" "$digest" "$bundle" >result
   jq -e --arg cmd "$expected_cmd" --arg mode "$mode" '.installation.release==$cmd and .installation.migrationMode==$mode' result
   if [[ $step == online-upgrade ]]; then
-    [[ $("${k[@]}" get deployment eigos -o 'jsonpath={.spec.strategy.type}') == RollingUpdate ]]
+    for role in gateway worker indexer; do
+      [[ $("${k[@]}" get deployment "eigos-$role" -o 'jsonpath={.spec.strategy.type}') == RollingUpdate ]]
+    done
   fi
   "$adapter" verify "$target" "$digest" "$bundle" >observed
   cmp result observed
 done
-# Verify zero-downtime hot-apply for Overlay and WASM Function small packages WITHOUT restarting the runtime Pod!
-pod_uid_before=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
+# Verify migration Jobs carry ttlSecondsAfterFinished so completed Jobs do not accumulate infinitely.
+[[ $("${k[@]}" get jobs -l app=eigos-migration -o 'jsonpath={.items[0].spec.ttlSecondsAfterFinished}') == "3600" ]]
+
+# Verify zero-downtime hot-apply for Overlay and WASM Function small packages WITHOUT restarting any split runtime Pod!
+pod_uid_before=$("${k[@]}" get pods -l app=eigos-runtime --sort-by=.metadata.name -o 'jsonpath={.items[*].metadata.uid}')
 echo '{"format":"mdn-solution-overlay-v1","customerId":"acme"}' >overlay.json
 tar czf overlay.tar.gz overlay.json
 ov_sha=$(sha256sum overlay.tar.gz | cut -d' ' -f1)
@@ -103,7 +108,7 @@ jq -e --arg sha "$ov_sha" '.installation.overlayDigest==$sha and .digest==$sha' 
 MDN_PRODUCT_KIND=overlay "$adapter" verify "$target" "$ov_sha" overlay.tar.gz >ov_verified
 cmp ov_result ov_verified
 ! MDN_PRODUCT_KIND=overlay "$adapter" verify "$target" "0000000000000000000000000000000000000000000000000000000000000000" overlay.tar.gz >/dev/null 2>&1
-pod_uid_after_ov=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
+pod_uid_after_ov=$("${k[@]}" get pods -l app=eigos-runtime --sort-by=.metadata.name -o 'jsonpath={.items[*].metadata.uid}')
 [[ $pod_uid_before == "$pod_uid_after_ov" ]]
 
 printf '\0asm\x01\x00\x00\x00' >component.wasm
@@ -114,5 +119,19 @@ jq -e --arg sha "$fn_sha" '.installation.functionDigest==$sha and .digest==$sha'
 MDN_PRODUCT_KIND=function "$adapter" verify "$target" "$fn_sha" fn.tar.gz >fn_verified
 cmp fn_result fn_verified
 ! MDN_PRODUCT_KIND=function "$adapter" verify "$target" "0000000000000000000000000000000000000000000000000000000000000000" fn.tar.gz >/dev/null 2>&1
-pod_uid_after_fn=$("${k[@]}" get pods -l app=eigos-runtime -o 'jsonpath={.items[0].metadata.uid}')
+pod_uid_after_fn=$("${k[@]}" get pods -l app=eigos-runtime --sort-by=.metadata.name -o 'jsonpath={.items[*].metadata.uid}')
 [[ $pod_uid_before == "$pod_uid_after_fn" ]]
+
+# Verify direct MDN_OCI_IMAGE rollout without requiring /etc/mdn-deploy/kubernetes/images/$digest or a .tar.gz download!
+echo "oci-direct-upgrade" > fixture/version
+tar czf "$bundle" -C fixture .
+oci_digest=$(sha256sum "$bundle" | cut -d' ' -f1)
+oci_tag=localhost:5100/eigos:oci-direct
+docker build -t "$oci_tag" --build-arg NODE_IMAGE="$base" --build-arg ARCHIVE_SHA256="$oci_digest" -f "$root/kubernetes/Dockerfile" .
+docker push "$oci_tag"
+oci_ref=$(docker inspect "$oci_tag" --format '{{index .RepoDigests 0}}')
+rm -f "$bundle"
+MDN_MIGRATION_MODE=online MDN_PRODUCT_KIND=agent MDN_OCI_IMAGE="$oci_ref" "$adapter" apply "$target" "$oci_digest" "" >oci_result
+jq -e --arg sha "$oci_digest" '.digest==$sha and .installation.migrationMode=="online"' oci_result
+MDN_OCI_IMAGE="$oci_ref" "$adapter" verify "$target" "$oci_digest" "" >oci_verified
+cmp oci_result oci_verified

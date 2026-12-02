@@ -12,7 +12,7 @@ securityContext:
 volumes:
   - name: state
     persistentVolumeClaim:
-      claimName: {{ .Values.stateClaim | quote }}
+      claimName: {{ required "Supply the shared stateClaim PVC name" .Values.stateClaim | quote }}
 {{- end -}}
 {{- define "eigos.container" -}}
 image: {{ include "eigos.image" . }}

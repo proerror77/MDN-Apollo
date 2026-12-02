@@ -6,8 +6,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=apollo-spoke
-Group=apollo-spoke
+# Privilege model aligned with adapters/vm/mdn-rollout:
+# mdn-rollout stages releases under /opt/eigos (MDN_BASE_DIR), coordinates systemd units via systemctl,
+# and drops privileges to the unprivileged service user (MDN_SERVICE_USER=eigos) via systemd-run for all
+# application/migration execution. Running the unit as root under ProtectSystem=strict confines host writes
+# strictly to ReadWritePaths while allowing systemctl/systemd-run orchestration without setuid wrappers.
+# (If running as a dedicated User=apollo-spoke with sudoers delegation to mdn-rollout, omit NoNewPrivileges.)
+User=root
+Group=root
 WorkingDirectory=/opt/mdn-apollo
 EnvironmentFile=-/etc/mdn-apollo/spoke.env
 # Configure via /etc/mdn-apollo/spoke.json (see deploy/spoke.json.example) and/or /etc/mdn-apollo/spoke.env:
@@ -24,15 +30,16 @@ EnvironmentFile=-/etc/mdn-apollo/spoke.env
 #   APOLLO_ROLLBACK_ON_FAILURE=true
 #   APOLLO_HEALTH_URL=http://127.0.0.1:8080/health
 #   APOLLO_DAEMON=true
+# Zero-dependency static Rust binary drop-in (recommended for minimal VM footprint):
+# ExecStart=/usr/local/bin/apollo-spoke --config=/etc/mdn-apollo/spoke.json --daemon
 ExecStart=/usr/bin/node /opt/mdn-apollo/spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon
 Restart=always
 RestartSec=5
 UMask=0077
-NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/mdn-apollo
+ReadWritePaths=/var/lib/mdn-apollo /opt/eigos /var/lib/eigos
 
 [Install]
 WantedBy=multi-user.target

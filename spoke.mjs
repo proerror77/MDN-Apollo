@@ -1,19 +1,47 @@
 #!/usr/bin/env node
-// MDN Apollo Spoke Pull Agent (v0.3.0).
+// MDN Apollo Spoke Pull Agent (v0.8.0).
 // Runs outbound-only from customer VPC/NAT installations:
 // 1. Collects read-only installation receipt, component versions & health status, signs `mdn-fleet-report-v1`.
 // 2. Posts signed heartbeat to Apollo Hub and receives single (`apply`) or multi-step (`apply_plan`) directive.
-// 3. Pulls verified archive bytes per step, verifies SHA-256 + Ed25519 publisher signature, passes MDN_MIGRATION_MODE
-//    to the local adapter, and supports automatic local rollback to the last verified archive on failure.
-import { createPrivateKey, sign as cryptoSign } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+// 3. Streams verified archive bytes directly to disk per step (or verifies signed OCI image digest), verifies SHA-256 +
+//    Ed25519 publisher signature, forwards MDN_MIGRATION_MODE & MDN_OCI_IMAGE to the local adapter asynchronously
+//    while keeping periodic Hub heartbeats alive, and supports automatic local rollback on failure.
+import { createHash, createPrivateKey, sign as cryptoSign } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  chmodSync,
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { buildFleetReport } from './fleet-report.mjs';
-import { defaultMigrationMode, fileSha256, verifySignedArchive } from './signing.mjs';
+import { defaultMigrationMode, verifyReleaseAttestation } from './signing.mjs';
+
+const sha256Regex = /^[a-f0-9]{64}$/;
+const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
+
+export function spokeDefaultMigrationMode(kind = 'solution') {
+  if (kind === 'overlay' || kind === 'function' || kind === 'agent-pack') return 'online';
+  return defaultMigrationMode(kind);
+}
+
+function isHotSmallPackageKind(kind = 'solution') {
+  return kind === 'overlay' || kind === 'function' || kind === 'agent-pack';
+}
 
 function signArtifactHeaders(installationId, digest, privateKeyPem, now = new Date()) {
   const timestamp = now.toISOString();
@@ -65,7 +93,7 @@ export function readLocalState(config) {
   }
 
   return {
-    solution: config.solution ?? release.solutionId ?? receipt.solution,
+    solution: config.solution ?? release.solutionId ?? release.solution ?? receipt.solution,
     solutionVersion: receipt.solutionVersion ?? release.solutionVersion ?? '0.0.0',
     archiveDigest: receipt.digest ?? receipt.archiveDigest ?? null,
     foundryVersion: release.foundry?.version ?? receipt.foundry?.version ?? null,
@@ -174,6 +202,54 @@ async function httpGetProbe(rawUrl, timeoutMs) {
   }
 }
 
+function execCommandAsync(command, args = [], { env = process.env, timeoutMs = 0 } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timer = null;
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    const finish = (err, out) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(out);
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore kill errors if child already exited.
+        }
+        finish(new Error(`Command timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    }
+    child.stdout.on('data', chunk => stdoutChunks.push(chunk));
+    child.stderr.on('data', chunk => stderrChunks.push(chunk));
+    child.on('error', err => finish(err));
+    child.on('close', (code, signal) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code === 0) {
+        finish(null, { stdout, stderr });
+      } else {
+        const detail = stderr.trim() || stdout.trim() || (signal ? `signal ${signal}` : `exit code ${code}`);
+        finish(new Error(`Command failed (${command}): ${detail}`));
+      }
+    });
+  });
+}
+
+async function runAdapterAsync(adapter, args, env) {
+  const { stdout } = await execCommandAsync(adapter, args, { env });
+  return stdout;
+}
+
 export async function runConfiguredProbes(config, state, now = () => new Date()) {
   const probeCfg = config.healthProbes
     ?? config.probes
@@ -235,10 +311,8 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
     const c = commandProbes[i];
     const name = c.name ?? `command_${i}`;
     try {
-      execFileSync(c.command, Array.isArray(c.args) ? c.args : [], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: Math.max(100, Number(c.timeoutMs) || 5000),
+      await execCommandAsync(c.command, Array.isArray(c.args) ? c.args : [], {
+        timeoutMs: Math.max(100, Number(c.timeoutMs) || 5000),
       });
       checks[name] = { ok: true, kind: 'command' };
     } catch (err) {
@@ -296,13 +370,47 @@ function assertStepMatchesReleaseSignature(step, releaseSignature) {
       `Refusing rollout: directive kind (${stepKind}) diverges from publisher signature kind (${sigKind})`,
     );
   }
-  const expectedMigrationMode = releaseSignature.migration?.mode ?? defaultMigrationMode(sigKind);
-  const actualMigrationMode = step.migrationMode ?? defaultMigrationMode(stepKind);
+  const expectedMigrationMode = releaseSignature.migration?.mode ?? spokeDefaultMigrationMode(sigKind);
+  const actualMigrationMode = step.migrationMode ?? spokeDefaultMigrationMode(stepKind);
   if (actualMigrationMode !== expectedMigrationMode) {
     throw new Error(
       `Refusing rollout: directive migrationMode (${actualMigrationMode}) diverges from publisher signature migration mode (${expectedMigrationMode})`,
     );
   }
+  const stepOci = step.ociImage ? String(step.ociImage) : null;
+  const sigOci = releaseSignature.ociImage ? String(releaseSignature.ociImage) : null;
+  if (stepOci !== null && stepOci !== sigOci) {
+    throw new Error(
+      `Refusing rollout: directive ociImage (${stepOci}) diverges from publisher signature ociImage (${sigOci})`,
+    );
+  }
+}
+
+async function streamResponseToFileWithSha256(webBody, destPath) {
+  const hasher = createHash('sha256');
+  const hashPass = new Transform({
+    highWaterMark: 64 * 1024,
+    transform(chunk, _encoding, callback) {
+      hasher.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  const outStream = createWriteStream(destPath, { mode: 0o600, highWaterMark: 64 * 1024 });
+  if (!webBody) {
+    outStream.end();
+    await new Promise((resolvePromise, rejectPromise) => {
+      outStream.on('finish', resolvePromise);
+      outStream.on('error', rejectPromise);
+    });
+    return hasher.digest('hex');
+  }
+  try {
+    await pipeline(Readable.fromWeb(webBody), hashPass, outStream);
+  } catch (err) {
+    rmSync(destPath, { force: true });
+    throw err;
+  }
+  return hasher.digest('hex');
 }
 
 async function pullAndVerifyArtifact({
@@ -311,6 +419,7 @@ async function pullAndVerifyArtifact({
   step,
   archiveDigest,
   artifactPath,
+  ociImage,
   releaseSignature,
   privateKeyPem,
   publisherPublicKeys,
@@ -319,12 +428,42 @@ async function pullAndVerifyArtifact({
   archiveCacheDir,
   now,
 }) {
+  if (typeof archiveDigest !== 'string' || !sha256Regex.test(archiveDigest)) {
+    throw new Error(`Refusing rollout: invalid archiveDigest (${archiveDigest})`);
+  }
+  if (ociImage !== undefined && ociImage !== null && ociImage !== '') {
+    if (typeof ociImage !== 'string' || !ociImageRegex.test(ociImage)) {
+      throw new Error(`Refusing rollout: invalid ociImage digest reference (${ociImage})`);
+    }
+  }
   if ((publisherPublicKeys || requirePublisherSignature) && !releaseSignature) {
     throw new Error('Refusing rollout: Hub directive missing publisher Ed25519 release signature');
   }
   if (releaseSignature && step) {
     assertStepMatchesReleaseSignature(step, releaseSignature);
   }
+  if (publisherPublicKeys || requirePublisherSignature) {
+    if (!publisherPublicKeys) {
+      throw new Error('Refusing rollout: publisher signature required but no publisher public keys configured');
+    }
+    const sigVerified = verifyReleaseAttestation(releaseSignature, publisherPublicKeys);
+    if (!sigVerified.valid) {
+      throw new Error(`Refusing rollout: publisher signature invalid (${sigVerified.reason})`);
+    }
+    if (sigVerified.archiveDigest !== archiveDigest) {
+      throw new Error(
+        `Refusing rollout: directive archiveDigest (${archiveDigest}) diverges from publisher signature (${sigVerified.archiveDigest})`,
+      );
+    }
+  }
+
+  if (!artifactPath) {
+    if (ociImage) {
+      return '';
+    }
+    throw new Error('Refusing rollout: Hub directive missing artifactPath and ociImage');
+  }
+
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
   const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
   const dlRes = await spokeFetch(`${baseUrl}${artifactPath}`, { headers });
@@ -332,28 +471,22 @@ async function pullAndVerifyArtifact({
     const errText = await dlRes.text();
     throw new Error(`Artifact pull failed (${dlRes.status}): ${errText}`);
   }
-  const bytes = Buffer.from(await dlRes.arrayBuffer());
-  writeFileSync(destPath, bytes, { mode: 0o600 });
 
-  const downloadedSha = await fileSha256(destPath);
+  const downloadedSha = await streamResponseToFileWithSha256(dlRes.body, destPath);
   if (downloadedSha !== archiveDigest) {
+    rmSync(destPath, { force: true });
     throw new Error(`Downloaded archive SHA-256 mismatch: expected ${archiveDigest}, got ${downloadedSha}`);
   }
 
-  if (publisherPublicKeys || requirePublisherSignature) {
-    const verified = await verifySignedArchive(destPath, releaseSignature, publisherPublicKeys);
-    if (!verified.valid) {
-      throw new Error(`Refusing rollout: publisher signature invalid (${verified.reason})`);
-    }
-    if (step) {
-      assertStepMatchesReleaseSignature(step, releaseSignature);
-    }
-  }
-
   if (archiveCacheDir) {
-    mkdirSync(archiveCacheDir, { recursive: true });
+    mkdirSync(archiveCacheDir, { recursive: true, mode: 0o700 });
     const cached = join(archiveCacheDir, `${archiveDigest}.tar.gz`);
-    if (!existsSync(cached)) copyFileSync(destPath, cached);
+    if (!existsSync(cached)) {
+      const tmpCached = join(archiveCacheDir, `.tmp.${archiveDigest}.${process.pid}.${Date.now()}.tar.gz`);
+      copyFileSync(destPath, tmpCached);
+      chmodSync(tmpCached, 0o600);
+      renameSync(tmpCached, cached);
+    }
   }
   return destPath;
 }
@@ -384,6 +517,69 @@ export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedAr
   return removed;
 }
 
+function buildAdapterEnv({ migrationMode, productName, productKind, ociImage, isRollback = false }) {
+  const childEnv = { ...process.env };
+  childEnv.MDN_MIGRATION_MODE = migrationMode;
+  if (productName !== undefined && productName !== null) {
+    childEnv.MDN_PRODUCT_NAME = productName;
+  }
+  if (productKind !== undefined && productKind !== null) {
+    childEnv.MDN_PRODUCT_KIND = productKind;
+  }
+  if (ociImage) {
+    childEnv.MDN_OCI_IMAGE = ociImage;
+  } else {
+    delete childEnv.MDN_OCI_IMAGE;
+  }
+  if (isRollback) {
+    childEnv.MDN_ROLLBACK = 'true';
+  } else {
+    delete childEnv.MDN_ROLLBACK;
+  }
+  return childEnv;
+}
+
+function startRolloutKeepalive({
+  baseUrl,
+  keepaliveMs,
+  advanceClock,
+  now,
+  reportTemplate,
+}) {
+  let stopped = false;
+  let inFlightPromise = Promise.resolve();
+  const stopController = new AbortController();
+  const interval = Math.max(50, Number(keepaliveMs) || 15000);
+  const reqTimeoutMs = Math.max(500, Math.min(10000, interval));
+
+  const timer = setInterval(() => {
+    if (stopped) return;
+    inFlightPromise = inFlightPromise.then(async () => {
+      if (stopped) return;
+      const kaDate = advanceClock(now().getTime());
+      const kaReport = buildFleetReport({
+        ...reportTemplate,
+        reportedAt: kaDate.toISOString(),
+      });
+      const signal = AbortSignal.any([stopController.signal, AbortSignal.timeout(reqTimeoutMs)]);
+      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(kaReport),
+        signal,
+      }).catch(() => {});
+    });
+  }, interval);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  return async function stopKeepalive() {
+    stopped = true;
+    clearInterval(timer);
+    stopController.abort();
+    await inFlightPromise;
+  };
+}
+
 export async function reconcileOnce(config) {
   const {
     hubUrl,
@@ -409,7 +605,13 @@ export async function reconcileOnce(config) {
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
   const probeResult = await runConfiguredProbes(config, state, now);
-  const heartbeatAt = now().toISOString();
+  const initialDate = now();
+  let lastReportedMs = initialDate.getTime();
+  const advanceClock = (candidateMs) => {
+    lastReportedMs = Math.max(lastReportedMs + 1, candidateMs);
+    return new Date(lastReportedMs);
+  };
+  const heartbeatAt = initialDate.toISOString();
 
   let effectiveHealthStatus;
   let effectiveLastVerifiedAt;
@@ -485,7 +687,7 @@ export async function reconcileOnce(config) {
   }
 
   const singleKind = directive.kind ?? 'solution';
-  const isHotSmallPackage = directive.action === 'apply' && (singleKind === 'overlay' || singleKind === 'function');
+  const isHotSmallPackage = directive.action === 'apply' && isHotSmallPackageKind(singleKind);
   const steps = directive.action === 'apply_plan'
     ? directive.steps
     : [{
@@ -494,31 +696,83 @@ export async function reconcileOnce(config) {
       kind: singleKind,
       toVersion: directive.productVersion ?? directive.solutionVersion,
       archiveDigest: directive.archiveDigest,
-      artifactPath: directive.artifactPath,
-      migrationMode: directive.migrationMode ?? defaultMigrationMode(singleKind),
+      artifactPath: directive.artifactPath ?? null,
+      ociImage: directive.ociImage ?? null,
+      migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
       releaseSignature: directive.releaseSignature ?? null,
     }];
 
+  const defaultKeepaliveMs = Math.max(100, Math.min(15000, Math.floor((Number(config.intervalMs) || 30000) / 2)));
+  const keepaliveMs = Number(config.heartbeatKeepaliveMs) > 0
+    ? Number(config.heartbeatKeepaliveMs)
+    : defaultKeepaliveMs;
+
+  const stopKeepalive = startRolloutKeepalive({
+    baseUrl,
+    keepaliveMs,
+    advanceClock,
+    now,
+    reportTemplate: {
+      installationId,
+      customer,
+      stage,
+      solution: state.solution,
+      solutionVersion: state.solutionVersion,
+      archiveDigest: state.archiveDigest,
+      foundryVersion: state.foundryVersion,
+      ontologyRelease: state.ontologyRelease,
+      projectionFingerprint: state.projectionFingerprint,
+      overlayDigest: state.overlayDigest ?? undefined,
+      overlayConfigDigest: state.overlayConfigDigest ?? undefined,
+      components: state.components ?? undefined,
+      healthStatus: effectiveHealthStatus,
+      checks: {
+        ...effectiveChecks,
+        _rolloutInProgress: {
+          action: directive.action,
+          targetDigest: directive.archiveDigest,
+        },
+      },
+      blockedReason: effectiveBlockedReason,
+      lastVerifiedAt: effectiveLastVerifiedAt,
+      privateKeyPem,
+      keyId,
+    },
+  });
+
   const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-spoke-'));
   try {
-    // Stage and verify ALL step archives BEFORE mutating anything on the host.
+    // Stage and verify ALL step archives (or signed OCI digests) BEFORE mutating anything on the host.
     const stagedSteps = [];
-    for (const step of steps) {
-      const archivePath = await pullAndVerifyArtifact({
-        baseUrl,
-        installationId,
-        step,
-        archiveDigest: step.archiveDigest,
-        artifactPath: step.artifactPath,
-        releaseSignature: step.releaseSignature,
-        privateKeyPem,
-        publisherPublicKeys,
-        requirePublisherSignature,
-        workDir,
-        archiveCacheDir,
-        now,
-      });
-      stagedSteps.push({ ...step, archivePath });
+    try {
+      for (const step of steps) {
+        const stepKind = step.kind ?? 'solution';
+        const normalizedStep = {
+          ...step,
+          kind: stepKind,
+          migrationMode: step.migrationMode ?? spokeDefaultMigrationMode(stepKind),
+          ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
+        };
+        const archivePath = await pullAndVerifyArtifact({
+          baseUrl,
+          installationId,
+          step: normalizedStep,
+          archiveDigest: normalizedStep.archiveDigest,
+          artifactPath: normalizedStep.artifactPath,
+          ociImage: normalizedStep.ociImage,
+          releaseSignature: normalizedStep.releaseSignature,
+          privateKeyPem,
+          publisherPublicKeys,
+          requirePublisherSignature,
+          workDir,
+          archiveCacheDir,
+          now,
+        });
+        stagedSteps.push({ ...normalizedStep, archivePath });
+      }
+    } catch (pullErr) {
+      await stopKeepalive();
+      throw pullErr;
     }
 
     const updatedComponents = { ...(state.components ?? {}) };
@@ -531,16 +785,17 @@ export async function reconcileOnce(config) {
     try {
       for (const step of stagedSteps) {
         const stepKind = step.kind ?? 'solution';
-        const out = execFileSync(adapter, ['apply', target, step.archiveDigest, step.archivePath], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: {
-            ...process.env,
-            MDN_MIGRATION_MODE: step.migrationMode ?? defaultMigrationMode(stepKind),
-            MDN_PRODUCT_NAME: step.product,
-            MDN_PRODUCT_KIND: stepKind,
-          },
-        });
+        const out = await runAdapterAsync(
+          adapter,
+          ['apply', target, step.archiveDigest, step.archivePath],
+          buildAdapterEnv({
+            migrationMode: step.migrationMode ?? spokeDefaultMigrationMode(stepKind),
+            productName: step.product,
+            productKind: stepKind,
+            ociImage: step.ociImage,
+            isRollback: false,
+          }),
+        );
         const receipt = JSON.parse(out);
         if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
@@ -609,7 +864,8 @@ export async function reconcileOnce(config) {
         }, null, 2) + '\n');
       }
 
-      const postTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
+      await stopKeepalive();
+      const postTime = advanceClock(now().getTime());
       const postProbe = await runConfiguredProbes(
         config,
         {
@@ -676,11 +932,14 @@ export async function reconcileOnce(config) {
         const priorArchive = join(archiveCacheDir, `${state.archiveDigest}.tar.gz`);
         if (existsSync(priorArchive)) {
           try {
-            const rbOut = execFileSync(adapter, ['apply', target, state.archiveDigest, priorArchive], {
-              encoding: 'utf8',
-              stdio: ['ignore', 'pipe', 'pipe'],
-              env: { ...process.env, MDN_MIGRATION_MODE: 'maintenance', MDN_ROLLBACK: 'true' },
-            });
+            const rbOut = await runAdapterAsync(
+              adapter,
+              ['apply', target, state.archiveDigest, priorArchive],
+              buildAdapterEnv({
+                migrationMode: 'maintenance',
+                isRollback: true,
+              }),
+            );
             const rbReceipt = JSON.parse(rbOut);
             if (rbReceipt.target === target && rbReceipt.digest === state.archiveDigest) {
               rolledBack = true;
@@ -692,7 +951,8 @@ export async function reconcileOnce(config) {
         }
       }
 
-      const failTime = new Date(Math.max(Date.parse(initialReport.reportedAt) + 1000, now().getTime()));
+      await stopKeepalive();
+      const failTime = advanceClock(now().getTime());
       const failStatus = rolledBack ? 'degraded' : 'unhealthy';
       const failBlockedReason = `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480);
       const failVerifiedAt = rolledBack ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);
@@ -793,8 +1053,48 @@ export async function reconcileOnce(config) {
       hubResponse: postBody,
     };
   } finally {
+    await stopKeepalive();
     rmSync(workDir, { recursive: true, force: true });
   }
+}
+
+export function startSpokeDaemon(runtimeCfg, {
+  onResult = res => console.log(JSON.stringify(res)),
+  onError = err => console.error(JSON.stringify({ error: err.message })),
+  reconcileFn = reconcileOnce,
+} = {}) {
+  let inFlight = false;
+  let stopped = false;
+  let skippedTicks = 0;
+
+  const tick = async () => {
+    if (stopped || inFlight) {
+      if (inFlight) skippedTicks += 1;
+      return;
+    }
+    inFlight = true;
+    try {
+      const res = await reconcileFn(runtimeCfg);
+      if (!stopped) onResult(res);
+    } catch (err) {
+      if (!stopped) onError(err);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const initialPromise = tick();
+  const timer = setInterval(tick, runtimeCfg.intervalMs);
+
+  return {
+    initialPromise,
+    isInFlight: () => inFlight,
+    getSkippedTicks: () => skippedTicks,
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
 }
 
 function parseFlags(argv) {
@@ -827,7 +1127,11 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY ?? null;
   const privateKeyPem = cfg.privateKeyPem ?? (privateKeyFile ? readFileSync(privateKeyFile, 'utf8') : null);
   const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY ?? null;
-  const publisherPublicKeys = cfg.publisherPublicKeys ?? (publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : null);
+  const rawPubFromFile = publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : null;
+  const publisherPublicKeys = cfg.publisherPublicKeys
+    ?? (rawPubFromFile
+      ? (rawPubFromFile.trim().startsWith('{') ? JSON.parse(rawPubFromFile) : rawPubFromFile)
+      : null);
   const requirePublisherSignature = cfg.requirePublisherSignature !== undefined
     ? Boolean(cfg.requirePublisherSignature)
     : (env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE !== undefined
@@ -839,11 +1143,19 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL ?? null;
   const healthProbes = cfg.healthProbes ?? cfg.probes ?? (env.APOLLO_HEALTH_PROBES ? JSON.parse(env.APOLLO_HEALTH_PROBES) : undefined);
   const intervalMs = Math.max(100, Number(flags['interval-ms'] ?? cfg.intervalMs ?? env.APOLLO_POLL_INTERVAL_MS ?? 30000));
-  const daemon = Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
+  const heartbeatKeepaliveMs = Number(
+    flags['heartbeat-keepalive-ms']
+    ?? cfg.heartbeatKeepaliveMs
+    ?? env.APOLLO_HEARTBEAT_KEEPALIVE_MS
+    ?? Math.max(100, Math.min(15000, Math.floor(intervalMs / 2))),
+  );
+  const daemon = flags.once
+    ? false
+    : Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
 
   if (!hubUrl || !installationId || !customer || !privateKeyPem) {
     throw new Error(
-      'Usage: spoke.mjs --config=/etc/mdn-apollo/spoke.json [--daemon] [--interval-ms=30000] (or set APOLLO_HUB_URL, APOLLO_INSTALLATION_ID, APOLLO_CUSTOMER, APOLLO_SPOKE_PRIVATE_KEY)',
+      'Usage: spoke.mjs --config=/etc/mdn-apollo/spoke.json [--once|--daemon] [--interval-ms=30000] (or set APOLLO_HUB_URL, APOLLO_INSTALLATION_ID, APOLLO_CUSTOMER, APOLLO_SPOKE_PRIVATE_KEY)',
     );
   }
 
@@ -867,6 +1179,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     ...(healthUrl ? { healthUrl } : {}),
     ...(healthProbes !== undefined ? { healthProbes } : {}),
     intervalMs,
+    heartbeatKeepaliveMs,
     daemon,
   };
 }
@@ -876,17 +1189,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const flags = parseFlags(process.argv.slice(2));
   const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
   if (runtimeCfg.daemon) {
-    const loop = async () => {
-      try {
-        console.log(JSON.stringify(await reconcileOnce(runtimeCfg)));
-      } catch (err) {
-        console.error(JSON.stringify({ error: err.message }));
-      }
-    };
-    await loop();
-    const timer = setInterval(loop, runtimeCfg.intervalMs);
+    const runner = startSpokeDaemon(runtimeCfg);
+    await runner.initialPromise;
     const shutdown = () => {
-      clearInterval(timer);
+      runner.stop();
       process.exit(0);
     };
     process.on('SIGTERM', shutdown);
