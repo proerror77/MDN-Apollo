@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const distRoot = resolve('dist');
@@ -23,6 +23,7 @@ const files = [
   'README.md',
   'config.example.json',
   'deploy.mjs',
+  'fleet-store.mjs',
   'fleet.mjs',
   'pg-fleet.mjs',
   'fleet-report.mjs',
@@ -49,6 +50,10 @@ cpSync('kubernetes', resolve(stage, 'kubernetes'), { recursive: true });
 cpSync('deploy', resolve(stage, 'deploy'), { recursive: true });
 cpSync('ui', resolve(stage, 'ui'), { recursive: true });
 cpSync('docs', resolve(stage, 'docs'), { recursive: true });
+
+if (!existsSync(resolve(stage, 'deploy/chart/apollo-hub/Chart.yaml'))) {
+  throw new Error('Expected deploy/chart/apollo-hub/Chart.yaml in staged release package');
+}
 
 const tarball = execFileSync(
   'npm',

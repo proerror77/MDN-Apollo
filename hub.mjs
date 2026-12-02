@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.5.0).
+// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.8.0).
 // Supports PostgreSQL 17 HA backend (--database-url / APOLLO_DATABASE_URL) or zero-dep SQLite (--db / APOLLO_HUB_DB).
 // - /api/v1/* & /metrics : Multi-principal RBAC (viewer/operator/approver/admin) via Bearer token (SHA-256 + timing-safe).
-// - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures (with dual-key rotation support).
+// - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures (fail-closed, dual-key rotation supported).
 // - / & /console/* : Strict-CSP Fleet Console Web UI.
 import { createServer } from 'node:http';
-import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator } from './auth.mjs';
 import { FleetRegistry } from './fleet.mjs';
@@ -20,6 +22,8 @@ import { computePlanDigest } from './solver.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const sha256Regex = /^[a-f0-9]{64}$/;
 const MAX_JSON_BYTES = 1024 * 1024;
+const DEFAULT_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_VERIFIED_ARTIFACT_CACHE = 4096;
 const SPOKE_AUTH_MAX_SKEW_MS = 5 * 60 * 1000;
 
 const CSP_HEADER = [
@@ -75,6 +79,21 @@ function readJsonBody(req) {
   });
 }
 
+function normalizeArtifactRedirectBaseUrl(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') throw new Error('artifactRedirectBaseUrl must be a valid HTTP(S) URL');
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error(`Invalid artifactRedirectBaseUrl: ${raw}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('artifactRedirectBaseUrl must use https:// or http://');
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 export async function verifySpokeArtifactRequest(req, digest, registry, nowMs = Date.now()) {
   const installationId = req.headers['x-apollo-installation'];
   const timestamp = req.headers['x-apollo-timestamp'];
@@ -114,6 +133,8 @@ export function createApolloHubServer({
   databaseUrl = null,
   pgSchema = 'apollo',
   artifactDir = null,
+  artifactRedirectBaseUrl = process.env.APOLLO_ARTIFACT_REDIRECT_BASE_URL ?? null,
+  maxArtifactBytes = Number(process.env.APOLLO_MAX_ARTIFACT_BYTES || DEFAULT_MAX_ARTIFACT_BYTES),
   operatorToken = null,
   principals = [],
   publisherPublicKeys = null,
@@ -133,9 +154,55 @@ export function createApolloHubServer({
   if (!databaseUrl && !dbPath) {
     throw new Error('createApolloHubServer requires either databaseUrl (PostgreSQL) or dbPath (SQLite)');
   }
+  const normalizedRedirectBaseUrl = normalizeArtifactRedirectBaseUrl(artifactRedirectBaseUrl);
+  const effectiveMaxArtifactBytes = Math.max(1024, Number(maxArtifactBytes) || DEFAULT_MAX_ARTIFACT_BYTES);
 
-  const counters = { heartbeats: 0, webhooksOk: 0, webhooksErr: 0 };
+  const counters = { heartbeats: 0, webhooksOk: 0, webhooksErr: 0, artifactHashComputations: 0 };
   const pendingWebhooks = new Set();
+  // Memoizes verified immutable staged archives by `(filePath) -> { ino, size, mtimeMs, digest }`
+  // so multi-hundred-MB archives are never re-hashed across repeated Spoke pulls unless modified on disk.
+  const verifiedArtifactCache = new Map();
+
+  function setCachedVerifiedArtifact(filePath, st, digest) {
+    if (verifiedArtifactCache.size >= MAX_VERIFIED_ARTIFACT_CACHE && !verifiedArtifactCache.has(filePath)) {
+      const oldestKey = verifiedArtifactCache.keys().next().value;
+      if (oldestKey !== undefined) verifiedArtifactCache.delete(oldestKey);
+    }
+    verifiedArtifactCache.set(filePath, {
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      digest,
+    });
+  }
+
+  async function ensureVerifiedArtifact(filePath, expectedDigest) {
+    const st = statSync(filePath);
+    const cached = verifiedArtifactCache.get(filePath);
+    if (
+      cached &&
+      cached.ino === st.ino &&
+      cached.size === st.size &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.digest === expectedDigest
+    ) {
+      return { ok: true, stat: st, fromCache: true };
+    }
+    counters.artifactHashComputations += 1;
+    const actualSha = await fileSha256(filePath);
+    const stAfter = statSync(filePath);
+    if (
+      actualSha !== expectedDigest ||
+      stAfter.ino !== st.ino ||
+      stAfter.size !== st.size ||
+      stAfter.mtimeMs !== st.mtimeMs
+    ) {
+      verifiedArtifactCache.delete(filePath);
+      return { ok: false, stat: stAfter, fromCache: false };
+    }
+    setCachedVerifiedArtifact(filePath, stAfter, actualSha);
+    return { ok: true, stat: stAfter, fromCache: false };
+  }
 
   const onEvent = (event) => {
     const p = dispatchEventWebhooks({
@@ -172,6 +239,10 @@ export function createApolloHubServer({
     return null;
   }
 
+  function hasDeliverableArtifact(digest) {
+    return Boolean(resolveArtifactPath(digest) || normalizedRedirectBaseUrl);
+  }
+
   async function evaluateSpokeDirective(installationId, now) {
     const entry = await registry.statusOne(installationId);
     const desiredDigest = entry.desired.archiveDigest;
@@ -188,6 +259,7 @@ export function createApolloHubServer({
         try {
           const ovRel = await registry.getRelease(ovDigest);
           const ovKind = ovRel?.kind ?? 'overlay';
+          const ovOciImage = ovRel?.ociImage ?? null;
           const ovMigrationMode = ovRel?.migration?.mode ?? defaultMigrationMode(ovKind);
           const ovPlanDigest = ovRel?.solution && ovRel?.solutionVersion
             ? computePlanDigest([{
@@ -196,6 +268,7 @@ export function createApolloHubServer({
               kind: ovKind,
               toVersion: ovRel.solutionVersion,
               archiveDigest: ovDigest,
+              ...(ovOciImage ? { ociImage: ovOciImage } : {}),
               migrationMode: ovMigrationMode,
             }])
             : null;
@@ -205,16 +278,18 @@ export function createApolloHubServer({
             kind: ovKind,
             now,
           });
-          const hasOvArtifact = Boolean(resolveArtifactPath(ovDigest));
+          const hasOvArtifact = hasDeliverableArtifact(ovDigest);
+          const canDeliverOv = hasOvArtifact || Boolean(ovOciImage);
           return {
-            action: hasOvArtifact ? 'apply' : 'blocked',
-            reason: hasOvArtifact ? 'overlay_hot_update_permitted' : 'overlay_artifact_not_staged_on_hub',
+            action: canDeliverOv ? 'apply' : 'blocked',
+            reason: canDeliverOv ? 'overlay_hot_update_permitted' : 'overlay_artifact_not_staged_on_hub',
             kind: ovKind,
             product: ovRel?.solution ?? `overlay:${entry.customer}`,
             productVersion: ovRel?.solutionVersion ?? null,
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
             archiveDigest: ovDigest,
+            ...(ovOciImage ? { ociImage: ovOciImage } : {}),
             ...(ovPlanDigest ? { planDigest: ovPlanDigest } : {}),
             artifactPath: hasOvArtifact ? `/spoke/v1/artifacts/${ovDigest}` : null,
             migrationMode: ovMigrationMode,
@@ -250,13 +325,19 @@ export function createApolloHubServer({
         singleStepPlanDigest = solved.steps.length > 0 ? (solved.planDigest ?? null) : null;
         if (solved.steps.length > 1 || (solved.steps.length === 1 && solved.steps[0].archiveDigest !== desiredDigest)) {
           const planGate = await registry.checkPlanGate(installationId, solved, { now });
-          const allStaged = solved.steps.every(s => Boolean(resolveArtifactPath(s.archiveDigest)));
           const steps = [];
+          let allStaged = true;
           for (const s of solved.steps) {
             const stepRel = await registry.getRelease(s.archiveDigest);
+            const stepOciImage = stepRel?.ociImage ?? s.ociImage ?? null;
+            const stepHasArtifact = hasDeliverableArtifact(s.archiveDigest);
+            if (!stepHasArtifact && !stepOciImage) {
+              allStaged = false;
+            }
             steps.push({
               ...s,
-              artifactPath: `/spoke/v1/artifacts/${s.archiveDigest}`,
+              ...(stepOciImage ? { ociImage: stepOciImage } : {}),
+              artifactPath: stepHasArtifact ? `/spoke/v1/artifacts/${s.archiveDigest}` : null,
               releaseSignature: stepRel?.signature ?? null,
             });
           }
@@ -266,6 +347,7 @@ export function createApolloHubServer({
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
             archiveDigest: desiredDigest,
+            ...(release.ociImage ? { ociImage: release.ociImage } : {}),
             planDigest: solved.planDigest,
             requiresMaintenanceWindow: planGate.requiresMaintenanceWindow,
             steps,
@@ -273,6 +355,7 @@ export function createApolloHubServer({
         }
       }
       const relKind = release?.kind ?? 'solution';
+      const relOciImage = release?.ociImage ?? null;
       const gate = await registry.checkGate(installationId, {
         archiveDigest: desiredDigest,
         planDigest: singleStepPlanDigest,
@@ -280,16 +363,18 @@ export function createApolloHubServer({
         solution: entry.desired.solution,
         now,
       });
-      const hasArtifact = Boolean(resolveArtifactPath(desiredDigest));
+      const hasArtifact = hasDeliverableArtifact(desiredDigest);
+      const canDeliver = hasArtifact || Boolean(relOciImage);
       return {
-        action: hasArtifact ? 'apply' : 'blocked',
-        reason: hasArtifact ? 'rollout_permitted' : 'artifact_not_staged_on_hub',
+        action: canDeliver ? 'apply' : 'blocked',
+        reason: canDeliver ? 'rollout_permitted' : 'artifact_not_staged_on_hub',
         kind: relKind,
         product: release?.solution ?? entry.desired.solution,
         productVersion: release?.solutionVersion ?? entry.desired.solutionVersion,
         solution: entry.desired.solution,
         solutionVersion: entry.desired.solutionVersion,
         archiveDigest: desiredDigest,
+        ...(relOciImage ? { ociImage: relOciImage } : {}),
         ...(singleStepPlanDigest ? { planDigest: singleStepPlanDigest } : {}),
         artifactPath: hasArtifact ? `/spoke/v1/artifacts/${desiredDigest}` : null,
         migrationMode: gate.migrationMode ?? defaultMigrationMode(relKind),
@@ -395,6 +480,59 @@ export function createApolloHubServer({
     createReadStream(filePath).pipe(res);
   }
 
+  async function handleArtifactUpload(req, res, digest) {
+    if (!artifactDir) {
+      req.resume();
+      return sendJson(res, 503, { error: 'Artifact directory is not configured on Hub' });
+    }
+    mkdirSync(artifactDir, { recursive: true });
+    const finalPath = join(artifactDir, `${digest}.tar.gz`);
+    const existed = existsSync(finalPath);
+    const tempPath = join(artifactDir, `.upload-${digest}-${randomUUID()}.tmp`);
+    const hasher = createHash('sha256');
+    let totalBytes = 0;
+    let renamed = false;
+
+    const hashStream = new Transform({
+      transform(chunk, _encoding, callback) {
+        totalBytes += chunk.length;
+        if (totalBytes > effectiveMaxArtifactBytes) {
+          callback(Object.assign(new Error(`Artifact upload exceeds ${effectiveMaxArtifactBytes} byte limit`), { statusCode: 413 }));
+          return;
+        }
+        hasher.update(chunk);
+        callback(null, chunk);
+      },
+    });
+
+    try {
+      const ws = createWriteStream(tempPath, { mode: 0o600 });
+      await pipeline(req, hashStream, ws);
+      const actualDigest = hasher.digest('hex');
+      if (actualDigest !== digest) {
+        return sendJson(res, 400, {
+          error: `Artifact SHA-256 mismatch: expected ${digest}, got ${actualDigest}`,
+          expectedDigest: digest,
+          actualDigest,
+        });
+      }
+      renameSync(tempPath, finalPath);
+      renamed = true;
+      const st = statSync(finalPath);
+      setCachedVerifiedArtifact(finalPath, st, digest);
+      return sendJson(res, existed ? 200 : 201, {
+        ok: true,
+        archiveDigest: digest,
+        size: st.size,
+        artifactPath: `/spoke/v1/artifacts/${digest}`,
+      });
+    } finally {
+      if (!renamed) {
+        rmSync(tempPath, { force: true });
+      }
+    }
+  }
+
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -412,11 +550,11 @@ export function createApolloHubServer({
         });
       }
 
-      // --- Spoke Pull Agent Endpoints (Ed25519 authenticated, dual-key rotation supported) ---
+      // --- Spoke Pull Agent Endpoints (fail-closed Ed25519 authenticated, dual-key rotation supported) ---
       if (method === 'POST' && path === '/spoke/v1/heartbeat') {
         const report = await readJsonBody(req);
         counters.heartbeats += 1;
-        const ingested = await registry.ingestReport(report);
+        const ingested = await registry.ingestReport(report, { requireSignature: true });
         const directive = await evaluateSpokeDirective(report.installationId, nowFn());
         return sendJson(res, 200, { ingested, directive });
       }
@@ -433,18 +571,28 @@ export function createApolloHubServer({
         if (rel?.signature?.signature?.keyId && (await registry._isPublisherKeyRevoked(rel.signature.signature.keyId))) {
           return sendJson(res, 409, { error: `Archive ${digest} signed by revoked publisher key ${rel.signature.signature.keyId}` });
         }
+        if (normalizedRedirectBaseUrl) {
+          res.writeHead(307, {
+            location: `${normalizedRedirectBaseUrl}/${digest}.tar.gz`,
+            'x-apollo-archive-sha256': digest,
+            'cache-control': 'no-store',
+          });
+          return res.end();
+        }
         const filePath = resolveArtifactPath(digest);
         if (!filePath) return sendJson(res, 404, { error: 'Artifact not found' });
-        const actualSha = await fileSha256(filePath);
-        if (actualSha !== digest) return sendJson(res, 500, { error: 'Staged artifact integrity failure' });
-        const stat = statSync(filePath);
+        const verified = await ensureVerifiedArtifact(filePath, digest);
+        if (!verified.ok) return sendJson(res, 500, { error: 'Staged artifact integrity failure' });
         res.writeHead(200, {
           'content-type': 'application/gzip',
-          'content-length': String(stat.size),
+          'content-length': String(verified.stat.size),
           'x-apollo-archive-sha256': digest,
           'cache-control': 'no-store',
         });
-        return createReadStream(filePath).pipe(res);
+        const stream = createReadStream(filePath);
+        stream.on('error', () => res.destroy());
+        res.on('close', () => stream.destroy());
+        return stream.pipe(res);
       }
 
       // --- Fleet Console Static UI ---
@@ -466,7 +614,22 @@ export function createApolloHubServer({
       if (path.startsWith('/api/v1/')) {
         const principal = authenticator.authenticate(req);
         if (!principal) {
+          req.resume();
           return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' });
+        }
+
+        // --- Content-Addressed Streaming Artifact Upload (`operate` RBAC) ---
+        if (method === 'PUT' && path.startsWith('/api/v1/artifacts/')) {
+          if (!requirePerm(principal, 'operate', res)) {
+            req.resume();
+            return;
+          }
+          const putMatch = /^\/api\/v1\/artifacts\/([a-f0-9]{64})$/.exec(path);
+          if (!putMatch) {
+            req.resume();
+            return sendJson(res, 400, { error: 'Invalid artifact SHA-256 digest' });
+          }
+          return await handleArtifactUpload(req, res, putMatch[1]);
         }
 
         if (method === 'GET' && path === '/api/v1/whoami') {
@@ -709,7 +872,8 @@ export function createApolloHubServer({
         // --- Tamper-Evident Audit Chain Verification & Compliance Export ---
         if (method === 'GET' && path === '/api/v1/audit/verify') {
           if (!requirePerm(principal, 'read', res)) return;
-          return sendJson(res, 200, await registry.verifyAuditChain());
+          const full = url.searchParams.get('incremental') !== 'true';
+          return sendJson(res, 200, await registry.verifyAuditChain({ full }));
         }
         if (method === 'GET' && path === '/api/v1/audit/export') {
           if (!requirePerm(principal, 'read', res)) return;
@@ -737,8 +901,11 @@ export function createApolloHubServer({
 
       return sendJson(res, 404, { error: 'Not found' });
     } catch (error) {
-      const code = error.statusCode ?? (/signature verification failed/i.test(error.message) ? 401 : 400);
-      return sendJson(res, code, { error: error.message });
+      const code = error.statusCode ?? (/signature verification failed|signature_required/i.test(error.message) ? 401 : 400);
+      return sendJson(res, code, {
+        error: error.message,
+        ...(error.code ? { code: error.code } : {}),
+      });
     }
   });
 
@@ -747,6 +914,10 @@ export function createApolloHubServer({
     registry,
     reconciler,
     storageBackend,
+    counters,
+    get artifactHashComputations() {
+      return counters.artifactHashComputations;
+    },
     async flushWebhooks() {
       await Promise.all([...pendingWebhooks]);
     },
@@ -795,6 +966,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const pgSchema = flags['pg-schema'] ?? process.env.APOLLO_PG_SCHEMA ?? 'apollo';
   const dbPath = flags.db ?? process.env.APOLLO_HUB_DB ?? null;
   const artifactDir = flags.artifacts ?? process.env.APOLLO_ARTIFACT_DIR ?? null;
+  const artifactRedirectBaseUrl = flags['artifact-redirect-base-url'] ?? process.env.APOLLO_ARTIFACT_REDIRECT_BASE_URL ?? null;
   const operatorToken = process.env.APOLLO_OPERATOR_TOKEN ?? null;
   const principalsFile = flags['principals-file'] ?? process.env.APOLLO_PRINCIPALS_FILE;
   const principals = principalsFile ? JSON.parse(readFileSync(principalsFile, 'utf8')) : [];
@@ -813,6 +985,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     databaseUrl,
     pgSchema,
     artifactDir,
+    artifactRedirectBaseUrl,
     operatorToken,
     principals,
     publisherPublicKeys,
@@ -830,6 +1003,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     pgSchema: databaseUrl ? pgSchema : null,
     dbPath: databaseUrl ? null : dbPath,
     artifactDir,
+    artifactRedirectBaseUrl,
     reconcileIntervalMs,
   }));
 }

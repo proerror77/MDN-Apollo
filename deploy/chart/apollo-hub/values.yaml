@@ -1,0 +1,88 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/proerror77/mdn-apollo/apollo-hub
+  tag: "0.7.0"
+  # Optional immutable sha256 digest (e.g. sha256:0123...); overrides tag when set.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 8090
+  annotations: {}
+
+postgres:
+  # Set either databaseUrl (rendered into chart Secret) or existingSecret + existingSecretKey.
+  databaseUrl: "postgres://apollo:changeme@apollo-postgres:5432/apollo"
+  existingSecret: ""
+  existingSecretKey: "database-url"
+  schema: "apollo"
+
+auth:
+  # Set operatorToken / principalsJson or reference an existingSecret.
+  operatorToken: "replace-with-at-least-16-char-operator-token"
+  principalsJson: ""
+  existingSecret: ""
+  operatorTokenKey: "operator-token"
+  principalsKey: "principals.json"
+
+signing:
+  requireSignature: true
+  publisherPublicKeyPem: ""
+  existingSecret: ""
+  publisherPublicKeyKey: "publisher-public-key.pem"
+
+artifacts:
+  # Optional S3/OSS/CDN base URL for stateless 307 redirects on GET /spoke/v1/artifacts/:digest.
+  redirectBaseUrl: ""
+  maxBytes: 2147483648
+  persistence:
+    enabled: false
+    existingClaim: ""
+    storageClassName: ""
+    accessMode: ReadWriteMany
+    size: 20Gi
+  emptyDirSizeLimit: 10Gi
+
+reconciler:
+  intervalMs: 15000
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+podAnnotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+antiAffinity:
+  enabled: true
+
+nodeSelector: {}
+tolerations: []

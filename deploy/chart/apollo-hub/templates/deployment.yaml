@@ -1,0 +1,189 @@
+{{- $fullName := printf "%s-apollo-hub" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- $dbSecret := ternary .Values.postgres.existingSecret $fullName (ne .Values.postgres.existingSecret "") -}}
+{{- $authSecret := ternary .Values.auth.existingSecret $fullName (ne .Values.auth.existingSecret "") -}}
+{{- $signingSecret := ternary .Values.signing.existingSecret $fullName (ne .Values.signing.existingSecret "") -}}
+{{- $hasPublisherKey := or (ne .Values.signing.existingSecret "") (ne .Values.signing.publisherPublicKeyPem "") -}}
+{{- $hasPrincipals := or (ne .Values.auth.principalsJson "") (and (ne .Values.auth.existingSecret "") (eq .Values.auth.operatorToken "")) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullName }}
+  labels:
+    app.kubernetes.io/name: apollo-hub
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apollo-hub
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        app.kubernetes.io/name: apollo-hub
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.antiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: apollo-hub
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- end }}
+      containers:
+        - name: apollo-hub
+          {{- if .Values.image.digest }}
+          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
+          {{- else }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          {{- end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          env:
+            - name: APOLLO_HUB_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: APOLLO_HUB_HOST
+              value: "0.0.0.0"
+            - name: APOLLO_HUB_PORT
+              value: "8090"
+            - name: APOLLO_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecret }}
+                  key: {{ .Values.postgres.existingSecretKey }}
+            - name: APOLLO_PG_SCHEMA
+              value: {{ .Values.postgres.schema | quote }}
+            - name: APOLLO_RECONCILE_INTERVAL_MS
+              value: {{ .Values.reconciler.intervalMs | quote }}
+            - name: APOLLO_REQUIRE_SIGNATURE
+              value: {{ ternary "true" "false" .Values.signing.requireSignature | quote }}
+            - name: APOLLO_ARTIFACT_DIR
+              value: "/var/lib/mdn-apollo/artifacts"
+            - name: APOLLO_MAX_ARTIFACT_BYTES
+              value: {{ .Values.artifacts.maxBytes | quote }}
+            {{- if .Values.artifacts.redirectBaseUrl }}
+            - name: APOLLO_ARTIFACT_REDIRECT_BASE_URL
+              value: {{ .Values.artifacts.redirectBaseUrl | quote }}
+            {{- end }}
+            {{- if .Values.auth.operatorToken }}
+            - name: APOLLO_OPERATOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecret }}
+                  key: {{ .Values.auth.operatorTokenKey }}
+            {{- end }}
+            {{- if $hasPrincipals }}
+            - name: APOLLO_PRINCIPALS_FILE
+              value: "/etc/mdn-apollo/auth/{{ .Values.auth.principalsKey }}"
+            {{- end }}
+            {{- if $hasPublisherKey }}
+            - name: APOLLO_PUBLISHER_PUBLIC_KEY
+              value: "/etc/mdn-apollo/signing/{{ .Values.signing.publisherPublicKeyKey }}"
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: artifacts
+              mountPath: /var/lib/mdn-apollo/artifacts
+            - name: tmp
+              mountPath: /tmp
+            {{- if $hasPrincipals }}
+            - name: auth-config
+              mountPath: /etc/mdn-apollo/auth
+              readOnly: true
+            {{- end }}
+            {{- if $hasPublisherKey }}
+            - name: signing-keys
+              mountPath: /etc/mdn-apollo/signing
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: artifacts
+          {{- if .Values.artifacts.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ ternary .Values.artifacts.persistence.existingClaim (printf "%s-artifacts" $fullName) (ne .Values.artifacts.persistence.existingClaim "") }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.artifacts.emptyDirSizeLimit }}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        {{- if $hasPrincipals }}
+        - name: auth-config
+          secret:
+            secretName: {{ $authSecret }}
+        {{- end }}
+        {{- if $hasPublisherKey }}
+        - name: signing-keys
+          secret:
+            secretName: {{ $signingSecret }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if and .Values.artifacts.persistence.enabled (eq .Values.artifacts.persistence.existingClaim "") }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ printf "%s-artifacts" $fullName }}
+  labels:
+    app.kubernetes.io/name: apollo-hub
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  accessModes:
+    - {{ .Values.artifacts.persistence.accessMode }}
+  {{- if .Values.artifacts.persistence.storageClassName }}
+  storageClassName: {{ .Values.artifacts.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.artifacts.persistence.size }}
+{{- end }}

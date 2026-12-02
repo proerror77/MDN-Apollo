@@ -40,6 +40,7 @@ export async function exportAirgapBundle({
       solutionVersion,
       kind: release?.kind ?? 'solution',
       archiveDigest,
+      ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
       channel: release?.channel ?? entry.channel,
       foundryVersion: release?.foundryVersion ?? null,
       dependencies: release?.dependencies ?? {},
@@ -62,6 +63,7 @@ export async function exportAirgapBundle({
       solution: entry.desired.solution,
       solutionVersion,
       archiveDigest,
+      ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
       migrationMode: gate.migrationMode ?? 'maintenance',
       expectedPreviousDigest: entry.actual?.archiveDigest ?? null,
     };
@@ -118,6 +120,10 @@ export async function applyAirgapBundle({
   const out = execFileSync(adapter, ['apply', target, manifest.archiveDigest, archivePath], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      ...(releaseSig.ociImage ? { MDN_OCI_IMAGE: releaseSig.ociImage } : {}),
+    },
   });
   const receipt = JSON.parse(out);
   if (receipt.target !== target || receipt.digest !== manifest.archiveDigest) {

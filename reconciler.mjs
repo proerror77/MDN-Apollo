@@ -1,5 +1,5 @@
-// Autonomous Hub Reconciler Loop for MDN Apollo (v0.3.0).
-// Lease-fenced leader execution across 4 reconciliation passes:
+// Autonomous Hub Reconciler Loop for MDN Apollo (v0.8.0).
+// Lease-fenced leader execution with re-entrancy protection (`inFlight` mutex) across 4 passes:
 // 1. Stale/silent spoke detection (halts rolling waves waiting on vanished targets)
 // 2. Pending Change Request TTL expiration
 // 3. Active autonomous wave advancement (canary soak & batch promotion / auto-halt)
@@ -20,6 +20,11 @@ export class ApolloReconciler {
     this.defaultHeartbeatTimeoutSeconds = defaultHeartbeatTimeoutSeconds;
     this.nowFn = nowFn;
     this._timer = null;
+    this._inFlight = null;
+  }
+
+  get inFlight() {
+    return Boolean(this._inFlight);
   }
 
   async acquireLease(nowMs) {
@@ -35,6 +40,19 @@ export class ApolloReconciler {
   }
 
   async reconcileTick({ now = this.nowFn() } = {}) {
+    if (this._inFlight) {
+      return { skipped: true, reason: 'tick_in_flight', hubId: this.hubId };
+    }
+    const runPromise = this._executeReconcileTick({ now }).finally(() => {
+      if (this._inFlight === runPromise) {
+        this._inFlight = null;
+      }
+    });
+    this._inFlight = runPromise;
+    return await runPromise;
+  }
+
+  async _executeReconcileTick({ now }) {
     const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
     const nowMs = nowDate.getTime();
     if (!(await this.acquireLease(nowMs))) {
@@ -75,11 +93,7 @@ export class ApolloReconciler {
     summary.expiredChangeRequests = await this.registry.expirePendingChangeRequests(nowDate);
 
     // 3. Advance active waves (and halt any rolling wave whose active target went stale)
-    const activeWaves = [
-      ...(await this.registry.listWaves({ state: 'pending' })),
-      ...(await this.registry.listWaves({ state: 'rolling' })),
-      ...(await this.registry.listWaves({ state: 'soaking' })),
-    ];
+    const activeWaves = await this.registry.listWaves({ states: ['pending', 'rolling', 'soaking'] });
     for (const wave of activeWaves) {
       const staleActiveTarget = wave.targets.find(
         t => t.batchIndex === wave.currentBatch && ['rolling', 'soaking'].includes(t.state) && staleSet.has(t.installationId),
@@ -95,7 +109,7 @@ export class ApolloReconciler {
 
     // 4. Evaluate Release Channel Auto-Promotion Rules
     const rules = await this.registry.listChannelRules({ enabledOnly: true });
-    const allReleases = await this.registry.listReleases();
+    const allReleases = rules.length > 0 ? await this.registry.listReleases() : [];
     for (const rule of rules) {
       const candidates = allReleases.filter(
         r => r.solution === rule.solution && r.channel === rule.fromChannel && !r.recalled,
@@ -107,7 +121,6 @@ export class ApolloReconciler {
           if (inst.paused || staleSet.has(inst.installationId)) continue;
           if (inst.actual?.archiveDigest !== rel.archiveDigest || inst.healthStatus !== 'healthy') continue;
           if (!inst.lastVerifiedAt) continue;
-          // Check earliest continuous healthy report for this archive digest on this installation
           const healthySinceMs = await this.registry.getContinuousHealthySinceMs(inst.installationId, rel.archiveDigest);
           if (!healthySinceMs) continue;
           if ((nowMs - healthySinceMs) / 1000 >= rule.soakSeconds) {
@@ -136,10 +149,11 @@ export class ApolloReconciler {
   start(intervalMs = 15_000) {
     if (this._timer) return;
     this._timer = setInterval(() => {
+      if (this._inFlight) return;
       void this.reconcileTick().catch(() => {
         // Reconciler errors are non-fatal to the Hub process; next tick retries.
       });
-    }, Math.max(250, intervalMs));
+    }, Math.max(50, intervalMs));
     this._timer.unref?.();
   }
 
@@ -147,6 +161,13 @@ export class ApolloReconciler {
     if (this._timer) {
       clearInterval(this._timer);
       this._timer = null;
+    }
+    if (this._inFlight) {
+      try {
+        await this._inFlight;
+      } catch {
+        // Ignore in-flight tick failure during teardown.
+      }
     }
     await this.releaseLease();
   }

@@ -10,6 +10,11 @@ on:
         description: Existing version tag for the candidate, for example v0.1.0
         type: string
         required: true
+      publish_ghcr_image:
+        description: Also build and push ghcr.io/<repo>/apollo-hub:<tag> container image
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 jobs:
@@ -42,3 +47,30 @@ jobs:
           gh run download "$RUN_ID" -n apollo-release-packs -D candidate
           node scripts/verify-release-packs.mjs candidate "${TAG#v}" "$GITHUB_SHA"
           gh release create "$TAG" --verify-tag --title "MDN Apollo $TAG" --generate-notes candidate/*
+  publish-hub-image:
+    if: github.ref == 'refs/heads/main' && inputs.publish_ghcr_image == true
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    environment: apollo-release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and push GHCR Apollo Hub image
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          IMAGE_REPO="ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')/apollo-hub"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -f deploy/Dockerfile.hub -t "${IMAGE_REPO}:${TAG}" -t "${IMAGE_REPO}:${GITHUB_SHA}" .
+          docker push "${IMAGE_REPO}:${TAG}"
+          docker push "${IMAGE_REPO}:${GITHUB_SHA}"
