@@ -8,8 +8,6 @@ import { createServer } from 'node:http';
 import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator } from './auth.mjs';
 import { FleetRegistry } from './fleet.mjs';
@@ -44,14 +42,34 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
 };
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, { closeConnection = false } = {}) {
   const body = JSON.stringify(payload, null, 2);
+  if (closeConnection) {
+    res.shouldKeepAlive = false;
+  }
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    ...(closeConnection ? { connection: 'close' } : {}),
   });
   res.end(body);
+}
+
+async function drainRequestBounded(req, maxDrainBytes = 4 * 1024 * 1024) {
+  if (req.complete || req.destroyed) return true;
+  let drained = 0;
+  try {
+    for await (const chunk of req) {
+      drained += chunk.length;
+      if (drained > maxDrainBytes) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function readJsonBody(req) {
@@ -446,9 +464,14 @@ export function createApolloHubServer({
     };
   }
 
-  function requirePerm(principal, perm, res) {
+  function requirePerm(principal, perm, res, { closeConnection = false } = {}) {
     if (!authenticator.authorize(principal, perm)) {
-      sendJson(res, 403, { error: `Forbidden: role '${principal.role}' lacks '${perm}' permission` });
+      sendJson(
+        res,
+        403,
+        { error: `Forbidden: role '${principal.role}' lacks '${perm}' permission` },
+        { closeConnection },
+      );
       return false;
     }
     return true;
@@ -482,8 +505,8 @@ export function createApolloHubServer({
 
   async function handleArtifactUpload(req, res, digest) {
     if (!artifactDir) {
-      req.resume();
-      return sendJson(res, 503, { error: 'Artifact directory is not configured on Hub' });
+      await drainRequestBounded(req);
+      return sendJson(res, 503, { error: 'Artifact directory is not configured on Hub' }, { closeConnection: true });
     }
     mkdirSync(artifactDir, { recursive: true });
     const finalPath = join(artifactDir, `${digest}.tar.gz`);
@@ -492,22 +515,58 @@ export function createApolloHubServer({
     const hasher = createHash('sha256');
     let totalBytes = 0;
     let renamed = false;
+    let exceededLimit = false;
+    let drainBytesAfterLimit = 0;
 
-    const hashStream = new Transform({
-      transform(chunk, _encoding, callback) {
-        totalBytes += chunk.length;
-        if (totalBytes > effectiveMaxArtifactBytes) {
-          callback(Object.assign(new Error(`Artifact upload exceeds ${effectiveMaxArtifactBytes} byte limit`), { statusCode: 413 }));
-          return;
-        }
-        hasher.update(chunk);
-        callback(null, chunk);
-      },
+    const ws = createWriteStream(tempPath, { mode: 0o600 });
+    let wsError = null;
+    ws.on('error', err => {
+      wsError = err;
     });
 
     try {
-      const ws = createWriteStream(tempPath, { mode: 0o600 });
-      await pipeline(req, hashStream, ws);
+      for await (const chunk of req) {
+        if (wsError) throw wsError;
+        totalBytes += chunk.length;
+        if (totalBytes > effectiveMaxArtifactBytes) {
+          exceededLimit = true;
+          drainBytesAfterLimit += chunk.length;
+          if (drainBytesAfterLimit > 4 * 1024 * 1024) {
+            break;
+          }
+          continue;
+        }
+        hasher.update(chunk);
+        if (!ws.write(chunk)) {
+          await new Promise((resolveDrain, rejectDrain) => {
+            const onDrain = () => {
+              ws.off('error', onErr);
+              resolveDrain();
+            };
+            const onErr = err => {
+              ws.off('drain', onDrain);
+              rejectDrain(err);
+            };
+            ws.once('drain', onDrain);
+            ws.once('error', onErr);
+          });
+        }
+      }
+      await new Promise((resolveFinish, rejectFinish) => {
+        ws.once('error', rejectFinish);
+        ws.end(() => resolveFinish());
+      });
+      if (wsError) throw wsError;
+
+      if (exceededLimit) {
+        return sendJson(
+          res,
+          413,
+          { error: `Artifact upload exceeds ${effectiveMaxArtifactBytes} byte limit` },
+          { closeConnection: true },
+        );
+      }
+
       const actualDigest = hasher.digest('hex');
       if (actualDigest !== digest) {
         return sendJson(res, 400, {
@@ -527,6 +586,7 @@ export function createApolloHubServer({
         artifactPath: `/spoke/v1/artifacts/${digest}`,
       });
     } finally {
+      ws.destroy();
       if (!renamed) {
         rmSync(tempPath, { force: true });
       }
@@ -614,20 +674,21 @@ export function createApolloHubServer({
       if (path.startsWith('/api/v1/')) {
         const principal = authenticator.authenticate(req);
         if (!principal) {
-          req.resume();
-          return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' });
+          await drainRequestBounded(req);
+          return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' }, { closeConnection: !req.complete });
         }
 
         // --- Content-Addressed Streaming Artifact Upload (`operate` RBAC) ---
         if (method === 'PUT' && path.startsWith('/api/v1/artifacts/')) {
-          if (!requirePerm(principal, 'operate', res)) {
-            req.resume();
+          if (!authenticator.authorize(principal, 'operate')) {
+            await drainRequestBounded(req);
+            requirePerm(principal, 'operate', res, { closeConnection: true });
             return;
           }
           const putMatch = /^\/api\/v1\/artifacts\/([a-f0-9]{64})$/.exec(path);
           if (!putMatch) {
-            req.resume();
-            return sendJson(res, 400, { error: 'Invalid artifact SHA-256 digest' });
+            await drainRequestBounded(req);
+            return sendJson(res, 400, { error: 'Invalid artifact SHA-256 digest' }, { closeConnection: true });
           }
           return await handleArtifactUpload(req, res, putMatch[1]);
         }
@@ -902,10 +963,15 @@ export function createApolloHubServer({
       return sendJson(res, 404, { error: 'Not found' });
     } catch (error) {
       const code = error.statusCode ?? (/signature verification failed|signature_required/i.test(error.message) ? 401 : 400);
-      return sendJson(res, code, {
-        error: error.message,
-        ...(error.code ? { code: error.code } : {}),
-      });
+      return sendJson(
+        res,
+        code,
+        {
+          error: error.message,
+          ...(error.code ? { code: error.code } : {}),
+        },
+        { closeConnection: !req.complete || code === 413 },
+      );
     }
   });
 
