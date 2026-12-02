@@ -41,8 +41,10 @@ artifacts:
   # Optional S3/OSS/CDN base URL for stateless 307 redirects on GET /spoke/v1/artifacts/:digest.
   redirectBaseUrl: ""
   maxBytes: 2147483648
+  # Explicit opt-in only when all releases use ociImage and Hub never stores .tar.gz archives.
+  allowEphemeralMultiReplica: false
   persistence:
-    enabled: false
+    enabled: true
     existingClaim: ""
     storageClassName: ""
     accessMode: ReadWriteMany

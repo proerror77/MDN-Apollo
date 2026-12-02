@@ -385,6 +385,57 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
   const planGate = hub.registry.checkPlanGate('k8s-agents-1', multiPlan);
   assert.equal(planGate.allowed, true);
   assert.equal(planGate.requiresMaintenanceWindow, false);
+
+  // Solution depending on mdn-agents >=0.5.0 with compatibility.agents >=0.5.0 must emit 2-step apply_plan
+  // over /spoke/v1/heartbeat even while installation is still on mdn-agents 0.3.0!
+  const dSolWithAgents = sha('eigos-2.0.0-needs-agents-0.5');
+  const solOci = `ghcr.io/proerror77/eigos:v2.0.0@sha256:${sha('eigos-v2-oci')}`;
+  hub.registry.registerRelease({
+    signatureEnvelope: signReleaseAttestation({
+      solution: 'eigos',
+      solutionVersion: '2.0.0',
+      kind: 'solution',
+      archiveDigest: dSolWithAgents,
+      ociImage: solOci,
+      channel: 'release',
+      dependencies: { 'mdn-agents': '>=0.5.0 <1.0.0' },
+      compatibility: { agents: '>=0.5.0 <1.0.0' },
+      migration: { mode: 'online', reversible: true },
+    }, pubKey.priv, 'pub-1'),
+  });
+  hub.registry.registerInstallation({
+    installationId: 'k8s-sol-agents',
+    customer: 'acme',
+    stage: 'production',
+    channel: 'release',
+    desiredSolution: 'eigos',
+    desiredSolutionVersion: '2.0.0',
+    desiredArchiveDigest: dSolWithAgents,
+    components: { 'mdn-agents': { version: '0.3.0', kind: 'agent' } },
+    publicKeyPem: spokeKey.pub,
+  });
+  const hbPlanRes = await fetch(`${baseUrl}/spoke/v1/heartbeat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(buildFleetReport({
+      installationId: 'k8s-sol-agents',
+      customer: 'acme',
+      stage: 'production',
+      solution: 'eigos',
+      solutionVersion: '1.0.0',
+      archiveDigest: sha('eigos-1.0.0'),
+      components: { 'mdn-agents': { version: '0.3.0', kind: 'agent' } },
+      healthStatus: 'healthy',
+      privateKeyPem: spokeKey.priv,
+    })),
+  });
+  assert.equal(hbPlanRes.status, 200);
+  const hbPlanBody = await hbPlanRes.json();
+  assert.equal(hbPlanBody.directive.action, 'apply_plan');
+  assert.deepEqual(hbPlanBody.directive.steps.map(s => `${s.product}@${s.toVersion}`), [
+    'mdn-agents@0.5.0',
+    'eigos@2.0.0',
+  ]);
 });
 
 test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed heartbeat, O(Δ) audit cache, and reconciler inFlight guard', async t => {
@@ -455,6 +506,38 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
     }),
     /blocked private\/metadata IP 169\.254\.169\.254/i,
   );
+
+  // Hanging 302 redirect webhook must destroy socket immediately without leaking an open connection
+  let redirectSocketClosed = false;
+  let notifySocketClose;
+  const socketClosedPromise = new Promise(r => { notifySocketClose = r; });
+  const redirectServer = createServer((req, res) => {
+    req.socket.on('close', () => {
+      redirectSocketClosed = true;
+      notifySocketClose();
+    });
+    res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+    res.flushHeaders();
+    // Intentionally leave response body open without calling res.end()!
+  });
+  await new Promise(r => redirectServer.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await new Promise(r => redirectServer.close(r));
+  });
+  const redirHookPort = redirectServer.address().port;
+  await assert.rejects(
+    () => deliverWebhook(`http://localhost:${redirHookPort}/redir`, {
+      allowLoopback: true,
+      timeoutMs: 2000,
+      lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+    }),
+    /Webhook redirect blocked \(HTTP 302\)/,
+  );
+  await Promise.race([
+    socketClosedPromise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Redirect socket leaked')), 250)),
+  ]);
+  assert.equal(redirectSocketClosed, true);
 
   // dispatchEventWebhooks end-to-end with pinned lookupFn
   hub.registry.registerWebhook({
@@ -613,6 +696,21 @@ test('Apollo v0.8 (4): Hub HA Helm chart renders multi-replica Deployment, Servi
   assert.match(rendered, /fieldPath: metadata\.name/);
   assert.match(rendered, /name: APOLLO_ARTIFACT_REDIRECT_BASE_URL/);
   assert.match(rendered, /readOnlyRootFilesystem: true/);
+
+  // Default values (replicaCount=2, persistence.enabled=true) render shared ReadWriteMany PVC
+  const defaultRendered = execFileSync('helm', ['template', 'ha-default', chartDir], { encoding: 'utf8' });
+  assert.match(defaultRendered, /kind: PersistentVolumeClaim/);
+  assert.match(defaultRendered, /ReadWriteMany/);
+
+  // Multi-replica with persistence=false and empty redirectBaseUrl MUST fail fast instead of deploying split-brain emptyDir
+  assert.throws(
+    () => execFileSync(
+      'helm',
+      ['template', 'bad-ha', chartDir, '--set', 'replicaCount=2', '--set', 'artifacts.persistence.enabled=false'],
+      { encoding: 'utf8', stdio: 'pipe' },
+    ),
+    /requires shared artifact delivery/i,
+  );
 });
 
 const pgDatabaseUrl = process.env.APOLLO_TEST_DATABASE_URL ?? null;

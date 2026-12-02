@@ -231,7 +231,8 @@ export async function deliverWebhook(
       (res) => {
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400) {
-          res.resume();
+          res.destroy();
+          req.destroy();
           finish(new Error(`Webhook redirect blocked (HTTP ${status})`));
           return;
         }
@@ -241,6 +242,15 @@ export async function deliverWebhook(
           received += chunk.length;
           if (received <= MAX_WEBHOOK_RESPONSE_BYTES) {
             chunks.push(chunk);
+          } else {
+            res.destroy();
+            req.destroy();
+            finish(null, {
+              status,
+              ok: status >= 200 && status < 300,
+              pinnedAddress: pinnedRecords[0].address,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
           }
         });
         res.on('end', () => {

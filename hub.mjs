@@ -10,6 +10,7 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSyn
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator } from './auth.mjs';
+import { ADDON_PRODUCT_KINDS } from './fleet-store.mjs';
 import { FleetRegistry } from './fleet.mjs';
 import { assertSafeWebhookUrl, dispatchEventWebhooks, renderPrometheusMetrics } from './observability.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
@@ -326,16 +327,13 @@ export function createApolloHubServer({
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     try {
-      await registry.checkGate(installationId, {
-        archiveDigest: desiredDigest,
-        solution: entry.desired.solution,
-        now,
-        bypassWindow: true,
-        bypassApproval: true,
-      });
       const release = await registry.getRelease(desiredDigest);
       let singleStepPlanDigest = null;
       if (release) {
+        const rootKind = release.kind ?? 'solution';
+        if (!ADDON_PRODUCT_KINDS.has(rootKind) && release.solution && release.solution !== entry.desired.solution) {
+          throw new Error(`Promotion blocked: Release solution ${release.solution} does not match installation solution ${entry.desired.solution}`);
+        }
         const solved = await registry.solvePlan(installationId, {
           targetProduct: release.solution ?? entry.desired.solution,
           targetDigest: desiredDigest,

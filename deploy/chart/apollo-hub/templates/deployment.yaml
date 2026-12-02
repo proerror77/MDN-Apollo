@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.artifacts.persistence.enabled) (eq .Values.artifacts.redirectBaseUrl "") (not .Values.artifacts.allowEphemeralMultiReplica) -}}
+{{- fail "apollo-hub: replicaCount > 1 requires shared artifact delivery: set artifacts.persistence.enabled=true (ReadWriteMany PVC), artifacts.redirectBaseUrl (S3/OSS/OCI 307 redirect), or artifacts.allowEphemeralMultiReplica=true (OCI-only deployments)" -}}
+{{- end -}}
 {{- $fullName := printf "%s-apollo-hub" .Release.Name | trunc 63 | trimSuffix "-" -}}
 {{- $dbSecret := ternary .Values.postgres.existingSecret $fullName (ne .Values.postgres.existingSecret "") -}}
 {{- $authSecret := ternary .Values.auth.existingSecret $fullName (ne .Values.auth.existingSecret "") -}}
