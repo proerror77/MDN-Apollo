@@ -17,7 +17,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
@@ -26,6 +26,44 @@ const OCI_IMAGE_REGEX = /^[^\s@]+@sha256:[a-f0-9]{64}$/i;
 const UNIT_NAME_REGEX = /^[a-zA-Z0-9@_][a-zA-Z0-9@_.:-]{0,127}$/;
 const K8S_NAME_REGEX = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/;
 const K8S_CONTAINER_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+const DEFAULT_SAFE_PACKS_ROOTS = [
+  '/var/lib/mdn-agents',
+  '/opt/mdn-agents',
+  '/var/lib/eigos',
+  '/opt/eigos',
+];
+const BANNED_SYSTEM_PREFIXES = [
+  '/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/boot',
+  '/dev',
+  '/proc',
+  '/sys',
+  '/root',
+  '/run',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/private/etc',
+];
+const BANNED_EXACT_DIRS = new Set([
+  '/',
+  '/var',
+  '/var/lib',
+  '/var/tmp',
+  '/opt',
+  '/tmp',
+  '/home',
+  '/Users',
+  '/private',
+  '/private/var',
+  '/private/tmp',
+]);
 
 export const DEFAULT_VM_UNITS = ['mdn-agents-api.service', 'mdn-agents-worker.service'];
 export const DEFAULT_K8S_DEPLOYMENTS = [
@@ -96,6 +134,221 @@ export function resolveSafeRelativePath(rootDir, relPath, label = 'path') {
     }
   }
   return candidate;
+}
+
+function normalizeCanonicalAbsPosixPath(rawPath, label = 'path') {
+  if (typeof rawPath !== 'string') {
+    throw new Error(`Invalid ${label}: must be a non-empty string`);
+  }
+  if (CONTROL_CHAR_REGEX.test(rawPath)) {
+    throw new Error(`Invalid ${label}: control characters are not allowed`);
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed !== rawPath) {
+    throw new Error(`Invalid ${label}: empty or padded path is not allowed`);
+  }
+  if (!trimmed.startsWith('/')) {
+    throw new Error(`Invalid ${label}: must be an absolute path (${trimmed})`);
+  }
+  if (trimmed.includes('\\') || trimmed.includes('//')) {
+    throw new Error(`Invalid ${label}: non-canonical separators are not allowed (${trimmed})`);
+  }
+  const segments = trimmed.split('/').slice(1);
+  if (segments.some(seg => seg === '..' || seg === '.')) {
+    throw new Error(`Invalid ${label}: path traversal or dot segments are not allowed (${trimmed})`);
+  }
+  const withoutTrailing = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+  const canonical = posix.normalize(withoutTrailing);
+  if (canonical !== withoutTrailing) {
+    throw new Error(`Invalid ${label}: path is not canonical (${trimmed})`);
+  }
+  if (BANNED_EXACT_DIRS.has(canonical)) {
+    throw new Error(`Invalid ${label}: system directory "${canonical}" is not allowed`);
+  }
+  if (BANNED_SYSTEM_PREFIXES.some(prefix => canonical === prefix || canonical.startsWith(`${prefix}/`))) {
+    throw new Error(`Invalid ${label}: system path "${canonical}" is not allowed`);
+  }
+  return canonical;
+}
+
+function expandRealRootCandidates(rootPath) {
+  const out = new Set([rootPath]);
+  try {
+    if (existsSync(rootPath)) {
+      const real = realpathSync(rootPath);
+      if (real && !BANNED_EXACT_DIRS.has(real)) {
+        out.add(real);
+      }
+    }
+  } catch {
+    // Ignore unresolvable root on non-existing parent.
+  }
+  return out;
+}
+
+function resolveDeepestExistingRealPath(absPath) {
+  const suffix = [];
+  let cur = absPath;
+  while (cur && cur !== '/' && !existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    suffix.unshift(cur.slice(parent === '/' ? 1 : parent.length + 1));
+    cur = parent;
+  }
+  if (!cur || !existsSync(cur)) return absPath;
+  try {
+    const realBase = realpathSync(cur);
+    return suffix.length > 0 ? join(realBase, ...suffix) : realBase;
+  } catch {
+    return absPath;
+  }
+}
+
+export function validatePackTargetDir(
+  rawDir,
+  {
+    allowedRoots = null,
+    env = process.env,
+    allowExplicitOverride = true,
+    requireInsideRoot = true,
+  } = {},
+) {
+  const canonical = normalizeCanonicalAbsPosixPath(rawDir, 'agentPack.hotReload.targetDir');
+  const resolvedCandidate = resolveDeepestExistingRealPath(canonical);
+  if (
+    BANNED_EXACT_DIRS.has(resolvedCandidate) ||
+    BANNED_SYSTEM_PREFIXES.some(prefix => resolvedCandidate === prefix || resolvedCandidate.startsWith(`${prefix}/`))
+  ) {
+    throw new Error(`Invalid agentPack.hotReload.targetDir: resolves into system path (${resolvedCandidate})`);
+  }
+
+  if (!requireInsideRoot) {
+    return canonical;
+  }
+
+  const rootPool = new Set();
+  const baseRoots = Array.isArray(allowedRoots) ? allowedRoots : DEFAULT_SAFE_PACKS_ROOTS;
+  for (const r of baseRoots) {
+    const normRoot = normalizeCanonicalAbsPosixPath(r, 'allowedPacksRoot');
+    for (const cand of expandRealRootCandidates(normRoot)) rootPool.add(cand);
+  }
+  if (env?.MDN_AGENTS_PACKS_ROOT && String(env.MDN_AGENTS_PACKS_ROOT).trim()) {
+    const normEnvRoot = normalizeCanonicalAbsPosixPath(String(env.MDN_AGENTS_PACKS_ROOT).trim(), 'MDN_AGENTS_PACKS_ROOT');
+    for (const cand of expandRealRootCandidates(normEnvRoot)) rootPool.add(cand);
+  }
+  if (env?.MDN_STATE_DIR && String(env.MDN_STATE_DIR).trim()) {
+    const normState = normalizeCanonicalAbsPosixPath(String(env.MDN_STATE_DIR).trim(), 'MDN_STATE_DIR');
+    for (const cand of expandRealRootCandidates(normState)) rootPool.add(cand);
+  }
+
+  const candidates = new Set([canonical, resolvedCandidate]);
+  for (const cand of candidates) {
+    for (const root of rootPool) {
+      if (cand.startsWith(`${root}/`)) {
+        return canonical;
+      }
+    }
+  }
+
+  if (allowExplicitOverride && env?.MDN_AGENTS_PACKS_DIR && String(env.MDN_AGENTS_PACKS_DIR).trim()) {
+    const normOverride = normalizeCanonicalAbsPosixPath(String(env.MDN_AGENTS_PACKS_DIR).trim(), 'MDN_AGENTS_PACKS_DIR');
+    const overrideReal = resolveDeepestExistingRealPath(normOverride);
+    const overrideCandidates = new Set([normOverride, overrideReal]);
+    for (const cand of candidates) {
+      for (const ov of overrideCandidates) {
+        if (cand === ov || cand.startsWith(`${ov}/`)) {
+          return canonical;
+        }
+      }
+    }
+  }
+
+  throw new Error(
+    `Invalid agentPack.hotReload.targetDir: "${canonical}" is outside allowed safe packs roots`,
+  );
+}
+
+export function validateVerifyEndpoint(rawEndpoint) {
+  if (typeof rawEndpoint !== 'string' || !rawEndpoint) {
+    throw new Error('Invalid agentPack.hotReload.verifyEndpoint: must be a non-empty string');
+  }
+  if (CONTROL_CHAR_REGEX.test(rawEndpoint) || /\s/.test(rawEndpoint)) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: whitespace or control characters are not allowed`);
+  }
+  if (!rawEndpoint.startsWith('/') || rawEndpoint.startsWith('//')) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: must start with a single "/" (${rawEndpoint})`);
+  }
+  if (rawEndpoint.includes('@') || rawEndpoint.includes('\\') || rawEndpoint.includes('://')) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: forbidden authority or scheme token (${rawEndpoint})`);
+  }
+  const pathOnly = rawEndpoint.split(/[?#]/, 1)[0];
+  if (pathOnly.split('/').some(seg => seg === '..')) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: path traversal is not allowed (${rawEndpoint})`);
+  }
+  const sentinelBase = 'http://127.0.0.1:8787';
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint, sentinelBase);
+  } catch (err) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: ${err.message}`);
+  }
+  if (parsed.origin !== sentinelBase || parsed.username !== '' || parsed.password !== '' || !parsed.pathname.startsWith('/')) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: origin mismatch (${rawEndpoint})`);
+  }
+  return rawEndpoint;
+}
+
+export function buildSafeVerifyUrl(baseUrl, endpoint) {
+  const safeEndpoint = validateVerifyEndpoint(endpoint);
+  if (typeof baseUrl !== 'string' || !baseUrl.trim() || CONTROL_CHAR_REGEX.test(baseUrl)) {
+    throw new Error(`Invalid API base URL: ${baseUrl}`);
+  }
+  let base;
+  try {
+    base = new URL(baseUrl.trim());
+  } catch (err) {
+    throw new Error(`Invalid API base URL "${baseUrl}": ${err.message}`);
+  }
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') {
+    throw new Error(`Unsupported API base URL protocol: ${base.protocol}`);
+  }
+  const resolvedAgainstOrigin = new URL(safeEndpoint, base);
+  if (resolvedAgainstOrigin.origin !== base.origin) {
+    throw new Error(`Verify endpoint "${safeEndpoint}" escapes API base origin ${base.origin}`);
+  }
+  const combined = new URL(`${base.href.replace(/\/+$/, '')}${safeEndpoint}`);
+  if (combined.origin !== base.origin) {
+    throw new Error(`Combined verify URL escapes API base origin ${base.origin}`);
+  }
+  return combined.href;
+}
+
+export function assertNoSymlinksRecursive(rootDir, label = 'directory') {
+  if (!rootDir || !existsSync(rootDir)) {
+    throw new Error(`Missing ${label}: ${rootDir}`);
+  }
+  const rootStat = lstatSync(rootDir);
+  if (rootStat.isSymbolicLink()) {
+    throw new Error(`Symlink is not allowed as ${label} root: ${rootDir}`);
+  }
+  if (!rootStat.isDirectory()) {
+    throw new Error(`Expected directory for ${label}: ${rootDir}`);
+  }
+  const walk = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const entryPath = join(dir, name);
+      const st = lstatSync(entryPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Symlink is not allowed in ${label}: ${relative(rootDir, entryPath)}`);
+      }
+      if (st.isDirectory()) {
+        walk(entryPath);
+      } else if (!st.isFile()) {
+        throw new Error(`Unsupported special file in ${label}: ${relative(rootDir, entryPath)}`);
+      }
+    }
+  };
+  walk(rootDir);
 }
 
 function stripYamlComment(line) {
@@ -342,6 +595,7 @@ export function parseK8sDeploymentsOverride(raw) {
 }
 
 export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
+  assertNoSymlinksRecursive(releaseDir, 'agent release archive');
   const descPath = join(releaseDir, 'release-descriptor.json');
   if (!existsSync(descPath)) {
     throw new Error(`Missing release-descriptor.json in ${releaseDir}`);
@@ -411,6 +665,20 @@ export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
     throw new Error(`Invalid agentPack.hotReload.extractSubdir: ${extractSubdir}`);
   }
 
+  const rawTargetDir = typeof hotReload.targetDir === 'string' && hotReload.targetDir.trim()
+    ? hotReload.targetDir.trim()
+    : DEFAULT_AGENT_PACK_CONFIG.targetDir;
+  const validatedTargetDir = validatePackTargetDir(rawTargetDir, {
+    env,
+    allowExplicitOverride: false,
+    requireInsideRoot: true,
+  });
+
+  const rawVerifyEndpoint = typeof hotReload.verifyEndpoint === 'string' && hotReload.verifyEndpoint.trim()
+    ? hotReload.verifyEndpoint.trim()
+    : DEFAULT_AGENT_PACK_CONFIG.verifyEndpoint;
+  const validatedVerifyEndpoint = validateVerifyEndpoint(rawVerifyEndpoint);
+
   return {
     solution,
     solutionVersion,
@@ -440,17 +708,14 @@ export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
     agentPack: {
       solution: String(packSpec.solution || DEFAULT_AGENT_PACK_CONFIG.solution).trim(),
       extractSubdir,
-      targetDir: typeof hotReload.targetDir === 'string' && hotReload.targetDir.trim()
-        ? hotReload.targetDir.trim()
-        : DEFAULT_AGENT_PACK_CONFIG.targetDir,
-      verifyEndpoint: typeof hotReload.verifyEndpoint === 'string' && hotReload.verifyEndpoint.trim()
-        ? hotReload.verifyEndpoint.trim()
-        : DEFAULT_AGENT_PACK_CONFIG.verifyEndpoint,
+      targetDir: validatedTargetDir,
+      verifyEndpoint: validatedVerifyEndpoint,
     },
   };
 }
 
 export function parsePackCatalog(extractedDir, { extractSubdir = 'packs', productName = null } = {}) {
+  assertNoSymlinksRecursive(extractedDir, 'agent-pack archive');
   const catalogPath = join(extractedDir, 'pack-catalog.json');
   if (!existsSync(catalogPath)) {
     throw new Error(`Missing pack-catalog.json in ${extractedDir}`);
@@ -511,12 +776,24 @@ function writeJsonAtomic(filePath, data) {
   renameSync(tmpPath, filePath);
 }
 
-export function installPackVm(extractedDir, packsDir, digest, { extractSubdir = 'packs', productName = null } = {}) {
+export function installPackVm(
+  extractedDir,
+  packsDir,
+  digest,
+  { extractSubdir = 'packs', productName = null, allowedRoots = null, env = process.env } = {},
+) {
   if (!SHA256_REGEX.test(digest)) {
     throw new Error(`Invalid agent-pack digest: ${digest}`);
   }
+  assertNoSymlinksRecursive(extractedDir, 'agent-pack archive');
+  const validatedPacksDir = validatePackTargetDir(packsDir, {
+    allowedRoots,
+    env,
+    allowExplicitOverride: true,
+    requireInsideRoot: true,
+  });
   const catalog = parsePackCatalog(extractedDir, { extractSubdir, productName });
-  const absPacksDir = resolve(packsDir);
+  const absPacksDir = resolve(validatedPacksDir);
   const parentDir = dirname(absPacksDir);
   const releasesDir = join(parentDir, '.packs-releases');
   mkdirSync(releasesDir, { recursive: true, mode: 0o755 });
@@ -529,9 +806,16 @@ export function installPackVm(extractedDir, packsDir, digest, { extractSubdir = 
     cpSync(srcPacks, stageDir, { recursive: true });
     cpSync(join(extractedDir, 'pack-catalog.json'), join(stageDir, 'pack-catalog.json'));
     const schemasSrc = join(extractedDir, 'schemas');
-    if (existsSync(schemasSrc) && statSync(schemasSrc).isDirectory()) {
-      cpSync(schemasSrc, join(stageDir, 'schemas'), { recursive: true });
+    if (existsSync(schemasSrc)) {
+      const schemasStat = lstatSync(schemasSrc);
+      if (schemasStat.isSymbolicLink()) {
+        throw new Error('Symlink is not allowed for agent-pack schemas/');
+      }
+      if (schemasStat.isDirectory()) {
+        cpSync(schemasSrc, join(stageDir, 'schemas'), { recursive: true });
+      }
     }
+    assertNoSymlinksRecursive(stageDir, 'staged agent-pack');
     chmodTreeReadable(stageDir);
 
     if (existsSync(finalReleaseDir)) {
@@ -587,6 +871,7 @@ export function prepareK8sOverlay(sourceOverlayDir, destOverlayDir, {
   deployments,
   defaultRepository = null,
 }) {
+  assertNoSymlinksRecursive(sourceOverlayDir, 'kustomize overlay');
   const { normalized, repository, digest } = splitOciImage(ociImage);
   const validDeps = validateK8sDeployments(deployments);
   const depMap = new Map(validDeps.map(d => [d.name, d.container]));
@@ -607,7 +892,7 @@ export function prepareK8sOverlay(sourceOverlayDir, destOverlayDir, {
     if (!entry.endsWith('.yaml') && !entry.endsWith('.yml')) continue;
     if (entry === 'kustomization.yaml' || entry === 'kustomization.yml') continue;
     const filePath = join(destOverlayDir, entry);
-    if (!statSync(filePath).isFile()) continue;
+    if (!lstatSync(filePath).isFile()) continue;
     const original = readFileSync(filePath, 'utf8');
     const docs = original.split(/^---\s*$/m);
     let fileChanged = false;
@@ -620,44 +905,121 @@ export function prepareK8sOverlay(sourceOverlayDir, destOverlayDir, {
       if (!expectedContainer) return doc;
 
       const lines = doc.split('\n');
-      let inContainers = false;
-      let containersIndent = -1;
-      let currentContainer = null;
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
         const indent = line.match(/^ */)[0].length;
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        if (trimmed === 'containers:') {
-          inContainers = true;
-          containersIndent = indent;
-          currentContainer = null;
-          continue;
-        }
-        if (inContainers && indent <= containersIndent && !trimmed.startsWith('-')) {
-          inContainers = false;
-          currentContainer = null;
-          continue;
-        }
-        if (inContainers) {
-          const containerMatch = trimmed.match(/^-\s*name:\s*["']?([a-z0-9-]+)["']?$/);
-          if (containerMatch) {
-            currentContainer = containerMatch[1];
-            continue;
+        const trimmed = stripYamlComment(line).trim();
+        if (trimmed !== 'containers:') continue;
+
+        const containersIndent = indent;
+        let blockEnd = i + 1;
+        while (blockEnd < lines.length) {
+          const t = stripYamlComment(lines[blockEnd]).trim();
+          if (t) {
+            const ind = lines[blockEnd].match(/^ */)[0].length;
+            if (ind < containersIndent || (ind === containersIndent && !t.startsWith('-') && t !== '-')) {
+              break;
+            }
           }
-          if (currentContainer === expectedContainer) {
-            const imgMatch = line.match(/^([ \t]*image:\s*)(.+)$/);
+          blockEnd += 1;
+        }
+
+        // Determine the exact indentation level of list items directly under `containers:`.
+        let itemDashIndent = -1;
+        for (let j = i + 1; j < blockEnd; j += 1) {
+          const t = stripYamlComment(lines[j]).trim();
+          if (!t) continue;
+          if (t === '-' || t.startsWith('- ')) {
+            itemDashIndent = lines[j].match(/^ */)[0].length;
+            break;
+          }
+        }
+        if (itemDashIndent < 0) {
+          i = blockEnd - 1;
+          continue;
+        }
+
+        const itemStarts = [];
+        for (let j = i + 1; j < blockEnd; j += 1) {
+          const t = stripYamlComment(lines[j]).trim();
+          if (!t) continue;
+          const ind = lines[j].match(/^ */)[0].length;
+          if (ind === itemDashIndent && (t === '-' || t.startsWith('- '))) {
+            itemStarts.push(j);
+          }
+        }
+
+        for (let s = 0; s < itemStarts.length; s += 1) {
+          const startIdx = itemStarts[s];
+          const endIdx = s + 1 < itemStarts.length ? itemStarts[s + 1] : blockEnd;
+
+          const startLine = lines[startIdx];
+          const dashPrefixMatch = startLine.slice(itemDashIndent).match(/^-[ \t]*/);
+          const afterDashRaw = startLine.slice(itemDashIndent + (dashPrefixMatch ? dashPrefixMatch[0].length : 1));
+          const afterDashClean = stripYamlComment(afterDashRaw).trim();
+
+          let directFieldIndent = -1;
+          if (afterDashClean) {
+            directFieldIndent = itemDashIndent + (dashPrefixMatch ? dashPrefixMatch[0].length : 2);
+          } else {
+            for (let k = startIdx + 1; k < endIdx; k += 1) {
+              const t = stripYamlComment(lines[k]).trim();
+              if (!t) continue;
+              const ind = lines[k].match(/^ */)[0].length;
+              if (ind > itemDashIndent) {
+                directFieldIndent = ind;
+                break;
+              }
+            }
+          }
+
+          let containerName = null;
+          let imageLineIdx = -1;
+
+          if (afterDashClean) {
+            const firstKv = splitKeyValue(afterDashClean);
+            if (firstKv) {
+              if (firstKv.key === 'name') {
+                containerName = String(parseYamlScalar(firstKv.rest) ?? '').trim();
+              } else if (firstKv.key === 'image') {
+                imageLineIdx = startIdx;
+              }
+            }
+          }
+
+          if (directFieldIndent >= 0) {
+            for (let k = startIdx + 1; k < endIdx; k += 1) {
+              const t = stripYamlComment(lines[k]).trim();
+              if (!t) continue;
+              const ind = lines[k].match(/^ */)[0].length;
+              if (ind !== directFieldIndent) continue;
+              if (t === '-' || t.startsWith('- ')) continue;
+              const kv = splitKeyValue(t);
+              if (!kv) continue;
+              if (kv.key === 'name') {
+                containerName = String(parseYamlScalar(kv.rest) ?? '').trim();
+              } else if (kv.key === 'image') {
+                imageLineIdx = k;
+              }
+            }
+          }
+
+          if (containerName === expectedContainer && imageLineIdx >= 0) {
+            const imgLine = lines[imageLineIdx];
+            const imgMatch = imgLine.match(/^([ \t]*(?:-[ \t]+)?image:[ \t]*)([^#\n]+?)([ \t]*#.*)?$/);
             if (imgMatch) {
               const rawImg = imgMatch[2].trim().replace(/^["']|["']$/g, '');
               const rawRepo = rawImg.includes('@')
                 ? rawImg.slice(0, rawImg.indexOf('@'))
                 : (rawImg.lastIndexOf(':') > rawImg.lastIndexOf('/') ? rawImg.slice(0, rawImg.lastIndexOf(':')) : rawImg);
               if (rawRepo) discoveredRepos.add(rawRepo);
-              lines[i] = `${imgMatch[1]}${normalized}`;
+              lines[imageLineIdx] = `${imgMatch[1]}${normalized}${imgMatch[3] || ''}`;
               fileChanged = true;
             }
           }
         }
+
+        i = blockEnd - 1;
       }
       return lines.join('\n');
     });
@@ -714,6 +1076,7 @@ function buildVmReceipt({
   packsDir,
   packInfo,
   ociImage,
+  unhealthyReason = null,
 }) {
   const existing = stateFile && existsSync(stateFile)
     ? JSON.parse(readFileSync(stateFile, 'utf8'))
@@ -774,6 +1137,12 @@ function buildVmReceipt({
         [desc.solution]: baseComponent,
         ...preservedComponents,
       },
+      ...(unhealthyReason
+        ? {
+          health: { status: 'unhealthy', lastVerifiedAt: null },
+          blockedReason: unhealthyReason,
+        }
+        : {}),
     };
 
     if (op === 'apply' && stateFile) {
@@ -911,6 +1280,8 @@ function buildK8sReceipt({
   deploymentsReadback,
   packInfo,
   livePackCatalog,
+  livePackDigest = null,
+  packsMode = 'exec',
   packsDir,
   packsConfigMap,
   releaseConfigMap,
@@ -1035,19 +1406,40 @@ function buildK8sReceipt({
       if (!matched) {
         throw new Error(`Active cluster release metadata does not contain agent-pack digest ${digest}`);
       }
-      if (isPlainObject(livePackCatalog)) {
-        const packSol = livePackCatalog.solution || 'mdn-agents-packs';
-        const recorded = existingInst.components?.[packSol];
-        if (recorded && livePackCatalog.solutionVersion && recorded.version !== livePackCatalog.solutionVersion) {
-          throw new Error(
-            `Live cluster pack-catalog.json version (${livePackCatalog.solutionVersion}) diverges from metadata (${recorded.version})`,
-          );
-        }
-        if (recorded && Number.isInteger(livePackCatalog.packCount) && recorded.packCount !== livePackCatalog.packCount) {
-          throw new Error(
-            `Live cluster pack-catalog.json packCount (${livePackCatalog.packCount}) diverges from metadata (${recorded.packCount})`,
-          );
-        }
+      if (!isPlainObject(livePackCatalog)) {
+        throw new Error(
+          `Missing live cluster pack-catalog.json readback (mode=${packsMode}) for agent-pack digest ${digest}`,
+        );
+      }
+      const trimmedLiveDigest = livePackDigest !== null && livePackDigest !== undefined
+        ? String(livePackDigest).trim()
+        : '';
+      if (!trimmedLiveDigest) {
+        throw new Error(
+          `Missing live cluster agent-pack digest readback (mode=${packsMode}) for expected ${digest}`,
+        );
+      }
+      if (trimmedLiveDigest !== digest) {
+        throw new Error(
+          `Live cluster agent-pack digest (${trimmedLiveDigest}) does not match expected ${digest}`,
+        );
+      }
+      const packSol = livePackCatalog.solution || 'mdn-agents-packs';
+      const recorded = existingInst.components?.[packSol];
+      if (!isPlainObject(recorded) || recorded.archiveDigest !== digest) {
+        throw new Error(
+          `Live cluster pack-catalog.json solution (${packSol}) does not match active agent-pack digest ${digest}`,
+        );
+      }
+      if (livePackCatalog.solutionVersion && recorded.version !== livePackCatalog.solutionVersion) {
+        throw new Error(
+          `Live cluster pack-catalog.json version (${livePackCatalog.solutionVersion}) diverges from metadata (${recorded.version})`,
+        );
+      }
+      if (Number.isInteger(livePackCatalog.packCount) && recorded.packCount !== livePackCatalog.packCount) {
+        throw new Error(
+          `Live cluster pack-catalog.json packCount (${livePackCatalog.packCount}) diverges from metadata (${recorded.packCount})`,
+        );
       }
       const installation = {
         ...cloneJson(existingInst),
@@ -1232,10 +1624,61 @@ async function runCli(argv) {
     return;
   }
 
+  if (cmd === 'validate-pack-target-dir') {
+    const rawDir = positional[0];
+    if (!rawDir) throw new Error('Usage: agents-descriptor.mjs validate-pack-target-dir <dir> [--op apply|verify]');
+    const canonical = validatePackTargetDir(rawDir, {
+      env: process.env,
+      allowExplicitOverride: true,
+      requireInsideRoot: flags.op !== 'verify',
+    });
+    console.log(canonical);
+    return;
+  }
+
+  if (cmd === 'parse-systemd-units') {
+    const raw = flags.units !== undefined ? flags.units : process.env.MDN_AGENTS_SYSTEMD_UNITS;
+    const units = parseSystemdUnitsOverride(raw) ?? DEFAULT_VM_UNITS;
+    for (const u of units) console.log(u);
+    return;
+  }
+
+  if (cmd === 'resolve-k8s-deployments') {
+    const desc = readJsonFileIfPresent(flags['desc-file']);
+    const existing = readJsonFileIfPresent(flags['existing-file']);
+    const envRaw = flags['env-override'] !== undefined
+      ? flags['env-override']
+      : process.env.MDN_AGENTS_K8S_DEPLOYMENTS;
+    const deps = parseK8sDeploymentsOverride(envRaw)
+      ?? (Array.isArray(desc?.kubernetes?.deployments) && desc.kubernetes.deployments.length > 0
+        ? validateK8sDeployments(desc.kubernetes.deployments)
+        : null)
+      ?? (Array.isArray(existing?.descriptor?.deployments) && existing.descriptor.deployments.length > 0
+        ? validateK8sDeployments(existing.descriptor.deployments)
+        : null)
+      ?? DEFAULT_K8S_DEPLOYMENTS;
+    if (flags['out-json']) {
+      writeFileSync(flags['out-json'], JSON.stringify(deps));
+    }
+    for (const d of deps) {
+      console.log(`${d.name}\t${d.container}`);
+    }
+    return;
+  }
+
   if (cmd === 'check-http-endpoint') {
-    const url = positional[0];
     const timeoutMs = Math.max(500, Number(flags['timeout-ms']) || 5000);
-    if (!url) throw new Error('Usage: agents-descriptor.mjs check-http-endpoint <url>');
+    let url;
+    if (flags['base-url'] !== undefined || flags.endpoint !== undefined) {
+      url = buildSafeVerifyUrl(flags['base-url'], flags.endpoint);
+    } else {
+      url = positional[0];
+      if (!url) throw new Error('Usage: agents-descriptor.mjs check-http-endpoint <url> | --base-url <base> --endpoint <path>');
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Unsupported verify endpoint protocol: ${parsed.protocol}`);
+      }
+    }
     const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) {
       throw new Error(`Verify endpoint ${url} failed with HTTP ${res.status}`);
@@ -1262,6 +1705,7 @@ async function runCli(argv) {
       packsDir: flags['packs-dir'] || null,
       packInfo,
       ociImage: flags['oci-image'] || null,
+      unhealthyReason: flags['unhealthy-reason'] || null,
     });
     console.log(JSON.stringify(out));
     return;
@@ -1302,6 +1746,8 @@ async function runCli(argv) {
       deploymentsReadback,
       packInfo,
       livePackCatalog,
+      livePackDigest: flags['live-pack-digest'] || null,
+      packsMode: flags['packs-mode'] || 'exec',
       packsDir: flags['packs-dir'] || DEFAULT_AGENT_PACK_CONFIG.targetDir,
       packsConfigMap: flags['packs-cm'] || 'mdn-agents-packs-catalog',
       releaseConfigMap: flags['release-cm'] || 'mdn-agents-apollo-release',

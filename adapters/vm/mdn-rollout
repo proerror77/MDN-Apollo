@@ -166,34 +166,102 @@ agents_vm_agent_flow() {
 
   if [[ $flow_op == apply ]]; then
     install -d -m 0755 "$state_dir"
+    local prev_target=""
+    if [[ -L $base/current ]]; then
+      prev_target=$(readlink -f "$base/current" 2>/dev/null || true)
+    fi
     action=install
     if [[ -e $base/current || -f $state_dir/installation.json ]]; then
       run_optional_site_hook before-upgrade "$digest"
       action=upgrade
     fi
+
+    local apply_failed=0
     if [[ $action == upgrade && $migration_mode == online ]]; then
       ln -s "$dest" "$meta_dir/current"
       mv -Tf "$meta_dir/current" "$base/current"
       for unit in "${agents_units[@]}"; do
-        systemctl restart "$unit"
-        systemctl is-active --quiet "$unit"
+        if ! systemctl restart "$unit" || ! systemctl is-active --quiet "$unit"; then
+          apply_failed=1
+          break
+        fi
       done
     elif [[ $action == upgrade ]]; then
       systemctl stop "${agents_units[@]}"
       run_optional_site_hook backup "$digest"
       ln -s "$dest" "$meta_dir/current"
       mv -Tf "$meta_dir/current" "$base/current"
-      systemctl start "${agents_units[@]}"
+      if ! systemctl start "${agents_units[@]}"; then
+        apply_failed=1
+      fi
     else
       ln -s "$dest" "$meta_dir/current"
       mv -Tf "$meta_dir/current" "$base/current"
-      systemctl start "${agents_units[@]}"
+      if ! systemctl start "${agents_units[@]}"; then
+        apply_failed=1
+      fi
     fi
-  fi
 
-  [[ $(readlink -f "$base/current") == "$dest" ]]
-  agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}"
-  run_optional_site_hook health-check "$digest"
+    if (( apply_failed == 0 )); then
+      if [[ $(readlink -f "$base/current") != "$dest" ]] || \
+         ! agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}" || \
+         ! run_optional_site_hook health-check "$digest"; then
+        apply_failed=1
+      fi
+    fi
+
+    if (( apply_failed != 0 )); then
+      local reverted_clean=0
+      if [[ -n $prev_target && $prev_target != "$dest" && -d $prev_target ]]; then
+        rm -f "$meta_dir/revert-current"
+        if ln -s "$prev_target" "$meta_dir/revert-current" && \
+           mv -Tf "$meta_dir/revert-current" "$base/current" && \
+           systemctl restart "${agents_units[@]}"; then
+          local prev_ok=1 u_pid u_cwd
+          for unit in "${agents_units[@]}"; do
+            if ! systemctl is-active --quiet "$unit"; then
+              prev_ok=0
+              break
+            fi
+            u_pid=$(systemctl show --property=MainPID --value "$unit" 2>/dev/null || true)
+            u_cwd=$(readlink -f "/proc/$u_pid/cwd" 2>/dev/null || true)
+            if [[ -z $u_pid || $u_pid == 0 || $u_cwd != "$prev_target" ]]; then
+              prev_ok=0
+              break
+            fi
+          done
+          if (( prev_ok == 1 )) && [[ $(readlink -f "$base/current" 2>/dev/null || true) == "$prev_target" ]]; then
+            reverted_clean=1
+          fi
+        fi
+      fi
+      if (( reverted_clean == 0 )); then
+        # Live host could not be reverted; persist truthful unhealthy state matching live $base/current.
+        local live_dir
+        live_dir=$(readlink -f "$base/current" 2>/dev/null || echo "$dest")
+        local live_digest=$digest
+        if [[ $live_dir == "$base/releases/"* ]]; then
+          live_digest=$(basename "$live_dir")
+        fi
+        "$node_bin" "$agents_helper" build-vm-receipt \
+          --mode agent \
+          --op apply \
+          --target "$target" \
+          --digest "$live_digest" \
+          --state-file "$state_dir/installation.json" \
+          --release-dir "$live_dir" \
+          --migration-mode "$migration_mode" \
+          --units-json '{}' \
+          --oci-image "$oci_image" \
+          --unhealthy-reason "vm_post_switch_failed" >/dev/null 2>&1 || true
+      fi
+      exit 1
+    fi
+  else
+    [[ $(readlink -f "$base/current") == "$dest" ]]
+    agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}"
+    run_optional_site_hook health-check "$digest"
+  fi
   "$node_bin" "$agents_helper" build-vm-receipt \
     --mode agent \
     --op "$flow_op" \
@@ -231,15 +299,10 @@ agents_vm_pack_flow() {
     [[ -n $d_target ]] && descriptor_target_dir=$d_target
     [[ -n $d_ep ]] && verify_endpoint=$d_ep
   else
-    if [[ -n ${MDN_AGENTS_SYSTEMD_UNITS:-} ]]; then
-      while IFS= read -r unit; do
-        [[ -n $unit ]] && agents_units+=("$unit")
-      done < <("$node_bin" -e '
-        for (const u of process.argv[1].trim().split(/[\s,]+/).filter(Boolean)) console.log(u);
-      ' "$MDN_AGENTS_SYSTEMD_UNITS")
-    else
-      agents_units=("mdn-agents-api.service" "mdn-agents-worker.service")
-    fi
+    while IFS= read -r unit; do
+      [[ -n $unit ]] && agents_units+=("$unit")
+    done < <("$node_bin" "$agents_helper" parse-systemd-units)
+    [[ ${#agents_units[@]} -ge 1 ]]
     if [[ -f $state_dir/installation.json ]]; then
       base_version=$("$node_bin" -e '
         try { const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(d.solutionVersion || "0.0.0"); }
@@ -264,10 +327,15 @@ agents_vm_pack_flow() {
       packs_dir=${descriptor_target_dir:-$state_dir/packs}
     fi
   fi
+  packs_dir=$("$node_bin" "$agents_helper" validate-pack-target-dir "$packs_dir" --op "$flow_op")
 
   local pack_json_args=()
+  local prev_packs_target=""
   if [[ $flow_op == apply ]]; then
     install -d -m 0755 "$state_dir"
+    if [[ -L $packs_dir ]]; then
+      prev_packs_target=$(readlink -f "$packs_dir" 2>/dev/null || true)
+    fi
     if [[ -z $extracted_dir || ! -d $extracted_dir ]]; then
       extracted_dir="$hot_tmp/extracted"
       mkdir -p "$extracted_dir"
@@ -279,10 +347,30 @@ agents_vm_pack_flow() {
   fi
 
   # Zero-downtime guarantee: verify Agents units remain active on $active_dir WITHOUT stopping or restarting!
-  agents_verify_units "$active_dir" "$base_version" "$hot_tmp/units.json" "${agents_units[@]}"
-  run_optional_site_hook health-check "$digest"
-  if [[ -n ${MDN_AGENTS_API_BASE_URL:-} && -n $verify_endpoint ]]; then
-    "$node_bin" "$agents_helper" check-http-endpoint "${MDN_AGENTS_API_BASE_URL%/}${verify_endpoint}" >&2
+  local pack_verify_failed=0
+  if ! agents_verify_units "$active_dir" "$base_version" "$hot_tmp/units.json" "${agents_units[@]}" || \
+     ! run_optional_site_hook health-check "$digest"; then
+    pack_verify_failed=1
+  elif [[ -n ${MDN_AGENTS_API_BASE_URL:-} && -n $verify_endpoint ]]; then
+    if ! "$node_bin" "$agents_helper" check-http-endpoint \
+      --base-url "$MDN_AGENTS_API_BASE_URL" \
+      --endpoint "$verify_endpoint" >&2; then
+      pack_verify_failed=1
+    fi
+  fi
+
+  if (( pack_verify_failed != 0 )); then
+    if [[ $flow_op == apply ]]; then
+      if [[ -n $prev_packs_target && -d $prev_packs_target ]]; then
+        rm -f "$hot_tmp/revert-packs"
+        if ln -s "$prev_packs_target" "$hot_tmp/revert-packs"; then
+          mv -Tf "$hot_tmp/revert-packs" "$packs_dir" || true
+        fi
+      elif [[ -L $packs_dir ]]; then
+        rm -f "$packs_dir" || true
+      fi
+    fi
+    exit 1
   fi
 
   if (( ${#pack_json_args[@]} > 0 )); then

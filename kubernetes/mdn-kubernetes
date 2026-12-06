@@ -110,39 +110,14 @@ read_configmap_key() {
 
 agents_k8s_resolve_deployments() {
   local desc_file=$1 existing_file=$2 out_json=$3
-  "$node_bin" -e '
-    const fs = require("node:fs");
-    const [descFile, existingFile, outJson] = process.argv.slice(1);
-    const readJson = (p) => (p && fs.existsSync(p) && fs.readFileSync(p, "utf8").trim())
-      ? JSON.parse(fs.readFileSync(p, "utf8")) : null;
-    const desc = readJson(descFile);
-    const existing = readJson(existingFile);
-    const envOverride = (process.env.MDN_AGENTS_K8S_DEPLOYMENTS || "").trim();
-    let deps = null;
-    if (envOverride) {
-      deps = envOverride.split(/[\s,]+/).filter(Boolean).map(item => {
-        const idx = item.indexOf(":");
-        if (idx <= 0 || idx === item.length - 1) {
-          throw new Error(`Invalid MDN_AGENTS_K8S_DEPLOYMENTS entry: ${item}`);
-        }
-        return { name: item.slice(0, idx), container: item.slice(idx + 1) };
-      });
-    } else if (Array.isArray(desc?.kubernetes?.deployments) && desc.kubernetes.deployments.length > 0) {
-      deps = desc.kubernetes.deployments;
-    } else if (Array.isArray(existing?.descriptor?.deployments) && existing.descriptor.deployments.length > 0) {
-      deps = existing.descriptor.deployments;
-    } else {
-      deps = [
-        { name: "mdn-agents-api", container: "api" },
-        { name: "mdn-agents-worker", container: "worker" },
-        { name: "mdn-agents-worker-isolated", container: "worker" },
-      ];
-    }
-    fs.writeFileSync(outJson, JSON.stringify(deps));
-    for (const d of deps) {
-      console.log(`${d.name}\t${d.container}`);
-    }
-  ' "$desc_file" "$existing_file" "$out_json"
+  local args=(resolve-k8s-deployments --out-json "$out_json")
+  if [[ -n $desc_file && -f $desc_file ]]; then
+    args+=(--desc-file "$desc_file")
+  fi
+  if [[ -n $existing_file && -f $existing_file ]]; then
+    args+=(--existing-file "$existing_file")
+  fi
+  "$node_bin" "$agents_helper" "${args[@]}"
 }
 
 agents_k8s_verify_deployments() {
@@ -240,16 +215,47 @@ agents_k8s_agent_flow() {
       fi
     done
 
+    restore_saved_replicas() {
+      local entry orig_rep now_rep r_dep
+      for entry in "${saved_replicas[@]}"; do
+        r_dep=${entry%%:*}
+        orig_rep=${entry#*:}
+        now_rep=$("${k[@]}" get deployment "$r_dep" -o 'jsonpath={.spec.replicas}' 2>/dev/null || echo 0)
+        if [[ ! $now_rep =~ ^[0-9]+$ || $now_rep -ne $orig_rep ]]; then
+          "${k[@]}" scale "deployment/$r_dep" --replicas="$orig_rep" >&2 || true
+        fi
+      done
+    }
+
+    local scaled_down_for_maintenance=0
     if (( ${#existing_deps[@]} > 0 )); then
       run_optional_site_hook before-upgrade "$digest"
       if [[ $migration_mode == maintenance ]]; then
         for dep in "${existing_deps[@]}"; do
           "${k[@]}" scale "deployment/$dep" --replicas=0 >&2
         done
+        scaled_down_for_maintenance=1
         for dep in "${existing_deps[@]}"; do
-          "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+          if ! "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2; then
+            restore_saved_replicas
+            exit 1
+          fi
         done
-        run_optional_site_hook backup "$digest"
+        # Wait for terminating pods before running backup so no old writer outlives backup.
+        for dep in "${existing_deps[@]}"; do
+          local active_pods=""
+          active_pods=$("${k[@]}" get pods -l "app=$dep" -o name 2>/dev/null || true)
+          if [[ -n $active_pods ]]; then
+            if ! "${k[@]}" wait --for=delete pod -l "app=$dep" --timeout=5m >&2; then
+              restore_saved_replicas
+              exit 1
+            fi
+          fi
+        done
+        if ! run_optional_site_hook backup "$digest"; then
+          restore_saved_replicas
+          exit 1
+        fi
       fi
     fi
 
@@ -275,8 +281,14 @@ agents_k8s_agent_flow() {
       if [[ -n $default_repo ]]; then
         prep_args+=(--default-repo "$default_repo")
       fi
-      "$node_bin" "$agents_helper" prepare-k8s-overlay "$pkg_dir/$kustomize_overlay" "$staged_overlay" "${prep_args[@]}" >&2
-      "${k[@]}" apply -k "$staged_overlay" >&2
+      if ! "$node_bin" "$agents_helper" prepare-k8s-overlay "$pkg_dir/$kustomize_overlay" "$staged_overlay" "${prep_args[@]}" >&2; then
+        if (( scaled_down_for_maintenance == 1 )); then restore_saved_replicas; fi
+        exit 1
+      fi
+      if ! "${k[@]}" apply -k "$staged_overlay" >&2; then
+        if (( scaled_down_for_maintenance == 1 )); then restore_saved_replicas; fi
+        exit 1
+      fi
       applied_kustomize=1
     fi
 
@@ -284,26 +296,24 @@ agents_k8s_agent_flow() {
       dep=${pair%%:*}
       container=${pair#*:}
       if (( applied_kustomize == 0 )); then
-        "${k[@]}" set image "deployment/$dep" "$container=$image" >&2
+        if ! "${k[@]}" set image "deployment/$dep" "$container=$image" >&2; then
+          if (( scaled_down_for_maintenance == 1 )); then restore_saved_replicas; fi
+          exit 1
+        fi
       else
         local cur_img=""
         cur_img=$("${k[@]}" get deployment "$dep" -o "jsonpath={.spec.template.spec.containers[?(@.name=='$container')].image}" 2>/dev/null || true)
         if [[ $cur_img != "$image" ]]; then
-          "${k[@]}" set image "deployment/$dep" "$container=$image" >&2
+          if ! "${k[@]}" set image "deployment/$dep" "$container=$image" >&2; then
+            if (( scaled_down_for_maintenance == 1 )); then restore_saved_replicas; fi
+            exit 1
+          fi
         fi
       fi
     done
 
     if [[ $migration_mode == maintenance && ${#saved_replicas[@]} -gt 0 ]]; then
-      local entry orig_rep now_rep
-      for entry in "${saved_replicas[@]}"; do
-        dep=${entry%%:*}
-        orig_rep=${entry#*:}
-        now_rep=$("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}' 2>/dev/null || echo 0)
-        if [[ ! $now_rep =~ ^[0-9]+$ || $now_rep -lt 1 ]]; then
-          "${k[@]}" scale "deployment/$dep" --replicas="$orig_rep" >&2
-        fi
-      done
+      restore_saved_replicas
     fi
   fi
 
@@ -372,6 +382,7 @@ agents_k8s_pack_flow() {
   if [[ -n ${MDN_AGENTS_PACKS_DIR:-} ]]; then
     packs_dir=$MDN_AGENTS_PACKS_DIR
   fi
+  packs_dir=$("$node_bin" "$agents_helper" validate-pack-target-dir "$packs_dir" --op "$flow_op")
 
   local api_dep="" api_container="" pair
   for pair in "${dep_pairs[@]}"; do
@@ -386,6 +397,7 @@ agents_k8s_pack_flow() {
     api_container=${dep_pairs[0]#*:}
   fi
 
+  local live_pack_digest=""
   if [[ $flow_op == apply ]]; then
     mkdir -p "$work/extracted"
     tar -xzf "$archive" -C "$work/extracted" --no-same-owner
@@ -396,6 +408,17 @@ agents_k8s_pack_flow() {
       "${k[@]}" exec -i "deployment/$api_dep" -c "$api_container" -- \
         sh -ec '
           packs_dir=$1 digest=$2 subdir=$3
+          case "$packs_dir" in
+            ""|"/"|*"/.."*|*"../"*|*../*)
+              echo "Refusing unsafe packs_dir inside container: $packs_dir" >&2
+              exit 1
+              ;;
+            /*) ;;
+            *)
+              echo "Refusing non-absolute packs_dir inside container: $packs_dir" >&2
+              exit 1
+              ;;
+          esac
           parent=$(dirname "$packs_dir")
           releases_dir="$parent/.packs-releases"
           mkdir -p "$releases_dir"
@@ -403,6 +426,11 @@ agents_k8s_pack_flow() {
           rm -rf "$stage"
           mkdir -p "$stage"
           tar -xzf - -C "$stage"
+          if [ -n "$(find "$stage" -type l 2>/dev/null)" ]; then
+            echo "Refusing agent-pack archive containing symlinks" >&2
+            rm -rf "$stage"
+            exit 1
+          fi
           final="$releases_dir/$digest"
           rm -rf "$final"
           mkdir -p "$final"
@@ -415,6 +443,7 @@ agents_k8s_pack_flow() {
           if [ -d "$stage/schemas" ]; then
             cp -R "$stage/schemas" "$final/schemas"
           fi
+          printf "%s\n" "$digest" > "$final/.apollo-pack-digest"
           rm -rf "$stage"
           if [ -d "$packs_dir" ] && [ ! -L "$packs_dir" ]; then
             rm -rf "$packs_dir"
@@ -429,15 +458,47 @@ agents_k8s_pack_flow() {
         ' -- "$packs_dir" "$digest" "$extract_subdir" <"$archive" >&2
     fi
   else
-    if [[ $agents_k8s_packs_mode != configmap ]]; then
-      local live_catalog=""
-      live_catalog=$("${k[@]}" exec "deployment/$api_dep" -c "$api_container" -- cat "$packs_dir/pack-catalog.json" 2>/dev/null || true)
-      if [[ -n $live_catalog ]]; then
-        printf '%s' "$live_catalog" >"$work/live-pack-catalog.json"
+    if [[ $agents_k8s_packs_mode == configmap ]]; then
+      # Explicit configmap mode: require ConfigMap catalog + digest annotation AND mounted pod alignment.
+      local raw_packs_cm=""
+      raw_packs_cm=$("${k[@]}" get configmap "$agents_packs_cm" -o json)
+      [[ -n $raw_packs_cm ]]
+      live_pack_digest=$(printf '%s' "$raw_packs_cm" | "$node_bin" -e '
+        const fs = require("node:fs");
+        const cm = JSON.parse(fs.readFileSync(0, "utf8"));
+        const catalog = cm?.data?.["pack-catalog.json"];
+        if (typeof catalog !== "string" || !catalog.trim()) {
+          process.stderr.write("ConfigMap missing pack-catalog.json\n");
+          process.exit(1);
+        }
+        fs.writeFileSync(process.argv[1], catalog);
+        const annDigest = cm?.metadata?.annotations?.["apollo.mdn.io/archive-digest"] || "";
+        if (!/^[a-f0-9]{64}$/.test(annDigest)) {
+          process.stderr.write("ConfigMap missing valid apollo.mdn.io/archive-digest annotation\n");
+          process.exit(1);
+        }
+        process.stdout.write(annDigest);
+      ' "$work/live-pack-catalog.json")
+      local mounted_cms=""
+      mounted_cms=$("${k[@]}" get deployment "$api_dep" -o 'jsonpath={.spec.template.spec.volumes[*].configMap.name} {.spec.template.spec.volumes[*].projected.sources[*].configMap.name}')
+      if [[ " $mounted_cms " != *" $agents_packs_cm "* ]]; then
+        echo "Deployment/$api_dep does not mount packs ConfigMap $agents_packs_cm (found: $mounted_cms)" >&2
+        exit 1
       fi
-    fi
-    if [[ ! -f "$work/live-pack-catalog.json" ]]; then
-      read_configmap_key "$agents_packs_cm" "pack-catalog.json" "$work/live-pack-catalog.json" || true
+    else
+      # Default exec mode: MUST read live pack catalog & digest directly from the running pod (never fall back to ConfigMap!).
+      local live_catalog=""
+      live_catalog=$("${k[@]}" exec "deployment/$api_dep" -c "$api_container" -- cat "$packs_dir/pack-catalog.json")
+      if [[ -z $live_catalog ]]; then
+        echo "Live pod pack-catalog.json readback returned empty output from deployment/$api_dep:$packs_dir" >&2
+        exit 1
+      fi
+      printf '%s' "$live_catalog" >"$work/live-pack-catalog.json"
+      live_pack_digest=$("${k[@]}" exec "deployment/$api_dep" -c "$api_container" -- cat "$packs_dir/.apollo-pack-digest" | tr -d '[:space:]')
+      if [[ -z $live_pack_digest ]]; then
+        echo "Live pod .apollo-pack-digest readback returned empty output from deployment/$api_dep:$packs_dir" >&2
+        exit 1
+      fi
     fi
   fi
 
@@ -450,6 +511,7 @@ agents_k8s_pack_flow() {
     --target "$target"
     --digest "$digest"
     --deployments-readback-file "$work/deployments-readback.json"
+    --packs-mode "$agents_k8s_packs_mode"
     --packs-dir "$packs_dir"
     --packs-cm "$agents_packs_cm"
     --release-cm "$agents_release_cm"
@@ -463,8 +525,13 @@ agents_k8s_pack_flow() {
       --out-packs-cm-file "$work/packs-cm.json"
       --out-release-cm-file "$work/release-cm.json"
     )
-  elif [[ -f "$work/live-pack-catalog.json" ]]; then
-    receipt_args+=(--live-pack-catalog-file "$work/live-pack-catalog.json")
+  else
+    if [[ -f "$work/live-pack-catalog.json" ]]; then
+      receipt_args+=(--live-pack-catalog-file "$work/live-pack-catalog.json")
+    fi
+    if [[ -n $live_pack_digest ]]; then
+      receipt_args+=(--live-pack-digest "$live_pack_digest")
+    fi
   fi
 
   local receipt_json
