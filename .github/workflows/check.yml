@@ -24,6 +24,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.3
+      - run: bash -n adapters/vm/mdn-rollout kubernetes/mdn-kubernetes
+      - run: cargo clippy --manifest-path spoke-rs/Cargo.toml -- -D warnings
+      - run: cargo test --manifest-path spoke-rs/Cargo.toml
+      - run: cargo build --manifest-path spoke-rs/Cargo.toml
       - run: npm ci --no-audit --no-fund
       - env:
           APOLLO_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/apollo_test

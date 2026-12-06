@@ -202,6 +202,7 @@ impl Drop for MockHub {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_mock_adapter(
     adapter_path: &Path,
     log_path: &Path,
@@ -403,6 +404,7 @@ async fn multistep_midflight_failure_missing_prior_engine_archive_reports_partia
         health_probes: None,
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -600,6 +602,7 @@ async fn multistep_midflight_failure_with_cached_prior_engine_archive_performs_f
         health_probes: None,
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -774,6 +777,7 @@ async fn multistep_failure_without_prior_archives_reports_spoke_apply_failed_wit
         health_probes: None,
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -947,6 +951,7 @@ exit 1
         health_probes: Some(probes_cfg),
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1111,6 +1116,7 @@ printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","release"
         health_probes: Some(probes_cfg),
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1157,4 +1163,525 @@ printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","release"
         Some("proj-1.0.0")
     );
     assert!(reloaded.components.is_none());
+}
+
+fn sign_release_with_oci(
+    solution: &str,
+    solution_version: &str,
+    kind: &str,
+    archive_digest: &str,
+    oci_image: Option<&str>,
+    migration_mode: &str,
+    pub_priv_pem: &str,
+) -> Value {
+    let payload = json!({
+        "format": RELEASE_SIGNATURE_FORMAT,
+        "solution": solution,
+        "solutionVersion": solution_version,
+        "kind": kind,
+        "archiveDigest": archive_digest,
+        "ociImage": oci_image.map(Value::from).unwrap_or(Value::Null),
+        "channel": "release",
+        "foundryVersion": Value::Null,
+        "dependencies": {},
+        "compatibility": Value::Null,
+        "migration": { "mode": migration_mode, "reversible": true },
+        "signedAt": "2026-12-06T00:00:00.000Z",
+    });
+    let sig = sign_ed25519_base64(canonical_json(&payload).as_bytes(), pub_priv_pem).unwrap();
+    let mut obj = payload.as_object().unwrap().clone();
+    obj.insert(
+        "signature".to_string(),
+        json!({ "algorithm": "ed25519", "keyId": "ci-key", "value": sig }),
+    );
+    Value::Object(obj)
+}
+
+#[tokio::test]
+async fn multistep_same_product_mutates_main_rollback_preserves_digest_invariant_and_disjoint_sets()
+{
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(51);
+    let (pub_priv, pub_pub) = deterministic_keypair(52);
+
+    let b1 = b"eigos-1.0.0".to_vec();
+    let b15 = b"eigos-1.5.0".to_vec();
+    let b2 = b"eigos-2.0.0".to_vec();
+    let d1 = sha256_hex(&b1);
+    let d15 = sha256_hex(&b15);
+    let d2 = sha256_hex(&b2);
+
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(d15.clone(), b15.clone());
+    artifacts.insert(d2.clone(), b2.clone());
+
+    let sig15 = sign_release("eigos", "1.5.0", "solution", &d15, "online", &pub_priv);
+    let sig2 = sign_release("eigos", "2.0.0", "solution", &d2, "online", &pub_priv);
+
+    let directive = json!({
+        "action": "apply_plan",
+        "reason": "bridge_upgrade",
+        "solution": "eigos",
+        "solutionVersion": "2.0.0",
+        "archiveDigest": d2,
+        "steps": [
+            {
+                "order": 1,
+                "product": "eigos",
+                "kind": "solution",
+                "toVersion": "1.5.0",
+                "archiveDigest": d15,
+                "artifactPath": format!("/spoke/v1/artifacts/{d15}"),
+                "migrationMode": "online",
+                "releaseSignature": sig15,
+            },
+            {
+                "order": 2,
+                "product": "eigos",
+                "kind": "solution",
+                "toVersion": "2.0.0",
+                "archiveDigest": d2,
+                "artifactPath": format!("/spoke/v1/artifacts/{d2}"),
+                "migrationMode": "online",
+                "releaseSignature": sig2,
+            }
+        ],
+    });
+    let hub = MockHub::start(directive, artifacts);
+
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join(format!("{d1}.tar.gz")), &b1).unwrap();
+
+    let receipt_path = dir.join("receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "eigos",
+            "solutionVersion": "1.0.0",
+            "digest": d1,
+            "components": {
+                "eigos": { "version": "1.0.0", "archiveDigest": d1, "kind": "solution" }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_path = dir.join("adapter.log");
+    let adapter_path = dir.join("adapter.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+OP="$1"
+TARGET="$2"
+DIGEST="$3"
+RB="${{MDN_ROLLBACK:-false}}"
+printf '%s|%s|%s\n' "$OP" "$RB" "$DIGEST" >> "{log}"
+if [ "$DIGEST" = "{d2}" ]; then
+  echo "step2_apply_failed" >&2
+  exit 1
+fi
+if [ "$DIGEST" = "{d1}" ] && [ "$RB" = "true" ]; then
+  echo "step1_rollback_failed" >&2
+  exit 1
+fi
+printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s"}}}}\n' "$TARGET" "$DIGEST" "$TARGET"
+"#,
+        log = log_path.display(),
+        d1 = d1,
+        d2 = d2,
+    );
+    fs::write(&adapter_path, script).unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "cust-bridge-rs".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "cust-bridge-rs".to_string(),
+        solution: Some("eigos".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path.clone()),
+        release_file: None,
+        archive_cache_dir: Some(cache_dir),
+        max_cached_archives: 5,
+        private_key_pem: spoke_priv,
+        key_id: "spoke-default".to_string(),
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub)),
+        require_publisher_signature: true,
+        rollback_on_failure: true,
+        health_url: None,
+        health_probes: None,
+        interval_ms: 30_000,
+        heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
+        daemon: false,
+        health_status_override: None,
+        last_verified_at_override: None,
+        blocked_reason_override: None,
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let res = reconcile_once(&client, &cfg)
+        .await
+        .expect("partial rollback should return Ok(partial_rollback)");
+
+    assert_eq!(res["action"], "partial_rollback");
+    let log_lines: Vec<String> = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec![
+            format!("apply|false|{d15}"),
+            format!("apply|false|{d2}"),
+            format!("apply|true|{d15}"),
+            format!("apply|true|{d1}"),
+        ],
+        "Step 2 must roll back to D15 (NOT stale D1) and Step 1 rolls back to D1"
+    );
+
+    let reverted = res["rollback"]["revertedProducts"].as_array().unwrap();
+    let unreverted = res["rollback"]["unrevertedProducts"].as_array().unwrap();
+    assert!(
+        reverted.is_empty(),
+        "revertedProducts and unrevertedProducts must be strictly disjoint"
+    );
+    assert_eq!(unreverted, &vec![json!("eigos")]);
+
+    let actual = &res["postReport"]["actual"];
+    assert_eq!(actual["solutionVersion"], "1.5.0");
+    assert_eq!(actual["archiveDigest"], d15);
+    assert_eq!(actual["components"]["eigos"]["version"], "1.5.0");
+    assert_eq!(actual["components"]["eigos"]["archiveDigest"], d15);
+}
+
+#[tokio::test]
+async fn oci_only_rollout_auto_rolls_back_without_archive_cache() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(61);
+    let (pub_priv, pub_pub) = deterministic_keypair(62);
+
+    let d1 = sha256_hex(b"oci-v1-meta");
+    let d2 = sha256_hex(b"oci-v2-meta");
+    let oci_v1 = format!("ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:{d1}");
+    let oci_v2 = format!("ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:{d2}");
+
+    let sig2 = sign_release_with_oci(
+        "mdn-agents",
+        "2.0.0",
+        "agent",
+        &d2,
+        Some(&oci_v2),
+        "online",
+        &pub_priv,
+    );
+    let directive = json!({
+        "action": "apply",
+        "reason": "oci_only_upgrade",
+        "solution": "mdn-agents",
+        "solutionVersion": "2.0.0",
+        "kind": "agent",
+        "archiveDigest": d2,
+        "artifactPath": Value::Null,
+        "ociImage": oci_v2,
+        "migrationMode": "online",
+        "releaseSignature": sig2,
+    });
+    let hub = MockHub::start(directive, BTreeMap::new());
+
+    let receipt_path = dir.join("receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "mdn-agents",
+            "solutionVersion": "1.0.0",
+            "digest": d1,
+            "ociImage": oci_v1,
+            "components": {
+                "mdn-agents": {
+                    "version": "1.0.0",
+                    "archiveDigest": d1,
+                    "kind": "agent",
+                    "ociImage": oci_v1
+                }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let log_path = dir.join("oci-adapter.log");
+    let adapter_path = dir.join("oci-adapter.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+OP="$1"
+TARGET="$2"
+DIGEST="$3"
+ARCHIVE="${{4:-}}"
+OCI="${{MDN_OCI_IMAGE:-}}"
+RB="${{MDN_ROLLBACK:-false}}"
+printf '%s|%s|%s|%s|%s\n' "$OP" "$RB" "$DIGEST" "$ARCHIVE" "$OCI" >> "{log}"
+printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","ociImage":"%s"}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$OCI"
+"#,
+        log = log_path.display(),
+    );
+    fs::write(&adapter_path, script).unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Command probe that succeeds on initial heartbeat (v1) and fails after apply (v2).
+    let probe_flag = dir.join("probe-count");
+    let probe_script = dir.join("probe.sh");
+    fs::write(
+        &probe_script,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f "{flag}" ]; then
+  touch "{flag}"
+  exit 0
+fi
+echo "v2_unhealthy" >&2
+exit 1
+"#,
+            flag = probe_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&probe_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let probes_cfg: apollo_spoke::probes::HealthProbesConfig = serde_json::from_value(json!({
+        "commands": [{ "name": "live", "command": probe_script.to_string_lossy(), "timeoutMs": 2000 }]
+    }))
+    .unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "cust-oci-rb-rs".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "cust-oci-rb-rs".to_string(),
+        solution: Some("mdn-agents".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path.clone()),
+        release_file: None,
+        archive_cache_dir: None,
+        max_cached_archives: 5,
+        private_key_pem: spoke_priv,
+        key_id: "spoke-default".to_string(),
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub)),
+        require_publisher_signature: true,
+        rollback_on_failure: true,
+        health_url: None,
+        health_probes: Some(probes_cfg),
+        interval_ms: 30_000,
+        heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
+        daemon: false,
+        health_status_override: None,
+        last_verified_at_override: None,
+        blocked_reason_override: None,
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let res = reconcile_once(&client, &cfg)
+        .await
+        .expect("OCI-only rollback should succeed without archiveCacheDir");
+
+    assert_eq!(res["action"], "rolled_back");
+    assert_eq!(res["rollback"]["status"], "full");
+    assert_eq!(res["postReport"]["actual"]["solutionVersion"], "1.0.0");
+    assert_eq!(res["postReport"]["actual"]["archiveDigest"], d1);
+
+    let log_lines: Vec<String> = fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec![
+            format!("apply|false|{d2}||{oci_v2}"),
+            format!("apply|true|{d1}||{oci_v1}"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn adapter_timeout_aborts_hung_adapter_and_pins_all_active_component_digests() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(71);
+    let (pub_priv, pub_pub) = deterministic_keypair(72);
+
+    // Part A: Adapter timeout aborts hung adapter cleanly.
+    let b_hang = b"hang-release".to_vec();
+    let d_hang = sha256_hex(&b_hang);
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(d_hang.clone(), b_hang);
+    let sig_hang = sign_release("eigos", "2.0.0", "solution", &d_hang, "online", &pub_priv);
+    let directive = json!({
+        "action": "apply",
+        "reason": "timeout_test",
+        "solution": "eigos",
+        "solutionVersion": "2.0.0",
+        "kind": "solution",
+        "archiveDigest": d_hang,
+        "artifactPath": format!("/spoke/v1/artifacts/{d_hang}"),
+        "migrationMode": "online",
+        "releaseSignature": sig_hang,
+    });
+    let hub = MockHub::start(directive, artifacts);
+
+    let adapter_path = dir.join("hang-adapter.sh");
+    fs::write(&adapter_path, "#!/bin/sh\nsleep 30\n").unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "cust-timeout-rs".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "cust-timeout-rs".to_string(),
+        solution: Some("eigos".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(dir.join("timeout-receipt.json")),
+        release_file: None,
+        archive_cache_dir: None,
+        max_cached_archives: 5,
+        private_key_pem: spoke_priv.clone(),
+        key_id: "spoke-default".to_string(),
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub.clone())),
+        require_publisher_signature: true,
+        rollback_on_failure: false,
+        health_url: None,
+        health_probes: None,
+        interval_ms: 30_000,
+        heartbeat_keepalive_ms: 5_000,
+        adapter_timeout_ms: 250,
+        daemon: false,
+        health_status_override: None,
+        last_verified_at_override: None,
+        blocked_reason_override: None,
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let err = reconcile_once(&client, &cfg)
+        .await
+        .expect_err("hung adapter must time out");
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+
+    // Part B: prune_archive_cache during apply pins active non-main components (`mdn-foundry`).
+    let cache_dir = dir.join("pin-cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let d_foundry = sha256_hex(b"active-foundry-base");
+    let d_sol_1 = sha256_hex(b"sol-v1");
+    let b_sol_2 = b"sol-v2".to_vec();
+    let d_sol_2 = sha256_hex(&b_sol_2);
+
+    fs::write(cache_dir.join(format!("{d_foundry}.tar.gz")), b"foundry").unwrap();
+    fs::write(cache_dir.join(format!("{d_sol_1}.tar.gz")), b"sol1").unwrap();
+    for idx in 0..6 {
+        let extra = sha256_hex(format!("stale-archive-{idx}").as_bytes());
+        fs::write(cache_dir.join(format!("{extra}.tar.gz")), b"stale").unwrap();
+    }
+
+    let mut artifacts2 = BTreeMap::new();
+    artifacts2.insert(d_sol_2.clone(), b_sol_2);
+    let sig_sol_2 = sign_release("eigos", "2.0.0", "solution", &d_sol_2, "online", &pub_priv);
+    let dir2 = json!({
+        "action": "apply",
+        "reason": "upgrade_with_active_foundry",
+        "solution": "eigos",
+        "solutionVersion": "2.0.0",
+        "kind": "solution",
+        "archiveDigest": d_sol_2,
+        "artifactPath": format!("/spoke/v1/artifacts/{d_sol_2}"),
+        "migrationMode": "online",
+        "releaseSignature": sig_sol_2,
+    });
+    let hub2 = MockHub::start(dir2, artifacts2);
+
+    let receipt_path2 = dir.join("pin-receipt.json");
+    fs::write(
+        &receipt_path2,
+        serde_json::to_string_pretty(&json!({
+            "solution": "eigos",
+            "solutionVersion": "1.0.0",
+            "digest": d_sol_1,
+            "foundryVersion": "1.0.0",
+            "components": {
+                "mdn-foundry": { "version": "1.0.0", "archiveDigest": d_foundry, "kind": "engine" },
+                "eigos": { "version": "1.0.0", "archiveDigest": d_sol_1, "kind": "solution" }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ok_adapter = dir.join("ok-adapter.sh");
+    fs::write(
+        &ok_adapter,
+        "#!/bin/sh\nprintf '{\"target\":\"%s\",\"digest\":\"%s\",\"installation\":{\"instance\":\"%s\"}}\\n' \"$2\" \"$3\" \"$2\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ok_adapter, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg2 = SpokeRuntimeConfig {
+        hub_url: hub2.url.clone(),
+        installation_id: "cust-pin-rs".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "cust-pin-rs".to_string(),
+        solution: Some("eigos".to_string()),
+        adapter: Some(ok_adapter.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path2),
+        release_file: None,
+        archive_cache_dir: Some(cache_dir.clone()),
+        max_cached_archives: 3,
+        private_key_pem: spoke_priv,
+        key_id: "spoke-default".to_string(),
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub)),
+        require_publisher_signature: true,
+        rollback_on_failure: false,
+        health_url: None,
+        health_probes: None,
+        interval_ms: 30_000,
+        heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
+        daemon: false,
+        health_status_override: None,
+        last_verified_at_override: None,
+        blocked_reason_override: None,
+    };
+
+    let res2 = reconcile_once(&client, &cfg2).await.expect("apply should succeed");
+    assert_eq!(res2["action"], "applied");
+    assert!(
+        cache_dir.join(format!("{d_foundry}.tar.gz")).exists(),
+        "Active mdn-foundry archive MUST remain pinned after cache prune!"
+    );
+    assert!(cache_dir.join(format!("{d_sol_1}.tar.gz")).exists());
+    assert!(cache_dir.join(format!("{d_sol_2}.tar.gz")).exists());
 }
