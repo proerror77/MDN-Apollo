@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -353,6 +354,7 @@ struct AdapterExecOptions<'a> {
     product_kind: Option<&'a str>,
     oci_image: Option<&'a str>,
     is_rollback: bool,
+    timeout_ms: u64,
 }
 
 async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String> {
@@ -386,25 +388,60 @@ async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String
         cmd.env_remove("MDN_ROLLBACK");
     }
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed spawning adapter '{}': {e}", opts.adapter))?;
+    let timeout_ms = if opts.timeout_ms == 0 {
+        300_000
+    } else {
+        opts.timeout_ms.max(100)
+    };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning adapter '{}': {e}", opts.adapter))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+        Ok(res) => res.map_err(|e| format!("Failed waiting on adapter '{}': {e}", opts.adapter))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(format!("Adapter timed out after {timeout_ms}ms"));
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
         let detail = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("Adapter exited with {}", output.status)
+            format!("Adapter exited with {status}")
         };
         return Err(format!("Adapter apply failed: {detail}"));
     }
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     serde_json::from_str::<Value>(stdout_str.trim())
         .map_err(|e| format!("Adapter returned invalid JSON receipt: {e}"))
 }
@@ -436,11 +473,54 @@ struct TouchedStep {
     had_prior_component: bool,
     prior_component: Option<Value>,
     prior_archive_digest: Option<String>,
+    prior_oci_image: Option<String>,
     prior_version: Option<String>,
     prior_kind: String,
     applied: bool,
     reverted: bool,
     receipt: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveMainState {
+    solution: String,
+    version: String,
+    archive_digest: String,
+    oci_image: Option<String>,
+    receipt: Value,
+}
+
+#[derive(Debug, Clone)]
+struct LiveOverlayState {
+    digest: Option<String>,
+    config_digest: Option<String>,
+}
+
+fn collect_pinned_archive_digests(
+    directive_digest: &str,
+    prev_state: &LocalState,
+    applied_state: &LocalState,
+) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    let mut add = |val: Option<&str>| {
+        if let Some(d) = val.filter(|s| is_sha256_hex(s)) {
+            set.insert(d.to_string());
+        }
+    };
+    add(Some(directive_digest));
+    for st in [prev_state, applied_state] {
+        add(st.archive_digest.as_deref());
+        add(st.overlay_digest.as_deref());
+        if let Some(comps) = st.components.as_ref().and_then(Value::as_object) {
+            for comp in comps.values() {
+                if let Some(obj) = comp.as_object() {
+                    add(obj.get("archiveDigest").and_then(Value::as_str));
+                    add(obj.get("digest").and_then(Value::as_str));
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 fn valid_sha256_opt(value: Option<&str>) -> Option<String> {
@@ -538,6 +618,11 @@ fn build_persisted_receipt(
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
+    if let Some(ref oci) = active_state.oci_image {
+        doc.insert("ociImage".to_string(), Value::String(oci.clone()));
+    } else if !doc.get("ociImage").is_some_and(|v| v.is_string()) {
+        doc.remove("ociImage");
+    }
     if let Some(ref rel) = active_state.ontology_release {
         doc.insert("release".to_string(), Value::String(rel.clone()));
     } else {
@@ -1052,9 +1137,94 @@ pub async fn reconcile_once(
     let mut touched_steps: Vec<TouchedStep> = Vec::new();
     let mut applied_receipts = Vec::new();
     let mut final_receipt: Option<Value> = None;
+    let mut live_main: Option<LiveMainState> = None;
+    let mut live_overlay: Option<LiveOverlayState> = None;
     let mut all_steps_applied = false;
     let mut applied_state_snapshot: Option<LocalState> = None;
     let mut applied_installation_obj = Map::new();
+
+    let write_step_checkpoint = |components_map: &Map<String, Value>,
+                                 cur_live_main: Option<&LiveMainState>,
+                                 cur_live_overlay: Option<&LiveOverlayState>,
+                                 last_rec: Option<&Value>,
+                                 blocked: &str| {
+        let Some(ref receipt_path) = config.receipt_file else {
+            return;
+        };
+        let active_sol = cur_live_main
+            .map(|m| m.solution.clone())
+            .unwrap_or_else(|| state.solution.clone());
+        let active_ver = cur_live_main
+            .map(|m| m.version.clone())
+            .unwrap_or_else(|| state.solution_version.clone());
+        let active_digest = cur_live_main
+            .map(|m| Some(m.archive_digest.clone()))
+            .unwrap_or_else(|| state.archive_digest.clone());
+        let active_oci = cur_live_main
+            .and_then(|m| m.oci_image.clone())
+            .or_else(|| state.oci_image.clone());
+        let inst_obj = cur_live_main
+            .and_then(|m| receipt_installation_obj(Some(&m.receipt)))
+            .or_else(|| receipt_installation_obj(last_rec))
+            .unwrap_or_default();
+        let active_foundry = components_map
+            .get("mdn-foundry")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("version"))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| receipt_foundry_version(cur_live_main.map(|m| &m.receipt)))
+            .or_else(|| receipt_foundry_version(last_rec))
+            .or_else(|| state.foundry_version.clone());
+        let active_comps = if !components_map.is_empty() || had_initial_components_map {
+            Some(Value::Object(components_map.clone()))
+        } else {
+            None
+        };
+        let cp_state = LocalState {
+            solution: active_sol,
+            solution_version: active_ver,
+            archive_digest: active_digest,
+            oci_image: active_oci,
+            foundry_version: active_foundry,
+            ontology_release: inst_obj
+                .get("release")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| state.ontology_release.clone()),
+            projection_fingerprint: inst_obj
+                .get("projection")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| state.projection_fingerprint.clone()),
+            pipeline_digests: state.pipeline_digests.clone(),
+            overlay_digest: cur_live_overlay
+                .and_then(|o| o.digest.clone())
+                .or_else(|| state.overlay_digest.clone()),
+            overlay_config_digest: cur_live_overlay
+                .and_then(|o| o.config_digest.clone())
+                .or_else(|| state.overlay_config_digest.clone()),
+            components: active_comps,
+            health_status: "unhealthy".to_string(),
+            last_verified_at: match effective_last_verified_at.clone() {
+                Some(iso) => VerifiedTimestamp::Iso(iso),
+                None => VerifiedTimestamp::ExplicitNone,
+            },
+            checks: Value::Object(Map::new()),
+            blocked_reason: Some(blocked.to_string()),
+        };
+        let base_prev = initial_receipt.clone().unwrap_or_default();
+        let rec_val = build_persisted_receipt(
+            &base_prev,
+            &inst_obj,
+            &cp_state,
+            effective_last_verified_at.as_deref(),
+            "unhealthy",
+            None,
+            Some(blocked),
+        );
+        let _ = write_json_atomic_0600(receipt_path, &rec_val);
+    };
 
     let rollout_outcome: Result<Value, RolloutFailure> = async {
         for (step, archive_path) in &staged_steps {
@@ -1074,7 +1244,7 @@ pub async fn reconcile_once(
                     .or_else(|| valid_sha256_opt(c.get("digest").and_then(Value::as_str)))
             });
             let prior_archive_digest = if mutates_main {
-                valid_sha256_opt(state.archive_digest.as_deref()).or(prior_comp_digest)
+                prior_comp_digest.or_else(|| valid_sha256_opt(state.archive_digest.as_deref()))
             } else {
                 prior_comp_digest.or_else(|| {
                     if mutates_overlay {
@@ -1084,6 +1254,22 @@ pub async fn reconcile_once(
                     }
                 })
             };
+            let prior_oci_image = prior_comp_obj
+                .and_then(|c| c.get("ociImage"))
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_oci_image(s))
+                .map(String::from)
+                .or_else(|| {
+                    if mutates_main {
+                        state
+                            .oci_image
+                            .as_deref()
+                            .filter(|s| is_valid_oci_image(s))
+                            .map(String::from)
+                    } else {
+                        None
+                    }
+                });
             let prior_version = prior_comp_obj
                 .and_then(|c| c.get("version"))
                 .and_then(Value::as_str)
@@ -1114,6 +1300,7 @@ pub async fn reconcile_once(
                 had_prior_component,
                 prior_component,
                 prior_archive_digest,
+                prior_oci_image,
                 prior_version,
                 prior_kind,
                 applied: false,
@@ -1132,6 +1319,7 @@ pub async fn reconcile_once(
                 product_kind: Some(&step.kind),
                 oci_image: step.oci_image.as_deref(),
                 is_rollback: false,
+                timeout_ms: config.adapter_timeout_ms,
             })
             .await
             .map_err(RolloutFailure::from)?;
@@ -1150,21 +1338,64 @@ pub async fn reconcile_once(
             touched_steps[step_idx].applied = true;
             touched_steps[step_idx].receipt = Some(receipt.clone());
 
-            updated_components.insert(
-                step.product.clone(),
-                json!({
-                    "version": step.to_version,
-                    "archiveDigest": step.archive_digest,
-                    "kind": step.kind,
-                }),
-            );
+            let step_resolved_oci = step.oci_image.clone().or_else(|| {
+                receipt_installation_obj(Some(&receipt))
+                    .and_then(|inst| inst.get("ociImage").and_then(Value::as_str).map(String::from))
+            });
+            let mut comp_entry = json!({
+                "version": step.to_version,
+                "archiveDigest": step.archive_digest,
+                "kind": step.kind,
+            });
+            if let Some(ref oci) = step_resolved_oci {
+                if let Some(obj) = comp_entry.as_object_mut() {
+                    obj.insert("ociImage".to_string(), Value::String(oci.clone()));
+                }
+            }
+            updated_components.insert(step.product.clone(), comp_entry);
             merge_components_from_receipt(&mut updated_components, &receipt);
+            if mutates_main {
+                live_main = Some(LiveMainState {
+                    solution: directive_solution.clone(),
+                    version: step.to_version.clone(),
+                    archive_digest: step.archive_digest.clone(),
+                    oci_image: step_resolved_oci.clone().or_else(|| state.oci_image.clone()),
+                    receipt: receipt.clone(),
+                });
+            }
+            if mutates_overlay {
+                let rec_inst = receipt_installation_obj(Some(&receipt));
+                live_overlay = Some(LiveOverlayState {
+                    digest: rec_inst
+                        .as_ref()
+                        .and_then(|inst| inst.get("overlayDigest").and_then(Value::as_str).map(String::from))
+                        .or_else(|| Some(step.archive_digest.clone())),
+                    config_digest: rec_inst
+                        .as_ref()
+                        .and_then(|inst| {
+                            inst.get("overlayConfigDigest")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                        })
+                        .or_else(|| state.overlay_config_digest.clone()),
+                });
+            }
             applied_receipts.push(json!({
                 "product": step.product,
                 "version": step.to_version,
                 "receipt": receipt,
             }));
             final_receipt = Some(receipt);
+
+            // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
+            // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
+            write_step_checkpoint(
+                &updated_components,
+                live_main.as_ref(),
+                live_overlay.as_ref(),
+                final_receipt.as_ref(),
+                "rollout_in_progress",
+            );
         }
 
         let final_inst = final_receipt
@@ -1195,6 +1426,17 @@ pub async fn reconcile_once(
         } else {
             directive_solution_version.clone()
         };
+
+        let reported_oci_image = live_main
+            .as_ref()
+            .and_then(|m| m.oci_image.clone())
+            .or_else(|| {
+                final_inst
+                    .get("ociImage")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .or_else(|| state.oci_image.clone());
 
         let reported_overlay_digest = final_inst
             .get("overlayDigest")
@@ -1253,6 +1495,7 @@ pub async fn reconcile_once(
             solution: directive_solution.clone(),
             solution_version: reported_solution_version,
             archive_digest: Some(reported_archive_digest.clone()),
+            oci_image: reported_oci_image,
             foundry_version: post_foundry_version,
             ontology_release: post_ontology_release.clone(),
             projection_fingerprint: post_projection,
@@ -1362,16 +1605,16 @@ pub async fn reconcile_once(
                 installation_id: config.installation_id.clone(),
                 customer: config.customer.clone(),
                 stage: config.stage.clone(),
-                solution: applied_state.solution,
-                solution_version: applied_state.solution_version,
-                archive_digest: applied_state.archive_digest,
-                foundry_version: applied_state.foundry_version,
-                ontology_release: applied_state.ontology_release,
-                projection_fingerprint: applied_state.projection_fingerprint,
-                pipeline_digests: applied_state.pipeline_digests,
-                overlay_digest: applied_state.overlay_digest,
-                overlay_config_digest: applied_state.overlay_config_digest,
-                components: applied_state.components,
+                solution: applied_state.solution.clone(),
+                solution_version: applied_state.solution_version.clone(),
+                archive_digest: applied_state.archive_digest.clone(),
+                foundry_version: applied_state.foundry_version.clone(),
+                ontology_release: applied_state.ontology_release.clone(),
+                projection_fingerprint: applied_state.projection_fingerprint.clone(),
+                pipeline_digests: applied_state.pipeline_digests.clone(),
+                overlay_digest: applied_state.overlay_digest.clone(),
+                overlay_config_digest: applied_state.overlay_config_digest.clone(),
+                components: applied_state.components.clone(),
                 health_status: "healthy".to_string(),
                 checks: verified_checks,
                 blocked_reason: None,
@@ -1394,10 +1637,11 @@ pub async fn reconcile_once(
             }
 
             let pruned_cache_files = if let Some(ref cache_dir) = config.archive_cache_dir {
-                let mut keep = vec![directive_archive_digest.clone()];
-                if let Some(ref prev_d) = state.archive_digest {
-                    keep.push(prev_d.clone());
-                }
+                let keep = collect_pinned_archive_digests(
+                    &directive_archive_digest,
+                    &state,
+                    &applied_state,
+                );
                 prune_archive_cache(cache_dir, &keep, config.max_cached_archives)?
             } else {
                 Vec::new()
@@ -1427,6 +1671,8 @@ pub async fn reconcile_once(
             let mut overlay_step_reverted = false;
             let mut overlay_rollback_receipt: Option<Value> = None;
             let mut last_rollback_receipt: Option<Value> = None;
+            let mut live_main_after = live_main.clone();
+            let mut live_overlay_after = live_overlay.clone();
 
             if config.rollback_on_failure && !touched_steps.is_empty() {
                 for step in touched_steps.iter_mut().rev() {
@@ -1444,11 +1690,16 @@ pub async fn reconcile_once(
                     };
 
                     let archive_ready = prior_archive.as_ref().is_some_and(|p| p.exists());
-                    if !archive_ready {
-                        let missing_reason = if config.archive_cache_dir.is_none() {
-                            "no_archive_cache_dir"
-                        } else if prior_digest.is_none() {
+                    let oci_ready = prior_digest.is_some()
+                        && step
+                            .prior_oci_image
+                            .as_deref()
+                            .is_some_and(is_valid_oci_image);
+                    if !archive_ready && !oci_ready {
+                        let missing_reason = if prior_digest.is_none() {
                             "no_prior_digest"
+                        } else if config.archive_cache_dir.is_none() {
+                            "no_archive_cache_dir"
                         } else {
                             "archive_not_in_cache"
                         };
@@ -1486,17 +1737,22 @@ pub async fn reconcile_once(
                     }
 
                     let prior_digest_str = prior_digest.expect("prior_digest present");
-                    let prior_archive_path = prior_archive.as_ref().expect("prior_archive present");
+                    let rb_archive_opt = if archive_ready {
+                        prior_archive.as_deref()
+                    } else {
+                        None
+                    };
                     let rb_res = run_adapter_async(AdapterExecOptions {
                         adapter,
                         target: &config.target,
                         archive_digest: prior_digest_str,
-                        archive_path: Some(prior_archive_path),
+                        archive_path: rb_archive_opt,
                         migration_mode: rb_migration_mode,
                         product_name: Some(&step.product),
                         product_kind: Some(&step.prior_kind),
-                        oci_image: None,
+                        oci_image: step.prior_oci_image.as_deref(),
                         is_rollback: true,
+                        timeout_ms: config.adapter_timeout_ms,
                     })
                     .await
                     .and_then(|rb_rec| {
@@ -1523,10 +1779,50 @@ pub async fn reconcile_once(
                             if step.mutates_main {
                                 main_step_reverted = true;
                                 main_rollback_receipt = Some(rb_rec.clone());
+                                let rb_oci = step
+                                    .prior_oci_image
+                                    .clone()
+                                    .or_else(|| {
+                                        receipt_installation_obj(Some(&rb_rec)).and_then(|inst| {
+                                            inst.get("ociImage")
+                                                .and_then(Value::as_str)
+                                                .map(String::from)
+                                        })
+                                    })
+                                    .or_else(|| state.oci_image.clone());
+                                live_main_after = Some(LiveMainState {
+                                    solution: state.solution.clone(),
+                                    version: step
+                                        .prior_version
+                                        .clone()
+                                        .unwrap_or_else(|| state.solution_version.clone()),
+                                    archive_digest: prior_digest_str.to_string(),
+                                    oci_image: rb_oci,
+                                    receipt: rb_rec.clone(),
+                                });
                             }
                             if step.mutates_overlay {
                                 overlay_step_reverted = true;
                                 overlay_rollback_receipt = Some(rb_rec.clone());
+                                let rb_inst = receipt_installation_obj(Some(&rb_rec));
+                                live_overlay_after = Some(LiveOverlayState {
+                                    digest: rb_inst
+                                        .as_ref()
+                                        .and_then(|inst| {
+                                            inst.get("overlayDigest")
+                                                .and_then(Value::as_str)
+                                                .map(String::from)
+                                        })
+                                        .or_else(|| Some(prior_digest_str.to_string())),
+                                    config_digest: rb_inst
+                                        .as_ref()
+                                        .and_then(|inst| {
+                                            inst.get("overlayConfigDigest")
+                                                .and_then(Value::as_str)
+                                                .map(String::from)
+                                        })
+                                        .or_else(|| state.overlay_config_digest.clone()),
+                                });
                             }
                             if step.had_prior_component {
                                 if let Some(ref prior_comp) = step.prior_component {
@@ -1537,7 +1833,20 @@ pub async fn reconcile_once(
                                 post_failure_components.remove(&step.product);
                             }
                             merge_components_from_receipt(&mut post_failure_components, &rb_rec);
-                            last_rollback_receipt = Some(rb_rec);
+                            if let Some(comp_obj) = post_failure_components
+                                .get_mut(&step.product)
+                                .and_then(Value::as_object_mut)
+                            {
+                                comp_obj.insert(
+                                    "archiveDigest".to_string(),
+                                    Value::String(prior_digest_str.to_string()),
+                                );
+                                if let Some(ref pv) = step.prior_version {
+                                    comp_obj
+                                        .insert("version".to_string(), Value::String(pv.clone()));
+                                }
+                            }
+                            last_rollback_receipt = Some(rb_rec.clone());
                             rollback_steps.push(json!({
                                 "order": step.order,
                                 "product": step.product,
@@ -1552,6 +1861,14 @@ pub async fn reconcile_once(
                                 "remainingVersion": step.prior_version,
                                 "remainingArchiveDigest": prior_digest_str,
                             }));
+                            // Atomically checkpoint receiptFile after every completed rollback step.
+                            write_step_checkpoint(
+                                &post_failure_components,
+                                live_main_after.as_ref(),
+                                live_overlay_after.as_ref(),
+                                Some(&rb_rec),
+                                "rollback_in_progress",
+                            );
                         }
                         Err(rb_err) => {
                             unreverted_steps_count += 1;
@@ -1592,6 +1909,9 @@ pub async fn reconcile_once(
                     push_unique(&mut unreverted_products, &step.product);
                 }
             }
+
+            // Guarantee revertedProducts and unrevertedProducts are strictly disjoint across multi-step plans.
+            reverted_products.retain(|p| !unreverted_products.iter().any(|u| u == p));
 
             let mut last_applied_main_step: Option<&TouchedStep> = None;
             let mut last_applied_overlay_step: Option<&TouchedStep> = None;
@@ -1668,6 +1988,90 @@ pub async fn reconcile_once(
             fail_checks_map.insert("rollback".to_string(), rollback_summary.clone());
             let fail_checks = Value::Object(fail_checks_map);
 
+            let main_remains_upgraded = last_applied_main_step.is_some() && !main_step_reverted;
+            let overlay_remains_upgraded =
+                last_applied_overlay_step.is_some() && !overlay_step_reverted;
+
+            let active_solution = live_main_after
+                .as_ref()
+                .map(|m| m.solution.clone())
+                .unwrap_or_else(|| {
+                    if main_remains_upgraded {
+                        directive_solution.clone()
+                    } else {
+                        state.solution.clone()
+                    }
+                });
+            let active_solution_version = live_main_after
+                .as_ref()
+                .map(|m| m.version.clone())
+                .or_else(|| {
+                    post_failure_components
+                        .get(&active_solution)
+                        .and_then(Value::as_object)
+                        .and_then(|c| c.get("version"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| {
+                    if let Some(main_step) =
+                        last_applied_main_step.filter(|_| main_remains_upgraded)
+                    {
+                        main_step.to_version.clone()
+                    } else {
+                        state.solution_version.clone()
+                    }
+                });
+            let active_archive_digest = live_main_after
+                .as_ref()
+                .map(|m| Some(m.archive_digest.clone()))
+                .unwrap_or_else(|| {
+                    post_failure_components
+                        .get(&active_solution)
+                        .and_then(Value::as_object)
+                        .and_then(|c| {
+                            valid_sha256_opt(c.get("archiveDigest").and_then(Value::as_str))
+                                .or_else(|| valid_sha256_opt(c.get("digest").and_then(Value::as_str)))
+                        })
+                        .or_else(|| {
+                            if let Some(main_step) =
+                                last_applied_main_step.filter(|_| main_remains_upgraded)
+                            {
+                                Some(main_step.archive_digest.clone())
+                            } else {
+                                state.archive_digest.clone()
+                            }
+                        })
+                });
+            let active_oci_image = live_main_after
+                .as_ref()
+                .and_then(|m| m.oci_image.clone())
+                .or_else(|| {
+                    post_failure_components
+                        .get(&active_solution)
+                        .and_then(Value::as_object)
+                        .and_then(|c| c.get("ociImage"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .or_else(|| state.oci_image.clone());
+
+            // Guarantee top-level archiveDigest === components[solution].archiveDigest invariant.
+            if let Some(ref d) = active_archive_digest {
+                if is_sha256_hex(d) {
+                    if let Some(main_comp) = post_failure_components
+                        .get_mut(&active_solution)
+                        .and_then(Value::as_object_mut)
+                    {
+                        main_comp.insert("archiveDigest".to_string(), Value::String(d.clone()));
+                        main_comp.insert(
+                            "version".to_string(),
+                            Value::String(active_solution_version.clone()),
+                        );
+                    }
+                }
+            }
+
             let active_components =
                 if !post_failure_components.is_empty() || had_initial_components_map {
                     Some(Value::Object(post_failure_components.clone()))
@@ -1675,84 +2079,66 @@ pub async fn reconcile_once(
                     None
                 };
 
-            let main_remains_upgraded = last_applied_main_step.is_some() && !main_step_reverted;
-            let overlay_remains_upgraded =
-                last_applied_overlay_step.is_some() && !overlay_step_reverted;
-
-            let active_solution = if main_remains_upgraded {
-                directive_solution.clone()
-            } else {
-                state.solution.clone()
-            };
-            let active_solution_version = if let Some(main_step) =
-                last_applied_main_step.filter(|_| main_remains_upgraded)
-            {
-                main_step.to_version.clone()
-            } else if main_step_reverted {
-                post_failure_components
-                    .get(&state.solution)
-                    .and_then(Value::as_object)
-                    .and_then(|c| c.get("version"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .unwrap_or_else(|| state.solution_version.clone())
-            } else {
-                state.solution_version.clone()
-            };
-            let active_archive_digest = if let Some(main_step) =
-                last_applied_main_step.filter(|_| main_remains_upgraded)
-            {
-                Some(main_step.archive_digest.clone())
-            } else if main_step_reverted {
-                main_rollback_receipt
-                    .as_ref()
-                    .and_then(|r| r.get("digest"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| state.archive_digest.clone())
-            } else {
-                state.archive_digest.clone()
-            };
-            let active_overlay_digest = if let Some(ov_step) =
-                last_applied_overlay_step.filter(|_| overlay_remains_upgraded)
-            {
-                receipt_installation_obj(ov_step.receipt.as_ref())
-                    .and_then(|inst| inst.get("overlayDigest").and_then(Value::as_str).map(String::from))
-                    .or_else(|| Some(ov_step.archive_digest.clone()))
-            } else if overlay_step_reverted {
-                receipt_installation_obj(overlay_rollback_receipt.as_ref())
-                    .and_then(|inst| inst.get("overlayDigest").and_then(Value::as_str).map(String::from))
-                    .or_else(|| state.overlay_digest.clone())
-            } else {
-                state.overlay_digest.clone()
-            };
-            let active_overlay_config_digest = if let Some(ov_step) =
-                last_applied_overlay_step.filter(|_| overlay_remains_upgraded)
-            {
-                receipt_installation_obj(ov_step.receipt.as_ref())
-                    .and_then(|inst| {
-                        inst.get("overlayConfigDigest")
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                    })
-                    .or_else(|| state.overlay_config_digest.clone())
-            } else if overlay_step_reverted {
-                receipt_installation_obj(overlay_rollback_receipt.as_ref())
-                    .and_then(|inst| {
-                        inst.get("overlayConfigDigest")
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                    })
-                    .or_else(|| state.overlay_config_digest.clone())
-            } else {
-                state.overlay_config_digest.clone()
-            };
+            let active_overlay_digest = live_overlay_after
+                .as_ref()
+                .and_then(|o| o.digest.clone())
+                .or_else(|| {
+                    if let Some(ov_step) =
+                        last_applied_overlay_step.filter(|_| overlay_remains_upgraded)
+                    {
+                        receipt_installation_obj(ov_step.receipt.as_ref())
+                            .and_then(|inst| {
+                                inst.get("overlayDigest")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .or_else(|| Some(ov_step.archive_digest.clone()))
+                    } else if overlay_step_reverted {
+                        receipt_installation_obj(overlay_rollback_receipt.as_ref())
+                            .and_then(|inst| {
+                                inst.get("overlayDigest")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .or_else(|| state.overlay_digest.clone())
+                    } else {
+                        state.overlay_digest.clone()
+                    }
+                });
+            let active_overlay_config_digest = live_overlay_after
+                .as_ref()
+                .and_then(|o| o.config_digest.clone())
+                .or_else(|| {
+                    if let Some(ov_step) =
+                        last_applied_overlay_step.filter(|_| overlay_remains_upgraded)
+                    {
+                        receipt_installation_obj(ov_step.receipt.as_ref())
+                            .and_then(|inst| {
+                                inst.get("overlayConfigDigest")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .or_else(|| state.overlay_config_digest.clone())
+                    } else if overlay_step_reverted {
+                        receipt_installation_obj(overlay_rollback_receipt.as_ref())
+                            .and_then(|inst| {
+                                inst.get("overlayConfigDigest")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .or_else(|| state.overlay_config_digest.clone())
+                    } else {
+                        state.overlay_config_digest.clone()
+                    }
+                });
 
             let final_step_unreverted = all_steps_applied
                 && touched_steps
                     .last()
                     .is_some_and(|s| s.applied && !s.reverted);
-            let active_inst_obj = if main_step_reverted {
+            let active_inst_obj = if let Some(ref lm) = live_main_after {
+                receipt_installation_obj(Some(&lm.receipt)).unwrap_or_default()
+            } else if main_step_reverted {
                 receipt_installation_obj(main_rollback_receipt.as_ref()).unwrap_or_default()
             } else if main_remains_upgraded {
                 receipt_installation_obj(
@@ -1814,6 +2200,7 @@ pub async fn reconcile_once(
                 solution: active_solution,
                 solution_version: active_solution_version,
                 archive_digest: active_archive_digest,
+                oci_image: active_oci_image,
                 foundry_version: active_foundry_version,
                 ontology_release: active_ontology_release,
                 projection_fingerprint: active_projection_fingerprint,

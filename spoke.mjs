@@ -25,7 +25,7 @@ import {
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { buildFleetReport } from './fleet-report.mjs';
@@ -33,6 +33,66 @@ import { defaultMigrationMode, verifyReleaseAttestation } from './signing.mjs';
 
 const sha256Regex = /^[a-f0-9]{64}$/;
 const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
+const DEFAULT_ADAPTER_TIMEOUT_MS = 300_000;
+let atomicTmpSeq = 0;
+
+function writeJsonAtomic0600(filePath, data) {
+  const parent = dirname(filePath);
+  if (parent) {
+    mkdirSync(parent, { recursive: true });
+  }
+  const tmpPath = join(
+    parent,
+    `.tmp.${basename(filePath)}.${process.pid}.${Date.now()}.${++atomicTmpSeq}`,
+  );
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, filePath);
+}
+
+function resolveAdapterTimeoutMs(config, env = process.env) {
+  const raw = config.adapterTimeoutMs ?? env.MDN_ADAPTER_TIMEOUT_MS ?? env.APOLLO_ADAPTER_TIMEOUT_MS;
+  if (raw === undefined || raw === null || raw === '') {
+    return DEFAULT_ADAPTER_TIMEOUT_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_ADAPTER_TIMEOUT_MS;
+  }
+  return Math.max(100, Math.floor(parsed));
+}
+
+function collectPinnedArchiveDigests(directiveDigest, prevState, nextState) {
+  const pinned = new Set();
+  const add = (val) => {
+    const valid = validSha256(val);
+    if (valid) pinned.add(valid);
+  };
+  add(directiveDigest);
+  if (prevState) {
+    add(prevState.archiveDigest);
+    add(prevState.overlayDigest);
+    if (isPlainObject(prevState.components)) {
+      for (const comp of Object.values(prevState.components)) {
+        if (isPlainObject(comp)) {
+          add(comp.archiveDigest ?? comp.digest);
+        }
+      }
+    }
+  }
+  if (nextState) {
+    add(nextState.archiveDigest);
+    add(nextState.overlayDigest);
+    if (isPlainObject(nextState.components)) {
+      for (const comp of Object.values(nextState.components)) {
+        if (isPlainObject(comp)) {
+          add(comp.archiveDigest ?? comp.digest);
+        }
+      }
+    }
+  }
+  return [...pinned];
+}
 
 export function spokeDefaultMigrationMode(kind = 'solution') {
   if (kind === 'overlay' || kind === 'function' || kind === 'agent-pack') return 'online';
@@ -96,6 +156,11 @@ function buildPersistedReceipt(
   doc.solution = activeState.solution;
   doc.solutionVersion = activeState.solutionVersion;
   doc.digest = activeState.archiveDigest ?? null;
+  if (activeState.ociImage) {
+    doc.ociImage = activeState.ociImage;
+  } else if (activeState.ociImage === null) {
+    delete doc.ociImage;
+  }
   if (activeState.ontologyRelease !== undefined && activeState.ontologyRelease !== null) {
     doc.release = activeState.ontologyRelease;
   } else {
@@ -194,6 +259,7 @@ export function readLocalState(config) {
     solution: config.solution ?? release.solutionId ?? release.solution ?? receipt.solution,
     solutionVersion: receipt.solutionVersion ?? release.solutionVersion ?? '0.0.0',
     archiveDigest: receipt.digest ?? receipt.archiveDigest ?? null,
+    ociImage: receipt.ociImage ?? receipt.installation?.ociImage ?? null,
     foundryVersion: receipt.components?.['mdn-foundry']?.version
       ?? receipt.foundryVersion
       ?? receipt.foundry?.version
@@ -308,9 +374,11 @@ function execCommandAsync(command, args = [], { env = process.env, timeoutMs = 0
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     let timer = null;
+    const useProcessGroup = timeoutMs > 0 && process.platform !== 'win32';
     const child = spawn(command, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
+      detached: useProcessGroup,
     });
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -323,11 +391,20 @@ function execCommandAsync(command, args = [], { env = process.env, timeoutMs = 0
     };
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
+        if (useProcessGroup && child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Fall back to direct child kill below.
+          }
+        }
         try {
           child.kill('SIGKILL');
         } catch {
           // Ignore kill errors if child already exited.
         }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
         finish(new Error(`Command timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     }
@@ -347,8 +424,8 @@ function execCommandAsync(command, args = [], { env = process.env, timeoutMs = 0
   });
 }
 
-async function runAdapterAsync(adapter, args, env) {
-  const { stdout } = await execCommandAsync(adapter, args, { env });
+async function runAdapterAsync(adapter, args, env, timeoutMs = DEFAULT_ADAPTER_TIMEOUT_MS) {
+  const { stdout } = await execCommandAsync(adapter, args, { env, timeoutMs });
   return stdout;
 }
 
@@ -727,7 +804,7 @@ export async function reconcileOnce(config) {
     effectiveBlockedReason = probeResult.ok ? null : probeResult.blockedReason;
     if (config.receiptFile && existsSync(config.receiptFile)) {
       const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-      writeFileSync(config.receiptFile, JSON.stringify({
+      writeJsonAtomic0600(config.receiptFile, {
         ...prevReceipt,
         lastVerifiedAt: effectiveLastVerifiedAt,
         health: {
@@ -736,7 +813,7 @@ export async function reconcileOnce(config) {
           checks: effectiveChecks,
         },
         blockedReason: effectiveBlockedReason,
-      }, null, 2) + '\n');
+      });
     }
   } else {
     effectiveHealthStatus = state.healthStatus ?? 'unknown';
@@ -790,6 +867,14 @@ export async function reconcileOnce(config) {
 
   const singleKind = directive.kind ?? 'solution';
   const isHotSmallPackage = directive.action === 'apply' && isHotSmallPackageKind(singleKind);
+  if (directive.action === 'apply_plan') {
+    if (!Array.isArray(directive.steps)) {
+      throw new Error('apply_plan directive missing steps array');
+    }
+    if (directive.steps.length === 0) {
+      throw new Error('apply_plan directive has empty steps array');
+    }
+  }
   const steps = directive.action === 'apply_plan'
     ? directive.steps
     : [{
@@ -803,6 +888,8 @@ export async function reconcileOnce(config) {
       migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
       releaseSignature: directive.releaseSignature ?? null,
     }];
+
+  const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
   const defaultKeepaliveMs = Math.max(100, Math.min(15000, Math.floor((Number(config.intervalMs) || 30000) / 2)));
   const keepaliveMs = Number(config.heartbeatKeepaliveMs) > 0
@@ -893,9 +980,54 @@ export async function reconcileOnce(config) {
     const touchedSteps = [];
     const appliedReceipts = [];
     let finalReceipt = null;
+    let liveMain = null;
+    let liveOverlay = null;
     let allStepsApplied = false;
     let appliedState = null;
     let postReport;
+
+    const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, lastReceipt, blockedReason) => {
+      if (!config.receiptFile) return;
+      try {
+        const activeSol = currentLiveMain?.solution ?? state.solution;
+        const activeVer = currentLiveMain?.version ?? state.solutionVersion;
+        const activeDigest = currentLiveMain?.archiveDigest ?? state.archiveDigest ?? null;
+        const activeOci = currentLiveMain?.ociImage ?? state.ociImage ?? null;
+        const instObj = isPlainObject(currentLiveMain?.receipt?.installation)
+          ? currentLiveMain.receipt.installation
+          : (isPlainObject(lastReceipt?.installation) ? lastReceipt.installation : {});
+        const activeFoundry = componentsMap?.['mdn-foundry']?.version
+          ?? instObj?.foundry?.version
+          ?? state.foundryVersion
+          ?? null;
+        const activeComponentsObj = (Object.keys(componentsMap).length > 0 || hadInitialComponentsMap)
+          ? componentsMap
+          : null;
+        const checkpointState = {
+          solution: activeSol,
+          solutionVersion: activeVer,
+          archiveDigest: activeDigest,
+          ociImage: activeOci,
+          foundryVersion: activeFoundry,
+          ontologyRelease: instObj?.release ?? state.ontologyRelease ?? null,
+          projectionFingerprint: instObj?.projection ?? state.projectionFingerprint ?? null,
+          overlayDigest: currentLiveOverlay?.digest ?? state.overlayDigest ?? null,
+          overlayConfigDigest: currentLiveOverlay?.configDigest ?? state.overlayConfigDigest ?? null,
+          components: activeComponentsObj,
+        };
+        writeJsonAtomic0600(
+          config.receiptFile,
+          buildPersistedReceipt(initialReceipt ?? {}, instObj, checkpointState, {
+            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+            healthStatus: 'unhealthy',
+            checks: undefined,
+            blockedReason,
+          }),
+        );
+      } catch {
+        // Ignore checkpoint write failures during step transitions.
+      }
+    };
 
     try {
       for (const step of stagedSteps) {
@@ -908,7 +1040,7 @@ export async function reconcileOnce(config) {
           ? validSha256(priorComponent.archiveDigest ?? priorComponent.digest)
           : null;
         const priorArchiveDigest = mutatesMain
-          ? (validSha256(state.archiveDigest) ?? priorCompDigest)
+          ? (priorCompDigest ?? validSha256(state.archiveDigest))
           : (priorCompDigest ?? (mutatesOverlay ? validSha256(state.overlayDigest) : null));
         const priorVersion = (isPlainObject(priorComponent) && typeof priorComponent.version === 'string'
           ? priorComponent.version
@@ -919,6 +1051,15 @@ export async function reconcileOnce(config) {
           ? priorComponent.kind
           : null)
           ?? stepKind;
+        const priorCompOci = isPlainObject(priorComponent)
+          && typeof priorComponent.ociImage === 'string'
+          && ociImageRegex.test(priorComponent.ociImage)
+          ? priorComponent.ociImage
+          : null;
+        const stateOci = typeof state.ociImage === 'string' && ociImageRegex.test(state.ociImage)
+          ? state.ociImage
+          : null;
+        const priorOciImage = priorCompOci ?? (mutatesMain ? stateOci : null);
 
         const stepRecord = {
           order: step.order,
@@ -926,11 +1067,13 @@ export async function reconcileOnce(config) {
           kind: stepKind,
           toVersion: step.toVersion,
           archiveDigest: step.archiveDigest,
+          ociImage: step.ociImage ?? null,
           mutatesMain,
           mutatesOverlay,
           hadPriorComponent,
           priorComponent,
           priorArchiveDigest,
+          priorOciImage,
           priorVersion,
           priorKind,
           applied: false,
@@ -949,6 +1092,7 @@ export async function reconcileOnce(config) {
             ociImage: step.ociImage,
             isRollback: false,
           }),
+          adapterTimeoutMs,
         );
         const receipt = JSON.parse(out);
         if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
@@ -956,14 +1100,36 @@ export async function reconcileOnce(config) {
         }
         stepRecord.applied = true;
         stepRecord.receipt = receipt;
+        const stepResolvedOci = step.ociImage ?? receipt?.installation?.ociImage ?? null;
         updatedComponents[step.product] = {
           version: step.toVersion,
           archiveDigest: step.archiveDigest,
           kind: stepKind,
+          ...(stepResolvedOci ? { ociImage: stepResolvedOci } : {}),
         };
         mergeComponentsFromReceipt(updatedComponents, receipt);
+        if (mutatesMain) {
+          liveMain = {
+            solution: directive.solution ?? state.solution,
+            version: step.toVersion,
+            archiveDigest: step.archiveDigest,
+            ociImage: stepResolvedOci ?? state.ociImage ?? null,
+            receipt,
+          };
+        }
+        if (mutatesOverlay) {
+          liveOverlay = {
+            digest: receipt?.installation?.overlayDigest ?? step.archiveDigest,
+            configDigest: receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+            receipt,
+          };
+        }
         appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
         finalReceipt = receipt;
+
+        // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
+        // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay, receipt, 'rollout_in_progress');
       }
 
       const reportedArchiveDigest = isHotSmallPackage
@@ -972,6 +1138,10 @@ export async function reconcileOnce(config) {
       const reportedSolutionVersion = isHotSmallPackage
         ? (state.solutionVersion ?? directive.solutionVersion)
         : directive.solutionVersion;
+      const reportedOciImage = liveMain?.ociImage
+        ?? finalReceipt?.installation?.ociImage
+        ?? state.ociImage
+        ?? null;
       const reportedOverlayDigest = finalReceipt?.installation?.overlayDigest
         ?? (directive.kind === 'overlay' ? directive.archiveDigest : state.overlayDigest ?? null);
       const reportedOverlayConfigDigest = finalReceipt?.installation?.overlayConfigDigest
@@ -989,6 +1159,7 @@ export async function reconcileOnce(config) {
         solution: directive.solution,
         solutionVersion: reportedSolutionVersion,
         archiveDigest: reportedArchiveDigest,
+        ociImage: reportedOciImage,
         foundryVersion: postFoundryVersion,
         ontologyRelease: postOntologyRelease,
         projectionFingerprint: postProjection,
@@ -1002,19 +1173,14 @@ export async function reconcileOnce(config) {
       // Persist the newly applied deployment receipt immediately so local state matches disk
       // even if a subsequent post-rollout health probe fails without rollback.
       if (config.receiptFile && finalReceipt) {
-        mkdirSync(join(config.receiptFile, '..'), { recursive: true });
-        writeFileSync(
+        writeJsonAtomic0600(
           config.receiptFile,
-          JSON.stringify(
-            buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
-              lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-              healthStatus: 'unknown',
-              checks: undefined,
-              blockedReason: null,
-            }),
-            null,
-            2,
-          ) + '\n',
+          buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
+            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+            healthStatus: 'unknown',
+            checks: undefined,
+            blockedReason: null,
+          }),
         );
       }
 
@@ -1039,19 +1205,14 @@ export async function reconcileOnce(config) {
       const verifiedChecks = postProbe?.checks ?? { adapterApplyVerified: true };
 
       if (config.receiptFile && finalReceipt) {
-        mkdirSync(join(config.receiptFile, '..'), { recursive: true });
-        writeFileSync(
+        writeJsonAtomic0600(
           config.receiptFile,
-          JSON.stringify(
-            buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
-              lastVerifiedAt: verifiedAtIso,
-              healthStatus: 'healthy',
-              checks: verifiedChecks,
-              blockedReason: null,
-            }),
-            null,
-            2,
-          ) + '\n',
+          buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
+            lastVerifiedAt: verifiedAtIso,
+            healthStatus: 'healthy',
+            checks: verifiedChecks,
+            blockedReason: null,
+          }),
         );
       }
 
@@ -1077,6 +1238,9 @@ export async function reconcileOnce(config) {
         keyId,
       });
     } catch (rolloutError) {
+      // Stop `health: healthy` keepalives immediately on rollout failure before running rollback (matches spoke-rs).
+      await stopKeepalive();
+
       const postFailureComponents = cloneJson(updatedComponents);
       const rollbackSteps = [];
       const revertedProducts = [];
@@ -1093,6 +1257,8 @@ export async function reconcileOnce(config) {
       let overlayStepReverted = false;
       let overlayRollbackReceipt = null;
       let lastRollbackReceipt = null;
+      let liveMainAfter = liveMain ? { ...liveMain } : null;
+      let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
 
       if (rollbackOnFailure && touchedSteps.length > 0) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
@@ -1101,12 +1267,14 @@ export async function reconcileOnce(config) {
           const priorArchive = archiveCacheDir && priorDigest
             ? join(archiveCacheDir, `${priorDigest}.tar.gz`)
             : null;
+          const hasPriorArchive = Boolean(archiveCacheDir && priorDigest && priorArchive && existsSync(priorArchive));
+          const hasPriorOci = Boolean(priorDigest && step.priorOciImage && ociImageRegex.test(step.priorOciImage));
           const rbMigrationMode = isHotSmallPackageKind(step.priorKind) ? 'online' : 'maintenance';
 
-          if (!archiveCacheDir || !priorDigest || !priorArchive || !existsSync(priorArchive)) {
-            const missingReason = !archiveCacheDir
-              ? 'no_archive_cache_dir'
-              : (!priorDigest ? 'no_prior_digest' : 'archive_not_in_cache');
+          if (!hasPriorArchive && !hasPriorOci) {
+            const missingReason = !priorDigest
+              ? 'no_prior_digest'
+              : (!archiveCacheDir ? 'no_archive_cache_dir' : 'archive_not_in_cache');
             unrevertedStepsCount += 1;
             addUnique(unrevertedProducts, step.product);
             unrevertedLabels.push(
@@ -1135,13 +1303,15 @@ export async function reconcileOnce(config) {
           try {
             const rbOut = await runAdapterAsync(
               adapter,
-              ['apply', target, priorDigest, priorArchive],
+              ['apply', target, priorDigest, hasPriorArchive ? priorArchive : ''],
               buildAdapterEnv({
                 migrationMode: rbMigrationMode,
                 productName: step.product,
                 productKind: step.priorKind,
+                ociImage: step.priorOciImage ?? null,
                 isRollback: true,
               }),
+              adapterTimeoutMs,
             );
             const rbReceipt = JSON.parse(rbOut);
             if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest) {
@@ -1154,10 +1324,22 @@ export async function reconcileOnce(config) {
             if (step.mutatesMain) {
               mainStepReverted = true;
               mainRollbackReceipt = rbReceipt;
+              liveMainAfter = {
+                solution: state.solution,
+                version: step.priorVersion ?? state.solutionVersion,
+                archiveDigest: priorDigest,
+                ociImage: step.priorOciImage ?? rbReceipt?.installation?.ociImage ?? state.ociImage ?? null,
+                receipt: rbReceipt,
+              };
             }
             if (step.mutatesOverlay) {
               overlayStepReverted = true;
               overlayRollbackReceipt = rbReceipt;
+              liveOverlayAfter = {
+                digest: rbReceipt?.installation?.overlayDigest ?? priorDigest ?? state.overlayDigest ?? null,
+                configDigest: rbReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+                receipt: rbReceipt,
+              };
             }
             if (step.hadPriorComponent) {
               postFailureComponents[step.product] = cloneJson(step.priorComponent);
@@ -1165,6 +1347,13 @@ export async function reconcileOnce(config) {
               delete postFailureComponents[step.product];
             }
             mergeComponentsFromReceipt(postFailureComponents, rbReceipt);
+            // Guarantee component archiveDigest matches verified rollback digest if component exists.
+            if (isPlainObject(postFailureComponents[step.product])) {
+              postFailureComponents[step.product].archiveDigest = priorDigest;
+              if (step.priorVersion) {
+                postFailureComponents[step.product].version = step.priorVersion;
+              }
+            }
             rollbackSteps.push({
               order: step.order,
               product: step.product,
@@ -1179,6 +1368,8 @@ export async function reconcileOnce(config) {
               remainingVersion: step.priorVersion,
               remainingArchiveDigest: priorDigest,
             });
+            // Atomically checkpoint receiptFile after every completed rollback step.
+            checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter, rbReceipt, 'rollback_in_progress');
           } catch (rbErr) {
             unrevertedStepsCount += 1;
             addUnique(unrevertedProducts, step.product);
@@ -1210,6 +1401,9 @@ export async function reconcileOnce(config) {
         }
       }
 
+      // Ensure revertedProducts and unrevertedProducts are strictly disjoint across multi-step plans.
+      const disjointRevertedProducts = revertedProducts.filter(p => !unrevertedProducts.includes(p));
+
       let lastAppliedMainStep = null;
       let lastAppliedOverlayStep = null;
       let lastUnrevertedAppliedReceipt = null;
@@ -1235,12 +1429,11 @@ export async function reconcileOnce(config) {
         status: rollbackStatus,
         fullRollback,
         partialRollback,
-        revertedProducts,
+        revertedProducts: disjointRevertedProducts,
         unrevertedProducts,
         steps: rollbackSteps,
       };
 
-      await stopKeepalive();
       const failTime = advanceClock(now().getTime());
       const failStatus = fullRollback ? 'degraded' : 'unhealthy';
       const failBlockedReason = fullRollback
@@ -1260,36 +1453,48 @@ export async function reconcileOnce(config) {
       const mainRemainsUpgraded = Boolean(lastAppliedMainStep && !mainStepReverted);
       const overlayRemainsUpgraded = Boolean(lastAppliedOverlayStep && !overlayStepReverted);
 
-      const activeSolution = mainRemainsUpgraded
-        ? (directive.solution ?? state.solution)
-        : state.solution;
-      const activeSolutionVersion = mainRemainsUpgraded
-        ? lastAppliedMainStep.toVersion
-        : (mainStepReverted
-          ? (activeComponents?.[state.solution]?.version ?? state.solutionVersion)
-          : state.solutionVersion);
-      const activeArchiveDigest = mainRemainsUpgraded
-        ? lastAppliedMainStep.archiveDigest
-        : (mainStepReverted
-          ? (mainRollbackReceipt?.digest ?? state.archiveDigest)
-          : state.archiveDigest);
-      const activeOverlayDigest = overlayRemainsUpgraded
-        ? (lastAppliedOverlayStep.receipt?.installation?.overlayDigest ?? lastAppliedOverlayStep.archiveDigest)
-        : (overlayStepReverted
-          ? (overlayRollbackReceipt?.installation?.overlayDigest ?? state.overlayDigest ?? null)
-          : (state.overlayDigest ?? null));
-      const activeOverlayConfigDigest = overlayRemainsUpgraded
-        ? (lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
-        : (overlayStepReverted
-          ? (overlayRollbackReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
-          : (state.overlayConfigDigest ?? null));
+      const activeSolution = liveMainAfter?.solution
+        ?? (mainRemainsUpgraded ? (directive.solution ?? state.solution) : state.solution);
+      const activeMainComp = isPlainObject(activeComponents?.[activeSolution])
+        ? activeComponents[activeSolution]
+        : null;
+      const activeSolutionVersion = liveMainAfter?.version
+        ?? (typeof activeMainComp?.version === 'string' ? activeMainComp.version : null)
+        ?? (mainRemainsUpgraded ? lastAppliedMainStep.toVersion : state.solutionVersion);
+      const activeArchiveDigest = liveMainAfter?.archiveDigest
+        ?? validSha256(activeMainComp?.archiveDigest ?? activeMainComp?.digest)
+        ?? (mainRemainsUpgraded ? lastAppliedMainStep.archiveDigest : state.archiveDigest);
+      const activeOciImage = liveMainAfter?.ociImage
+        ?? (typeof activeMainComp?.ociImage === 'string' ? activeMainComp.ociImage : null)
+        ?? state.ociImage
+        ?? null;
+      // Guarantee top-level archiveDigest === components[solution].archiveDigest invariant.
+      if (activeMainComp && validSha256(activeArchiveDigest)) {
+        activeMainComp.archiveDigest = activeArchiveDigest;
+        if (activeSolutionVersion) activeMainComp.version = activeSolutionVersion;
+      }
+
+      const activeOverlayDigest = liveOverlayAfter?.digest
+        ?? (overlayRemainsUpgraded
+          ? (lastAppliedOverlayStep.receipt?.installation?.overlayDigest ?? lastAppliedOverlayStep.archiveDigest)
+          : (overlayStepReverted
+            ? (overlayRollbackReceipt?.installation?.overlayDigest ?? state.overlayDigest ?? null)
+            : (state.overlayDigest ?? null)));
+      const activeOverlayConfigDigest = liveOverlayAfter?.configDigest
+        ?? (overlayRemainsUpgraded
+          ? (lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
+          : (overlayStepReverted
+            ? (overlayRollbackReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
+            : (state.overlayConfigDigest ?? null)));
 
       const finalStepUnreverted = allStepsApplied
         && touchedSteps.length > 0
         && touchedSteps[touchedSteps.length - 1].applied
         && !touchedSteps[touchedSteps.length - 1].reverted;
       let activeInstallation = {};
-      if (mainStepReverted) {
+      if (liveMainAfter?.receipt && isPlainObject(liveMainAfter.receipt.installation)) {
+        activeInstallation = liveMainAfter.receipt.installation;
+      } else if (mainStepReverted) {
         activeInstallation = isPlainObject(mainRollbackReceipt?.installation)
           ? mainRollbackReceipt.installation
           : {};
@@ -1329,6 +1534,7 @@ export async function reconcileOnce(config) {
         solution: activeSolution,
         solutionVersion: activeSolutionVersion,
         archiveDigest: activeArchiveDigest,
+        ociImage: activeOciImage,
         foundryVersion: activeFoundryVersion,
         ontologyRelease: activeOntologyRelease,
         projectionFingerprint: activeProjectionFingerprint,
@@ -1340,20 +1546,15 @@ export async function reconcileOnce(config) {
 
       if (config.receiptFile && (initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
         try {
-          mkdirSync(join(config.receiptFile, '..'), { recursive: true });
           const baseReceipt = initialReceipt ?? {};
-          writeFileSync(
+          writeJsonAtomic0600(
             config.receiptFile,
-            JSON.stringify(
-              buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
-                lastVerifiedAt: failVerifiedAt,
-                healthStatus: failStatus,
-                checks: failChecks,
-                blockedReason: failBlockedReason,
-              }),
-              null,
-              2,
-            ) + '\n',
+            buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
+              lastVerifiedAt: failVerifiedAt,
+              healthStatus: failStatus,
+              checks: failChecks,
+              blockedReason: failBlockedReason,
+            }),
           );
         } catch {
           // Ignore receipt persistence errors during failure reporting
@@ -1404,8 +1605,9 @@ export async function reconcileOnce(config) {
     if (!postRes.ok) {
       throw new Error(`Post-rollout heartbeat failed (${postRes.status}): ${postBody.error ?? 'unknown'}`);
     }
+    const pinnedDigests = collectPinnedArchiveDigests(directive.archiveDigest, state, appliedState);
     const prunedCacheFiles = archiveCacheDir
-      ? pruneArchiveCache(archiveCacheDir, [directive.archiveDigest, state.archiveDigest], maxCachedArchives)
+      ? pruneArchiveCache(archiveCacheDir, pinnedDigests, maxCachedArchives)
       : [];
     return {
       action: directive.action === 'apply_plan' ? 'applied_plan' : 'applied',
@@ -1513,6 +1715,12 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     ?? env.APOLLO_HEARTBEAT_KEEPALIVE_MS
     ?? Math.max(100, Math.min(15000, Math.floor(intervalMs / 2))),
   );
+  const adapterTimeoutMs = resolveAdapterTimeoutMs(
+    {
+      adapterTimeoutMs: flags['adapter-timeout-ms'] ?? cfg.adapterTimeoutMs,
+    },
+    env,
+  );
   const daemon = flags.once
     ? false
     : Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
@@ -1544,6 +1752,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     ...(healthProbes !== undefined ? { healthProbes } : {}),
     intervalMs,
     heartbeatKeepaliveMs,
+    adapterTimeoutMs,
     daemon,
   };
 }
