@@ -1,10 +1,26 @@
 #!/usr/bin/env bash
 # Trusted release host or Kubernetes Spoke adapter. Each target has its own kube context and namespace.
+# Preserves full backward compatibility with EIGOS/Foundry Helm rollouts while natively supporting
+# real MDN-Agents (`release-descriptor.json` + `AgentRolloutDescriptor` + Kustomize/kubectl) and
+# zero-downtime `mdn-agents-packs` hot-apply.
 set -euo pipefail
 op=$1 target=$2 digest=$3 archive=${4:-}
 migration_mode=${MDN_MIGRATION_MODE:-maintenance}
 product_kind=${MDN_PRODUCT_KIND:-solution}
 oci_image=${MDN_OCI_IMAGE:-}
+node_bin=${MDN_NODE_BIN:-$(command -v node || echo /usr/bin/node)}
+script_dir=$(cd "$(dirname "$0")" && pwd)
+agents_helper=""
+for candidate in "$script_dir/../adapters/agents-descriptor.mjs" "$script_dir/agents-descriptor.mjs"; do
+  if [[ -f $candidate ]]; then
+    agents_helper=$candidate
+    break
+  fi
+done
+agents_release_cm=${MDN_AGENTS_RELEASE_CONFIGMAP:-mdn-agents-apollo-release}
+agents_packs_cm=${MDN_AGENTS_PACKS_CONFIGMAP:-mdn-agents-packs-catalog}
+agents_k8s_packs_mode=${MDN_AGENTS_K8S_PACKS_MODE:-exec}
+
 [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
 [[ $product_kind == solution || $product_kind == engine || $product_kind == agent || $product_kind == overlay || $product_kind == function || $product_kind == agent-pack || $product_kind == bundle ]]
@@ -12,10 +28,29 @@ site=${MDN_K8S_SITE_ROOT:-/etc/mdn-deploy/kubernetes}/$target
 # Inherited by the adapter even if the controller exits during a remote command.
 exec 9<"$site"
 flock -x 9
-chart=$(cd "$(dirname "$0")/chart" && pwd)
+chart=$(cd "$script_dir/chart" && pwd)
 k=(kubectl --context "$target" --namespace "$target")
 h=(helm --kube-context "$target" --namespace "$target")
-[[ $("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}') == "$target" ]]
+ns_target=$("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.mdn-foundry-target}')
+if [[ $ns_target != "$target" ]]; then
+  ns_target=$("${k[@]}" get namespace "$target" -o 'jsonpath={.metadata.labels.apollo\.mdn\.io/target}' 2>/dev/null || true)
+fi
+[[ $ns_target == "$target" ]]
+
+cleanup_dirs=()
+cleanup() {
+  if (( ${#cleanup_dirs[@]} > 0 )); then
+    rm -rf -- "${cleanup_dirs[@]}"
+  fi
+}
+trap cleanup EXIT
+
+make_temp_dir() {
+  local d
+  d=$(mktemp -d "${TMPDIR:-/tmp}/mdn-k8s.XXXXXXXX")
+  cleanup_dirs+=("$d")
+  printf '%s\n' "$d"
+}
 
 gateway_deploy() {
   if "${k[@]}" get deployment eigos-gateway >/dev/null 2>&1; then
@@ -34,8 +69,432 @@ runtime_deployments() {
   done
 }
 
+cluster_has_eigos() {
+  "${k[@]}" get deployment eigos-gateway >/dev/null 2>&1 || "${k[@]}" get deployment eigos >/dev/null 2>&1
+}
+
+cluster_runs_mdn_agents() {
+  ! cluster_has_eigos && "${k[@]}" get deployment mdn-agents-api >/dev/null 2>&1
+}
+
+archive_has_entry() {
+  local tar_file=$1 entry=$2
+  [[ -n $tar_file && -f $tar_file ]] || return 1
+  tar -tzf "$tar_file" 2>/dev/null | "$node_bin" -e '
+    const fs = require("node:fs");
+    const wanted = process.argv[1];
+    const entries = fs.readFileSync(0, "utf8").split(/\r?\n/).map(s => s.replace(/^\.\//, ""));
+    process.exit(entries.includes(wanted) ? 0 : 1);
+  ' "$entry"
+}
+
+run_optional_site_hook() {
+  local hook=$1 hook_digest=$2
+  if [[ -e "$site/$hook" ]]; then
+    "$site/$hook" "$hook_digest" >&2
+  fi
+}
+
+read_configmap_key() {
+  local cm_name=$1 key=$2 out_file=$3 raw=""
+  raw=$("${k[@]}" get configmap "$cm_name" -o json 2>/dev/null) || return 1
+  [[ -n $raw ]] || return 1
+  printf '%s' "$raw" | "$node_bin" -e '
+    const fs = require("node:fs");
+    const cm = JSON.parse(fs.readFileSync(0, "utf8"));
+    const val = cm?.data?.[process.argv[1]];
+    if (typeof val !== "string" || !val.trim()) process.exit(1);
+    fs.writeFileSync(process.argv[2], val);
+  ' "$key" "$out_file"
+}
+
+agents_k8s_resolve_deployments() {
+  local desc_file=$1 existing_file=$2 out_json=$3
+  "$node_bin" -e '
+    const fs = require("node:fs");
+    const [descFile, existingFile, outJson] = process.argv.slice(1);
+    const readJson = (p) => (p && fs.existsSync(p) && fs.readFileSync(p, "utf8").trim())
+      ? JSON.parse(fs.readFileSync(p, "utf8")) : null;
+    const desc = readJson(descFile);
+    const existing = readJson(existingFile);
+    const envOverride = (process.env.MDN_AGENTS_K8S_DEPLOYMENTS || "").trim();
+    let deps = null;
+    if (envOverride) {
+      deps = envOverride.split(/[\s,]+/).filter(Boolean).map(item => {
+        const idx = item.indexOf(":");
+        if (idx <= 0 || idx === item.length - 1) {
+          throw new Error(`Invalid MDN_AGENTS_K8S_DEPLOYMENTS entry: ${item}`);
+        }
+        return { name: item.slice(0, idx), container: item.slice(idx + 1) };
+      });
+    } else if (Array.isArray(desc?.kubernetes?.deployments) && desc.kubernetes.deployments.length > 0) {
+      deps = desc.kubernetes.deployments;
+    } else if (Array.isArray(existing?.descriptor?.deployments) && existing.descriptor.deployments.length > 0) {
+      deps = existing.descriptor.deployments;
+    } else {
+      deps = [
+        { name: "mdn-agents-api", container: "api" },
+        { name: "mdn-agents-worker", container: "worker" },
+        { name: "mdn-agents-worker-isolated", container: "worker" },
+      ];
+    }
+    fs.writeFileSync(outJson, JSON.stringify(deps));
+    for (const d of deps) {
+      console.log(`${d.name}\t${d.container}`);
+    }
+  ' "$desc_file" "$existing_file" "$out_json"
+}
+
+agents_k8s_verify_deployments() {
+  local out_file=$1 expected_image=$2
+  shift 2
+  local records_file="${out_file}.tsv"
+  : >"$records_file"
+  local pair dep container replicas actual_img
+  for pair in "$@"; do
+    dep=${pair%%:*}
+    container=${pair#*:}
+    "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+    replicas=$("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}')
+    [[ -n $replicas && $replicas -ge 1 ]]
+    actual_img=$("${k[@]}" get deployment "$dep" -o "jsonpath={.spec.template.spec.containers[?(@.name=='$container')].image}")
+    [[ -n $actual_img ]]
+    if [[ -n $expected_image ]]; then
+      [[ $actual_img == "$expected_image" ]]
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$dep" "$container" "$actual_img" "$replicas" >>"$records_file"
+  done
+  "$node_bin" -e '
+    const fs = require("node:fs");
+    const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
+    const out = {};
+    for (const line of lines) {
+      const [dep, container, image, replicas] = line.split("\t");
+      out[dep] = { container, image, replicas: Number(replicas), ready: true };
+    }
+    fs.writeFileSync(process.argv[2], JSON.stringify(out));
+  ' "$records_file" "$out_file"
+}
+
+agents_k8s_agent_flow() {
+  local flow_op=$1
+  [[ -n $agents_helper ]] || { echo "Missing adapters/agents-descriptor.mjs helper" >&2; exit 1; }
+  local work existing_file desc_file pkg_dir raw_cm
+  work=$(make_temp_dir)
+  existing_file="$work/existing.json"
+  desc_file="$work/descriptor.json"
+  pkg_dir=""
+
+  read_configmap_key "$agents_release_cm" "release.json" "$existing_file" || true
+
+  if [[ -n $archive && -f $archive ]]; then
+    if [[ $flow_op == verify ]]; then
+      printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
+    fi
+    pkg_dir="$work/package"
+    mkdir -p "$pkg_dir"
+    tar -xzf "$archive" -C "$pkg_dir" --no-same-owner
+    if [[ -f "$pkg_dir/release-descriptor.json" ]]; then
+      "$node_bin" "$agents_helper" parse-release "$pkg_dir" >"$desc_file"
+    fi
+  fi
+
+  # Resolve signed image digest: MDN_OCI_IMAGE > descriptor ociImage > persisted (verify) > $site/../images/$digest.
+  local image=""
+  if [[ -n $oci_image ]]; then
+    image=$oci_image
+  elif [[ -f $desc_file ]]; then
+    image=$("$node_bin" -e '
+      const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      if (d.ociImage) process.stdout.write(String(d.ociImage));
+    ' "$desc_file")
+  fi
+  if [[ -z $image && $flow_op == verify && -f $existing_file ]]; then
+    image=$("$node_bin" -e '
+      const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      const img = d?.installation?.ociImage || d?.ociImage || "";
+      if (img) process.stdout.write(String(img));
+    ' "$existing_file")
+  fi
+  if [[ -z $image && -f "$site/../images/$digest" ]]; then
+    image=$(cat "$site/../images/$digest")
+  fi
+  [[ $image =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]
+
+  local dep_pairs=()
+  local dep_name dep_container
+  while IFS=$'\t' read -r dep_name dep_container; do
+    [[ -n $dep_name ]] && dep_pairs+=("${dep_name}:${dep_container}")
+  done < <(agents_k8s_resolve_deployments "$desc_file" "$existing_file" "$work/deployments.json")
+  [[ ${#dep_pairs[@]} -ge 1 ]]
+
+  if [[ $flow_op == apply ]]; then
+    local existing_deps=() saved_replicas=() pair dep container cur_rep
+    for pair in "${dep_pairs[@]}"; do
+      dep=${pair%%:*}
+      if "${k[@]}" get deployment "$dep" >/dev/null 2>&1; then
+        existing_deps+=("$dep")
+        cur_rep=$("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}' 2>/dev/null || echo 1)
+        [[ $cur_rep =~ ^[0-9]+$ && $cur_rep -ge 1 ]] || cur_rep=1
+        saved_replicas+=("${dep}:${cur_rep}")
+      fi
+    done
+
+    if (( ${#existing_deps[@]} > 0 )); then
+      run_optional_site_hook before-upgrade "$digest"
+      if [[ $migration_mode == maintenance ]]; then
+        for dep in "${existing_deps[@]}"; do
+          "${k[@]}" scale "deployment/$dep" --replicas=0 >&2
+        done
+        for dep in "${existing_deps[@]}"; do
+          "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+        done
+        run_optional_site_hook backup "$digest"
+      fi
+    fi
+
+    local kustomize_overlay="" default_repo="" applied_kustomize=0
+    if [[ -f $desc_file ]]; then
+      kustomize_overlay=$("$node_bin" -e '
+        const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        if (d.kubernetes?.kustomizeOverlay) process.stdout.write(String(d.kubernetes.kustomizeOverlay));
+      ' "$desc_file")
+      default_repo=$("$node_bin" -e '
+        const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        if (d.defaultRepository) process.stdout.write(String(d.defaultRepository));
+      ' "$desc_file")
+    fi
+
+    if [[ -n $pkg_dir && -n $kustomize_overlay && -d "$pkg_dir/$kustomize_overlay" ]]; then
+      local staged_overlay="$work/k8s-overlay"
+      local prep_args=(
+        --namespace "$target"
+        --oci-image "$image"
+        --deployments-file "$work/deployments.json"
+      )
+      if [[ -n $default_repo ]]; then
+        prep_args+=(--default-repo "$default_repo")
+      fi
+      "$node_bin" "$agents_helper" prepare-k8s-overlay "$pkg_dir/$kustomize_overlay" "$staged_overlay" "${prep_args[@]}" >&2
+      "${k[@]}" apply -k "$staged_overlay" >&2
+      applied_kustomize=1
+    fi
+
+    for pair in "${dep_pairs[@]}"; do
+      dep=${pair%%:*}
+      container=${pair#*:}
+      if (( applied_kustomize == 0 )); then
+        "${k[@]}" set image "deployment/$dep" "$container=$image" >&2
+      else
+        local cur_img=""
+        cur_img=$("${k[@]}" get deployment "$dep" -o "jsonpath={.spec.template.spec.containers[?(@.name=='$container')].image}" 2>/dev/null || true)
+        if [[ $cur_img != "$image" ]]; then
+          "${k[@]}" set image "deployment/$dep" "$container=$image" >&2
+        fi
+      fi
+    done
+
+    if [[ $migration_mode == maintenance && ${#saved_replicas[@]} -gt 0 ]]; then
+      local entry orig_rep now_rep
+      for entry in "${saved_replicas[@]}"; do
+        dep=${entry%%:*}
+        orig_rep=${entry#*:}
+        now_rep=$("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}' 2>/dev/null || echo 0)
+        if [[ ! $now_rep =~ ^[0-9]+$ || $now_rep -lt 1 ]]; then
+          "${k[@]}" scale "deployment/$dep" --replicas="$orig_rep" >&2
+        fi
+      done
+    fi
+  fi
+
+  agents_k8s_verify_deployments "$work/deployments-readback.json" "$image" "${dep_pairs[@]}"
+  run_optional_site_hook health-check "$digest"
+
+  local receipt_args=(
+    --mode agent
+    --op "$flow_op"
+    --target "$target"
+    --digest "$digest"
+    --migration-mode "$migration_mode"
+    --oci-image "$image"
+    --deployments-readback-file "$work/deployments-readback.json"
+    --release-cm "$agents_release_cm"
+    --packs-cm "$agents_packs_cm"
+  )
+  if [[ -f $existing_file ]]; then
+    receipt_args+=(--existing-file "$existing_file")
+  fi
+  if [[ -f $desc_file ]]; then
+    receipt_args+=(--descriptor-file "$desc_file")
+  fi
+  if [[ $flow_op == apply ]]; then
+    receipt_args+=(--out-release-cm-file "$work/release-cm.json")
+  fi
+
+  local receipt_json
+  receipt_json=$("$node_bin" "$agents_helper" build-k8s-receipt "${receipt_args[@]}")
+  if [[ $flow_op == apply ]]; then
+    "${k[@]}" apply -f "$work/release-cm.json" >&2
+  fi
+  printf '%s\n' "$receipt_json"
+}
+
+agents_k8s_pack_flow() {
+  local flow_op=$1
+  [[ -n $agents_helper ]] || { echo "Missing adapters/agents-descriptor.mjs helper" >&2; exit 1; }
+  local work existing_file raw_cm
+  work=$(make_temp_dir)
+  existing_file="$work/existing.json"
+
+  read_configmap_key "$agents_release_cm" "release.json" "$existing_file" || true
+
+  local dep_pairs=()
+  local dep_name dep_container
+  while IFS=$'\t' read -r dep_name dep_container; do
+    [[ -n $dep_name ]] && dep_pairs+=("${dep_name}:${dep_container}")
+  done < <(agents_k8s_resolve_deployments "" "$existing_file" "$work/deployments.json")
+  [[ ${#dep_pairs[@]} -ge 1 ]]
+
+  local extract_subdir="packs"
+  local packs_dir="/var/lib/mdn-agents/packs"
+  local base_oci_image=""
+  if [[ -f $existing_file ]]; then
+    local cfg_line
+    cfg_line=$("$node_bin" -e '
+      const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      const sub = d?.descriptor?.agentPack?.extractSubdir || "packs";
+      const dir = d?.installation?.packsDir || d?.descriptor?.agentPack?.targetDir || "/var/lib/mdn-agents/packs";
+      const oci = d?.installation?.ociImage || "";
+      console.log(`${sub}\t${dir}\t${oci}`);
+    ' "$existing_file")
+    IFS=$'\t' read -r extract_subdir packs_dir base_oci_image <<<"$cfg_line"
+  fi
+  if [[ -n ${MDN_AGENTS_PACKS_DIR:-} ]]; then
+    packs_dir=$MDN_AGENTS_PACKS_DIR
+  fi
+
+  local api_dep="" api_container="" pair
+  for pair in "${dep_pairs[@]}"; do
+    if [[ ${pair%%:*} == *api* ]]; then
+      api_dep=${pair%%:*}
+      api_container=${pair#*:}
+      break
+    fi
+  done
+  if [[ -z $api_dep ]]; then
+    api_dep=${dep_pairs[0]%%:*}
+    api_container=${dep_pairs[0]#*:}
+  fi
+
+  if [[ $flow_op == apply ]]; then
+    mkdir -p "$work/extracted"
+    tar -xzf "$archive" -C "$work/extracted" --no-same-owner
+    "$node_bin" "$agents_helper" parse-pack "$work/extracted" --extract-subdir "$extract_subdir" >"$work/pack.json"
+
+    if [[ $agents_k8s_packs_mode != configmap ]]; then
+      # Zero-downtime hot-apply into the running API pod packs dir WITHOUT restarting any Deployment!
+      "${k[@]}" exec -i "deployment/$api_dep" -c "$api_container" -- \
+        sh -ec '
+          packs_dir=$1 digest=$2 subdir=$3
+          parent=$(dirname "$packs_dir")
+          releases_dir="$parent/.packs-releases"
+          mkdir -p "$releases_dir"
+          stage="$releases_dir/.stage.$digest.$$"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          tar -xzf - -C "$stage"
+          final="$releases_dir/$digest"
+          rm -rf "$final"
+          mkdir -p "$final"
+          if [ -d "$stage/$subdir" ]; then
+            cp -R "$stage/$subdir/." "$final/"
+          fi
+          if [ -f "$stage/pack-catalog.json" ]; then
+            cp "$stage/pack-catalog.json" "$final/pack-catalog.json"
+          fi
+          if [ -d "$stage/schemas" ]; then
+            cp -R "$stage/schemas" "$final/schemas"
+          fi
+          rm -rf "$stage"
+          if [ -d "$packs_dir" ] && [ ! -L "$packs_dir" ]; then
+            rm -rf "$packs_dir"
+          fi
+          ln -s "$final" "$packs_dir.next.$$"
+          if mv -Tf "$packs_dir.next.$$" "$packs_dir" 2>/dev/null; then
+            :
+          else
+            ln -sfn "$final" "$packs_dir"
+            rm -f "$packs_dir.next.$$"
+          fi
+        ' -- "$packs_dir" "$digest" "$extract_subdir" <"$archive" >&2
+    fi
+  else
+    if [[ $agents_k8s_packs_mode != configmap ]]; then
+      local live_catalog=""
+      live_catalog=$("${k[@]}" exec "deployment/$api_dep" -c "$api_container" -- cat "$packs_dir/pack-catalog.json" 2>/dev/null || true)
+      if [[ -n $live_catalog ]]; then
+        printf '%s' "$live_catalog" >"$work/live-pack-catalog.json"
+      fi
+    fi
+    if [[ ! -f "$work/live-pack-catalog.json" ]]; then
+      read_configmap_key "$agents_packs_cm" "pack-catalog.json" "$work/live-pack-catalog.json" || true
+    fi
+  fi
+
+  agents_k8s_verify_deployments "$work/deployments-readback.json" "$base_oci_image" "${dep_pairs[@]}"
+  run_optional_site_hook health-check "$digest"
+
+  local receipt_args=(
+    --mode agent-pack
+    --op "$flow_op"
+    --target "$target"
+    --digest "$digest"
+    --deployments-readback-file "$work/deployments-readback.json"
+    --packs-dir "$packs_dir"
+    --packs-cm "$agents_packs_cm"
+    --release-cm "$agents_release_cm"
+  )
+  if [[ -f $existing_file ]]; then
+    receipt_args+=(--existing-file "$existing_file")
+  fi
+  if [[ $flow_op == apply ]]; then
+    receipt_args+=(
+      --pack-file "$work/pack.json"
+      --out-packs-cm-file "$work/packs-cm.json"
+      --out-release-cm-file "$work/release-cm.json"
+    )
+  elif [[ -f "$work/live-pack-catalog.json" ]]; then
+    receipt_args+=(--live-pack-catalog-file "$work/live-pack-catalog.json")
+  fi
+
+  local receipt_json
+  receipt_json=$("$node_bin" "$agents_helper" build-k8s-receipt "${receipt_args[@]}")
+  if [[ $flow_op == apply ]]; then
+    "${k[@]}" apply -f "$work/packs-cm.json" >&2
+    "${k[@]}" apply -f "$work/release-cm.json" >&2
+  fi
+  printf '%s\n' "$receipt_json"
+}
+
 if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function || $product_kind == agent-pack ) ]]; then
-  # Zero-downtime hot-apply & verification for Overlay / WASM Function / Agent-Pack small packages under adminSecret:
+  # Zero-downtime hot-apply & verification for Overlay / WASM Function / Agent-Pack small packages:
+  if [[ $product_kind == agent-pack ]]; then
+    if [[ $op == apply ]]; then
+      [[ -n $archive && -f $archive ]]
+      printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
+      if ( [[ ${MDN_AGENTS_ROLLOUT:-0} == 1 ]] || cluster_runs_mdn_agents ) && archive_has_entry "$archive" "pack-catalog.json"; then
+        agents_k8s_pack_flow apply
+        exit 0
+      fi
+    elif [[ $op == verify ]]; then
+      if [[ ${MDN_AGENTS_ROLLOUT:-0} == 1 ]] || cluster_runs_mdn_agents; then
+        agents_k8s_pack_flow verify
+        exit 0
+      fi
+    fi
+  fi
+
+  # EIGOS / Foundry hot-apply channel under adminSecret:
   # stages verified package into the shared state dir and executes an in-place apply Job without restarting workload pods.
   gw_dep=$(gateway_deploy)
   if [[ $op == apply ]]; then
@@ -86,7 +545,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
         end
     ' <<<"$raw_inst"
   else
-    node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+    "$node_bin" -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
       const [target,digest,kind]=process.argv.slice(1);
       const directField = kind === "overlay"
         ? installation.overlayDigest
@@ -103,6 +562,38 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
   exit 0
 fi
 
+# Detect native real MDN-Agents rollout mode (`kind: agent` or `verify` against an MDN-Agents cluster).
+if [[ $op == apply && $product_kind == agent ]]; then
+  is_agents_k8s=0
+  if [[ -n $archive ]]; then
+    [[ -f $archive ]]
+    printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status
+    if archive_has_entry "$archive" "release-descriptor.json" && ! archive_has_entry "$archive" "install.mjs"; then
+      is_agents_k8s=1
+    fi
+  fi
+  if (( is_agents_k8s == 0 )); then
+    if [[ ${MDN_AGENTS_ROLLOUT:-0} == 1 ]] || cluster_runs_mdn_agents; then
+      is_agents_k8s=1
+    fi
+  fi
+  if (( is_agents_k8s == 1 )); then
+    agents_k8s_agent_flow apply
+    exit 0
+  fi
+elif [[ $op == verify && ( $product_kind == agent || $product_kind == solution ) ]]; then
+  is_agents_k8s=0
+  if [[ ${MDN_AGENTS_ROLLOUT:-0} == 1 ]] || cluster_runs_mdn_agents; then
+    is_agents_k8s=1
+  elif [[ -n $archive && -f $archive ]] && archive_has_entry "$archive" "release-descriptor.json" && ! archive_has_entry "$archive" "install.mjs"; then
+    is_agents_k8s=1
+  fi
+  if (( is_agents_k8s == 1 )); then
+    agents_k8s_agent_flow verify
+    exit 0
+  fi
+fi
+
 if [[ -n $oci_image ]]; then
   image=$oci_image
 else
@@ -116,7 +607,7 @@ jobs=$("${k[@]}" get jobs -l app=eigos-migration -o json)
 if command -v jq >/dev/null 2>&1; then
   jq -e '([.items[] | select(((.status.conditions // []) | any((.type == "Complete" or .type == "Failed") and .status == "True")) | not)] | length) == 0' >/dev/null <<<"$jobs"
 else
-  node -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
+  "$node_bin" -e 'const jobs=JSON.parse(require("fs").readFileSync(0,"utf8")).items;
     if(jobs.some(j=>!j.status?.conditions?.some(c=>["Complete","Failed"].includes(c.type)&&c.status==="True"))) process.exit(1)' <<<"$jobs"
 fi
 
@@ -194,6 +685,6 @@ raw_verify=$("${k[@]}" exec "$gw_dep" -c gateway -- node apps/eigos-vm.js verify
 if command -v jq >/dev/null 2>&1; then
   jq -c --arg target "$target" --arg digest "$digest" '{target: $target, digest: $digest, installation: .}' <<<"$raw_verify"
 else
-  node -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+  "$node_bin" -e 'const installation=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
     const [target,digest]=process.argv.slice(1); console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" <<<"$raw_verify"
 fi
