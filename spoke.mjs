@@ -43,6 +43,104 @@ function isHotSmallPackageKind(kind = 'solution') {
   return kind === 'overlay' || kind === 'function' || kind === 'agent-pack';
 }
 
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function cloneJson(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function validSha256(value) {
+  return typeof value === 'string' && sha256Regex.test(value) ? value : null;
+}
+
+function truncateChars(value, maxLen) {
+  return Array.from(String(value ?? '')).slice(0, maxLen).join('');
+}
+
+function stepMutatesMainSolution(step, directive, state, isHotSmallPackage) {
+  if (isHotSmallPackage || isHotSmallPackageKind(step.kind)) {
+    return false;
+  }
+  if (directive.action !== 'apply_plan') {
+    return true;
+  }
+  const targetSolution = directive.solution ?? state.solution;
+  return (
+    step.product === targetSolution ||
+    (step.archiveDigest === directive.archiveDigest && step.kind !== 'engine')
+  );
+}
+
+function mergeComponentsFromReceipt(targetMap, receipt) {
+  const instComponents = receipt?.installation?.components;
+  if (!isPlainObject(instComponents)) return;
+  for (const [k, v] of Object.entries(instComponents)) {
+    if (isPlainObject(v)) {
+      targetMap[k] = cloneJson(v);
+    }
+  }
+}
+
+function buildPersistedReceipt(
+  prevReceipt,
+  installation,
+  activeState,
+  { lastVerifiedAt, healthStatus, checks, blockedReason },
+) {
+  const doc = {
+    ...(isPlainObject(prevReceipt) ? cloneJson(prevReceipt) : {}),
+    ...(isPlainObject(installation) ? cloneJson(installation) : {}),
+  };
+  doc.solution = activeState.solution;
+  doc.solutionVersion = activeState.solutionVersion;
+  doc.digest = activeState.archiveDigest ?? null;
+  if (activeState.ontologyRelease !== undefined && activeState.ontologyRelease !== null) {
+    doc.release = activeState.ontologyRelease;
+  } else {
+    delete doc.release;
+  }
+  if (activeState.projectionFingerprint !== undefined && activeState.projectionFingerprint !== null) {
+    doc.projection = activeState.projectionFingerprint;
+  } else {
+    delete doc.projection;
+  }
+  if (activeState.overlayDigest) {
+    doc.overlayDigest = activeState.overlayDigest;
+  } else {
+    delete doc.overlayDigest;
+  }
+  if (activeState.overlayConfigDigest) {
+    doc.overlayConfigDigest = activeState.overlayConfigDigest;
+  } else {
+    delete doc.overlayConfigDigest;
+  }
+  if (activeState.components !== null && activeState.components !== undefined) {
+    doc.components = cloneJson(activeState.components);
+  } else {
+    delete doc.components;
+  }
+  if (activeState.foundryVersion) {
+    doc.foundryVersion = activeState.foundryVersion;
+    doc.foundry = {
+      ...(isPlainObject(doc.foundry) ? doc.foundry : {}),
+      version: activeState.foundryVersion,
+    };
+  } else {
+    delete doc.foundryVersion;
+    delete doc.foundry;
+  }
+  doc.lastVerifiedAt = lastVerifiedAt ?? null;
+  doc.health = {
+    status: healthStatus,
+    lastVerifiedAt: lastVerifiedAt ?? null,
+    ...(checks !== undefined ? { checks } : {}),
+  };
+  doc.blockedReason = blockedReason ?? null;
+  return doc;
+}
+
 function signArtifactHeaders(installationId, digest, privateKeyPem, now = new Date()) {
   const timestamp = now.toISOString();
   const payload = Buffer.from(`${installationId}\n${timestamp}\n${digest}`, 'utf8');
@@ -96,7 +194,11 @@ export function readLocalState(config) {
     solution: config.solution ?? release.solutionId ?? release.solution ?? receipt.solution,
     solutionVersion: receipt.solutionVersion ?? release.solutionVersion ?? '0.0.0',
     archiveDigest: receipt.digest ?? receipt.archiveDigest ?? null,
-    foundryVersion: release.foundry?.version ?? receipt.foundry?.version ?? null,
+    foundryVersion: receipt.components?.['mdn-foundry']?.version
+      ?? receipt.foundryVersion
+      ?? receipt.foundry?.version
+      ?? release.foundry?.version
+      ?? null,
     ontologyRelease: receipt.release ?? receipt.installation?.release ?? null,
     projectionFingerprint: receipt.projection ?? receipt.installation?.projection ?? null,
     overlayDigest: receipt.overlayDigest ?? null,
@@ -775,7 +877,20 @@ export async function reconcileOnce(config) {
       throw pullErr;
     }
 
-    const updatedComponents = { ...(state.components ?? {}) };
+    let initialReceipt = null;
+    if (config.receiptFile && existsSync(config.receiptFile)) {
+      try {
+        const parsedReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+        if (isPlainObject(parsedReceipt)) {
+          initialReceipt = parsedReceipt;
+        }
+      } catch {
+        initialReceipt = null;
+      }
+    }
+    const hadInitialComponentsMap = isPlainObject(state.components);
+    const updatedComponents = hadInitialComponentsMap ? cloneJson(state.components) : {};
+    const touchedSteps = [];
     const appliedReceipts = [];
     let finalReceipt = null;
     let allStepsApplied = false;
@@ -785,6 +900,45 @@ export async function reconcileOnce(config) {
     try {
       for (const step of stagedSteps) {
         const stepKind = step.kind ?? 'solution';
+        const mutatesMain = stepMutatesMainSolution(step, directive, state, isHotSmallPackage);
+        const mutatesOverlay = stepKind === 'overlay';
+        const hadPriorComponent = Object.prototype.hasOwnProperty.call(updatedComponents, step.product);
+        const priorComponent = hadPriorComponent ? cloneJson(updatedComponents[step.product]) : null;
+        const priorCompDigest = isPlainObject(priorComponent)
+          ? validSha256(priorComponent.archiveDigest ?? priorComponent.digest)
+          : null;
+        const priorArchiveDigest = mutatesMain
+          ? (validSha256(state.archiveDigest) ?? priorCompDigest)
+          : (priorCompDigest ?? (mutatesOverlay ? validSha256(state.overlayDigest) : null));
+        const priorVersion = (isPlainObject(priorComponent) && typeof priorComponent.version === 'string'
+          ? priorComponent.version
+          : null)
+          ?? (mutatesMain ? state.solutionVersion : null)
+          ?? (step.product === 'mdn-foundry' ? state.foundryVersion : null);
+        const priorKind = (isPlainObject(priorComponent) && typeof priorComponent.kind === 'string'
+          ? priorComponent.kind
+          : null)
+          ?? stepKind;
+
+        const stepRecord = {
+          order: step.order,
+          product: step.product,
+          kind: stepKind,
+          toVersion: step.toVersion,
+          archiveDigest: step.archiveDigest,
+          mutatesMain,
+          mutatesOverlay,
+          hadPriorComponent,
+          priorComponent,
+          priorArchiveDigest,
+          priorVersion,
+          priorKind,
+          applied: false,
+          reverted: false,
+          receipt: null,
+        };
+        touchedSteps.push(stepRecord);
+
         const out = await runAdapterAsync(
           adapter,
           ['apply', target, step.archiveDigest, step.archivePath],
@@ -800,11 +954,14 @@ export async function reconcileOnce(config) {
         if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
+        stepRecord.applied = true;
+        stepRecord.receipt = receipt;
         updatedComponents[step.product] = {
           version: step.toVersion,
           archiveDigest: step.archiveDigest,
           kind: stepKind,
         };
+        mergeComponentsFromReceipt(updatedComponents, receipt);
         appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
         finalReceipt = receipt;
       }
@@ -819,15 +976,14 @@ export async function reconcileOnce(config) {
         ?? (directive.kind === 'overlay' ? directive.archiveDigest : state.overlayDigest ?? null);
       const reportedOverlayConfigDigest = finalReceipt?.installation?.overlayConfigDigest
         ?? state.overlayConfigDigest ?? null;
-      const mergedComponents = {
-        ...updatedComponents,
-        ...(finalReceipt?.installation?.components ?? {}),
-      };
+      const mergedComponents = cloneJson(updatedComponents);
+      mergeComponentsFromReceipt(mergedComponents, finalReceipt);
       const postOntologyRelease = finalReceipt?.installation?.release ?? state.ontologyRelease ?? null;
       const postProjection = finalReceipt?.installation?.projection ?? state.projectionFingerprint ?? null;
       const postFoundryVersion = mergedComponents['mdn-foundry']?.version
         ?? finalReceipt?.installation?.foundry?.version
-        ?? state.foundryVersion;
+        ?? state.foundryVersion
+        ?? null;
 
       appliedState = {
         solution: directive.solution,
@@ -847,21 +1003,19 @@ export async function reconcileOnce(config) {
       // even if a subsequent post-rollout health probe fails without rollback.
       if (config.receiptFile && finalReceipt) {
         mkdirSync(join(config.receiptFile, '..'), { recursive: true });
-        writeFileSync(config.receiptFile, JSON.stringify({
-          ...finalReceipt.installation,
-          solution: appliedState.solution,
-          solutionVersion: appliedState.solutionVersion,
-          digest: appliedState.archiveDigest,
-          ...(appliedState.overlayDigest ? { overlayDigest: appliedState.overlayDigest } : {}),
-          ...(appliedState.overlayConfigDigest ? { overlayConfigDigest: appliedState.overlayConfigDigest } : {}),
-          components: appliedState.components,
-          lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-          health: {
-            status: 'unknown',
-            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-          },
-          blockedReason: null,
-        }, null, 2) + '\n');
+        writeFileSync(
+          config.receiptFile,
+          JSON.stringify(
+            buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
+              lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+              healthStatus: 'unknown',
+              checks: undefined,
+              blockedReason: null,
+            }),
+            null,
+            2,
+          ) + '\n',
+        );
       }
 
       await stopKeepalive();
@@ -886,22 +1040,19 @@ export async function reconcileOnce(config) {
 
       if (config.receiptFile && finalReceipt) {
         mkdirSync(join(config.receiptFile, '..'), { recursive: true });
-        writeFileSync(config.receiptFile, JSON.stringify({
-          ...finalReceipt.installation,
-          solution: appliedState.solution,
-          solutionVersion: appliedState.solutionVersion,
-          digest: appliedState.archiveDigest,
-          ...(appliedState.overlayDigest ? { overlayDigest: appliedState.overlayDigest } : {}),
-          ...(appliedState.overlayConfigDigest ? { overlayConfigDigest: appliedState.overlayConfigDigest } : {}),
-          components: appliedState.components,
-          lastVerifiedAt: verifiedAtIso,
-          health: {
-            status: 'healthy',
-            lastVerifiedAt: verifiedAtIso,
-            checks: verifiedChecks,
-          },
-          blockedReason: null,
-        }, null, 2) + '\n');
+        writeFileSync(
+          config.receiptFile,
+          JSON.stringify(
+            buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
+              lastVerifiedAt: verifiedAtIso,
+              healthStatus: 'healthy',
+              checks: verifiedChecks,
+              blockedReason: null,
+            }),
+            null,
+            2,
+          ) + '\n',
+        );
       }
 
       postReport = buildFleetReport({
@@ -926,74 +1077,284 @@ export async function reconcileOnce(config) {
         keyId,
       });
     } catch (rolloutError) {
-      let rolledBack = false;
-      let rollbackReceipt = null;
-      if (rollbackOnFailure && state.archiveDigest && archiveCacheDir) {
-        const priorArchive = join(archiveCacheDir, `${state.archiveDigest}.tar.gz`);
-        if (existsSync(priorArchive)) {
+      const postFailureComponents = cloneJson(updatedComponents);
+      const rollbackSteps = [];
+      const revertedProducts = [];
+      const unrevertedProducts = [];
+      const unrevertedLabels = [];
+      const addUnique = (arr, item) => {
+        if (item && !arr.includes(item)) arr.push(item);
+      };
+
+      let revertedStepsCount = 0;
+      let unrevertedStepsCount = 0;
+      let mainStepReverted = false;
+      let mainRollbackReceipt = null;
+      let overlayStepReverted = false;
+      let overlayRollbackReceipt = null;
+      let lastRollbackReceipt = null;
+
+      if (rollbackOnFailure && touchedSteps.length > 0) {
+        for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
+          const step = touchedSteps[i];
+          const priorDigest = step.priorArchiveDigest;
+          const priorArchive = archiveCacheDir && priorDigest
+            ? join(archiveCacheDir, `${priorDigest}.tar.gz`)
+            : null;
+          const rbMigrationMode = isHotSmallPackageKind(step.priorKind) ? 'online' : 'maintenance';
+
+          if (!archiveCacheDir || !priorDigest || !priorArchive || !existsSync(priorArchive)) {
+            const missingReason = !archiveCacheDir
+              ? 'no_archive_cache_dir'
+              : (!priorDigest ? 'no_prior_digest' : 'archive_not_in_cache');
+            unrevertedStepsCount += 1;
+            addUnique(unrevertedProducts, step.product);
+            unrevertedLabels.push(
+              step.applied
+                ? `${step.product}@${step.toVersion}`
+                : `${step.product}@${step.toVersion}(apply_failed)`,
+            );
+            rollbackSteps.push({
+              order: step.order,
+              product: step.product,
+              kind: step.kind,
+              applied: step.applied,
+              mutatesMain: step.mutatesMain,
+              fromVersion: step.priorVersion,
+              toVersion: step.toVersion,
+              priorArchiveDigest: priorDigest,
+              targetArchiveDigest: step.archiveDigest,
+              status: 'missing_prior_archive',
+              reason: missingReason,
+              remainingVersion: step.applied ? step.toVersion : step.priorVersion,
+              remainingArchiveDigest: step.applied ? step.archiveDigest : priorDigest,
+            });
+            continue;
+          }
+
           try {
             const rbOut = await runAdapterAsync(
               adapter,
-              ['apply', target, state.archiveDigest, priorArchive],
+              ['apply', target, priorDigest, priorArchive],
               buildAdapterEnv({
-                migrationMode: 'maintenance',
+                migrationMode: rbMigrationMode,
+                productName: step.product,
+                productKind: step.priorKind,
                 isRollback: true,
               }),
             );
             const rbReceipt = JSON.parse(rbOut);
-            if (rbReceipt.target === target && rbReceipt.digest === state.archiveDigest) {
-              rolledBack = true;
-              rollbackReceipt = rbReceipt;
+            if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest) {
+              throw new Error(`Rollback adapter receipt mismatch on step ${step.product}@${step.priorVersion ?? priorDigest}`);
             }
-          } catch {
-            rolledBack = false;
+            step.reverted = true;
+            revertedStepsCount += 1;
+            addUnique(revertedProducts, step.product);
+            lastRollbackReceipt = rbReceipt;
+            if (step.mutatesMain) {
+              mainStepReverted = true;
+              mainRollbackReceipt = rbReceipt;
+            }
+            if (step.mutatesOverlay) {
+              overlayStepReverted = true;
+              overlayRollbackReceipt = rbReceipt;
+            }
+            if (step.hadPriorComponent) {
+              postFailureComponents[step.product] = cloneJson(step.priorComponent);
+            } else {
+              delete postFailureComponents[step.product];
+            }
+            mergeComponentsFromReceipt(postFailureComponents, rbReceipt);
+            rollbackSteps.push({
+              order: step.order,
+              product: step.product,
+              kind: step.kind,
+              applied: step.applied,
+              mutatesMain: step.mutatesMain,
+              fromVersion: step.priorVersion,
+              toVersion: step.toVersion,
+              priorArchiveDigest: priorDigest,
+              targetArchiveDigest: step.archiveDigest,
+              status: 'rolled_back',
+              remainingVersion: step.priorVersion,
+              remainingArchiveDigest: priorDigest,
+            });
+          } catch (rbErr) {
+            unrevertedStepsCount += 1;
+            addUnique(unrevertedProducts, step.product);
+            unrevertedLabels.push(
+              step.applied
+                ? `${step.product}@${step.toVersion}`
+                : `${step.product}@${step.toVersion}(apply_failed)`,
+            );
+            rollbackSteps.push({
+              order: step.order,
+              product: step.product,
+              kind: step.kind,
+              applied: step.applied,
+              mutatesMain: step.mutatesMain,
+              fromVersion: step.priorVersion,
+              toVersion: step.toVersion,
+              priorArchiveDigest: priorDigest,
+              targetArchiveDigest: step.archiveDigest,
+              status: 'rollback_failed',
+              error: truncateChars(rbErr?.message ?? String(rbErr), 240),
+              remainingVersion: step.applied ? step.toVersion : step.priorVersion,
+              remainingArchiveDigest: step.applied ? step.archiveDigest : priorDigest,
+            });
           }
+        }
+      } else if (!rollbackOnFailure) {
+        for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
+          addUnique(unrevertedProducts, touchedSteps[i].product);
         }
       }
 
+      let lastAppliedMainStep = null;
+      let lastAppliedOverlayStep = null;
+      let lastUnrevertedAppliedReceipt = null;
+      let hasAppliedStep = false;
+      for (const step of touchedSteps) {
+        if (step.applied) {
+          hasAppliedStep = true;
+          if (!step.reverted) {
+            lastUnrevertedAppliedReceipt = step.receipt;
+          }
+          if (step.mutatesMain) lastAppliedMainStep = step;
+          if (step.mutatesOverlay) lastAppliedOverlayStep = step;
+        }
+      }
+
+      const fullRollback = Boolean(rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
+      const partialRollback = Boolean(rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
+      const rollbackStatus = !rollbackOnFailure
+        ? 'disabled'
+        : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed'));
+      const rollbackSummary = {
+        enabled: Boolean(rollbackOnFailure),
+        status: rollbackStatus,
+        fullRollback,
+        partialRollback,
+        revertedProducts,
+        unrevertedProducts,
+        steps: rollbackSteps,
+      };
+
       await stopKeepalive();
       const failTime = advanceClock(now().getTime());
-      const failStatus = rolledBack ? 'degraded' : 'unhealthy';
-      const failBlockedReason = `${rolledBack ? 'auto_rolled_back' : 'spoke_apply_failed'}: ${rolloutError.message}`.slice(0, 480);
-      const failVerifiedAt = rolledBack ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);
-      const activeAfterFailure = !rolledBack && allStepsApplied && appliedState
-        ? appliedState
-        : {
-          solution: state.solution,
-          solutionVersion: state.solutionVersion,
-          archiveDigest: state.archiveDigest,
-          foundryVersion: state.foundryVersion,
-          ontologyRelease: rollbackReceipt?.installation?.release ?? state.ontologyRelease,
-          projectionFingerprint: rollbackReceipt?.installation?.projection ?? state.projectionFingerprint,
-          overlayDigest: state.overlayDigest ?? null,
-          overlayConfigDigest: state.overlayConfigDigest ?? null,
-          components: rolledBack
-            ? state.components
-            : (Object.keys(updatedComponents).length > 0 ? updatedComponents : state.components),
-          installation: rollbackReceipt?.installation ?? {},
-        };
+      const failStatus = fullRollback ? 'degraded' : 'unhealthy';
+      const failBlockedReason = fullRollback
+        ? truncateChars(`auto_rolled_back: ${rolloutError.message}`, 480)
+        : (partialRollback
+          ? truncateChars(`partial_rollback: unreverted=[${unrevertedLabels.join(',')}]; ${rolloutError.message}`, 480)
+          : truncateChars(`spoke_apply_failed: ${rolloutError.message}`, 480));
+      const failVerifiedAt = fullRollback ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);
+      const failChecks = {
+        ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
+        rollback: rollbackSummary,
+      };
 
-      if (config.receiptFile && (existsSync(config.receiptFile) || (!rolledBack && allStepsApplied && appliedState))) {
+      const activeComponents = (Object.keys(postFailureComponents).length > 0 || hadInitialComponentsMap)
+        ? postFailureComponents
+        : null;
+      const mainRemainsUpgraded = Boolean(lastAppliedMainStep && !mainStepReverted);
+      const overlayRemainsUpgraded = Boolean(lastAppliedOverlayStep && !overlayStepReverted);
+
+      const activeSolution = mainRemainsUpgraded
+        ? (directive.solution ?? state.solution)
+        : state.solution;
+      const activeSolutionVersion = mainRemainsUpgraded
+        ? lastAppliedMainStep.toVersion
+        : (mainStepReverted
+          ? (activeComponents?.[state.solution]?.version ?? state.solutionVersion)
+          : state.solutionVersion);
+      const activeArchiveDigest = mainRemainsUpgraded
+        ? lastAppliedMainStep.archiveDigest
+        : (mainStepReverted
+          ? (mainRollbackReceipt?.digest ?? state.archiveDigest)
+          : state.archiveDigest);
+      const activeOverlayDigest = overlayRemainsUpgraded
+        ? (lastAppliedOverlayStep.receipt?.installation?.overlayDigest ?? lastAppliedOverlayStep.archiveDigest)
+        : (overlayStepReverted
+          ? (overlayRollbackReceipt?.installation?.overlayDigest ?? state.overlayDigest ?? null)
+          : (state.overlayDigest ?? null));
+      const activeOverlayConfigDigest = overlayRemainsUpgraded
+        ? (lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
+        : (overlayStepReverted
+          ? (overlayRollbackReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
+          : (state.overlayConfigDigest ?? null));
+
+      const finalStepUnreverted = allStepsApplied
+        && touchedSteps.length > 0
+        && touchedSteps[touchedSteps.length - 1].applied
+        && !touchedSteps[touchedSteps.length - 1].reverted;
+      let activeInstallation = {};
+      if (mainStepReverted) {
+        activeInstallation = isPlainObject(mainRollbackReceipt?.installation)
+          ? mainRollbackReceipt.installation
+          : {};
+      } else if (mainRemainsUpgraded) {
+        activeInstallation = isPlainObject(lastAppliedMainStep?.receipt?.installation)
+          ? lastAppliedMainStep.receipt.installation
+          : {};
+      } else if (overlayStepReverted) {
+        activeInstallation = isPlainObject(overlayRollbackReceipt?.installation)
+          ? overlayRollbackReceipt.installation
+          : {};
+      } else if (overlayRemainsUpgraded) {
+        activeInstallation = isPlainObject(lastAppliedOverlayStep?.receipt?.installation)
+          ? lastAppliedOverlayStep.receipt.installation
+          : {};
+      } else if (finalStepUnreverted && lastUnrevertedAppliedReceipt) {
+        activeInstallation = isPlainObject(lastUnrevertedAppliedReceipt.installation)
+          ? lastUnrevertedAppliedReceipt.installation
+          : {};
+      } else if (lastRollbackReceipt) {
+        activeInstallation = isPlainObject(lastRollbackReceipt.installation)
+          ? lastRollbackReceipt.installation
+          : {};
+      }
+
+      const activeOntologyRelease = activeInstallation?.release ?? state.ontologyRelease ?? null;
+      const activeProjectionFingerprint = activeInstallation?.projection ?? state.projectionFingerprint ?? null;
+      const activeFoundryVersion = activeComponents?.['mdn-foundry']?.version
+        ?? (mainRemainsUpgraded ? lastAppliedMainStep?.receipt?.installation?.foundry?.version : null)
+        ?? (mainStepReverted ? mainRollbackReceipt?.installation?.foundry?.version : null)
+        ?? lastUnrevertedAppliedReceipt?.installation?.foundry?.version
+        ?? lastRollbackReceipt?.installation?.foundry?.version
+        ?? state.foundryVersion
+        ?? null;
+
+      const activeAfterFailure = {
+        solution: activeSolution,
+        solutionVersion: activeSolutionVersion,
+        archiveDigest: activeArchiveDigest,
+        foundryVersion: activeFoundryVersion,
+        ontologyRelease: activeOntologyRelease,
+        projectionFingerprint: activeProjectionFingerprint,
+        overlayDigest: activeOverlayDigest,
+        overlayConfigDigest: activeOverlayConfigDigest,
+        components: activeComponents,
+        installation: activeInstallation,
+      };
+
+      if (config.receiptFile && (initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
         try {
           mkdirSync(join(config.receiptFile, '..'), { recursive: true });
-          const prevReceipt = existsSync(config.receiptFile) ? JSON.parse(readFileSync(config.receiptFile, 'utf8')) : {};
-          writeFileSync(config.receiptFile, JSON.stringify({
-            ...prevReceipt,
-            ...(activeAfterFailure.installation ?? {}),
-            solution: activeAfterFailure.solution,
-            solutionVersion: activeAfterFailure.solutionVersion,
-            digest: activeAfterFailure.archiveDigest,
-            ...(activeAfterFailure.overlayDigest ? { overlayDigest: activeAfterFailure.overlayDigest } : {}),
-            ...(activeAfterFailure.overlayConfigDigest ? { overlayConfigDigest: activeAfterFailure.overlayConfigDigest } : {}),
-            ...(activeAfterFailure.components ? { components: activeAfterFailure.components } : {}),
-            lastVerifiedAt: failVerifiedAt,
-            health: {
-              status: failStatus,
-              lastVerifiedAt: failVerifiedAt,
-              ...(rolloutError.probeChecks ? { checks: rolloutError.probeChecks } : {}),
-            },
-            blockedReason: failBlockedReason,
-          }, null, 2) + '\n');
+          const baseReceipt = initialReceipt ?? {};
+          writeFileSync(
+            config.receiptFile,
+            JSON.stringify(
+              buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
+                lastVerifiedAt: failVerifiedAt,
+                healthStatus: failStatus,
+                checks: failChecks,
+                blockedReason: failBlockedReason,
+              }),
+              null,
+              2,
+            ) + '\n',
+          );
         } catch {
           // Ignore receipt persistence errors during failure reporting
         }
@@ -1013,7 +1374,7 @@ export async function reconcileOnce(config) {
         overlayConfigDigest: activeAfterFailure.overlayConfigDigest ?? undefined,
         components: activeAfterFailure.components ?? undefined,
         healthStatus: failStatus,
-        checks: rolloutError.probeChecks ?? undefined,
+        checks: failChecks,
         blockedReason: failBlockedReason,
         reportedAt: failTime.toISOString(),
         lastVerifiedAt: failVerifiedAt,
@@ -1025,8 +1386,11 @@ export async function reconcileOnce(config) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(postReport),
       }).catch(() => {});
-      if (rolledBack) {
-        return { action: 'rolled_back', error: rolloutError.message, postReport };
+      if (fullRollback) {
+        return { action: 'rolled_back', error: rolloutError.message, rollback: rollbackSummary, postReport };
+      }
+      if (partialRollback) {
+        return { action: 'partial_rollback', error: rolloutError.message, rollback: rollbackSummary, postReport };
       }
       throw rolloutError;
     }

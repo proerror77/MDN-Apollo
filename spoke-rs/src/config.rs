@@ -456,12 +456,21 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
     let archive_digest = get_opt_str(&receipt, "digest")
         .or_else(|| get_opt_str(&receipt, "archiveDigest"));
 
-    let foundry_version = release
-        .get("foundry")
+    let foundry_version = receipt
+        .get("components")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("mdn-foundry"))
         .and_then(Value::as_object)
         .and_then(|f| get_opt_str(f, "version"))
+        .or_else(|| get_opt_str(&receipt, "foundryVersion"))
         .or_else(|| {
             receipt
+                .get("foundry")
+                .and_then(Value::as_object)
+                .and_then(|f| get_opt_str(f, "version"))
+        })
+        .or_else(|| {
+            release
                 .get("foundry")
                 .and_then(Value::as_object)
                 .and_then(|f| get_opt_str(f, "version"))
