@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: 22.22.3
       - run: bash -n adapters/vm/mdn-rollout kubernetes/mdn-kubernetes
-      - run: cargo clippy --manifest-path spoke-rs/Cargo.toml -- -D warnings
+      - run: cargo clippy --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path spoke-rs/Cargo.toml
       - run: cargo build --manifest-path spoke-rs/Cargo.toml
       - run: npm ci --no-audit --no-fund

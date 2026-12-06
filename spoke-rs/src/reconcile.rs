@@ -556,6 +556,9 @@ fn step_mutates_main_solution(
         || (step.archive_digest == directive_archive_digest && step.kind != "engine")
 }
 
+const PROTECTED_COMPONENT_STRING_FIELDS: &[&str] =
+    &["version", "archiveDigest", "kind", "ociImage"];
+
 fn merge_components_from_receipt(target: &mut Map<String, Value>, receipt: &Value) {
     if let Some(inst_comps) = receipt
         .get("installation")
@@ -564,7 +567,22 @@ fn merge_components_from_receipt(target: &mut Map<String, Value>, receipt: &Valu
         .and_then(Value::as_object)
     {
         for (k, v) in inst_comps {
-            if v.is_object() {
+            let Some(incoming_obj) = v.as_object() else {
+                continue;
+            };
+            if let Some(existing_obj) = target.get_mut(k).and_then(Value::as_object_mut) {
+                for (field, val) in incoming_obj {
+                    if PROTECTED_COMPONENT_STRING_FIELDS.contains(&field.as_str()) {
+                        if let Some(s) = val.as_str() {
+                            if !s.trim().is_empty() {
+                                existing_obj.insert(field.clone(), Value::String(s.to_string()));
+                            }
+                        }
+                    } else {
+                        existing_obj.insert(field.clone(), val.clone());
+                    }
+                }
+            } else {
                 target.insert(k.clone(), v.clone());
             }
         }
@@ -1457,10 +1475,8 @@ pub async fn reconcile_once(
             .or_else(|| state.overlay_config_digest.clone());
 
         let mut merged_components = updated_components.clone();
-        if let Some(inst_comps) = final_inst.get("components").and_then(Value::as_object) {
-            for (k, v) in inst_comps {
-                merged_components.insert(k.clone(), v.clone());
-            }
+        if let Some(ref rec) = final_receipt {
+            merge_components_from_receipt(&mut merged_components, rec);
         }
 
         let post_ontology_release = final_inst

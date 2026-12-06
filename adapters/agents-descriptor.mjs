@@ -10,6 +10,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -171,37 +172,87 @@ function normalizeCanonicalAbsPosixPath(rawPath, label = 'path') {
   return canonical;
 }
 
-function expandRealRootCandidates(rootPath) {
-  const out = new Set([rootPath]);
-  try {
-    if (existsSync(rootPath)) {
-      const real = realpathSync(rootPath);
-      if (real && !BANNED_EXACT_DIRS.has(real)) {
-        out.add(real);
-      }
-    }
-  } catch {
-    // Ignore unresolvable root on non-existing parent.
-  }
-  return out;
+const MAX_SYMLINK_HOPS = 40;
+
+function isBannedTargetPath(absPath) {
+  return (
+    BANNED_EXACT_DIRS.has(absPath) ||
+    BANNED_SYSTEM_PREFIXES.some(prefix => absPath === prefix || absPath.startsWith(`${prefix}/`))
+  );
 }
 
 function resolveDeepestExistingRealPath(absPath) {
-  const suffix = [];
-  let cur = absPath;
-  while (cur && cur !== '/' && !existsSync(cur)) {
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    suffix.unshift(cur.slice(parent === '/' ? 1 : parent.length + 1));
-    cur = parent;
+  const queue = absPath.split('/').filter(Boolean);
+  let resolved = '/';
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      resolved = posix.dirname(resolved);
+      continue;
+    }
+    const next = resolved === '/' ? `/${seg}` : `${resolved}/${seg}`;
+    let st;
+    try {
+      st = lstatSync(next);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        resolved = next;
+        continue;
+      }
+      throw new Error(`Unable to inspect path component "${next}": ${err.message}`);
+    }
+
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) {
+        throw new Error(`Too many levels of symbolic links while resolving path: ${absPath}`);
+      }
+      let linkTarget;
+      try {
+        linkTarget = readlinkSync(next);
+      } catch (err) {
+        throw new Error(`Unable to read symbolic link "${next}": ${err.message}`);
+      }
+      if (!linkTarget) {
+        throw new Error(`Empty symbolic link target at "${next}"`);
+      }
+      const targetSegs = linkTarget.split('/').filter(Boolean);
+      if (linkTarget.startsWith('/')) {
+        resolved = '/';
+      }
+      queue.unshift(...targetSegs);
+    } else {
+      resolved = next;
+    }
   }
-  if (!cur || !existsSync(cur)) return absPath;
-  try {
-    const realBase = realpathSync(cur);
-    return suffix.length > 0 ? join(realBase, ...suffix) : realBase;
-  } catch {
-    return absPath;
+
+  return resolved;
+}
+
+function pathIsWithinRoot(resolvedPath, realRoot, { allowExact = false } = {}) {
+  if (allowExact && resolvedPath === realRoot) return true;
+  return resolvedPath.startsWith(`${realRoot}/`);
+}
+
+function allParentPrefixesStayWithinRoot(canonical, realRoot) {
+  const segs = canonical.split('/').filter(Boolean);
+  let prefix = '';
+  let enteredRoot = false;
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    prefix = `${prefix}/${segs[i]}`;
+    const resolvedPrefix = resolveDeepestExistingRealPath(prefix);
+    if (!enteredRoot) {
+      if (pathIsWithinRoot(resolvedPrefix, realRoot, { allowExact: true })) {
+        enteredRoot = true;
+      }
+    } else if (!pathIsWithinRoot(resolvedPrefix, realRoot, { allowExact: true })) {
+      return false;
+    }
   }
+  return true;
 }
 
 export function validatePackTargetDir(
@@ -215,10 +266,7 @@ export function validatePackTargetDir(
 ) {
   const canonical = normalizeCanonicalAbsPosixPath(rawDir, 'agentPack.hotReload.targetDir');
   const resolvedCandidate = resolveDeepestExistingRealPath(canonical);
-  if (
-    BANNED_EXACT_DIRS.has(resolvedCandidate) ||
-    BANNED_SYSTEM_PREFIXES.some(prefix => resolvedCandidate === prefix || resolvedCandidate.startsWith(`${prefix}/`))
-  ) {
+  if (isBannedTargetPath(resolvedCandidate)) {
     throw new Error(`Invalid agentPack.hotReload.targetDir: resolves into system path (${resolvedCandidate})`);
   }
 
@@ -227,44 +275,50 @@ export function validatePackTargetDir(
   }
 
   const rootPool = new Set();
+  const addSafeRoot = (rawRoot, label) => {
+    const normRoot = normalizeCanonicalAbsPosixPath(rawRoot, label);
+    const realRoot = resolveDeepestExistingRealPath(normRoot);
+    if (!isBannedTargetPath(realRoot)) {
+      rootPool.add(realRoot);
+    }
+  };
+
   const baseRoots = Array.isArray(allowedRoots) ? allowedRoots : DEFAULT_SAFE_PACKS_ROOTS;
   for (const r of baseRoots) {
-    const normRoot = normalizeCanonicalAbsPosixPath(r, 'allowedPacksRoot');
-    for (const cand of expandRealRootCandidates(normRoot)) rootPool.add(cand);
+    addSafeRoot(r, 'allowedPacksRoot');
   }
   if (env?.MDN_AGENTS_PACKS_ROOT && String(env.MDN_AGENTS_PACKS_ROOT).trim()) {
-    const normEnvRoot = normalizeCanonicalAbsPosixPath(String(env.MDN_AGENTS_PACKS_ROOT).trim(), 'MDN_AGENTS_PACKS_ROOT');
-    for (const cand of expandRealRootCandidates(normEnvRoot)) rootPool.add(cand);
+    addSafeRoot(String(env.MDN_AGENTS_PACKS_ROOT).trim(), 'MDN_AGENTS_PACKS_ROOT');
   }
   if (env?.MDN_STATE_DIR && String(env.MDN_STATE_DIR).trim()) {
-    const normState = normalizeCanonicalAbsPosixPath(String(env.MDN_STATE_DIR).trim(), 'MDN_STATE_DIR');
-    for (const cand of expandRealRootCandidates(normState)) rootPool.add(cand);
+    addSafeRoot(String(env.MDN_STATE_DIR).trim(), 'MDN_STATE_DIR');
   }
 
-  const candidates = new Set([canonical, resolvedCandidate]);
-  for (const cand of candidates) {
-    for (const root of rootPool) {
-      if (cand.startsWith(`${root}/`)) {
-        return canonical;
-      }
+  for (const realRoot of rootPool) {
+    if (
+      pathIsWithinRoot(resolvedCandidate, realRoot, { allowExact: false }) &&
+      allParentPrefixesStayWithinRoot(canonical, realRoot)
+    ) {
+      return canonical;
     }
   }
 
   if (allowExplicitOverride && env?.MDN_AGENTS_PACKS_DIR && String(env.MDN_AGENTS_PACKS_DIR).trim()) {
     const normOverride = normalizeCanonicalAbsPosixPath(String(env.MDN_AGENTS_PACKS_DIR).trim(), 'MDN_AGENTS_PACKS_DIR');
     const overrideReal = resolveDeepestExistingRealPath(normOverride);
-    const overrideCandidates = new Set([normOverride, overrideReal]);
-    for (const cand of candidates) {
-      for (const ov of overrideCandidates) {
-        if (cand === ov || cand.startsWith(`${ov}/`)) {
-          return canonical;
-        }
-      }
+    if (isBannedTargetPath(overrideReal)) {
+      throw new Error(`Invalid MDN_AGENTS_PACKS_DIR: resolves into system path (${overrideReal})`);
+    }
+    if (
+      pathIsWithinRoot(resolvedCandidate, overrideReal, { allowExact: true }) &&
+      allParentPrefixesStayWithinRoot(canonical, overrideReal)
+    ) {
+      return canonical;
     }
   }
 
   throw new Error(
-    `Invalid agentPack.hotReload.targetDir: "${canonical}" is outside allowed safe packs roots`,
+    `Invalid agentPack.hotReload.targetDir: "${canonical}" (resolved: "${resolvedCandidate}") is outside allowed safe packs roots`,
   );
 }
 
@@ -282,8 +336,25 @@ export function validateVerifyEndpoint(rawEndpoint) {
     throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: forbidden authority or scheme token (${rawEndpoint})`);
   }
   const pathOnly = rawEndpoint.split(/[?#]/, 1)[0];
-  if (pathOnly.split('/').some(seg => seg === '..')) {
+  if (/%(?:2e|2f|5c)/i.test(pathOnly)) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: percent-encoded path traversal is not allowed (${rawEndpoint})`);
+  }
+  if (pathOnly.split('/').some(seg => seg === '.' || seg === '..')) {
     throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: path traversal is not allowed (${rawEndpoint})`);
+  }
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathOnly);
+  } catch (err) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: malformed percent-encoding (${rawEndpoint}): ${err.message}`);
+  }
+  if (
+    CONTROL_CHAR_REGEX.test(decodedPath) ||
+    decodedPath.includes('\\') ||
+    /%(?:2e|2f|5c)/i.test(decodedPath) ||
+    decodedPath.split('/').some(seg => seg === '.' || seg === '..')
+  ) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: decoded path traversal is not allowed (${rawEndpoint})`);
   }
   const sentinelBase = 'http://127.0.0.1:8787';
   let parsed;
@@ -292,8 +363,14 @@ export function validateVerifyEndpoint(rawEndpoint) {
   } catch (err) {
     throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: ${err.message}`);
   }
-  if (parsed.origin !== sentinelBase || parsed.username !== '' || parsed.password !== '' || !parsed.pathname.startsWith('/')) {
-    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: origin mismatch (${rawEndpoint})`);
+  if (
+    parsed.origin !== sentinelBase ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    !parsed.pathname.startsWith('/') ||
+    parsed.pathname !== pathOnly
+  ) {
+    throw new Error(`Invalid agentPack.hotReload.verifyEndpoint: origin or path normalization mismatch (${rawEndpoint})`);
   }
   return rawEndpoint;
 }
@@ -865,6 +942,104 @@ export function installPackVm(
   };
 }
 
+function extractK8sDocKindAndName(doc) {
+  const lines = String(doc ?? '').replace(/\r\n/g, '\n').split('\n');
+  let kind = null;
+  let name = null;
+  let docBaseIndent = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const clean = stripYamlComment(lines[i]);
+    const trimmed = clean.trim();
+    if (!trimmed || trimmed === '---' || trimmed === '...') continue;
+    const indent = clean.match(/^ */)[0].length;
+    if (docBaseIndent === null) docBaseIndent = indent;
+    if (indent !== docBaseIndent) continue;
+    if (trimmed === '-' || trimmed.startsWith('- ')) continue;
+    const kv = splitKeyValue(trimmed);
+    if (!kv) continue;
+
+    if (kv.key === 'kind' && kv.rest) {
+      kind = String(parseYamlScalar(kv.rest) ?? '').trim();
+    } else if (kv.key === 'metadata') {
+      if (kv.rest) {
+        const parsed = parseYamlScalar(kv.rest);
+        if (isPlainObject(parsed) && parsed.name !== undefined && parsed.name !== null) {
+          name = String(parsed.name).trim();
+        }
+      } else {
+        let childIndent = -1;
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const childClean = stripYamlComment(lines[j]);
+          const childTrimmed = childClean.trim();
+          if (!childTrimmed) continue;
+          const ind = childClean.match(/^ */)[0].length;
+          if (ind <= docBaseIndent) break;
+          if (childIndent < 0) childIndent = ind;
+          if (ind !== childIndent) continue;
+          if (childTrimmed === '-' || childTrimmed.startsWith('- ')) continue;
+          const childKv = splitKeyValue(childTrimmed);
+          if (childKv && childKv.key === 'name' && childKv.rest) {
+            name = String(parseYamlScalar(childKv.rest) ?? '').trim();
+            break;
+          }
+        }
+      }
+    }
+  }
+  return { kind, name };
+}
+
+function stripTopLevelYamlBlock(yamlText, targetKey) {
+  const lines = String(yamlText ?? '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const clean = stripYamlComment(line);
+    const trimmed = clean.trim();
+    const indent = clean.match(/^ */)[0].length;
+    const kv = indent === 0 && trimmed && !trimmed.startsWith('-') ? splitKeyValue(trimmed) : null;
+    if (kv && kv.key === targetKey) {
+      i += 1;
+      if (kv.rest !== '') {
+        continue;
+      }
+      while (i < lines.length) {
+        const nextLine = lines[i];
+        const nextClean = stripYamlComment(nextLine);
+        const nextTrimmed = nextClean.trim();
+        if (!nextTrimmed) {
+          let look = i + 1;
+          while (look < lines.length && !stripYamlComment(lines[look]).trim()) {
+            look += 1;
+          }
+          if (look < lines.length) {
+            const aheadClean = stripYamlComment(lines[look]);
+            const aheadTrimmed = aheadClean.trim();
+            const aheadIndent = aheadClean.match(/^ */)[0].length;
+            if (aheadIndent > 0 || aheadTrimmed === '-' || aheadTrimmed.startsWith('- ')) {
+              i += 1;
+              continue;
+            }
+          }
+          break;
+        }
+        const nextIndent = nextClean.match(/^ */)[0].length;
+        if (nextIndent > 0 || nextTrimmed === '-' || nextTrimmed.startsWith('- ')) {
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    out.push(line);
+    i += 1;
+  }
+  return out.join('\n');
+}
+
 export function prepareK8sOverlay(sourceOverlayDir, destOverlayDir, {
   targetNamespace,
   ociImage,
@@ -897,10 +1072,8 @@ export function prepareK8sOverlay(sourceOverlayDir, destOverlayDir, {
     const docs = original.split(/^---\s*$/m);
     let fileChanged = false;
     const updatedDocs = docs.map(doc => {
-      if (!/\bkind:\s*Deployment\b/.test(doc)) return doc;
-      const nameMatch = doc.match(/^metadata:\s*\n(?:[ \t]+.*\n)*?[ \t]+name:\s*["']?([a-z0-9.-]+)["']?/m);
-      if (!nameMatch) return doc;
-      const depName = nameMatch[1];
+      const { kind, name: depName } = extractK8sDocKindAndName(doc);
+      if (kind !== 'Deployment' || !depName) return doc;
       const expectedContainer = depMap.get(depName);
       if (!expectedContainer) return doc;
 
@@ -1043,8 +1216,8 @@ export function prepareK8sOverlay(sourceOverlayDir, destOverlayDir, {
       kust = `${kust.trimEnd()}\nnamespace: ${targetNamespace}\n`;
     }
     kust = kust.replace(/^[ \t]*-[ \t]*namespace\.yaml[ \t]*\r?\n?/gm, '');
-    // Strip any existing top-level images: block before appending pinned digest mappings.
-    kust = kust.replace(/^images:\n(?:[ \t]+.*\n)*/gm, '');
+    // Strip any existing top-level images: block (including column-0 sequence items) before appending pinned digest mappings.
+    kust = stripTopLevelYamlBlock(kust, 'images');
     const imageLines = ['images:'];
     for (const repo of [...discoveredRepos].sort()) {
       imageLines.push(`  - name: ${repo}`);

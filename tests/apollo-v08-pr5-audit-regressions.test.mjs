@@ -27,6 +27,7 @@ import {
   installPackVm,
   parsePackCatalog,
   parseReleaseDescriptor,
+  parseSimpleYaml,
   prepareK8sOverlay,
   validatePackTargetDir,
   validateVerifyEndpoint,
@@ -1475,4 +1476,426 @@ process.exit(1);
     encoding: 'utf8',
   }));
   assert.equal(verifyCmOk.digest, dPack);
+});
+
+// =============================================================================
+// [P0-1-R1] Symlink-in-parent escape, broken symlinks, cycles, & override confinement
+// =============================================================================
+test('P0-1-R1: validatePackTargetDir and installPackVm reject parent-symlink escapes, broken symlinks, and symlink cycles', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p0-1-r1-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const safeRoot = join(dir, 'safe-root');
+  const victimRoot = join(dir, 'victim-root');
+  const victimData = join(victimRoot, 'important-data');
+  mkdirSync(safeRoot, { recursive: true });
+  mkdirSync(victimData, { recursive: true });
+  const sentinelPath = join(victimData, 'sentinel.txt');
+  writeFileSync(sentinelPath, 'DO_NOT_DELETE');
+
+  // 1. Parent symlink under safeRoot escaping to victimRoot
+  const escapeLink = join(safeRoot, 'escape-link');
+  symlinkSync(victimRoot, escapeLink);
+  const escapedTarget = join(escapeLink, 'important-data');
+
+  assert.throws(
+    () => validatePackTargetDir(escapedTarget, { allowedRoots: [safeRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.throws(
+    () => validatePackTargetDir(escapedTarget, {
+      allowedRoots: [],
+      env: { MDN_AGENTS_PACKS_DIR: safeRoot },
+      allowExplicitOverride: true,
+    }),
+    /outside allowed safe packs roots/i,
+  );
+
+  const packSrc = join(dir, 'pack-src');
+  makeMinimalPackDir(packSrc, { version: '1.0.0', packId: 'r2-pack' });
+  const d1 = sha256('r2-pack-v1');
+  const d2 = sha256('r2-pack-v2');
+
+  assert.throws(
+    () => installPackVm(packSrc, escapedTarget, d1, { allowedRoots: [safeRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.equal(existsSync(sentinelPath), true, 'victim sentinel file must NOT be deleted');
+  assert.equal(lstatSync(victimData).isSymbolicLink(), false, 'victim directory must NOT be replaced with symlink');
+
+  // 2. Escape-and-bounce-back parent symlink (safeRoot/escape-link/bounce/packs -> safeRoot/real-packs)
+  const realPacks = join(safeRoot, 'real-packs');
+  mkdirSync(realPacks, { recursive: true });
+  symlinkSync(realPacks, join(victimRoot, 'bounce'));
+  assert.throws(
+    () => validatePackTargetDir(join(escapeLink, 'bounce', 'packs'), { allowedRoots: [safeRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+
+  // 3. Broken symlink pointing into banned system dir (/etc/cron.d/nonexistent-subdir)
+  const brokenEtc = join(safeRoot, 'broken-etc');
+  symlinkSync('/etc/cron.d/nonexistent-subdir', brokenEtc);
+  assert.throws(
+    () => validatePackTargetDir(brokenEtc, { allowedRoots: [safeRoot], env: {} }),
+    /system path/i,
+  );
+  assert.throws(
+    () => validatePackTargetDir(brokenEtc, { env: {}, requireInsideRoot: false }),
+    /system path/i,
+  );
+
+  // 4. Chained relative broken symlink escaping safeRoot
+  const chainB = join(safeRoot, 'chain-b');
+  const chainA = join(safeRoot, 'chain-a');
+  symlinkSync('../victim-root/nonexistent-subdir', chainB);
+  symlinkSync('chain-b', chainA);
+  assert.throws(
+    () => validatePackTargetDir(chainA, { allowedRoots: [safeRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+
+  // 5. Symlink cycle must fail closed instead of hanging or bypassing
+  const loopA = join(safeRoot, 'loop-a');
+  const loopB = join(safeRoot, 'loop-b');
+  symlinkSync('loop-b', loopA);
+  symlinkSync('loop-a', loopB);
+  assert.throws(
+    () => validatePackTargetDir(loopA, { allowedRoots: [safeRoot], env: {} }),
+    /Too many levels of symbolic links/i,
+  );
+
+  // 6. Legitimate install + second upgrade (where packs is now a symlink to .packs-releases/<d1>) succeeds
+  const legitPacks = join(safeRoot, 'packs');
+  installPackVm(packSrc, legitPacks, d1, { allowedRoots: [safeRoot], env: {} });
+  assert.equal(lstatSync(legitPacks).isSymbolicLink(), true);
+  installPackVm(packSrc, legitPacks, d2, { allowedRoots: [safeRoot], env: {} });
+  assert.equal(realpathSync(legitPacks), join(safeRoot, '.packs-releases', d2));
+
+  // Explicit MDN_AGENTS_PACKS_DIR override also supports repeated installs to that exact path
+  const overridePacks = join(dir, 'override-parent', 'packs');
+  installPackVm(packSrc, overridePacks, d1, {
+    allowedRoots: [safeRoot],
+    env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+  });
+  installPackVm(packSrc, overridePacks, d2, {
+    allowedRoots: [safeRoot],
+    env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+  });
+  assert.equal(realpathSync(overridePacks), join(dir, 'override-parent', '.packs-releases', d2));
+});
+
+// =============================================================================
+// [P2-R1] Reject percent-encoded dot/slash traversal in validateVerifyEndpoint
+// =============================================================================
+test('P2-R1: validateVerifyEndpoint rejects percent-encoded traversal and normalization mismatches', () => {
+  const traversalVectors = [
+    '/api/%2e%2e/admin',
+    '/api/.%2e/admin',
+    '/api/%2E./admin',
+    '/api/%2E%2E/admin',
+    '/api/%2f../admin',
+    '/api/..%2fadmin',
+    '/api/%2Fadmin',
+    '/api/%5cadmin',
+    '/api/%5C..%5Cadmin',
+    '/api/./workflow-packs',
+    '/api/%252e%252e/admin',
+    '/api/%ZZ/admin',
+  ];
+  for (const vec of traversalVectors) {
+    assert.throws(
+      () => validateVerifyEndpoint(vec),
+      `Expected validateVerifyEndpoint to reject ${JSON.stringify(vec)}`,
+    );
+    assert.throws(
+      () => buildSafeVerifyUrl('http://127.0.0.1:8787', vec),
+      `Expected buildSafeVerifyUrl to reject ${JSON.stringify(vec)}`,
+    );
+  }
+  assert.equal(
+    validateVerifyEndpoint('/api/workflow-packs/marketplace?limit=10'),
+    '/api/workflow-packs/marketplace?limit=10',
+  );
+  assert.equal(
+    buildSafeVerifyUrl('http://127.0.0.1:8787', '/api/workflow-packs/marketplace?limit=10'),
+    'http://127.0.0.1:8787/api/workflow-packs/marketplace?limit=10',
+  );
+});
+
+// =============================================================================
+// [P1-1-R1] prepareK8sOverlay metadata.labels.name ordering & column-0 images: stripping
+// =============================================================================
+test('P1-1-R1: prepareK8sOverlay ignores metadata.labels.name and cleanly strips column-0 kustomization images:', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p1-1-r1-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const srcOverlay = join(dir, 'src');
+  const dstOverlay = join(dir, 'dst');
+  mkdirSync(srcOverlay, { recursive: true });
+
+  // Column-0 `images:` sequence items BEFORE `resources:` (plus comment before resources)
+  writeFileSync(join(srcOverlay, 'kustomization.yaml'), [
+    'apiVersion: kustomize.config.k8s.io/v1beta1',
+    'kind: Kustomization',
+    'namespace: agent-os',
+    'images:',
+    '- name: ghcr.io/old/repo',
+    '  newTag: v0',
+    '- name: ghcr.io/old/repo2',
+    '  newName: ghcr.io/stale/repo2',
+    '',
+    '# Keep resources intact',
+    'resources:',
+    '  - case-a.yaml',
+    '  - case-b.yaml',
+    '',
+  ].join('\n'));
+
+  // `metadata.labels.name` and `metadata.annotations.name` appear BEFORE `metadata.name`
+  writeFileSync(join(srcOverlay, 'case-a.yaml'), [
+    'apiVersion: apps/v1',
+    'kind: Deployment',
+    'metadata:',
+    '  labels:',
+    '    name: not-the-deployment-name',
+    '    app: mdn-agents-api',
+    '  annotations:',
+    '    name: also-not-the-deployment-name',
+    '  name: mdn-agents-api',
+    'spec:',
+    '  template:',
+    '    spec:',
+    '      containers:',
+    '        - name: api',
+    '          image: ghcr.io/proerror77/mdn-agents/mdn-agents-api:v1',
+    '',
+  ].join('\n'));
+
+  writeFileSync(join(srcOverlay, 'case-b.yaml'), [
+    'apiVersion: apps/v1',
+    'kind: Deployment',
+    'metadata:',
+    '  name: mdn-agents-worker',
+    'spec:',
+    '  template:',
+    '    spec:',
+    '      containers:',
+    '        - name: worker',
+    '          image: ghcr.io/proerror77/mdn-agents/mdn-agents-api:v1',
+    '',
+  ].join('\n'));
+
+  const pinnedImg = `ghcr.io/proerror77/mdn-agents/mdn-agents-api@sha256:${'c'.repeat(64)}`;
+  const res = prepareK8sOverlay(srcOverlay, dstOverlay, {
+    targetNamespace: 'cust-p1-1-r1',
+    ociImage: pinnedImg,
+    deployments: [
+      { name: 'mdn-agents-api', container: 'api' },
+      { name: 'mdn-agents-worker', container: 'worker' },
+    ],
+  });
+
+  assert.deepEqual(res.patchedFiles, ['case-a.yaml', 'case-b.yaml']);
+  const caseAOut = readFileSync(join(dstOverlay, 'case-a.yaml'), 'utf8');
+  const caseBOut = readFileSync(join(dstOverlay, 'case-b.yaml'), 'utf8');
+  const kustOut = readFileSync(join(dstOverlay, 'kustomization.yaml'), 'utf8');
+
+  assert.match(caseAOut, new RegExp(`image: ${pinnedImg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.doesNotMatch(caseAOut, /mdn-agents-api:v1/);
+  assert.match(caseBOut, new RegExp(`image: ${pinnedImg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  assert.doesNotMatch(kustOut, /ghcr\.io\/old\/repo/);
+  assert.doesNotMatch(kustOut, /newTag: v0/);
+  const parsedKust = parseSimpleYaml(kustOut);
+  assert.equal(parsedKust.namespace, 'cust-p1-1-r1');
+  assert.deepEqual(parsedKust.resources, ['case-a.yaml', 'case-b.yaml']);
+  assert.ok(Array.isArray(parsedKust.images) && parsedKust.images.length >= 1);
+  assert.equal(parsedKust.images[0].digest, `sha256:${'c'.repeat(64)}`);
+
+  // Also test column-0 `images:` at the end of kustomization.yaml (without trailing blank line)
+  const srcOverlay2 = join(dir, 'src2');
+  const dstOverlay2 = join(dir, 'dst2');
+  mkdirSync(srcOverlay2, { recursive: true });
+  writeFileSync(join(srcOverlay2, 'kustomization.yaml'), [
+    'apiVersion: kustomize.config.k8s.io/v1beta1',
+    'kind: Kustomization',
+    'resources:',
+    '  - case-a.yaml',
+    'images:',
+    '- name: ghcr.io/old/repo',
+    '  newTag: v0',
+  ].join('\n'));
+  writeFileSync(join(srcOverlay2, 'case-a.yaml'), readFileSync(join(srcOverlay, 'case-a.yaml'), 'utf8'));
+  prepareK8sOverlay(srcOverlay2, dstOverlay2, {
+    targetNamespace: 'cust-p1-1-r1-b',
+    ociImage: pinnedImg,
+    deployments: [{ name: 'mdn-agents-api', container: 'api' }],
+  });
+  const kustOut2 = readFileSync(join(dstOverlay2, 'kustomization.yaml'), 'utf8');
+  assert.doesNotMatch(kustOut2, /ghcr\.io\/old\/repo/);
+  const parsedKust2 = parseSimpleYaml(kustOut2);
+  assert.deepEqual(parsedKust2.resources, ['case-a.yaml']);
+  assert.equal(parsedKust2.images[0].digest, `sha256:${'c'.repeat(64)}`);
+});
+
+// =============================================================================
+// [P1-2-R1] mergeComponentsFromReceipt shallow-merge preserves version/ociImage
+// =============================================================================
+test('P1-2-R1: partial rollback preserves 1.5.0 solutionVersion & ociImage when step receipts omit version in BOTH Node and Rust', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p1-2-r1-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const pubKey = makeEd25519();
+  const spokeKey = makeEd25519();
+  const b1 = Buffer.from('eigos-r1-v1.0.0');
+  const b15 = Buffer.from('eigos-r1-v1.5.0');
+  const b2 = Buffer.from('eigos-r1-v2.0.0');
+  const d1 = sha256(b1);
+  const d15 = sha256(b15);
+  const d2 = sha256(b2);
+  const oci15 = `ghcr.io/proerror77/eigos@sha256:${d15}`;
+  const oci2 = `ghcr.io/proerror77/eigos@sha256:${d2}`;
+
+  const artifacts = new Map([[d15, b15], [d2, b2]]);
+  const directive = {
+    action: 'apply_plan',
+    reason: 'r2_partial_rb_version_truth',
+    solution: 'eigos',
+    solutionVersion: '2.0.0',
+    archiveDigest: d2,
+    steps: [
+      {
+        order: 1,
+        product: 'eigos',
+        kind: 'solution',
+        toVersion: '1.5.0',
+        archiveDigest: d15,
+        ociImage: oci15,
+        artifactPath: `/spoke/v1/artifacts/${d15}`,
+        migrationMode: 'online',
+        releaseSignature: signTestRelease({
+          solution: 'eigos',
+          solutionVersion: '1.5.0',
+          kind: 'solution',
+          archiveDigest: d15,
+          ociImage: oci15,
+          priv: pubKey.priv,
+        }),
+      },
+      {
+        order: 2,
+        product: 'eigos',
+        kind: 'solution',
+        toVersion: '2.0.0',
+        archiveDigest: d2,
+        ociImage: oci2,
+        artifactPath: `/spoke/v1/artifacts/${d2}`,
+        migrationMode: 'online',
+        releaseSignature: signTestRelease({
+          solution: 'eigos',
+          solutionVersion: '2.0.0',
+          kind: 'solution',
+          archiveDigest: d2,
+          ociImage: oci2,
+          priv: pubKey.priv,
+        }),
+      },
+    ],
+  };
+
+  const runtimes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  for (const rt of runtimes) {
+    const hub = await startMockHub(directive, artifacts);
+    t.after(() => hub.close());
+
+    const subDir = join(dir, rt);
+    const cacheDir = join(subDir, 'cache');
+    mkdirSync(cacheDir, { recursive: true });
+    // Intentionally omit d1 from cache so Step 2 rolls back to d15 (cached from Step 1 download),
+    // while Step 1 rollback to d1 fails (missing prior archive) -> host remains at 1.5.0!
+
+    const receiptFile = join(subDir, 'receipt.json');
+    writeFileSync(receiptFile, JSON.stringify({
+      solution: 'eigos',
+      solutionVersion: '1.0.0',
+      digest: d1,
+      components: { eigos: { version: '1.0.0', archiveDigest: d1, kind: 'solution' } },
+      health: { status: 'healthy', lastVerifiedAt: '2026-12-06T00:00:00.000Z' },
+    }));
+
+    // Adapter receipt returns `installation.components.eigos` WITHOUT `version` or `ociImage`
+    // (and empty string for `kind`) plus a custom metadata field.
+    const adapterPath = join(subDir, 'adapter.sh');
+    writeFileSync(adapterPath, `#!/bin/sh
+set -eu
+TARGET="$2"; DIGEST="$3"
+printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","components":{"eigos":{"archiveDigest":"%s","kind":"","customMeta":"from-receipt"}}}}\\n' "$TARGET" "$DIGEST" "$TARGET" "$DIGEST"
+`, { mode: 0o755 });
+
+    // Post-apply probe fails (pre-probe succeeds once, post-probe exits 1).
+    const probeFlag = join(subDir, 'probe-ran');
+    const probeScript = join(subDir, 'probe.sh');
+    writeFileSync(probeScript, `#!/bin/sh
+if [ ! -f ${JSON.stringify(probeFlag)} ]; then touch ${JSON.stringify(probeFlag)}; exit 0; fi
+echo "ready:HTTP_500" >&2
+exit 1
+`, { mode: 0o755 });
+    const healthProbes = { commands: [{ name: 'ready', command: probeScript, timeoutMs: 2000 }] };
+
+    let res;
+    if (rt === 'node') {
+      res = await reconcileOnce({
+        hubUrl: hub.url,
+        installationId: `cust-p12-r1-${rt}`,
+        customer: 'acme',
+        target: `cust-p12-r1-${rt}`,
+        solution: 'eigos',
+        adapter: adapterPath,
+        receiptFile,
+        archiveCacheDir: cacheDir,
+        privateKeyPem: spokeKey.priv,
+        publisherPublicKeys: pubKey.pub,
+        requirePublisherSignature: true,
+        rollbackOnFailure: true,
+        healthProbes,
+      });
+    } else {
+      const cfgPath = join(subDir, 'spoke.json');
+      writeFileSync(cfgPath, JSON.stringify({
+        hubUrl: hub.url,
+        installationId: `cust-p12-r1-${rt}`,
+        customer: 'acme',
+        target: `cust-p12-r1-${rt}`,
+        solution: 'eigos',
+        adapter: adapterPath,
+        receiptFile,
+        archiveCacheDir: cacheDir,
+        privateKeyPem: spokeKey.priv,
+        publisherPublicKeys: pubKey.pub,
+        requirePublisherSignature: true,
+        rollbackOnFailure: true,
+        healthProbes,
+      }));
+      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
+      res = JSON.parse(stdout);
+    }
+
+    assert.equal(res.action, 'partial_rollback', `${rt}: expected partial_rollback`);
+    assert.equal(res.postReport.health.status, 'unhealthy', `${rt}: expected unhealthy`);
+    assert.match(res.postReport.blockedReason, /^partial_rollback:.*eigos@1\.5\.0/, `${rt}: blockedReason must cite eigos@1.5.0`);
+    assert.equal(res.postReport.actual.solutionVersion, '1.5.0', `${rt}: actual.solutionVersion must truthfully be 1.5.0`);
+    assert.equal(res.postReport.actual.archiveDigest, d15, `${rt}: actual.archiveDigest must match 1.5.0 digest`);
+    assert.equal(res.postReport.actual.components.eigos.version, '1.5.0', `${rt}: component version must be preserved as 1.5.0`);
+    assert.equal(res.postReport.actual.components.eigos.archiveDigest, d15, `${rt}: component archiveDigest must match 1.5.0`);
+    assert.equal(res.postReport.actual.components.eigos.kind, 'solution', `${rt}: empty kind in receipt must not overwrite spoke kind`);
+    assert.equal(res.postReport.actual.components.eigos.ociImage, oci15, `${rt}: ociImage must be preserved across receipt merge`);
+    assert.equal(res.postReport.actual.components.eigos.customMeta, 'from-receipt', `${rt}: extra receipt metadata must be retained`);
+
+    const diskRec = JSON.parse(readFileSync(receiptFile, 'utf8'));
+    assert.equal(diskRec.solutionVersion, '1.5.0', `${rt}: disk receipt solutionVersion must be 1.5.0`);
+    assert.equal(diskRec.digest, d15, `${rt}: disk receipt digest must be d15`);
+    assert.equal(diskRec.components.eigos.version, '1.5.0', `${rt}: disk receipt component version must be 1.5.0`);
+    assert.equal(diskRec.components.eigos.archiveDigest, d15, `${rt}: disk receipt component archiveDigest must be d15`);
+    assert.equal(diskRec.components.eigos.ociImage, oci15, `${rt}: disk receipt component ociImage must be oci15`);
+  }
 });

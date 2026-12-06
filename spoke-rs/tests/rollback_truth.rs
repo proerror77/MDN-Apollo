@@ -1685,3 +1685,209 @@ async fn adapter_timeout_aborts_hung_adapter_and_pins_all_active_component_diges
     assert!(cache_dir.join(format!("{d_sol_1}.tar.gz")).exists());
     assert!(cache_dir.join(format!("{d_sol_2}.tar.gz")).exists());
 }
+
+#[tokio::test]
+async fn partial_rollback_preserves_version_and_oci_when_step_receipt_omits_them() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(81);
+    let (pub_priv, pub_pub) = deterministic_keypair(82);
+
+    let b1 = b"eigos-p12r1-1.0.0".to_vec();
+    let b15 = b"eigos-p12r1-1.5.0".to_vec();
+    let b2 = b"eigos-p12r1-2.0.0".to_vec();
+    let d1 = sha256_hex(&b1);
+    let d15 = sha256_hex(&b15);
+    let d2 = sha256_hex(&b2);
+    let oci15 = format!("ghcr.io/proerror77/eigos@sha256:{d15}");
+    let oci2 = format!("ghcr.io/proerror77/eigos@sha256:{d2}");
+
+    let sign_with_oci = |ver: &str, digest: &str, oci: &str| {
+        let payload = json!({
+            "format": RELEASE_SIGNATURE_FORMAT,
+            "solution": "eigos",
+            "solutionVersion": ver,
+            "kind": "solution",
+            "archiveDigest": digest,
+            "ociImage": oci,
+            "channel": "release",
+            "foundryVersion": Value::Null,
+            "dependencies": {},
+            "compatibility": Value::Null,
+            "migration": { "mode": "online", "reversible": true },
+            "signedAt": "2026-12-06T00:00:00.000Z",
+        });
+        let sig = sign_ed25519_base64(canonical_json(&payload).as_bytes(), &pub_priv).unwrap();
+        let mut obj = payload.as_object().unwrap().clone();
+        obj.insert(
+            "signature".to_string(),
+            json!({ "algorithm": "ed25519", "keyId": "ci-key", "value": sig }),
+        );
+        Value::Object(obj)
+    };
+
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(d15.clone(), b15);
+    artifacts.insert(d2.clone(), b2);
+
+    let directive = json!({
+        "action": "apply_plan",
+        "reason": "r2_merge_components_truth",
+        "solution": "eigos",
+        "solutionVersion": "2.0.0",
+        "archiveDigest": d2,
+        "steps": [
+            {
+                "order": 1,
+                "product": "eigos",
+                "kind": "solution",
+                "toVersion": "1.5.0",
+                "archiveDigest": d15,
+                "ociImage": oci15,
+                "artifactPath": format!("/spoke/v1/artifacts/{d15}"),
+                "migrationMode": "online",
+                "releaseSignature": sign_with_oci("1.5.0", &d15, &oci15),
+            },
+            {
+                "order": 2,
+                "product": "eigos",
+                "kind": "solution",
+                "toVersion": "2.0.0",
+                "archiveDigest": d2,
+                "ociImage": oci2,
+                "artifactPath": format!("/spoke/v1/artifacts/{d2}"),
+                "migrationMode": "online",
+                "releaseSignature": sign_with_oci("2.0.0", &d2, &oci2),
+            }
+        ]
+    });
+    let hub = MockHub::start(directive, artifacts);
+
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    // Do NOT cache d1 so Step 2 rolls back to 1.5.0 while Step 1 rollback fails -> host stays at 1.5.0.
+
+    let receipt_path = dir.join("receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "eigos",
+            "solutionVersion": "1.0.0",
+            "digest": d1,
+            "components": {
+                "eigos": { "version": "1.0.0", "archiveDigest": d1, "kind": "solution" }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Adapter receipt returns `installation.components.eigos` omitting `version`/`ociImage` and with empty `kind`.
+    let adapter_path = dir.join("adapter.sh");
+    fs::write(
+        &adapter_path,
+        "#!/bin/sh\nset -eu\nTARGET=\"$2\"; DIGEST=\"$3\"\nprintf '{\"target\":\"%s\",\"digest\":\"%s\",\"installation\":{\"instance\":\"%s\",\"components\":{\"eigos\":{\"archiveDigest\":\"%s\",\"kind\":\"\",\"customMeta\":\"from-receipt\"}}}}\\n' \"$TARGET\" \"$DIGEST\" \"$TARGET\" \"$DIGEST\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let probe_flag = dir.join("probe-ran");
+    let probe_script = dir.join("probe.sh");
+    fs::write(
+        &probe_script,
+        format!(
+            "#!/bin/sh\nif [ ! -f \"{flag}\" ]; then touch \"{flag}\"; exit 0; fi\necho \"ready:HTTP_500\" >&2\nexit 1\n",
+            flag = probe_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&probe_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let probes_cfg: apollo_spoke::probes::HealthProbesConfig = serde_json::from_value(json!({
+        "commands": [{ "name": "ready", "command": probe_script.to_string_lossy(), "timeoutMs": 2000 }]
+    }))
+    .unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "rs-p12r1".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "rs-p12r1".to_string(),
+        solution: Some("eigos".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path.clone()),
+        release_file: None,
+        archive_cache_dir: Some(cache_dir),
+        max_cached_archives: 5,
+        private_key_pem: spoke_priv,
+        key_id: "spoke-default".to_string(),
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub)),
+        require_publisher_signature: true,
+        rollback_on_failure: true,
+        health_url: None,
+        health_probes: Some(probes_cfg),
+        interval_ms: 30_000,
+        heartbeat_keepalive_ms: 15_000,
+        adapter_timeout_ms: 300_000,
+        daemon: false,
+        health_status_override: None,
+        last_verified_at_override: None,
+        blocked_reason_override: None,
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let res = reconcile_once(&client, &cfg)
+        .await
+        .expect("partial rollback should return Ok result");
+
+    assert_eq!(res["action"], "partial_rollback");
+    assert_eq!(res["postReport"]["health"]["status"], "unhealthy");
+    let blocked = res["postReport"]["blockedReason"].as_str().unwrap();
+    assert!(
+        blocked.starts_with("partial_rollback:") && blocked.contains("eigos@1.5.0"),
+        "expected partial_rollback citing eigos@1.5.0, got: {blocked}"
+    );
+    assert_eq!(res["postReport"]["actual"]["solutionVersion"], "1.5.0");
+    assert_eq!(res["postReport"]["actual"]["archiveDigest"], d15);
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["eigos"]["version"],
+        "1.5.0"
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["eigos"]["archiveDigest"],
+        d15
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["eigos"]["kind"],
+        "solution"
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["eigos"]["ociImage"],
+        oci15
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["eigos"]["customMeta"],
+        "from-receipt"
+    );
+
+    let disk_rec: Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(disk_rec["solutionVersion"], "1.5.0");
+    assert_eq!(disk_rec["digest"], d15);
+    assert_eq!(disk_rec["components"]["eigos"]["version"], "1.5.0");
+    assert_eq!(disk_rec["components"]["eigos"]["archiveDigest"], d15);
+    assert_eq!(disk_rec["components"]["eigos"]["ociImage"], oci15);
+
+    let reloaded = read_local_state(&cfg).unwrap();
+    assert_eq!(reloaded.solution_version, "1.5.0");
+    assert_eq!(reloaded.archive_digest.as_deref(), Some(d15.as_str()));
+    assert_eq!(
+        reloaded.components.as_ref().unwrap()["eigos"]["version"],
+        "1.5.0"
+    );
+}

@@ -133,11 +133,27 @@ function stepMutatesMainSolution(step, directive, state, isHotSmallPackage) {
   );
 }
 
+const PROTECTED_COMPONENT_STRING_FIELDS = new Set(['version', 'archiveDigest', 'kind', 'ociImage']);
+
 function mergeComponentsFromReceipt(targetMap, receipt) {
   const instComponents = receipt?.installation?.components;
   if (!isPlainObject(instComponents)) return;
   for (const [k, v] of Object.entries(instComponents)) {
-    if (isPlainObject(v)) {
+    if (!isPlainObject(v)) continue;
+    const existing = targetMap[k];
+    if (isPlainObject(existing)) {
+      const merged = cloneJson(existing);
+      for (const [field, val] of Object.entries(v)) {
+        if (PROTECTED_COMPONENT_STRING_FIELDS.has(field)) {
+          if (typeof val === 'string' && val.trim().length > 0) {
+            merged[field] = val;
+          }
+        } else {
+          merged[field] = cloneJson(val);
+        }
+      }
+      targetMap[k] = merged;
+    } else {
       targetMap[k] = cloneJson(v);
     }
   }
