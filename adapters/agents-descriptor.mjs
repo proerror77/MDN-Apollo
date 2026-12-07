@@ -2,6 +2,7 @@
 // Shared zero-dependency helper for native MDN-Agents (`kind: "agent"`) and
 // MDN-Agents Packs (`kind: "agent-pack"`) rollouts in `adapters/vm/mdn-rollout`
 // and `kubernetes/mdn-kubernetes`.
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -27,7 +28,11 @@ const OCI_IMAGE_REGEX = /^[^\s@]+@sha256:[a-f0-9]{64}$/i;
 const UNIT_NAME_REGEX = /^[a-zA-Z0-9@_][a-zA-Z0-9@_.:-]{0,127}$/;
 const K8S_NAME_REGEX = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/;
 const K8S_CONTAINER_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const PACK_ID_REGEX = /^[a-zA-Z0-9._-]{1,128}$/;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+export const PACK_DIGEST_FILENAME = '.apollo-pack-digest';
+export const PACK_MANIFEST_FILENAME = '.apollo-pack-manifest.json';
+const APOLLO_PACK_META_FILES = new Set([PACK_DIGEST_FILENAME, PACK_MANIFEST_FILENAME]);
 const DEFAULT_SAFE_PACKS_ROOTS = [
   '/var/lib/mdn-agents',
   '/opt/mdn-agents',
@@ -805,6 +810,293 @@ export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
   };
 }
 
+function canonicalJsonString(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(v => canonicalJsonString(v)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJsonString(value[k])}`).join(',')}}`;
+}
+
+function sha256Buffer(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function sha256File(filePath) {
+  return sha256Buffer(readFileSync(filePath));
+}
+
+function normalizeSafeRelPosix(rawPath, label = 'path') {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || CONTROL_CHAR_REGEX.test(rawPath)) {
+    throw new Error(`Invalid relative ${label}: ${rawPath}`);
+  }
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  if (trimmed.startsWith('/') || trimmed.includes('//')) {
+    throw new Error(`Invalid relative ${label}: ${rawPath}`);
+  }
+  const segs = trimmed.split('/').filter(Boolean);
+  if (segs.length === 0 || segs.some(seg => seg === '.' || seg === '..')) {
+    throw new Error(`Path traversal in ${label} is not allowed: ${rawPath}`);
+  }
+  return segs.join('/');
+}
+
+function normalizeOptionalSha256(raw, label) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid ${label}: expected sha256 hex string`);
+  }
+  const cleaned = raw.trim().toLowerCase().replace(/^sha256:/, '');
+  if (!SHA256_REGEX.test(cleaned)) {
+    throw new Error(`Invalid ${label}: "${raw}" is not a valid sha256 hex digest`);
+  }
+  return cleaned;
+}
+
+export function resolveInstalledPackRelDir(entry, extractSubdir = 'packs') {
+  if (!isPlainObject(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
+    throw new Error('Invalid pack entry in pack-catalog.json');
+  }
+  const id = entry.id.trim();
+  if (!PACK_ID_REGEX.test(id) || id === '.' || id === '..') {
+    throw new Error(`Invalid pack id in pack-catalog.json: ${id}`);
+  }
+  if (entry.path === undefined || entry.path === null || String(entry.path).trim() === '') {
+    return id;
+  }
+  const rel = normalizeSafeRelPosix(String(entry.path), `pack[${id}].path`);
+  const normSubdir = extractSubdir ? normalizeSafeRelPosix(String(extractSubdir), 'extractSubdir') : '';
+  if (normSubdir && rel.startsWith(`${normSubdir}/`)) {
+    const stripped = rel.slice(normSubdir.length + 1);
+    if (!stripped) {
+      throw new Error(`Invalid pack[${id}].path: "${entry.path}" points to extractSubdir root`);
+    }
+    return stripped;
+  }
+  return rel;
+}
+
+export function validatePackCatalogSchema(
+  catalog,
+  {
+    label = 'pack-catalog.json',
+    productName = null,
+    requireSolution = true,
+    requireVersion = true,
+    requireNonEmptyPacks = true,
+  } = {},
+) {
+  if (!isPlainObject(catalog)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  if (catalog.kind !== undefined && catalog.kind !== null && catalog.kind !== 'agent-pack') {
+    throw new Error(`Unsupported ${label} kind: ${catalog.kind} (expected "agent-pack")`);
+  }
+  const rawSolution = typeof catalog.solution === 'string' ? catalog.solution.trim() : '';
+  const solution = rawSolution || (productName ? String(productName).trim() : '');
+  if (requireSolution && !rawSolution) {
+    throw new Error(`${label} missing required non-empty "solution" field`);
+  }
+  if (!solution || CONTROL_CHAR_REGEX.test(solution)) {
+    throw new Error(`${label} contains invalid "solution" field`);
+  }
+
+  const rawVersion = typeof catalog.solutionVersion === 'string' ? catalog.solutionVersion.trim() : '';
+  if (requireVersion && !rawVersion) {
+    throw new Error(`${label} missing required non-empty "solutionVersion" field`);
+  }
+  if (rawVersion && CONTROL_CHAR_REGEX.test(rawVersion)) {
+    throw new Error(`${label} contains invalid "solutionVersion" field`);
+  }
+
+  if (!Array.isArray(catalog.packs)) {
+    throw new Error(`${label} missing required "packs" array`);
+  }
+  if (requireNonEmptyPacks && catalog.packs.length === 0) {
+    throw new Error(`${label} declares zero packs; refusing empty agent-pack catalog`);
+  }
+  if (catalog.packCount !== undefined && catalog.packCount !== null) {
+    if (!Number.isInteger(catalog.packCount) || catalog.packCount !== catalog.packs.length) {
+      throw new Error(
+        `${label} packCount (${catalog.packCount}) does not match packs.length (${catalog.packs.length})`,
+      );
+    }
+  }
+
+  const seenIds = new Set();
+  for (const entry of catalog.packs) {
+    if (!isPlainObject(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
+      throw new Error(`Invalid pack entry in ${label}: missing non-empty string "id"`);
+    }
+    const id = entry.id.trim();
+    if (!PACK_ID_REGEX.test(id) || id === '.' || id === '..') {
+      throw new Error(`Invalid pack id in ${label}: ${id}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate pack id in ${label}: ${id}`);
+    }
+    seenIds.add(id);
+    if (entry.path !== undefined && entry.path !== null) {
+      normalizeSafeRelPosix(entry.path, `pack[${id}].path`);
+    }
+    if (entry.manifest !== undefined && entry.manifest !== null) {
+      normalizeSafeRelPosix(entry.manifest, `pack[${id}].manifest`);
+    }
+    if (entry.sha256 !== undefined && entry.sha256 !== null) {
+      normalizeOptionalSha256(entry.sha256, `pack[${id}].sha256`);
+    }
+    if (entry.digest !== undefined && entry.digest !== null) {
+      normalizeOptionalSha256(entry.digest, `pack[${id}].digest`);
+    }
+    if (entry.files !== undefined && entry.files !== null) {
+      if (Array.isArray(entry.files)) {
+        for (const f of entry.files) {
+          normalizeSafeRelPosix(f, `pack[${id}].files[]`);
+        }
+      } else if (isPlainObject(entry.files)) {
+        for (const [f, h] of Object.entries(entry.files)) {
+          normalizeSafeRelPosix(f, `pack[${id}].files[${f}]`);
+          normalizeOptionalSha256(h, `pack[${id}].files[${f}]`);
+        }
+      } else {
+        throw new Error(`Invalid pack[${id}].files in ${label}: expected array or digest map`);
+      }
+    }
+  }
+
+  return {
+    solution,
+    solutionVersion: rawVersion || '0.0.0',
+    kind: 'agent-pack',
+    gitRevision: catalog.gitRevision ?? null,
+    packCount: catalog.packs.length,
+    packs: catalog.packs,
+  };
+}
+
+export function computeContentDigest(fileDigests) {
+  const sorted = {};
+  for (const key of Object.keys(fileDigests).sort()) {
+    sorted[key] = fileDigests[key];
+  }
+  return sha256Buffer(Buffer.from(canonicalJsonString({ files: sorted }), 'utf8'));
+}
+
+export function collectDirectoryFileDigests(
+  rootDir,
+  { ignoreTopLevel = new Set(), label = 'agent-pack directory' } = {},
+) {
+  assertNoSymlinksRecursive(rootDir, label);
+  const realRoot = realpathSync(rootDir);
+  const files = {};
+  const walk = (dir, relPrefix) => {
+    for (const name of readdirSync(dir).sort()) {
+      if (!relPrefix && ignoreTopLevel.has(name)) continue;
+      const entryPath = join(dir, name);
+      const st = lstatSync(entryPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Symlink is not allowed in ${label}: ${relPrefix ? `${relPrefix}/${name}` : name}`);
+      }
+      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
+      if (st.isDirectory()) {
+        walk(entryPath, relPosix);
+      } else if (st.isFile()) {
+        const realEntry = realpathSync(entryPath);
+        const relCheck = relative(realRoot, realEntry);
+        if (relCheck.startsWith('..') || isAbsolute(relCheck)) {
+          throw new Error(`File escapes ${label} root: ${relPosix}`);
+        }
+        files[relPosix] = sha256File(entryPath);
+      } else {
+        throw new Error(`Unsupported special file in ${label}: ${relPosix}`);
+      }
+    }
+  };
+  walk(realRoot, '');
+  return { files, contentDigest: computeContentDigest(files) };
+}
+
+function compareFileDigestMaps(actualFiles, expectedFiles, label) {
+  const actualKeys = Object.keys(actualFiles).sort();
+  const expectedKeys = Object.keys(expectedFiles).sort();
+  for (const key of expectedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(actualFiles, key)) {
+      throw new Error(`${label} missing expected file: ${key}`);
+    }
+    if (actualFiles[key] !== expectedFiles[key]) {
+      throw new Error(
+        `${label} file SHA-256 digest mismatch for "${key}": expected ${expectedFiles[key]}, got ${actualFiles[key]}`,
+      );
+    }
+  }
+  for (const key of actualKeys) {
+    if (!Object.prototype.hasOwnProperty.call(expectedFiles, key)) {
+      throw new Error(`${label} contains unexpected untracked file: ${key}`);
+    }
+  }
+}
+
+function verifyDeclaredPacksInFileMap(packs, fileDigests, extractSubdir, label) {
+  const allFileKeys = Object.keys(fileDigests);
+  for (const entry of packs) {
+    const packRelDir = resolveInstalledPackRelDir(entry, extractSubdir);
+    const prefix = `${packRelDir}/`;
+    const packFiles = {};
+    for (const key of allFileKeys) {
+      if (key.startsWith(prefix)) {
+        packFiles[key.slice(prefix.length)] = fileDigests[key];
+      }
+    }
+    const packFileKeys = Object.keys(packFiles);
+    if (packFileKeys.length === 0) {
+      throw new Error(
+        `${label}: pack "${entry.id}" declared in pack-catalog.json has no files on disk under "${packRelDir}"`,
+      );
+    }
+    if (entry.manifest) {
+      const manifestRel = normalizeSafeRelPosix(entry.manifest, `pack[${entry.id}].manifest`);
+      const underPack = Object.prototype.hasOwnProperty.call(packFiles, manifestRel);
+      const underRoot = Object.prototype.hasOwnProperty.call(fileDigests, manifestRel);
+      const stripped = extractSubdir && manifestRel.startsWith(`${extractSubdir}/`)
+        ? Object.prototype.hasOwnProperty.call(fileDigests, manifestRel.slice(extractSubdir.length + 1))
+        : false;
+      if (!underPack && !underRoot && !stripped) {
+        throw new Error(`${label}: pack "${entry.id}" missing declared manifest file "${entry.manifest}"`);
+      }
+    }
+    if (Array.isArray(entry.files)) {
+      for (const f of entry.files) {
+        const fRel = normalizeSafeRelPosix(f, `pack[${entry.id}].files[]`);
+        if (!Object.prototype.hasOwnProperty.call(packFiles, fRel) && !Object.prototype.hasOwnProperty.call(fileDigests, fRel)) {
+          throw new Error(`${label}: pack "${entry.id}" missing declared file "${fRel}"`);
+        }
+      }
+    } else if (isPlainObject(entry.files)) {
+      for (const [f, rawHash] of Object.entries(entry.files)) {
+        const fRel = normalizeSafeRelPosix(f, `pack[${entry.id}].files[${f}]`);
+        const expectedHash = normalizeOptionalSha256(rawHash, `pack[${entry.id}].files[${f}]`);
+        const actualHash = packFiles[fRel] ?? fileDigests[fRel];
+        if (!actualHash) {
+          throw new Error(`${label}: pack "${entry.id}" missing declared file "${fRel}"`);
+        }
+        if (actualHash !== expectedHash) {
+          throw new Error(
+            `${label}: pack "${entry.id}" file "${fRel}" SHA-256 mismatch (expected ${expectedHash}, got ${actualHash})`,
+          );
+        }
+      }
+    }
+    const expectedPackDigest = normalizeOptionalSha256(entry.sha256 ?? entry.digest, `pack[${entry.id}].digest`);
+    if (expectedPackDigest) {
+      const actualPackDigest = computeContentDigest(packFiles);
+      if (actualPackDigest !== expectedPackDigest) {
+        throw new Error(
+          `${label}: pack "${entry.id}" content digest mismatch (expected ${expectedPackDigest}, got ${actualPackDigest})`,
+        );
+      }
+    }
+  }
+}
+
 export function parsePackCatalog(extractedDir, { extractSubdir = 'packs', productName = null } = {}) {
   assertNoSymlinksRecursive(extractedDir, 'agent-pack archive');
   const catalogPath = join(extractedDir, 'pack-catalog.json');
@@ -812,36 +1104,304 @@ export function parsePackCatalog(extractedDir, { extractSubdir = 'packs', produc
     throw new Error(`Missing pack-catalog.json in ${extractedDir}`);
   }
   const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'));
-  if (!isPlainObject(catalog)) {
-    throw new Error('pack-catalog.json must be a JSON object');
-  }
-  if (catalog.kind && catalog.kind !== 'agent-pack') {
-    throw new Error(`Unsupported pack-catalog.json kind: ${catalog.kind} (expected "agent-pack")`);
-  }
-  const packs = Array.isArray(catalog.packs) ? catalog.packs : [];
-  const subdirAbs = resolveSafeRelativePath(extractedDir, extractSubdir, 'extractSubdir');
+  const validated = validatePackCatalogSchema(catalog, {
+    label: 'pack-catalog.json',
+    productName,
+    requireSolution: !productName,
+    requireVersion: true,
+    requireNonEmptyPacks: true,
+  });
+  const normSubdir = normalizeSafeRelPosix(extractSubdir, 'extractSubdir');
+  const subdirAbs = resolveSafeRelativePath(extractedDir, normSubdir, 'extractSubdir');
   if (!existsSync(subdirAbs) || !statSync(subdirAbs).isDirectory()) {
     throw new Error(`Agent-pack archive missing extractSubdir directory: ${extractSubdir}`);
   }
-  for (const entry of packs) {
-    if (!isPlainObject(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
-      throw new Error('Invalid pack entry in pack-catalog.json');
+
+  for (const entry of validated.packs) {
+    const packAbs = entry.path
+      ? resolveSafeRelativePath(extractedDir, entry.path, `pack[${entry.id}].path`)
+      : resolveSafeRelativePath(subdirAbs, entry.id, `pack[${entry.id}]`);
+    if (!existsSync(packAbs) || !statSync(packAbs).isDirectory()) {
+      throw new Error(`Pack directory declared in pack-catalog.json is missing: ${entry.path || `${normSubdir}/${entry.id}`}`);
     }
-    if (entry.path) {
-      const packAbs = resolveSafeRelativePath(extractedDir, entry.path, `pack[${entry.id}].path`);
-      if (!existsSync(packAbs) || !statSync(packAbs).isDirectory()) {
-        throw new Error(`Pack directory declared in pack-catalog.json is missing: ${entry.path}`);
+    const relToSubdir = relative(realpathSync(subdirAbs), realpathSync(packAbs));
+    if (relToSubdir.startsWith('..') || isAbsolute(relToSubdir) || !relToSubdir) {
+      throw new Error(
+        `Pack directory "${entry.path || entry.id}" must reside within extractSubdir "${normSubdir}"`,
+      );
+    }
+  }
+
+  // Compute deterministic installed-layout file digests (matching installPackVm & K8s pod staging).
+  const subdirDigests = collectDirectoryFileDigests(subdirAbs, { label: `agent-pack ${normSubdir}` });
+  const installedFiles = { ...subdirDigests.files };
+  const catalogDigest = sha256File(catalogPath);
+  installedFiles['pack-catalog.json'] = catalogDigest;
+  const schemasDir = join(extractedDir, 'schemas');
+  if (existsSync(schemasDir)) {
+    const schemasStat = lstatSync(schemasDir);
+    if (schemasStat.isSymbolicLink()) {
+      throw new Error('Symlink is not allowed for agent-pack schemas/');
+    }
+    if (schemasStat.isDirectory()) {
+      const schemaDigests = collectDirectoryFileDigests(schemasDir, { label: 'agent-pack schemas/' });
+      for (const [k, v] of Object.entries(schemaDigests.files)) {
+        installedFiles[`schemas/${k}`] = v;
       }
     }
   }
+  verifyDeclaredPacksInFileMap(validated.packs, installedFiles, normSubdir, 'agent-pack archive');
+  const contentDigest = computeContentDigest(installedFiles);
+
   return {
-    solution: String(catalog.solution || productName || DEFAULT_AGENT_PACK_CONFIG.solution).trim(),
-    solutionVersion: String(catalog.solutionVersion || '0.0.0').trim(),
+    ...validated,
+    extractSubdir: normSubdir,
+    catalogDigest,
+    contentDigest,
+    fileDigests: installedFiles,
+  };
+}
+
+export function buildPackManifestObject(packInfo, digest) {
+  if (!SHA256_REGEX.test(digest)) {
+    throw new Error(`Invalid agent-pack digest: ${digest}`);
+  }
+  const extractSubdir = packInfo.extractSubdir || 'packs';
+  return {
+    schemaVersion: 1,
+    archiveDigest: digest,
+    solution: packInfo.solution,
+    solutionVersion: packInfo.solutionVersion,
     kind: 'agent-pack',
-    gitRevision: catalog.gitRevision ?? null,
-    packCount: Number.isInteger(catalog.packCount) ? catalog.packCount : packs.length,
-    packs,
     extractSubdir,
+    packCount: packInfo.packCount,
+    packs: packInfo.packs.map(p => ({
+      id: p.id,
+      relDir: resolveInstalledPackRelDir(p, extractSubdir),
+    })),
+    catalogDigest: packInfo.catalogDigest,
+    contentDigest: packInfo.contentDigest,
+    files: packInfo.fileDigests,
+  };
+}
+
+export function verifyPackFileSnapshot({
+  livePackCatalog,
+  livePackDigest,
+  livePackManifest = null,
+  liveFileDigests = null,
+  expectedDigest,
+  recordedComponent = null,
+  extractSubdir = 'packs',
+  requireManifestAndFiles = true,
+  label = 'installed agent-pack',
+}) {
+  if (!SHA256_REGEX.test(expectedDigest)) {
+    throw new Error(`Invalid expected agent-pack digest: ${expectedDigest}`);
+  }
+  const validatedCatalog = validatePackCatalogSchema(livePackCatalog, {
+    label: `${label} pack-catalog.json`,
+    requireSolution: true,
+    requireVersion: true,
+    requireNonEmptyPacks: true,
+  });
+
+  const trimmedDigest = livePackDigest !== null && livePackDigest !== undefined
+    ? String(livePackDigest).trim()
+    : '';
+  if (!trimmedDigest || !SHA256_REGEX.test(trimmedDigest)) {
+    throw new Error(`${label} missing valid ${PACK_DIGEST_FILENAME} digest for expected ${expectedDigest}`);
+  }
+  if (trimmedDigest !== expectedDigest) {
+    throw new Error(`${label} digest (${trimmedDigest}) does not match expected ${expectedDigest}`);
+  }
+
+  if (recordedComponent) {
+    if (!isPlainObject(recordedComponent) || recordedComponent.kind !== 'agent-pack') {
+      throw new Error(`${label} receipt component for "${validatedCatalog.solution}" is missing or not kind=agent-pack`);
+    }
+    if (recordedComponent.archiveDigest !== expectedDigest) {
+      throw new Error(
+        `${label} receipt archiveDigest (${recordedComponent.archiveDigest}) does not match expected ${expectedDigest}`,
+      );
+    }
+    if (recordedComponent.version && recordedComponent.version !== validatedCatalog.solutionVersion) {
+      throw new Error(
+        `${label} pack-catalog.json version (${validatedCatalog.solutionVersion}) diverges from receipt (${recordedComponent.version})`,
+      );
+    }
+    if (Number.isInteger(recordedComponent.packCount) && recordedComponent.packCount !== validatedCatalog.packCount) {
+      throw new Error(
+        `${label} pack-catalog.json packCount (${validatedCatalog.packCount}) diverges from receipt (${recordedComponent.packCount})`,
+      );
+    }
+    if (Array.isArray(recordedComponent.packs)) {
+      const recIds = recordedComponent.packs.map(p => p?.id).filter(Boolean).sort();
+      const liveIds = validatedCatalog.packs.map(p => p.id).sort();
+      if (recIds.length !== liveIds.length || recIds.some((id, idx) => id !== liveIds[idx])) {
+        throw new Error(
+          `${label} pack-catalog.json pack IDs [${liveIds.join(', ')}] diverge from receipt [${recIds.join(', ')}]`,
+        );
+      }
+    }
+  }
+
+  if (requireManifestAndFiles) {
+    if (!isPlainObject(liveFileDigests) || Object.keys(liveFileDigests).length === 0) {
+      throw new Error(`${label} missing on-disk file digest inventory`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(liveFileDigests, 'pack-catalog.json')) {
+      throw new Error(`${label} file inventory missing pack-catalog.json`);
+    }
+    const effectiveSubdir = livePackManifest?.extractSubdir || extractSubdir || 'packs';
+    verifyDeclaredPacksInFileMap(validatedCatalog.packs, liveFileDigests, effectiveSubdir, label);
+
+    const actualContentDigest = computeContentDigest(liveFileDigests);
+    const actualCatalogDigest = liveFileDigests['pack-catalog.json'];
+
+    if (!isPlainObject(livePackManifest)) {
+      throw new Error(`${label} missing ${PACK_MANIFEST_FILENAME} integrity manifest`);
+    }
+    if (livePackManifest.archiveDigest !== expectedDigest) {
+      throw new Error(
+        `${label} ${PACK_MANIFEST_FILENAME} archiveDigest (${livePackManifest.archiveDigest}) does not match expected ${expectedDigest}`,
+      );
+    }
+    if (livePackManifest.solution !== validatedCatalog.solution) {
+      throw new Error(
+        `${label} ${PACK_MANIFEST_FILENAME} solution (${livePackManifest.solution}) diverges from pack-catalog.json (${validatedCatalog.solution})`,
+      );
+    }
+    if (livePackManifest.solutionVersion !== validatedCatalog.solutionVersion) {
+      throw new Error(
+        `${label} ${PACK_MANIFEST_FILENAME} solutionVersion (${livePackManifest.solutionVersion}) diverges from pack-catalog.json (${validatedCatalog.solutionVersion})`,
+      );
+    }
+    if (!isPlainObject(livePackManifest.files) || Object.keys(livePackManifest.files).length === 0) {
+      throw new Error(`${label} ${PACK_MANIFEST_FILENAME} missing file digest map`);
+    }
+    if (livePackManifest.catalogDigest !== actualCatalogDigest) {
+      throw new Error(
+        `${label} pack-catalog.json SHA-256 digest (${actualCatalogDigest}) does not match ${PACK_MANIFEST_FILENAME} (${livePackManifest.catalogDigest})`,
+      );
+    }
+    compareFileDigestMaps(liveFileDigests, livePackManifest.files, `${label} vs ${PACK_MANIFEST_FILENAME}`);
+    if (livePackManifest.contentDigest !== actualContentDigest) {
+      throw new Error(
+        `${label} content digest (${actualContentDigest}) does not match ${PACK_MANIFEST_FILENAME} (${livePackManifest.contentDigest})`,
+      );
+    }
+
+    if (recordedComponent?.catalogDigest && recordedComponent.catalogDigest !== actualCatalogDigest) {
+      throw new Error(
+        `${label} pack-catalog.json SHA-256 (${actualCatalogDigest}) does not match receipt (${recordedComponent.catalogDigest})`,
+      );
+    }
+    if (recordedComponent?.contentDigest && recordedComponent.contentDigest !== actualContentDigest) {
+      throw new Error(
+        `${label} content SHA-256 (${actualContentDigest}) does not match receipt (${recordedComponent.contentDigest})`,
+      );
+    }
+    if (isPlainObject(recordedComponent?.fileDigests)) {
+      compareFileDigestMaps(liveFileDigests, recordedComponent.fileDigests, `${label} vs receipt`);
+    }
+
+    return {
+      ...validatedCatalog,
+      extractSubdir: effectiveSubdir,
+      catalogDigest: actualCatalogDigest,
+      contentDigest: actualContentDigest,
+      fileDigests: liveFileDigests,
+    };
+  }
+
+  return {
+    ...validatedCatalog,
+    extractSubdir,
+  };
+}
+
+export function verifyInstalledPacksDir(
+  packsDir,
+  {
+    expectedDigest,
+    recordedComponent = null,
+    extractSubdir = 'packs',
+    env = process.env,
+  } = {},
+) {
+  if (!packsDir || typeof packsDir !== 'string') {
+    throw new Error('Missing installed agent-pack directory path');
+  }
+  validatePackTargetDir(packsDir, {
+    env,
+    allowExplicitOverride: true,
+    requireInsideRoot: false,
+  });
+  if (!existsSync(packsDir)) {
+    throw new Error(`Installed agent-pack directory does not exist: ${packsDir}`);
+  }
+  const realPacksDir = realpathSync(packsDir);
+  if (isBannedTargetPath(realPacksDir)) {
+    throw new Error(`Installed agent-pack directory resolves to banned system path: ${realPacksDir}`);
+  }
+  if (!statSync(realPacksDir).isDirectory()) {
+    throw new Error(`Installed agent-pack path is not a directory: ${realPacksDir}`);
+  }
+  // Enforce strict symlink confinement inside the active release directory.
+  assertNoSymlinksRecursive(realPacksDir, 'installed agent-pack directory');
+
+  const liveCatalogPath = join(realPacksDir, 'pack-catalog.json');
+  if (!existsSync(liveCatalogPath)) {
+    throw new Error(`Missing live pack-catalog.json at ${liveCatalogPath}`);
+  }
+  const livePackCatalog = JSON.parse(readFileSync(liveCatalogPath, 'utf8'));
+
+  const digestPath = join(realPacksDir, PACK_DIGEST_FILENAME);
+  if (!existsSync(digestPath)) {
+    throw new Error(`Missing ${PACK_DIGEST_FILENAME} at ${digestPath}`);
+  }
+  const livePackDigest = readFileSync(digestPath, 'utf8').trim();
+
+  const manifestPath = join(realPacksDir, PACK_MANIFEST_FILENAME);
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Missing ${PACK_MANIFEST_FILENAME} at ${manifestPath}`);
+  }
+  const livePackManifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+
+  const { files: liveFileDigests } = collectDirectoryFileDigests(realPacksDir, {
+    ignoreTopLevel: APOLLO_PACK_META_FILES,
+    label: 'installed agent-pack directory',
+  });
+
+  // Verify every declared pack directory actually exists as a directory on disk.
+  const effectiveSubdir = livePackManifest?.extractSubdir || extractSubdir || 'packs';
+  if (Array.isArray(livePackCatalog?.packs)) {
+    for (const entry of livePackCatalog.packs) {
+      if (!isPlainObject(entry) || !entry.id) continue;
+      const relDir = resolveInstalledPackRelDir(entry, effectiveSubdir);
+      const packAbs = resolveSafeRelativePath(realPacksDir, relDir, `installed pack[${entry.id}]`);
+      if (!existsSync(packAbs) || !statSync(packAbs).isDirectory()) {
+        throw new Error(`Declared pack directory "${relDir}" is missing on disk under ${realPacksDir}`);
+      }
+    }
+  }
+
+  const verified = verifyPackFileSnapshot({
+    livePackCatalog,
+    livePackDigest,
+    livePackManifest,
+    liveFileDigests,
+    expectedDigest,
+    recordedComponent,
+    extractSubdir: effectiveSubdir,
+    requireManifestAndFiles: true,
+    label: `VM installed agent-pack (${realPacksDir})`,
+  });
+
+  return {
+    ...verified,
+    realPacksDir,
   };
 }
 
@@ -907,10 +1467,48 @@ export function installPackVm(
       }
     }
     assertNoSymlinksRecursive(stageDir, 'staged agent-pack');
+    const stagedDigests = collectDirectoryFileDigests(stageDir, {
+      ignoreTopLevel: APOLLO_PACK_META_FILES,
+      label: 'staged agent-pack',
+    });
+    if (stagedDigests.contentDigest !== catalog.contentDigest) {
+      throw new Error(
+        `Staged agent-pack content digest (${stagedDigests.contentDigest}) diverges from parsed archive (${catalog.contentDigest})`,
+      );
+    }
+    writeFileSync(join(stageDir, PACK_DIGEST_FILENAME), `${digest}\n`, { mode: 0o644 });
+    writeFileSync(
+      join(stageDir, PACK_MANIFEST_FILENAME),
+      JSON.stringify(buildPackManifestObject(catalog, digest), null, 2) + '\n',
+      { mode: 0o644 },
+    );
     chmodTreeReadable(stageDir);
 
     if (existsSync(finalReleaseDir)) {
-      rmSync(stageDir, { recursive: true, force: true });
+      let existingValid = false;
+      try {
+        verifyInstalledPacksDir(finalReleaseDir, {
+          expectedDigest: digest,
+          extractSubdir,
+          env,
+        });
+        existingValid = true;
+      } catch {
+        existingValid = false;
+      }
+      if (existingValid) {
+        rmSync(stageDir, { recursive: true, force: true });
+      } else {
+        const staleBackup = join(releasesDir, `.stale.${digest}.${process.pid}.${Date.now()}`);
+        renameSync(finalReleaseDir, staleBackup);
+        try {
+          renameSync(stageDir, finalReleaseDir);
+        } catch (swapErr) {
+          renameSync(staleBackup, finalReleaseDir);
+          throw swapErr;
+        }
+        rmSync(staleBackup, { recursive: true, force: true });
+      }
     } else {
       renameSync(stageDir, finalReleaseDir);
     }
@@ -1347,26 +1945,32 @@ function buildVmReceipt({
       if (!isPlainObject(existing)) {
         throw new Error(`Missing persisted VM installation receipt at ${stateFile}`);
       }
-      const comps = isPlainObject(existing.components) ? Object.values(existing.components) : [];
-      const matched = existing.agentPackDigest === digest ||
-        comps.some(c => isPlainObject(c) && c.kind === 'agent-pack' && c.archiveDigest === digest);
+      const compsEntries = isPlainObject(existing.components) ? Object.entries(existing.components) : [];
+      const matchedEntry = compsEntries.find(
+        ([, c]) => isPlainObject(c) && c.kind === 'agent-pack' && c.archiveDigest === digest,
+      );
+      const matched = existing.agentPackDigest === digest || Boolean(matchedEntry);
       if (!matched) {
         throw new Error(`Active installation receipt does not contain agent-pack digest ${digest}`);
       }
       const effectivePacksDir = packsDir || existing.packsDir;
-      if (effectivePacksDir) {
-        const liveCatalogPath = join(effectivePacksDir, 'pack-catalog.json');
-        if (!existsSync(liveCatalogPath)) {
-          throw new Error(`Missing live pack-catalog.json at ${liveCatalogPath}`);
-        }
-        const liveCatalog = JSON.parse(readFileSync(liveCatalogPath, 'utf8'));
-        const recordedComp = existing.components?.[liveCatalog.solution || 'mdn-agents-packs'];
-        if (recordedComp && liveCatalog.solutionVersion && recordedComp.version !== liveCatalog.solutionVersion) {
-          throw new Error(
-            `Live pack-catalog.json version (${liveCatalog.solutionVersion}) diverges from receipt (${recordedComp.version})`,
-          );
-        }
+      if (!effectivePacksDir) {
+        throw new Error(`Missing installed agent-pack directory path in receipt and arguments for digest ${digest}`);
       }
+      const recordedComp = matchedEntry
+        ? matchedEntry[1]
+        : (isPlainObject(existing.components?.['mdn-agents-packs']) ? existing.components['mdn-agents-packs'] : null);
+      if (!isPlainObject(recordedComp) || recordedComp.archiveDigest !== digest) {
+        throw new Error(
+          `Active installation receipt missing agent-pack component metadata matching digest ${digest}`,
+        );
+      }
+      const extractSubdir = desc?.agentPack?.extractSubdir || DEFAULT_AGENT_PACK_CONFIG.extractSubdir;
+      verifyInstalledPacksDir(effectivePacksDir, {
+        expectedDigest: digest,
+        recordedComponent: recordedComp,
+        extractSubdir,
+      });
       const installation = {
         ...cloneJson(existing),
         units,
@@ -1399,6 +2003,9 @@ function buildVmReceipt({
       packCount: packInfo.packCount,
       packs: packInfo.packs,
       packsDir: packInfo.packsDir || packsDir,
+      ...(packInfo.catalogDigest ? { catalogDigest: packInfo.catalogDigest } : {}),
+      ...(packInfo.contentDigest ? { contentDigest: packInfo.contentDigest } : {}),
+      ...(isPlainObject(packInfo.fileDigests) ? { fileDigests: packInfo.fileDigests } : {}),
     };
     baseComponents[packInfo.solution] = packComp;
 
@@ -1468,6 +2075,8 @@ function buildK8sReceipt({
   packInfo,
   livePackCatalog,
   livePackDigest = null,
+  livePackManifest = null,
+  liveFileDigests = null,
   packsMode = 'exec',
   packsDir,
   packsConfigMap,
@@ -1598,36 +2207,30 @@ function buildK8sReceipt({
           `Missing live cluster pack-catalog.json readback (mode=${packsMode}) for agent-pack digest ${digest}`,
         );
       }
-      const trimmedLiveDigest = livePackDigest !== null && livePackDigest !== undefined
-        ? String(livePackDigest).trim()
+      const packSol = typeof livePackCatalog.solution === 'string' && livePackCatalog.solution.trim()
+        ? livePackCatalog.solution.trim()
         : '';
-      if (!trimmedLiveDigest) {
-        throw new Error(
-          `Missing live cluster agent-pack digest readback (mode=${packsMode}) for expected ${digest}`,
-        );
+      if (!packSol) {
+        throw new Error(`Live cluster pack-catalog.json (mode=${packsMode}) missing required "solution" field`);
       }
-      if (trimmedLiveDigest !== digest) {
-        throw new Error(
-          `Live cluster agent-pack digest (${trimmedLiveDigest}) does not match expected ${digest}`,
-        );
-      }
-      const packSol = livePackCatalog.solution || 'mdn-agents-packs';
       const recorded = existingInst.components?.[packSol];
       if (!isPlainObject(recorded) || recorded.archiveDigest !== digest) {
         throw new Error(
           `Live cluster pack-catalog.json solution (${packSol}) does not match active agent-pack digest ${digest}`,
         );
       }
-      if (livePackCatalog.solutionVersion && recorded.version !== livePackCatalog.solutionVersion) {
-        throw new Error(
-          `Live cluster pack-catalog.json version (${livePackCatalog.solutionVersion}) diverges from metadata (${recorded.version})`,
-        );
-      }
-      if (Number.isInteger(livePackCatalog.packCount) && recorded.packCount !== livePackCatalog.packCount) {
-        throw new Error(
-          `Live cluster pack-catalog.json packCount (${livePackCatalog.packCount}) diverges from metadata (${recorded.packCount})`,
-        );
-      }
+      const requireFiles = packsMode !== 'configmap';
+      verifyPackFileSnapshot({
+        livePackCatalog,
+        livePackDigest,
+        livePackManifest,
+        liveFileDigests,
+        expectedDigest: digest,
+        recordedComponent: recorded,
+        extractSubdir: existingDesc?.agentPack?.extractSubdir || DEFAULT_AGENT_PACK_CONFIG.extractSubdir,
+        requireManifestAndFiles: requireFiles,
+        label: `Live cluster agent-pack (mode=${packsMode})`,
+      });
       const installation = {
         ...cloneJson(existingInst),
         deployments: deploymentsReadback,
@@ -1661,6 +2264,9 @@ function buildK8sReceipt({
       packCount: packInfo.packCount,
       packs: packInfo.packs,
       packsDir,
+      ...(packInfo.catalogDigest ? { catalogDigest: packInfo.catalogDigest } : {}),
+      ...(packInfo.contentDigest ? { contentDigest: packInfo.contentDigest } : {}),
+      ...(isPlainObject(packInfo.fileDigests) ? { fileDigests: packInfo.fileDigests } : {}),
     };
 
     const installation = {
@@ -1745,6 +2351,364 @@ function buildK8sReceipt({
   }
 
   throw new Error(`Unsupported K8s receipt mode: ${mode}`);
+}
+
+export async function checkHttpVerifyEndpoint({
+  url = null,
+  baseUrl = null,
+  endpoint = null,
+  timeoutMs = 5000,
+  expectedDigest = null,
+  expectedVersion = null,
+  expectedContentDigest = null,
+  expectedPackIds = null,
+  requireRuntimeDigest = false,
+} = {}) {
+  let targetUrl;
+  if (baseUrl !== null && baseUrl !== undefined || endpoint !== null && endpoint !== undefined) {
+    targetUrl = buildSafeVerifyUrl(baseUrl, endpoint);
+  } else {
+    targetUrl = url;
+    if (!targetUrl) {
+      throw new Error('Usage: agents-descriptor.mjs check-http-endpoint <url> | --base-url <base> --endpoint <path>');
+    }
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Unsupported verify endpoint protocol: ${parsed.protocol}`);
+    }
+  }
+
+  const res = await fetch(targetUrl, { signal: AbortSignal.timeout(Math.max(500, Number(timeoutMs) || 5000)) });
+  if (!res.ok) {
+    throw new Error(`Verify endpoint ${targetUrl} failed with HTTP ${res.status}`);
+  }
+
+  const normalizedExpectedDigest = expectedDigest ? String(expectedDigest).trim().toLowerCase() : null;
+  const normalizedExpectedVersion = expectedVersion ? String(expectedVersion).trim() : null;
+  const normalizedExpectedContentDigest = expectedContentDigest ? String(expectedContentDigest).trim().toLowerCase() : null;
+  const expectedIdsList = Array.isArray(expectedPackIds)
+    ? expectedPackIds.map(s => String(s).trim()).filter(Boolean)
+    : (typeof expectedPackIds === 'string' && expectedPackIds.trim()
+      ? expectedPackIds.split(',').map(s => s.trim()).filter(Boolean)
+      : []);
+
+  let observedDigestCount = 0;
+
+  const verifyDigestField = (rawVal, sourceLabel) => {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') return;
+    observedDigestCount += 1;
+    const actual = String(rawVal).trim().toLowerCase().replace(/^sha256:/, '');
+    if (normalizedExpectedDigest && actual !== normalizedExpectedDigest) {
+      throw new Error(
+        `Runtime verify endpoint ${targetUrl} ${sourceLabel} digest (${actual}) does not match expected ${normalizedExpectedDigest}`,
+      );
+    }
+  };
+
+  const verifyVersionField = (rawVal, sourceLabel) => {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') return;
+    const actual = String(rawVal).trim();
+    if (normalizedExpectedVersion && actual !== normalizedExpectedVersion) {
+      throw new Error(
+        `Runtime verify endpoint ${targetUrl} ${sourceLabel} version (${actual}) does not match expected ${normalizedExpectedVersion}`,
+      );
+    }
+  };
+
+  const verifyContentDigestField = (rawVal, sourceLabel) => {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') return;
+    const actual = String(rawVal).trim().toLowerCase().replace(/^sha256:/, '');
+    if (normalizedExpectedContentDigest && actual !== normalizedExpectedContentDigest) {
+      throw new Error(
+        `Runtime verify endpoint ${targetUrl} ${sourceLabel} contentDigest (${actual}) does not match expected ${normalizedExpectedContentDigest}`,
+      );
+    }
+  };
+
+  for (const hdr of ['x-apollo-pack-digest', 'x-agent-pack-digest', 'x-pack-digest']) {
+    verifyDigestField(res.headers.get(hdr), `header ${hdr}`);
+  }
+  for (const hdr of ['x-apollo-pack-version', 'x-agent-pack-version', 'x-pack-version']) {
+    verifyVersionField(res.headers.get(hdr), `header ${hdr}`);
+  }
+  verifyContentDigestField(res.headers.get('x-apollo-pack-content-digest'), 'header x-apollo-pack-content-digest');
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const bodyText = await res.text();
+  const trimmedBody = bodyText.trim();
+  const looksJson = contentType.includes('application/json') || contentType.includes('+json') ||
+    trimmedBody.startsWith('{') || trimmedBody.startsWith('[');
+
+  if (looksJson && trimmedBody) {
+    let payload;
+    try {
+      payload = JSON.parse(trimmedBody);
+    } catch (err) {
+      throw new Error(`Runtime verify endpoint ${targetUrl} returned malformed JSON: ${err.message}`);
+    }
+
+    if (isPlainObject(payload)) {
+      if (payload.ok === false || payload.healthy === false) {
+        throw new Error(`Runtime verify endpoint ${targetUrl} reported unhealthy status`);
+      }
+      if (typeof payload.status === 'string') {
+        const st = payload.status.trim().toLowerCase();
+        if (st === 'unhealthy' || st === 'error' || st === 'failed' || st === 'degraded') {
+          throw new Error(`Runtime verify endpoint ${targetUrl} reported status="${payload.status}"`);
+        }
+      }
+
+      const inspectObj = (obj, prefix) => {
+        if (!isPlainObject(obj)) return;
+        for (const k of ['agentPackDigest', 'packDigest', 'archiveDigest', 'digest', 'activePackDigest']) {
+          if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            verifyDigestField(obj[k], `${prefix}${k}`);
+          }
+        }
+        for (const k of ['solutionVersion', 'packVersion', 'agentPackVersion']) {
+          if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            verifyVersionField(obj[k], `${prefix}${k}`);
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(obj, 'contentDigest')) {
+          verifyContentDigestField(obj.contentDigest, `${prefix}contentDigest`);
+        }
+      };
+
+      inspectObj(payload, 'body.');
+      if (isPlainObject(payload.catalog)) inspectObj(payload.catalog, 'body.catalog.');
+      if (isPlainObject(payload.metadata)) inspectObj(payload.metadata, 'body.metadata.');
+      if (isPlainObject(payload.agentPack)) inspectObj(payload.agentPack, 'body.agentPack.');
+      if (isPlainObject(payload.packs)) inspectObj(payload.packs, 'body.packs.');
+
+      const loadedPacks = Array.isArray(payload.packs)
+        ? payload.packs
+        : (Array.isArray(payload.items)
+          ? payload.items
+          : (Array.isArray(payload.catalog?.packs) ? payload.catalog.packs : null));
+      if (loadedPacks !== null && expectedIdsList.length > 0) {
+        const loadedIds = new Set(
+          loadedPacks.map(item => (typeof item === 'string' ? item : (item?.id || item?.packId || item?.name || ''))).filter(Boolean),
+        );
+        const missing = expectedIdsList.filter(id => !loadedIds.has(id));
+        if (missing.length > 0) {
+          throw new Error(
+            `Runtime verify endpoint ${targetUrl} missing expected loaded pack(s): ${missing.join(', ')}`,
+          );
+        }
+      }
+    } else if (Array.isArray(payload) && expectedIdsList.length > 0) {
+      const loadedIds = new Set(
+        payload.map(item => (typeof item === 'string' ? item : (item?.id || item?.packId || item?.name || ''))).filter(Boolean),
+      );
+      const missing = expectedIdsList.filter(id => !loadedIds.has(id));
+      if (missing.length > 0) {
+        throw new Error(
+          `Runtime verify endpoint ${targetUrl} missing expected loaded pack(s): ${missing.join(', ')}`,
+        );
+      }
+    }
+  }
+
+  if (requireRuntimeDigest && normalizedExpectedDigest && observedDigestCount === 0) {
+    throw new Error(
+      `Runtime verify endpoint ${targetUrl} did not expose loaded agent-pack digest metadata (required for ${normalizedExpectedDigest})`,
+    );
+  }
+
+  return { ok: true, url: targetUrl, observedDigestCount };
+}
+
+export function inspectK8sDeploymentForPacks(deploymentObj, containerName, packsDir) {
+  if (!isPlainObject(deploymentObj)) {
+    throw new Error('Invalid Kubernetes Deployment JSON');
+  }
+  const depName = deploymentObj.metadata?.name || 'unknown';
+  const rawReplicas = deploymentObj.spec?.replicas;
+  const desiredReplicas = rawReplicas === undefined || rawReplicas === null ? 1 : Number(rawReplicas);
+  if (!Number.isInteger(desiredReplicas) || desiredReplicas < 1) {
+    throw new Error(`Deployment/${depName} has invalid spec.replicas=${rawReplicas}; refusing agent-pack operation`);
+  }
+
+  const matchLabels = isPlainObject(deploymentObj.spec?.selector?.matchLabels)
+    ? deploymentObj.spec.selector.matchLabels
+    : null;
+  const selector = matchLabels && Object.keys(matchLabels).length > 0
+    ? Object.keys(matchLabels).sort().map(k => `${k}=${matchLabels[k]}`).join(',')
+    : `app=${depName}`;
+
+  const normPacksDir = normalizeCanonicalAbsPosixPath(packsDir, 'packsDir');
+  const podSpec = deploymentObj.spec?.template?.spec ?? {};
+  const containers = Array.isArray(podSpec.containers) ? podSpec.containers : [];
+  const targetContainer = containers.find(c => c && c.name === containerName) ?? null;
+  const volumeMounts = Array.isArray(targetContainer?.volumeMounts) ? targetContainer.volumeMounts : [];
+  const volumes = Array.isArray(podSpec.volumes) ? podSpec.volumes : [];
+
+  let matchedMount = null;
+  for (const vm of volumeMounts) {
+    if (!vm || typeof vm.mountPath !== 'string') continue;
+    const mp = vm.mountPath.length > 1 ? vm.mountPath.replace(/\/+$/, '') : vm.mountPath;
+    if (normPacksDir === mp || normPacksDir.startsWith(`${mp}/`)) {
+      if (!matchedMount || mp.length > matchedMount.mountPath.length) {
+        matchedMount = { name: vm.name, mountPath: mp, readOnly: Boolean(vm.readOnly) };
+      }
+    }
+  }
+
+  let pvcClaimName = null;
+  if (matchedMount) {
+    const vol = volumes.find(v => v && v.name === matchedMount.name);
+    if (vol?.persistentVolumeClaim?.claimName) {
+      pvcClaimName = String(vol.persistentVolumeClaim.claimName);
+    }
+  }
+
+  return {
+    name: depName,
+    desiredReplicas,
+    selector,
+    mountedVolumeName: matchedMount?.name ?? null,
+    mountedPath: matchedMount?.mountPath ?? null,
+    mountReadOnly: matchedMount?.readOnly ?? false,
+    pvcClaimName,
+  };
+}
+
+export function selectK8sReadyPods(podsListObj, {
+  deploymentName,
+  containerName,
+  desiredReplicas,
+  singlePodOnly = false,
+  maxExecReplicas = 50,
+} = {}) {
+  if (!Number.isInteger(desiredReplicas) || desiredReplicas < 1) {
+    throw new Error(`Deployment/${deploymentName} requires spec.replicas >= 1 (found ${desiredReplicas})`);
+  }
+  if (singlePodOnly && desiredReplicas !== 1) {
+    throw new Error(
+      `Single-pod agent-pack exec mode requires Deployment/${deploymentName} spec.replicas == 1 (found ${desiredReplicas})`,
+    );
+  }
+  const items = Array.isArray(podsListObj?.items) ? podsListObj.items : [];
+  const readyPods = [];
+  const unreadyPods = [];
+
+  for (const pod of items) {
+    const name = pod?.metadata?.name;
+    if (!name || typeof name !== 'string') continue;
+    if (!K8S_NAME_REGEX.test(name)) {
+      throw new Error(`Invalid Pod name reported by Kubernetes API: ${name}`);
+    }
+    if (pod.metadata?.deletionTimestamp) {
+      unreadyPods.push(`${name}(terminating)`);
+      continue;
+    }
+    const phase = pod.status?.phase;
+    if (phase !== 'Running') {
+      unreadyPods.push(`${name}(phase=${phase || 'unknown'})`);
+      continue;
+    }
+    const conditions = Array.isArray(pod.status?.conditions) ? pod.status.conditions : [];
+    const readyCond = conditions.find(c => c && c.type === 'Ready');
+    const podReady = readyCond ? readyCond.status === 'True' : true;
+    const containerStatuses = Array.isArray(pod.status?.containerStatuses) ? pod.status.containerStatuses : [];
+    const cStatus = containerName ? containerStatuses.find(cs => cs && cs.name === containerName) : null;
+    const containerReady = cStatus ? Boolean(cStatus.ready) : true;
+    if (!podReady || !containerReady) {
+      unreadyPods.push(`${name}(not-ready)`);
+      continue;
+    }
+    readyPods.push(name);
+  }
+
+  readyPods.sort();
+
+  if (readyPods.length === 0) {
+    throw new Error(
+      `No running Ready pods found for Deployment/${deploymentName} (desired replicas=${desiredReplicas}${unreadyPods.length ? `, unready=${unreadyPods.join(',')}` : ''})`,
+    );
+  }
+  if (readyPods.length !== desiredReplicas) {
+    throw new Error(
+      `Deployment/${deploymentName} replica convergence mismatch: expected ${desiredReplicas} running Ready pod(s), found ${readyPods.length} [${readyPods.join(', ')}]${unreadyPods.length ? ` (unready: ${unreadyPods.join(', ')})` : ''}`,
+    );
+  }
+  if (unreadyPods.length > 0) {
+    throw new Error(
+      `Deployment/${deploymentName} has active non-ready/terminating pods during agent-pack rollout: ${unreadyPods.join(', ')}`,
+    );
+  }
+  if (singlePodOnly && readyPods.length !== 1) {
+    throw new Error(
+      `Single-pod agent-pack exec mode requires exactly 1 Ready pod for Deployment/${deploymentName}, found ${readyPods.length}`,
+    );
+  }
+  if (Number.isInteger(maxExecReplicas) && maxExecReplicas > 0 && readyPods.length > maxExecReplicas) {
+    throw new Error(
+      `Deployment/${deploymentName} has ${readyPods.length} replicas exceeding safe exec fan-out limit (${maxExecReplicas}); configure shared RWX PVC or configmap mode`,
+    );
+  }
+
+  return {
+    deploymentName,
+    desiredReplicas,
+    readyPods,
+  };
+}
+
+export function parsePodReadbackOutput(rawText, podName) {
+  const text = String(rawText ?? '');
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const sections = {};
+  let currentKey = null;
+  let currentLines = [];
+  for (const line of lines) {
+    const startMatch = line.match(/^===APOLLO_PACK_SECTION:([A-Z0-9_]+)===$/);
+    if (startMatch) {
+      if (currentKey !== null) sections[currentKey] = currentLines.join('\n');
+      currentKey = startMatch[1];
+      currentLines = [];
+      continue;
+    }
+    if (line === '===APOLLO_PACK_END===') {
+      if (currentKey !== null) sections[currentKey] = currentLines.join('\n');
+      currentKey = null;
+      currentLines = [];
+      continue;
+    }
+    if (currentKey !== null) {
+      currentLines.push(line);
+    }
+  }
+  if (currentKey !== null) sections[currentKey] = currentLines.join('\n');
+
+  const digest = (sections.DIGEST || '').trim();
+  const catalogRaw = (sections.CATALOG || '').trim();
+  const manifestRaw = (sections.MANIFEST || '').trim();
+  const filesRaw = (sections.FILES || '').trim();
+
+  if (!digest) throw new Error(`Pod ${podName} readback missing ${PACK_DIGEST_FILENAME}`);
+  if (!catalogRaw) throw new Error(`Pod ${podName} readback missing pack-catalog.json`);
+  if (!manifestRaw) throw new Error(`Pod ${podName} readback missing ${PACK_MANIFEST_FILENAME}`);
+
+  const catalog = JSON.parse(catalogRaw);
+  const manifest = JSON.parse(manifestRaw);
+  const fileDigests = {};
+  for (const line of filesRaw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+(.+)$/);
+    if (!match) {
+      throw new Error(`Pod ${podName} readback returned malformed file digest line: ${trimmed}`);
+    }
+    const hash = match[1].toLowerCase();
+    const rel = match[2].replace(/^\.\//, '');
+    if (!APOLLO_PACK_META_FILES.has(rel)) {
+      fileDigests[rel] = hash;
+    }
+  }
+
+  return { podName, digest, catalog, manifest, fileDigests };
 }
 
 function parseCliFlags(argv) {
@@ -1854,22 +2818,154 @@ async function runCli(argv) {
   }
 
   if (cmd === 'check-http-endpoint') {
-    const timeoutMs = Math.max(500, Number(flags['timeout-ms']) || 5000);
-    let url;
-    if (flags['base-url'] !== undefined || flags.endpoint !== undefined) {
-      url = buildSafeVerifyUrl(flags['base-url'], flags.endpoint);
-    } else {
-      url = positional[0];
-      if (!url) throw new Error('Usage: agents-descriptor.mjs check-http-endpoint <url> | --base-url <base> --endpoint <path>');
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        throw new Error(`Unsupported verify endpoint protocol: ${parsed.protocol}`);
+    const expectedPackIds = flags['expected-pack-ids']
+      ? flags['expected-pack-ids'].split(',').map(s => s.trim()).filter(Boolean)
+      : [];
+    await checkHttpVerifyEndpoint({
+      url: positional[0] || null,
+      baseUrl: flags['base-url'] !== undefined ? flags['base-url'] : null,
+      endpoint: flags.endpoint !== undefined ? flags.endpoint : null,
+      timeoutMs: Math.max(500, Number(flags['timeout-ms']) || 5000),
+      expectedDigest: flags['expected-digest'] || null,
+      expectedVersion: flags['expected-version'] || null,
+      expectedContentDigest: flags['expected-content-digest'] || null,
+      expectedPackIds,
+      requireRuntimeDigest: flags['require-runtime-digest'] === 'true' || flags['require-runtime-digest'] === '1',
+    });
+    return;
+  }
+
+  if (cmd === 'build-pack-manifest') {
+    const packInfo = readJsonFileIfPresent(flags['pack-file']);
+    if (!packInfo || !flags.digest) {
+      throw new Error('Usage: agents-descriptor.mjs build-pack-manifest --pack-file <file> --digest <sha256>');
+    }
+    console.log(JSON.stringify(buildPackManifestObject(packInfo, flags.digest), null, 2));
+    return;
+  }
+
+  if (cmd === 'verify-installed-packs-vm') {
+    const packsDir = positional[0] || flags['packs-dir'];
+    const existing = readJsonFileIfPresent(flags['state-file']);
+    const comps = isPlainObject(existing?.components) ? Object.values(existing.components) : [];
+    const recorded = comps.find(c => isPlainObject(c) && c.kind === 'agent-pack' && c.archiveDigest === flags.digest) || null;
+    const out = verifyInstalledPacksDir(packsDir, {
+      expectedDigest: flags.digest,
+      recordedComponent: recorded,
+      extractSubdir: flags['extract-subdir'] || 'packs',
+    });
+    console.log(JSON.stringify(out));
+    return;
+  }
+
+  if (cmd === 'inspect-k8s-pack-target') {
+    const depObj = readJsonFileIfPresent(flags['deployment-file']);
+    const out = inspectK8sDeploymentForPacks(depObj, flags.container, flags['packs-dir']);
+    console.log(JSON.stringify(out));
+    return;
+  }
+
+  if (cmd === 'select-k8s-pack-pods') {
+    const podsObj = readJsonFileIfPresent(flags['pods-file']);
+    const out = selectK8sReadyPods(podsObj, {
+      deploymentName: flags.deployment,
+      containerName: flags.container,
+      desiredReplicas: Number(flags['desired-replicas']),
+      singlePodOnly: flags['single-pod-only'] === 'true' || flags['single-pod-only'] === '1',
+      maxExecReplicas: flags['max-exec-replicas'] ? Number(flags['max-exec-replicas']) : 50,
+    });
+    if (flags['out-json']) {
+      writeFileSync(flags['out-json'], JSON.stringify(out));
+    }
+    for (const p of out.readyPods) {
+      console.log(p);
+    }
+    return;
+  }
+
+  if (cmd === 'verify-k8s-pod-readbacks') {
+    const readbackDir = flags['readback-dir'];
+    const podList = (flags.pods || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (!readbackDir || podList.length === 0) {
+      throw new Error('Usage: agents-descriptor.mjs verify-k8s-pod-readbacks --readback-dir <dir> --pods <p1,p2> --digest <sha256>');
+    }
+    const existingRecord = readJsonFileIfPresent(flags['existing-file']);
+    const packInfo = readJsonFileIfPresent(flags['pack-file']);
+    const existingInst = isPlainObject(existingRecord?.installation)
+      ? existingRecord.installation
+      : (isPlainObject(existingRecord) && existingRecord.solution ? existingRecord : null);
+    const extractSubdir = flags['extract-subdir'] ||
+      existingRecord?.descriptor?.agentPack?.extractSubdir ||
+      packInfo?.extractSubdir ||
+      DEFAULT_AGENT_PACK_CONFIG.extractSubdir;
+
+    let recordedComponent = null;
+    if (isPlainObject(packInfo)) {
+      recordedComponent = {
+        kind: 'agent-pack',
+        archiveDigest: flags.digest,
+        version: packInfo.solutionVersion,
+        packCount: packInfo.packCount,
+        packs: packInfo.packs,
+        catalogDigest: packInfo.catalogDigest,
+        contentDigest: packInfo.contentDigest,
+        fileDigests: packInfo.fileDigests,
+      };
+    } else if (isPlainObject(existingInst?.components)) {
+      recordedComponent = Object.values(existingInst.components).find(
+        c => isPlainObject(c) && c.kind === 'agent-pack' && c.archiveDigest === flags.digest,
+      ) || null;
+    }
+
+    let firstVerified = null;
+    let firstRaw = null;
+    for (const podName of podList) {
+      const filePath = join(readbackDir, `${podName}.readback`);
+      if (!existsSync(filePath)) {
+        throw new Error(`Missing pod readback file for pod/${podName}`);
+      }
+      const parsed = parsePodReadbackOutput(readFileSync(filePath, 'utf8'), podName);
+      const verified = verifyPackFileSnapshot({
+        livePackCatalog: parsed.catalog,
+        livePackDigest: parsed.digest,
+        livePackManifest: parsed.manifest,
+        liveFileDigests: parsed.fileDigests,
+        expectedDigest: flags.digest,
+        recordedComponent,
+        extractSubdir,
+        requireManifestAndFiles: true,
+        label: `Kubernetes pod/${podName}`,
+      });
+      if (!firstVerified) {
+        firstVerified = verified;
+        firstRaw = parsed;
+      } else if (
+        verified.contentDigest !== firstVerified.contentDigest ||
+        verified.catalogDigest !== firstVerified.catalogDigest ||
+        verified.solution !== firstVerified.solution ||
+        verified.solutionVersion !== firstVerified.solutionVersion
+      ) {
+        throw new Error(
+          `Multi-replica drift detected between pod/${firstRaw.podName} (contentDigest=${firstVerified.contentDigest}) and pod/${podName} (contentDigest=${verified.contentDigest})`,
+        );
       }
     }
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) {
-      throw new Error(`Verify endpoint ${url} failed with HTTP ${res.status}`);
+
+    if (flags['out-catalog-file']) {
+      writeFileSync(flags['out-catalog-file'], JSON.stringify(firstRaw.catalog));
     }
+    if (flags['out-manifest-file']) {
+      writeFileSync(flags['out-manifest-file'], JSON.stringify(firstRaw.manifest));
+    }
+    if (flags['out-files-file']) {
+      writeFileSync(flags['out-files-file'], JSON.stringify(firstRaw.fileDigests));
+    }
+    console.log(JSON.stringify({
+      digest: firstRaw.digest,
+      contentDigest: firstVerified.contentDigest,
+      catalogDigest: firstVerified.catalogDigest,
+      verifiedPods: podList,
+    }));
     return;
   }
 
@@ -1921,6 +3017,8 @@ async function runCli(argv) {
       : JSON.parse(flags['deployments-readback-json'] || '{}');
     const packInfo = readJsonFileIfPresent(flags['pack-file']);
     const livePackCatalog = readJsonFileIfPresent(flags['live-pack-catalog-file']);
+    const livePackManifest = readJsonFileIfPresent(flags['live-pack-manifest-file']);
+    const liveFileDigests = readJsonFileIfPresent(flags['live-pack-files-file']);
     const out = buildK8sReceipt({
       mode: flags.mode,
       op: flags.op,
@@ -1934,6 +3032,8 @@ async function runCli(argv) {
       packInfo,
       livePackCatalog,
       livePackDigest: flags['live-pack-digest'] || null,
+      livePackManifest,
+      liveFileDigests,
       packsMode: flags['packs-mode'] || 'exec',
       packsDir: flags['packs-dir'] || DEFAULT_AGENT_PACK_CONFIG.targetDir,
       packsConfigMap: flags['packs-cm'] || 'mdn-agents-packs-catalog',

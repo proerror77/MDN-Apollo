@@ -331,6 +331,7 @@ agents_vm_pack_flow() {
 
   local pack_json_args=()
   local prev_packs_target=""
+  local expected_pack_version="" expected_content_digest="" expected_pack_ids=""
   if [[ $flow_op == apply ]]; then
     install -d -m 0755 "$state_dir"
     if [[ -L $packs_dir ]]; then
@@ -344,6 +345,28 @@ agents_vm_pack_flow() {
     "$node_bin" "$agents_helper" install-pack-vm "$extracted_dir" "$packs_dir" "$digest" \
       --extract-subdir "$extract_subdir" >"$hot_tmp/pack.json"
     pack_json_args=(--pack-file "$hot_tmp/pack.json")
+    IFS=$'\t' read -r expected_pack_version expected_content_digest expected_pack_ids < <("$node_bin" -e '
+      const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      const ver = p.solutionVersion || "";
+      const cd = p.contentDigest || "";
+      const ids = Array.isArray(p.packs) ? p.packs.map(x => x && x.id).filter(Boolean).join(",") : "";
+      console.log(`${ver}\t${cd}\t${ids}`);
+    ' "$hot_tmp/pack.json")
+  elif [[ -f $state_dir/installation.json ]]; then
+    IFS=$'\t' read -r expected_pack_version expected_content_digest expected_pack_ids < <("$node_bin" -e '
+      try {
+        const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        const digest = process.argv[2];
+        const comps = d && d.components && typeof d.components === "object" ? Object.values(d.components) : [];
+        const comp = comps.find(c => c && c.kind === "agent-pack" && c.archiveDigest === digest);
+        const ver = comp?.version || "";
+        const cd = comp?.contentDigest || "";
+        const ids = Array.isArray(comp?.packs) ? comp.packs.map(x => x && x.id).filter(Boolean).join(",") : "";
+        console.log(`${ver}\t${cd}\t${ids}`);
+      } catch {
+        console.log("\t\t");
+      }
+    ' "$state_dir/installation.json" "$digest")
   fi
 
   # Zero-downtime guarantee: verify Agents units remain active on $active_dir WITHOUT stopping or restarting!
@@ -351,10 +374,22 @@ agents_vm_pack_flow() {
   if ! agents_verify_units "$active_dir" "$base_version" "$hot_tmp/units.json" "${agents_units[@]}" || \
      ! run_optional_site_hook health-check "$digest"; then
     pack_verify_failed=1
+  elif [[ $flow_op == apply ]] && ! "$node_bin" "$agents_helper" verify-installed-packs-vm "$packs_dir" \
+      --digest "$digest" --extract-subdir "$extract_subdir" >/dev/null; then
+    pack_verify_failed=1
   elif [[ -n ${MDN_AGENTS_API_BASE_URL:-} && -n $verify_endpoint ]]; then
-    if ! "$node_bin" "$agents_helper" check-http-endpoint \
-      --base-url "$MDN_AGENTS_API_BASE_URL" \
-      --endpoint "$verify_endpoint" >&2; then
+    local http_args=(
+      --base-url "$MDN_AGENTS_API_BASE_URL"
+      --endpoint "$verify_endpoint"
+      --expected-digest "$digest"
+    )
+    [[ -n $expected_pack_version ]] && http_args+=(--expected-version "$expected_pack_version")
+    [[ -n $expected_content_digest ]] && http_args+=(--expected-content-digest "$expected_content_digest")
+    [[ -n $expected_pack_ids ]] && http_args+=(--expected-pack-ids "$expected_pack_ids")
+    if [[ ${MDN_AGENTS_REQUIRE_RUNTIME_DIGEST:-0} == 1 ]]; then
+      http_args+=(--require-runtime-digest)
+    fi
+    if ! "$node_bin" "$agents_helper" check-http-endpoint "${http_args[@]}" >&2; then
       pack_verify_failed=1
     fi
   fi

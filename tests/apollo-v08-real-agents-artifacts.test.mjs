@@ -265,7 +265,23 @@ if (cmd === 'get' && (args[1] === 'deployment' || (args[1] && args[1].startsWith
   if (!dep) process.exit(1);
   const outIdx = args.indexOf('-o');
   const outFmt = outIdx >= 0 ? args[outIdx + 1] : '';
-  if (outFmt.includes('.spec.replicas')) {
+  if (outFmt === 'json') {
+    console.log(JSON.stringify({
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: depName },
+      spec: {
+        replicas: dep.replicas,
+        selector: { matchLabels: { app: depName } },
+        template: {
+          spec: {
+            containers: Object.entries(dep.containers || {}).map(([name, image]) => ({ name, image })),
+            volumes: [],
+          },
+        },
+      },
+    }));
+  } else if (outFmt.includes('.spec.replicas')) {
     process.stdout.write(String(dep.replicas));
   } else if (outFmt.includes('.image')) {
     const m = outFmt.match(/@\\.name=='([^']+)'/);
@@ -274,6 +290,32 @@ if (cmd === 'get' && (args[1] === 'deployment' || (args[1] && args[1].startsWith
     process.stdout.write(img);
   } else {
     console.log('deployment.apps/' + depName);
+  }
+  process.exit(0);
+}
+
+if (cmd === 'get' && args[1] === 'pods') {
+  const lIdx = args.indexOf('-l');
+  const sel = lIdx >= 0 ? args[lIdx + 1] : '';
+  const depName = sel.replace(/^app=/, '');
+  const dep = state.deployments[depName];
+  const rep = dep ? dep.replicas : 0;
+  const outIdx = args.indexOf('-o');
+  const outFmt = outIdx >= 0 ? args[outIdx + 1] : '';
+  const podNames = Array.from({ length: rep }, (_, i) => depName + '-' + i);
+  if (outFmt === 'json') {
+    const containerNames = dep ? Object.keys(dep.containers || {}) : ['api'];
+    const items = podNames.map(name => ({
+      metadata: { name },
+      status: {
+        phase: 'Running',
+        conditions: [{ type: 'Ready', status: 'True' }],
+        containerStatuses: containerNames.map(c => ({ name: c, ready: true })),
+      },
+    }));
+    console.log(JSON.stringify({ apiVersion: 'v1', kind: 'List', items }));
+  } else if (podNames.length > 0) {
+    process.stdout.write(podNames.map(n => 'pod/' + n).join('\\n') + '\\n');
   }
   process.exit(0);
 }
@@ -393,8 +435,13 @@ if (cmd === 'exec') {
   const dashIdx = args.indexOf('--');
   if (dashIdx < 0) process.exit(1);
   const depArg = args.find(a => a.startsWith('deployment/'));
-  const depName = depArg ? depArg.slice('deployment/'.length) : '';
-  if (!state.deployments[depName]) process.exit(1);
+  const podArg = args.find(a => a.startsWith('pod/'));
+  if (depArg) {
+    const depName = depArg.slice('deployment/'.length);
+    if (!state.deployments[depName]) process.exit(1);
+  } else if (!podArg) {
+    process.exit(1);
+  }
   const execCmd = args.slice(dashIdx + 1);
   if (execCmd[0] === 'cat' && execCmd[1]) {
     const mapped = path.join(podFsRoot, execCmd[1].replace(/^\\//, ''));
@@ -410,11 +457,12 @@ if (cmd === 'exec') {
     if (scriptArgs[0] && scriptArgs[0].startsWith('/')) {
       scriptArgs[0] = path.join(podFsRoot, scriptArgs[0].replace(/^\\//, ''));
     }
-    const stdinBuf = fs.readFileSync(0);
-    execFileSync('sh', ['-ec', script, '--', ...scriptArgs], {
-      input: stdinBuf,
-      stdio: ['pipe', 'inherit', 'inherit'],
+    const hasStdin = args.includes('-i');
+    const out = execFileSync('sh', ['-ec', script, '--', ...scriptArgs], {
+      input: hasStdin ? fs.readFileSync(0) : undefined,
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'inherit'],
     });
+    process.stdout.write(out);
     process.exit(0);
   }
   process.stderr.write('Unsupported kubectl exec command: ' + JSON.stringify(execCmd) + '\\n');
