@@ -601,7 +601,7 @@ export function createApolloHubServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
-          version: '0.7.0',
+          version: '0.8.0',
           storageBackend,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
@@ -1060,7 +1060,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const listening = await hub.start(port, host);
   console.log(JSON.stringify({
     service: 'mdn-apollo-hub',
-    version: '0.7.0',
+    version: '0.8.0',
     storageBackend: hub.storageBackend,
     hubId: hub.reconciler.hubId,
     listening,

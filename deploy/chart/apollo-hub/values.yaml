@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/proerror77/mdn-apollo/apollo-hub
-  tag: "0.7.0"
+  tag: "0.8.0"
   # Optional immutable sha256 digest (e.g. sha256:0123...); overrides tag when set.
   digest: ""
   pullPolicy: IfNotPresent
