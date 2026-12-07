@@ -87,6 +87,7 @@ struct RawSpokeFileConfig {
     probes: Option<HealthProbesConfig>,
     interval_ms: Option<u64>,
     heartbeat_keepalive_ms: Option<u64>,
+    adapter_timeout_ms: Option<u64>,
     daemon: Option<bool>,
     health_status: Option<String>,
     #[serde(default)]
@@ -133,6 +134,7 @@ pub struct SpokeRuntimeConfig {
     pub health_probes: Option<HealthProbesConfig>,
     pub interval_ms: u64,
     pub heartbeat_keepalive_ms: u64,
+    pub adapter_timeout_ms: u64,
     pub daemon: bool,
     pub health_status_override: Option<String>,
     pub last_verified_at_override: Option<Option<String>>,
@@ -305,6 +307,19 @@ pub fn load_spoke_runtime_config(
         .unwrap_or(default_keepalive)
         .max(50);
 
+    let adapter_timeout_ms = flags
+        .get("adapter-timeout-ms")
+        .and_then(FlagValue::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(raw_cfg.adapter_timeout_ms)
+        .or_else(|| env_non_empty("MDN_ADAPTER_TIMEOUT_MS").and_then(|s| s.parse::<u64>().ok()))
+        .or_else(|| {
+            env_non_empty("APOLLO_ADAPTER_TIMEOUT_MS").and_then(|s| s.parse::<u64>().ok())
+        })
+        .filter(|&v| v > 0)
+        .unwrap_or(300_000)
+        .max(100);
+
     let force_once = flags.get("once").is_some_and(FlagValue::is_truthy);
     let daemon = if force_once {
         false
@@ -344,6 +359,7 @@ pub fn load_spoke_runtime_config(
         health_probes,
         interval_ms,
         heartbeat_keepalive_ms,
+        adapter_timeout_ms,
         daemon,
         health_status_override: raw_cfg.health_status,
         last_verified_at_override: raw_cfg.last_verified_at,
@@ -357,6 +373,7 @@ pub struct LocalState {
     pub solution: String,
     pub solution_version: String,
     pub archive_digest: Option<String>,
+    pub oci_image: Option<String>,
     pub foundry_version: Option<String>,
     pub ontology_release: Option<String>,
     pub projection_fingerprint: Option<String>,
@@ -456,18 +473,29 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
     let archive_digest = get_opt_str(&receipt, "digest")
         .or_else(|| get_opt_str(&receipt, "archiveDigest"));
 
-    let foundry_version = release
-        .get("foundry")
+    let foundry_version = receipt
+        .get("components")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("mdn-foundry"))
         .and_then(Value::as_object)
         .and_then(|f| get_opt_str(f, "version"))
+        .or_else(|| get_opt_str(&receipt, "foundryVersion"))
         .or_else(|| {
             receipt
+                .get("foundry")
+                .and_then(Value::as_object)
+                .and_then(|f| get_opt_str(f, "version"))
+        })
+        .or_else(|| {
+            release
                 .get("foundry")
                 .and_then(Value::as_object)
                 .and_then(|f| get_opt_str(f, "version"))
         });
 
     let installation_sub = receipt.get("installation").and_then(Value::as_object);
+    let oci_image = get_opt_str(&receipt, "ociImage")
+        .or_else(|| installation_sub.and_then(|inst| get_opt_str(inst, "ociImage")));
     let ontology_release = get_opt_str(&receipt, "release")
         .or_else(|| installation_sub.and_then(|inst| get_opt_str(inst, "release")));
     let projection_fingerprint = get_opt_str(&receipt, "projection")
@@ -495,6 +523,7 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         solution,
         solution_version,
         archive_digest,
+        oci_image,
         foundry_version,
         ontology_release,
         projection_fingerprint,

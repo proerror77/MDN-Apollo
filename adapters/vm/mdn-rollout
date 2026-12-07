@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Installed and owned by root on a single-installation MDN Foundry Solution systemd VM.
+# Installed and owned by root on a single-installation MDN Foundry Solution / MDN-Agents systemd VM.
 # Supports both maintenance-window upgrades (default) and zero-downtime rolling upgrades (MDN_MIGRATION_MODE=online).
-# Defaults preserve full compatibility with existing EIGOS VM installations (/etc/eigos, /opt/eigos, /var/lib/eigos).
+# Defaults preserve full compatibility with existing EIGOS VM installations (/etc/eigos, /opt/eigos, /var/lib/eigos)
+# while natively supporting real MDN-Agents (`release-descriptor.json` + `AgentRolloutDescriptor`) and `mdn-agents-packs`.
 set -euo pipefail
 umask 077
 op=$1 target=$2 digest=$3
 etc_dir=${MDN_ETC_DIR:-/etc/eigos}
 base=${MDN_BASE_DIR:-/opt/eigos}
+state_dir_explicit=0
+if [[ -n ${MDN_STATE_DIR:-} ]]; then
+  state_dir_explicit=1
+fi
 state_dir=${MDN_STATE_DIR:-/var/lib/eigos}
 unit_prefix=${MDN_UNIT_PREFIX:-eigos}
 service_user=${MDN_SERVICE_USER:-eigos}
@@ -14,6 +19,16 @@ service_group=${MDN_SERVICE_GROUP:-$service_user}
 state_dir_name=$(basename "$state_dir")
 app_entry=${MDN_APP_ENTRY:-apps/eigos-vm.js}
 node_bin=${MDN_NODE_BIN:-$(command -v node || echo /usr/bin/node)}
+oci_image=${MDN_OCI_IMAGE:-}
+script_dir=$(cd "$(dirname "$0")" && pwd)
+agents_helper=""
+for candidate in "$script_dir/../agents-descriptor.mjs" "$script_dir/agents-descriptor.mjs"; do
+  if [[ -f $candidate ]]; then
+    agents_helper=$candidate
+    break
+  fi
+done
+
 archive_input=""
 if [[ -z ${4:-} || ${4:-} == maintenance || ${4:-} == online ]]; then
   migration_mode=${4:-${MDN_MIGRATION_MODE:-maintenance}}
@@ -33,6 +48,22 @@ rolling_order=("${unit_prefix}@indexer.service" "${unit_prefix}@worker.service" 
 install -d -m 0755 "$base" "$base/releases"
 exec 9>"$base/.rollout-lock"
 flock -x 9
+
+cleanup_dirs=()
+cleanup() {
+  if (( ${#cleanup_dirs[@]} > 0 )); then
+    rm -rf -- "${cleanup_dirs[@]}"
+  fi
+}
+trap cleanup EXIT
+
+make_temp_dir() {
+  local prefix=$1 d
+  d=$(mktemp -d "$base/$prefix.XXXXXXXX")
+  cleanup_dirs+=("$d")
+  printf '%s\n' "$d"
+}
+
 role_command() {
   local file=$1 workdir=$2
   shift 2
@@ -40,24 +71,379 @@ role_command() {
     -p "EnvironmentFile=$etc_dir/$file.env" -p "WorkingDirectory=$workdir" \
     /usr/bin/env "EIGOS_STATE_DIR=$state_dir" "MDN_MIGRATION_MODE=$migration_mode" "$node_bin" "$app_entry" "$@"
 }
+
+is_agents_release_dir() {
+  local dir=$1
+  [[ -d $dir && -f "$dir/release-descriptor.json" && ! -f "$dir/install.mjs" && ! -f "$dir/$app_entry" ]] || return 1
+  "$node_bin" -e '
+    const fs = require("node:fs");
+    try {
+      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      process.exit(d && d.kind === "agent" && typeof d.rolloutDescriptor === "string" && d.rolloutDescriptor.trim() ? 0 : 1);
+    } catch { process.exit(1); }
+  ' "$dir/release-descriptor.json"
+}
+
+run_optional_site_hook() {
+  local hook=$1 hook_digest=$2
+  if [[ -e "$etc_dir/$hook" ]]; then
+    "$etc_dir/$hook" "$hook_digest" >&2
+  fi
+}
+
+agents_verify_units() {
+  local expected_dir=$1 expected_version=$2 out_file=$3
+  shift 3
+  local records_file unit pid cwd
+  records_file="${out_file}.tsv"
+  : >"$records_file"
+  for unit in "$@"; do
+    systemctl is-active --quiet "$unit"
+    pid=$(systemctl show --property=MainPID --value "$unit")
+    [[ -n $pid && $pid != 0 ]]
+    cwd=$(readlink -f "/proc/$pid/cwd")
+    [[ $cwd == "$expected_dir" ]]
+    printf '%s\t%s\t%s\t%s\n' "$unit" "$pid" "$cwd" "$expected_version" >>"$records_file"
+  done
+  "$node_bin" -e '
+    const fs = require("node:fs");
+    const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
+    const units = {};
+    for (const line of lines) {
+      const [unit, mainPid, cwd, version] = line.split("\t");
+      units[unit] = { active: true, state: "active", mainPid, cwd, version };
+    }
+    fs.writeFileSync(process.argv[2], JSON.stringify(units));
+  ' "$records_file" "$out_file"
+}
+
+agents_read_desc_units() {
+  local desc_json=$1
+  "$node_bin" -e '
+    const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    for (const u of (d.vm?.systemdUnits || [])) console.log(u);
+  ' "$desc_json"
+}
+
+agents_read_desc_field() {
+  local desc_json=$1 expr=$2
+  "$node_bin" -e '
+    const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    const parts = process.argv[2].split(".");
+    let cur = d;
+    for (const p of parts) cur = cur == null ? undefined : cur[p];
+    if (cur !== undefined && cur !== null) process.stdout.write(String(cur));
+  ' "$desc_json" "$expr"
+}
+
+agents_vm_agent_flow() {
+  local flow_op=$1 staged_pkg=$2
+  [[ -n $agents_helper ]] || { echo "Missing adapters/agents-descriptor.mjs helper" >&2; exit 1; }
+  local meta_dir desc_json solution_version action unit
+  meta_dir=$(make_temp_dir ".agents-meta")
+  desc_json="$meta_dir/desc.json"
+
+  if [[ $flow_op == apply ]]; then
+    if [[ ! -d $dest ]]; then
+      [[ -n $staged_pkg && -d $staged_pkg ]]
+      "$node_bin" "$agents_helper" parse-release "$staged_pkg" >"$desc_json"
+      chmod -R a+rX "$staged_pkg"
+      mv -T "$staged_pkg" "$dest"
+    else
+      "$node_bin" "$agents_helper" parse-release "$dest" >"$desc_json"
+    fi
+  else
+    [[ -L $base/current && $(readlink -f "$base/current") == "$dest" ]]
+    "$node_bin" "$agents_helper" parse-release "$dest" >"$desc_json"
+  fi
+
+  local agents_units=()
+  while IFS= read -r unit; do
+    [[ -n $unit ]] && agents_units+=("$unit")
+  done < <(agents_read_desc_units "$desc_json")
+  [[ ${#agents_units[@]} -ge 1 ]]
+  solution_version=$(agents_read_desc_field "$desc_json" "solutionVersion")
+
+  if [[ $flow_op == apply ]]; then
+    install -d -m 0755 "$state_dir"
+    local prev_target=""
+    if [[ -L $base/current ]]; then
+      prev_target=$(readlink -f "$base/current" 2>/dev/null || true)
+    fi
+    action=install
+    if [[ -e $base/current || -f $state_dir/installation.json ]]; then
+      run_optional_site_hook before-upgrade "$digest"
+      action=upgrade
+    fi
+
+    local apply_failed=0
+    if [[ $action == upgrade && $migration_mode == online ]]; then
+      ln -s "$dest" "$meta_dir/current"
+      mv -Tf "$meta_dir/current" "$base/current"
+      for unit in "${agents_units[@]}"; do
+        if ! systemctl restart "$unit" || ! systemctl is-active --quiet "$unit"; then
+          apply_failed=1
+          break
+        fi
+      done
+    elif [[ $action == upgrade ]]; then
+      systemctl stop "${agents_units[@]}"
+      run_optional_site_hook backup "$digest"
+      ln -s "$dest" "$meta_dir/current"
+      mv -Tf "$meta_dir/current" "$base/current"
+      if ! systemctl start "${agents_units[@]}"; then
+        apply_failed=1
+      fi
+    else
+      ln -s "$dest" "$meta_dir/current"
+      mv -Tf "$meta_dir/current" "$base/current"
+      if ! systemctl start "${agents_units[@]}"; then
+        apply_failed=1
+      fi
+    fi
+
+    if (( apply_failed == 0 )); then
+      if [[ $(readlink -f "$base/current") != "$dest" ]] || \
+         ! agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}" || \
+         ! run_optional_site_hook health-check "$digest"; then
+        apply_failed=1
+      fi
+    fi
+
+    if (( apply_failed != 0 )); then
+      local reverted_clean=0
+      if [[ -n $prev_target && $prev_target != "$dest" && -d $prev_target ]]; then
+        rm -f "$meta_dir/revert-current"
+        if ln -s "$prev_target" "$meta_dir/revert-current" && \
+           mv -Tf "$meta_dir/revert-current" "$base/current" && \
+           systemctl restart "${agents_units[@]}"; then
+          local prev_ok=1 u_pid u_cwd
+          for unit in "${agents_units[@]}"; do
+            if ! systemctl is-active --quiet "$unit"; then
+              prev_ok=0
+              break
+            fi
+            u_pid=$(systemctl show --property=MainPID --value "$unit" 2>/dev/null || true)
+            u_cwd=$(readlink -f "/proc/$u_pid/cwd" 2>/dev/null || true)
+            if [[ -z $u_pid || $u_pid == 0 || $u_cwd != "$prev_target" ]]; then
+              prev_ok=0
+              break
+            fi
+          done
+          if (( prev_ok == 1 )) && [[ $(readlink -f "$base/current" 2>/dev/null || true) == "$prev_target" ]]; then
+            reverted_clean=1
+          fi
+        fi
+      fi
+      if (( reverted_clean == 0 )); then
+        # Live host could not be reverted; persist truthful unhealthy state matching live $base/current.
+        local live_dir
+        live_dir=$(readlink -f "$base/current" 2>/dev/null || echo "$dest")
+        local live_digest=$digest
+        if [[ $live_dir == "$base/releases/"* ]]; then
+          live_digest=$(basename "$live_dir")
+        fi
+        "$node_bin" "$agents_helper" build-vm-receipt \
+          --mode agent \
+          --op apply \
+          --target "$target" \
+          --digest "$live_digest" \
+          --state-file "$state_dir/installation.json" \
+          --release-dir "$live_dir" \
+          --migration-mode "$migration_mode" \
+          --units-json '{}' \
+          --oci-image "$oci_image" \
+          --unhealthy-reason "vm_post_switch_failed" >/dev/null 2>&1 || true
+      fi
+      exit 1
+    fi
+  else
+    [[ $(readlink -f "$base/current") == "$dest" ]]
+    agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}"
+    run_optional_site_hook health-check "$digest"
+  fi
+  "$node_bin" "$agents_helper" build-vm-receipt \
+    --mode agent \
+    --op "$flow_op" \
+    --target "$target" \
+    --digest "$digest" \
+    --state-file "$state_dir/installation.json" \
+    --release-dir "$dest" \
+    --migration-mode "$migration_mode" \
+    --units-file "$meta_dir/units.json" \
+    --oci-image "$oci_image"
+}
+
+agents_vm_pack_flow() {
+  local flow_op=$1 active_dir=$2 hot_tmp=$3 extracted_dir=$4
+  [[ -n $agents_helper ]] || { echo "Missing adapters/agents-descriptor.mjs helper" >&2; exit 1; }
+  local desc_json="$hot_tmp/desc.json"
+  local extract_subdir="packs"
+  local descriptor_target_dir="/var/lib/mdn-agents/packs"
+  local verify_endpoint="/api/workflow-packs/marketplace"
+  local base_version="0.0.0"
+  local agents_units=()
+  local unit
+
+  if is_agents_release_dir "$active_dir"; then
+    "$node_bin" "$agents_helper" parse-release "$active_dir" >"$desc_json"
+    while IFS= read -r unit; do
+      [[ -n $unit ]] && agents_units+=("$unit")
+    done < <(agents_read_desc_units "$desc_json")
+    base_version=$(agents_read_desc_field "$desc_json" "solutionVersion")
+    local d_sub d_target d_ep
+    d_sub=$(agents_read_desc_field "$desc_json" "agentPack.extractSubdir")
+    d_target=$(agents_read_desc_field "$desc_json" "agentPack.targetDir")
+    d_ep=$(agents_read_desc_field "$desc_json" "agentPack.verifyEndpoint")
+    [[ -n $d_sub ]] && extract_subdir=$d_sub
+    [[ -n $d_target ]] && descriptor_target_dir=$d_target
+    [[ -n $d_ep ]] && verify_endpoint=$d_ep
+  else
+    while IFS= read -r unit; do
+      [[ -n $unit ]] && agents_units+=("$unit")
+    done < <("$node_bin" "$agents_helper" parse-systemd-units)
+    [[ ${#agents_units[@]} -ge 1 ]]
+    if [[ -f $state_dir/installation.json ]]; then
+      base_version=$("$node_bin" -e '
+        try { const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(d.solutionVersion || "0.0.0"); }
+        catch { process.stdout.write("0.0.0"); }
+      ' "$state_dir/installation.json")
+    fi
+  fi
+
+  local packs_dir=""
+  if [[ -n ${MDN_AGENTS_PACKS_DIR:-} ]]; then
+    packs_dir=$MDN_AGENTS_PACKS_DIR
+  elif [[ $flow_op == verify && -f $state_dir/installation.json ]]; then
+    packs_dir=$("$node_bin" -e '
+      try { const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (d.packsDir) process.stdout.write(String(d.packsDir)); }
+      catch {}
+    ' "$state_dir/installation.json")
+  fi
+  if [[ -z $packs_dir ]]; then
+    if (( state_dir_explicit == 1 )); then
+      packs_dir="$state_dir/packs"
+    else
+      packs_dir=${descriptor_target_dir:-$state_dir/packs}
+    fi
+  fi
+  packs_dir=$("$node_bin" "$agents_helper" validate-pack-target-dir "$packs_dir" --op "$flow_op")
+
+  local pack_json_args=()
+  local prev_packs_target=""
+  if [[ $flow_op == apply ]]; then
+    install -d -m 0755 "$state_dir"
+    if [[ -L $packs_dir ]]; then
+      prev_packs_target=$(readlink -f "$packs_dir" 2>/dev/null || true)
+    fi
+    if [[ -z $extracted_dir || ! -d $extracted_dir ]]; then
+      extracted_dir="$hot_tmp/extracted"
+      mkdir -p "$extracted_dir"
+      tar -xzf "$hot_tmp/package.tar.gz" -C "$extracted_dir" --no-same-owner
+    fi
+    "$node_bin" "$agents_helper" install-pack-vm "$extracted_dir" "$packs_dir" "$digest" \
+      --extract-subdir "$extract_subdir" >"$hot_tmp/pack.json"
+    pack_json_args=(--pack-file "$hot_tmp/pack.json")
+  fi
+
+  # Zero-downtime guarantee: verify Agents units remain active on $active_dir WITHOUT stopping or restarting!
+  local pack_verify_failed=0
+  if ! agents_verify_units "$active_dir" "$base_version" "$hot_tmp/units.json" "${agents_units[@]}" || \
+     ! run_optional_site_hook health-check "$digest"; then
+    pack_verify_failed=1
+  elif [[ -n ${MDN_AGENTS_API_BASE_URL:-} && -n $verify_endpoint ]]; then
+    if ! "$node_bin" "$agents_helper" check-http-endpoint \
+      --base-url "$MDN_AGENTS_API_BASE_URL" \
+      --endpoint "$verify_endpoint" >&2; then
+      pack_verify_failed=1
+    fi
+  fi
+
+  if (( pack_verify_failed != 0 )); then
+    if [[ $flow_op == apply ]]; then
+      if [[ -n $prev_packs_target && -d $prev_packs_target ]]; then
+        rm -f "$hot_tmp/revert-packs"
+        if ln -s "$prev_packs_target" "$hot_tmp/revert-packs"; then
+          mv -Tf "$hot_tmp/revert-packs" "$packs_dir" || true
+        fi
+      elif [[ -L $packs_dir ]]; then
+        rm -f "$packs_dir" || true
+      fi
+    fi
+    exit 1
+  fi
+
+  if (( ${#pack_json_args[@]} > 0 )); then
+    "$node_bin" "$agents_helper" build-vm-receipt \
+      --mode agent-pack \
+      --op "$flow_op" \
+      --target "$target" \
+      --digest "$digest" \
+      --state-file "$state_dir/installation.json" \
+      --release-dir "$active_dir" \
+      --units-file "$hot_tmp/units.json" \
+      --packs-dir "$packs_dir" \
+      "${pack_json_args[@]}"
+  else
+    "$node_bin" "$agents_helper" build-vm-receipt \
+      --mode agent-pack \
+      --op "$flow_op" \
+      --target "$target" \
+      --digest "$digest" \
+      --state-file "$state_dir/installation.json" \
+      --release-dir "$active_dir" \
+      --units-file "$hot_tmp/units.json" \
+      --packs-dir "$packs_dir"
+  fi
+}
+
 if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $product_kind == function || $product_kind == agent-pack ) ]]; then
-  # Zero-downtime hot-apply & verification channel for independent Overlay / WASM Function small packages:
+  # Zero-downtime hot-apply & verification channel for independent Overlay / WASM Function / Agent-Pack small packages:
   # operates directly against the live $base/current release with ZERO service stops or restarts.
   [[ -L $base/current ]]
   active_dir=$(readlink -f "$base/current")
+  hot_tmp=$(make_temp_dir ".hot")
+  chmod 0755 "$hot_tmp"
+  extracted_pack=""
   if [[ $op == apply ]]; then
-    tmp=$(mktemp -d "$base/.hot.XXXXXXXX")
-    trap 'rm -rf -- "$tmp"' EXIT
-    chmod 0755 "$tmp"
     if [[ -n $archive_input ]]; then
       [[ -f $archive_input ]]
-      cp -- "$archive_input" "$tmp/package.tar.gz"
+      cp -- "$archive_input" "$hot_tmp/package.tar.gz"
     else
-      cat >"$tmp/package.tar.gz"
+      cat >"$hot_tmp/package.tar.gz"
     fi
-    printf '%s  %s\n' "$digest" "$tmp/package.tar.gz" | sha256sum --check --status
-    chmod 0644 "$tmp/package.tar.gz"
-    role_command administration "$active_dir" "apply-$product_kind" "$tmp/package.tar.gz" >&2
+    printf '%s  %s\n' "$digest" "$hot_tmp/package.tar.gz" | sha256sum --check --status
+    chmod 0644 "$hot_tmp/package.tar.gz"
+  fi
+
+  if [[ $product_kind == agent-pack ]]; then
+    is_real_agents_pack=0
+    if is_agents_release_dir "$active_dir"; then
+      is_real_agents_pack=1
+    elif [[ $op == apply && ! -f "$active_dir/$app_entry" ]]; then
+      extracted_pack="$hot_tmp/extracted"
+      mkdir -p "$extracted_pack"
+      tar -xzf "$hot_tmp/package.tar.gz" -C "$extracted_pack" --no-same-owner
+      if [[ -f "$extracted_pack/pack-catalog.json" ]]; then
+        is_real_agents_pack=1
+      fi
+    elif [[ $op == verify && ! -f "$active_dir/$app_entry" && -f "$state_dir/installation.json" ]]; then
+      if "$node_bin" -e '
+        const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        process.exit(d && (d.kind === "agent" || d.agentPackDigest) ? 0 : 1);
+      ' "$state_dir/installation.json" 2>/dev/null; then
+        is_real_agents_pack=1
+      fi
+    fi
+
+    if (( is_real_agents_pack == 1 )); then
+      agents_vm_pack_flow "$op" "$active_dir" "$hot_tmp" "$extracted_pack"
+      exit 0
+    fi
+  fi
+
+  if [[ $op == apply ]]; then
+    role_command administration "$active_dir" "apply-$product_kind" "$hot_tmp/package.tar.gz" >&2
   fi
   for unit in "${units[@]}"; do
     systemctl is-active --quiet "$unit"
@@ -81,9 +467,9 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     console.log(JSON.stringify({target,digest,installation}));' "$target" "$digest" "$product_kind"
   exit 0
 fi
+
 if [[ $op == apply ]]; then
-  tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
-  trap 'rm -rf -- "$tmp"' EXIT
+  tmp=$(make_temp_dir ".stage")
   if [[ -n $archive_input ]]; then
     [[ -f $archive_input ]]
     cp -- "$archive_input" "$tmp/bundle"
@@ -91,16 +477,25 @@ if [[ $op == apply ]]; then
     cat >"$tmp/bundle"
   fi
   printf '%s  %s\n' "$digest" "$tmp/bundle" | sha256sum --check --status
+
   if [[ ! -d $dest ]]; then
     mkdir "$tmp/package"
     tar -xzf "$tmp/bundle" -C "$tmp/package" --no-same-owner
+    if [[ $product_kind == agent ]] && is_agents_release_dir "$tmp/package"; then
+      agents_vm_agent_flow apply "$tmp/package"
+      exit 0
+    fi
     "$node_bin" "$tmp/package/install.mjs" "$tmp/installed" >&2
     if [[ ! -d "$tmp/installed/node_modules" && -f "$tmp/installed/package.json" ]]; then
       (cd "$tmp/installed" && npm ci --prefer-offline --omit=dev --ignore-scripts >&2)
     fi
     chmod -R a+rX "$tmp/installed"
     mv -T "$tmp/installed" "$dest"
+  elif [[ $product_kind == agent ]] && is_agents_release_dir "$dest"; then
+    agents_vm_agent_flow apply ""
+    exit 0
   fi
+
   action=install
   if [[ -e $base/current || -f $state_dir/installation.json ]]; then
     # Site hook fences ingress (maintenance) or verifies rolling readiness (online).
@@ -130,9 +525,20 @@ if [[ $op == apply ]]; then
     mv -Tf "$tmp/current" "$base/current"
     systemctl start "${units[@]}"
   fi
-elif [[ $op != verify ]]; then
+elif [[ $op == verify ]]; then
+  if [[ $product_kind == agent || $product_kind == solution ]]; then
+    if is_agents_release_dir "$dest"; then
+      agents_vm_agent_flow verify ""
+      exit 0
+    elif [[ -L $base/current ]] && is_agents_release_dir "$(readlink -f "$base/current")"; then
+      agents_vm_agent_flow verify ""
+      exit 0
+    fi
+  fi
+else
   exit 2
 fi
+
 [[ $(readlink -f "$base/current") == "$dest" ]]
 for unit in "${units[@]}"; do
   systemctl is-active --quiet "$unit"
