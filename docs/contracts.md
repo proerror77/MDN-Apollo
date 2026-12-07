@@ -1,4 +1,4 @@
-# MDN Apollo Cross-Repository Contracts (`v0.7.0`)
+# MDN Apollo Cross-Repository Contracts (`v0.8.0`)
 
 MDN Apollo operates strictly through versioned, content-addressed JSON and CLI/HTTP contracts. It never imports runtime code from `MDN-Foundry`, `MDN-Agents`, or any Solution repository.
 
