@@ -1297,7 +1297,26 @@ if (cmd === 'get' && args[1] === 'pods') {
   const sel = lIdx >= 0 ? args[lIdx + 1] : '';
   const depName = sel.replace(/^app=/, '');
   const pods = state.deployments[depName]?.pods || [];
-  if (pods.length > 0) process.stdout.write(pods.join('\\n') + '\\n');
+  const outIdx = args.indexOf('-o');
+  const fmt = outIdx >= 0 ? args[outIdx + 1] : '';
+  if (fmt === 'json') {
+    const dep = state.deployments[depName];
+    const containerNames = dep ? Object.keys(dep.containers || {}) : ['api'];
+    const items = pods.map(p => {
+      const name = p.replace(/^pod\\//, '');
+      return {
+        metadata: { name },
+        status: {
+          phase: 'Running',
+          conditions: [{ type: 'Ready', status: 'True' }],
+          containerStatuses: containerNames.map(c => ({ name: c, ready: true })),
+        },
+      };
+    });
+    console.log(JSON.stringify({ apiVersion: 'v1', kind: 'List', items }));
+  } else if (pods.length > 0) {
+    process.stdout.write(pods.join('\\n') + '\\n');
+  }
   process.exit(0);
 }
 if (cmd === 'wait') {
@@ -1313,7 +1332,23 @@ if (cmd === 'get' && (args[1] === 'deployment' || (args[1] && args[1].startsWith
   if (!dep) process.exit(1);
   const outIdx = args.indexOf('-o');
   const fmt = outIdx >= 0 ? args[outIdx + 1] : '';
-  if (fmt.includes('.spec.replicas')) process.stdout.write(String(dep.replicas));
+  if (fmt === 'json') {
+    console.log(JSON.stringify({
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: depName },
+      spec: {
+        replicas: dep.replicas,
+        selector: { matchLabels: { app: depName } },
+        template: {
+          spec: {
+            containers: Object.entries(dep.containers || {}).map(([name, image]) => ({ name, image })),
+            volumes: (dep.volumes || []).map(v => ({ name: v, configMap: { name: v } })),
+          },
+        },
+      },
+    }));
+  } else if (fmt.includes('.spec.replicas')) process.stdout.write(String(dep.replicas));
   else if (fmt.includes('.volumes')) process.stdout.write((dep.volumes || []).join(' '));
   else if (fmt.includes('.image')) {
     const m = fmt.match(/@\\.name=='([^']+)'/);
@@ -1332,6 +1367,9 @@ if (cmd === 'scale') {
   const rep = Number(args.find(a => a.startsWith('--replicas=')).split('=')[1]);
   fs.appendFileSync(eventsLog, 'scale:' + depName + '=' + rep + '\\n');
   state.deployments[depName].replicas = rep;
+  if (rep > 0) {
+    state.deployments[depName].pods = Array.from({ length: rep }, (_, i) => 'pod/' + depName + '-' + i);
+  }
   save();
   process.exit(0);
 }
@@ -1373,10 +1411,19 @@ if (cmd === 'exec') {
   }
   if (execCmd[0] === 'sh' && execCmd[1] === '-ec') {
     const script = execCmd[2];
+    if (script.includes('APOLLO_PACK_SECTION') && fs.existsSync(${JSON.stringify(failExecCatFlag)})) {
+      process.stderr.write('ENOENT\\n');
+      process.exit(1);
+    }
     const sep = execCmd.indexOf('--', 3);
     const sArgs = sep >= 0 ? execCmd.slice(sep + 1) : [];
     if (sArgs[0] && sArgs[0].startsWith('/')) sArgs[0] = path.join(podFsRoot, sArgs[0].replace(/^\\//, ''));
-    execFileSync('sh', ['-ec', script, '--', ...sArgs], { input: fs.readFileSync(0), stdio: ['pipe', 'inherit', 'inherit'] });
+    const hasStdin = args.includes('-i');
+    const out = execFileSync('sh', ['-ec', script, '--', ...sArgs], {
+      input: hasStdin ? fs.readFileSync(0) : undefined,
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'inherit'],
+    });
+    process.stdout.write(out);
     process.exit(0);
   }
 }

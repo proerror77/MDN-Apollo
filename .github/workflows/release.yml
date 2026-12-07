@@ -53,24 +53,142 @@ jobs:
     runs-on: ubuntu-24.04
     environment: apollo-release
     permissions:
-      contents: read
+      contents: write
+      actions: read
       packages: write
+    outputs:
+      image_digest: ${{ steps.promote.outputs.image_digest }}
+      image_ref: ${{ steps.promote.outputs.image_ref }}
     env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
       TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Build and push GHCR Apollo Hub image
+      - name: Build and smoke-verify candidate Apollo Hub image
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg sha "$GITHUB_SHA" \
+            '.path == ".github/workflows/check.yml" and .event == "push" and .head_branch == "main" and .head_sha == $sha and .conclusion == "success"'
+
+          CANDIDATE_TAG="apollo-hub-candidate:${GITHUB_SHA}"
+          docker build \
+            --pull \
+            -f deploy/Dockerfile.hub \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            -t "$CANDIDATE_TAG" \
+            .
+          IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CANDIDATE_TAG")
+          [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          # Smoke-test the exact built image ID before pushing anything to GHCR.
+          cleanup() {
+            docker rm -f apollo-hub-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          SMOKE_TOKEN="apollo-smoke-verify-${GITHUB_SHA}"
+          docker run -d \
+            --name apollo-hub-smoke \
+            -p 127.0.0.1:18090:8090 \
+            -e APOLLO_HUB_DB=/var/lib/mdn-apollo/data/smoke.sqlite \
+            -e "APOLLO_OPERATOR_TOKEN=${SMOKE_TOKEN}" \
+            "$IMAGE_ID"
+
+          RUNNING_IMAGE_ID=$(docker inspect --format '{{.Image}}' apollo-hub-smoke)
+          [[ "$RUNNING_IMAGE_ID" == "$IMAGE_ID" ]]
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18090/health | jq -e '.ok == true and .service == "mdn-apollo-hub"' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          [[ "$ready" == "1" ]]
+
+          unauth_status=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/api/v1/releases)
+          [[ "$unauth_status" == "401" ]]
+          auth_status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${SMOKE_TOKEN}" http://127.0.0.1:18090/api/v1/releases)
+          [[ "$auth_status" == "200" ]]
+
+          echo "image_id=${IMAGE_ID}" >> "$GITHUB_OUTPUT"
+      - name: Push verified image ID and promote release tag by immutable digest
+        id: promote
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFIED_IMAGE_ID: ${{ steps.build.outputs.image_id }}
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
-          IMAGE_REPO="ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')/apollo-hub"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -f deploy/Dockerfile.hub -t "${IMAGE_REPO}:${TAG}" -t "${IMAGE_REPO}:${GITHUB_SHA}" .
-          docker push "${IMAGE_REPO}:${TAG}"
+          [[ "$VERIFIED_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')/apollo-hub"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+          # Push the exact verified image ID without rebuilding.
+          docker tag "$VERIFIED_IMAGE_ID" "${IMAGE_REPO}:${GITHUB_SHA}"
           docker push "${IMAGE_REPO}:${GITHUB_SHA}"
+
+          # Resolve the pushed immutable OCI manifest digest and verify its config digest matches the tested image ID.
+          PUSHED_REF=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:${GITHUB_SHA}")
+          [[ "$PUSHED_REF" =~ ^${IMAGE_REPO}@sha256:[a-f0-9]{64}$ ]]
+          IMAGE_DIGEST="${PUSHED_REF#*@}"
+
+          MANIFEST_RAW=$(mktemp)
+          PROMOTED_RAW=$(mktemp)
+          trap 'rm -f "$MANIFEST_RAW" "$PROMOTED_RAW"' EXIT
+          docker buildx imagetools inspect --raw "${IMAGE_REPO}@${IMAGE_DIGEST}" > "$MANIFEST_RAW"
+          [[ "$(jq -r '.config.digest' "$MANIFEST_RAW")" == "$VERIFIED_IMAGE_ID" ]]
+
+          # Promote the release tag directly from the verified immutable digest.
+          docker buildx imagetools create --tag "${IMAGE_REPO}:${TAG}" "${IMAGE_REPO}@${IMAGE_DIGEST}"
+
+          # Re-verify the promoted tag resolves to the exact verified manifest digest and config image ID.
+          docker buildx imagetools inspect --raw "${IMAGE_REPO}:${TAG}" > "$PROMOTED_RAW"
+          PROMOTED_DIGEST="sha256:$(sha256sum "$PROMOTED_RAW" | awk '{print $1}')"
+          [[ "$PROMOTED_DIGEST" == "$IMAGE_DIGEST" ]]
+          [[ "$(jq -r '.config.digest' "$PROMOTED_RAW")" == "$VERIFIED_IMAGE_ID" ]]
+
+          # Emit machine-readable digest attestation artifact and attach it to the GitHub Release.
+          jq -n \
+            --arg tag "$TAG" \
+            --arg commit "$GITHUB_SHA" \
+            --arg runId "$RUN_ID" \
+            --arg repository "$IMAGE_REPO" \
+            --arg imageId "$VERIFIED_IMAGE_ID" \
+            --arg imageDigest "$IMAGE_DIGEST" \
+            --arg imageRef "${IMAGE_REPO}@${IMAGE_DIGEST}" \
+            --arg verifiedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{
+              schemaVersion: 1,
+              tag: $tag,
+              commit: $commit,
+              verifiedCheckRunId: $runId,
+              repository: $repository,
+              imageId: $imageId,
+              imageDigest: $imageDigest,
+              imageRef: $imageRef,
+              promotedTags: [$tag, $commit],
+              verifiedAt: $verifiedAt
+            }' > apollo-hub-image-digest.json
+          gh release upload "$TAG" apollo-hub-image-digest.json --clobber
+
+          echo "image_digest=${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE_REPO}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Verified Apollo Hub OCI Image Promotion"
+            echo "- Release tag: \`${TAG}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Verified local image ID: \`${VERIFIED_IMAGE_ID}\`"
+            echo "- Promoted immutable digest ref: \`${IMAGE_REPO}@${IMAGE_DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

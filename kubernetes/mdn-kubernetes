@@ -397,6 +397,205 @@ agents_k8s_pack_flow() {
     api_container=${dep_pairs[0]#*:}
   fi
 
+  # Inspect Deployment replica count, pod selector, and whether packs_dir is backed by a shared RWX PVC.
+  "${k[@]}" get deployment "$api_dep" -o json >"$work/api-deployment.json"
+  "$node_bin" "$agents_helper" inspect-k8s-pack-target \
+    --deployment-file "$work/api-deployment.json" \
+    --container "$api_container" \
+    --packs-dir "$packs_dir" >"$work/pack-target.json"
+
+  local desired_replicas="" pod_selector="" pvc_claim_name="" mount_read_only=""
+  IFS=$'\t' read -r desired_replicas pod_selector pvc_claim_name mount_read_only < <("$node_bin" -e '
+    const t = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    console.log(`${t.desiredReplicas}\t${t.selector}\t${t.pvcClaimName || ""}\t${t.mountReadOnly ? "1" : "0"}`);
+  ' "$work/pack-target.json")
+
+  local shared_pack_volume=0
+  if [[ -n $pvc_claim_name ]]; then
+    if "${k[@]}" get pvc "$pvc_claim_name" -o json >"$work/packs-pvc.json" 2>/dev/null; then
+      if "$node_bin" -e '
+        const pvc = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        const modes = []
+          .concat(Array.isArray(pvc?.status?.accessModes) ? pvc.status.accessModes : [])
+          .concat(Array.isArray(pvc?.spec?.accessModes) ? pvc.spec.accessModes : []);
+        process.exit(modes.includes("ReadWriteMany") ? 0 : 1);
+      ' "$work/packs-pvc.json"; then
+        shared_pack_volume=1
+      fi
+    fi
+  fi
+  if [[ ${MDN_AGENTS_K8S_PACKS_SHARED_VOLUME:-0} == 1 && $shared_pack_volume != 1 ]]; then
+    echo "MDN_AGENTS_K8S_PACKS_SHARED_VOLUME=1 requires Deployment/$api_dep container $api_container to mount a verified ReadWriteMany PVC covering $packs_dir" >&2
+    exit 1
+  fi
+
+  discover_pack_ready_pods() {
+    local out_pods_file=$1
+    "${k[@]}" get pods -l "$pod_selector" -o json >"$work/api-pods.json"
+    local max_rep=${MDN_AGENTS_K8S_MAX_EXEC_REPLICAS:-50}
+    if (( shared_pack_volume == 1 )) || [[ $agents_k8s_packs_mode == configmap ]]; then
+      max_rep=0
+    fi
+    "$node_bin" "$agents_helper" select-k8s-pack-pods \
+      --pods-file "$work/api-pods.json" \
+      --deployment "$api_dep" \
+      --container "$api_container" \
+      --desired-replicas "$desired_replicas" \
+      --single-pod-only "${MDN_AGENTS_K8S_SINGLE_POD_ONLY:-0}" \
+      --max-exec-replicas "$max_rep" >"$out_pods_file"
+  }
+
+  exec_apply_pod_packs() {
+    local pod_name=$1 manifest_json=$2 prev_out_file=$3
+    "${k[@]}" exec -i "pod/$pod_name" -c "$api_container" -- \
+      sh -ec '
+        packs_dir=$1 digest=$2 subdir=$3 manifest_json=$4
+        case "$packs_dir" in
+          ""|"/"|*"/.."*|*"../"*|*../*)
+            echo "Refusing unsafe packs_dir inside container: $packs_dir" >&2
+            exit 1
+            ;;
+          /*) ;;
+          *)
+            echo "Refusing non-absolute packs_dir inside container: $packs_dir" >&2
+            exit 1
+            ;;
+        esac
+        prev_target=""
+        if [ -L "$packs_dir" ]; then
+          prev_target=$(readlink "$packs_dir" 2>/dev/null || true)
+        fi
+        parent=$(dirname "$packs_dir")
+        releases_dir="$parent/.packs-releases"
+        mkdir -p "$releases_dir"
+        stage="$releases_dir/.stage.$digest.$$"
+        rm -rf "$stage"
+        mkdir -p "$stage"
+        tar -xzf - -C "$stage"
+        if [ -n "$(find "$stage" -type l 2>/dev/null)" ]; then
+          echo "Refusing agent-pack archive containing symlinks" >&2
+          rm -rf "$stage"
+          exit 1
+        fi
+        final="$releases_dir/$digest"
+        rm -rf "$final"
+        mkdir -p "$final"
+        if [ -d "$stage/$subdir" ]; then
+          cp -R "$stage/$subdir/." "$final/"
+        fi
+        if [ -f "$stage/pack-catalog.json" ]; then
+          cp "$stage/pack-catalog.json" "$final/pack-catalog.json"
+        fi
+        if [ -d "$stage/schemas" ]; then
+          cp -R "$stage/schemas" "$final/schemas"
+        fi
+        printf "%s\n" "$digest" > "$final/.apollo-pack-digest"
+        printf "%s\n" "$manifest_json" > "$final/.apollo-pack-manifest.json"
+        rm -rf "$stage"
+        if [ -d "$packs_dir" ] && [ ! -L "$packs_dir" ]; then
+          rm -rf "$packs_dir"
+        fi
+        ln -s "$final" "$packs_dir.next.$$"
+        if mv -Tf "$packs_dir.next.$$" "$packs_dir" 2>/dev/null; then
+          :
+        else
+          ln -sfn "$final" "$packs_dir"
+          rm -f "$packs_dir.next.$$"
+        fi
+        printf "%s\n" "$prev_target"
+      ' -- "$packs_dir" "$digest" "$extract_subdir" "$manifest_json" <"$archive" >"$prev_out_file"
+  }
+
+  revert_pod_packs() {
+    local pod_name=$1 prev_target=$2
+    "${k[@]}" exec "pod/$pod_name" -c "$api_container" -- \
+      sh -ec '
+        packs_dir=$1 prev_target=$2
+        if [ -n "$prev_target" ] && [ -d "$prev_target" ]; then
+          ln -s "$prev_target" "$packs_dir.revert.$$"
+          if mv -Tf "$packs_dir.revert.$$" "$packs_dir" 2>/dev/null; then
+            :
+          else
+            ln -sfn "$prev_target" "$packs_dir"
+            rm -f "$packs_dir.revert.$$"
+          fi
+        elif [ -L "$packs_dir" ]; then
+          rm -f "$packs_dir"
+        fi
+      ' -- "$packs_dir" "$prev_target" >&2 || true
+  }
+
+  exec_readback_pod_packs() {
+    local pod_name=$1 out_file=$2
+    "${k[@]}" exec "pod/$pod_name" -c "$api_container" -- \
+      sh -ec '
+        packs_dir=$1
+        case "$packs_dir" in
+          ""|"/"|*"/.."*|*"../"*|*../*)
+            echo "Refusing unsafe packs_dir inside container: $packs_dir" >&2
+            exit 1
+            ;;
+          /*) ;;
+          *)
+            echo "Refusing non-absolute packs_dir inside container: $packs_dir" >&2
+            exit 1
+            ;;
+        esac
+        [ -e "$packs_dir" ] || { echo "Missing packs_dir: $packs_dir" >&2; exit 1; }
+        resolved=$(cd "$packs_dir" 2>/dev/null && pwd -P) || { echo "Unable to resolve packs_dir: $packs_dir" >&2; exit 1; }
+        if [ -n "$(find "$resolved" -type l 2>/dev/null)" ]; then
+          echo "Symlink detected inside installed packs_dir: $resolved" >&2
+          exit 1
+        fi
+        [ -f "$resolved/.apollo-pack-digest" ] || { echo "Missing .apollo-pack-digest in $resolved" >&2; exit 1; }
+        [ -f "$resolved/pack-catalog.json" ] || { echo "Missing pack-catalog.json in $resolved" >&2; exit 1; }
+        [ -f "$resolved/.apollo-pack-manifest.json" ] || { echo "Missing .apollo-pack-manifest.json in $resolved" >&2; exit 1; }
+        hash_file() {
+          _h=""
+          if [ -x /usr/bin/sha256sum ]; then
+            _h=$(/usr/bin/sha256sum "$1" </dev/null 2>/dev/null | awk "{print \$1}")
+          fi
+          if [ -z "$_h" ] && command -v shasum >/dev/null 2>&1; then
+            _h=$(shasum -a 256 "$1" </dev/null 2>/dev/null | awk "{print \$1}")
+          fi
+          if [ -z "$_h" ] && command -v openssl >/dev/null 2>&1; then
+            _h=$(openssl dgst -sha256 "$1" </dev/null 2>/dev/null | awk "{print \$NF}")
+          fi
+          if [ -z "$_h" ] && command -v sha256sum >/dev/null 2>&1; then
+            _h=$(sha256sum "$1" </dev/null 2>/dev/null | awk "{print \$1}")
+          fi
+          case "$_h" in
+            [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) printf "%s" "$_h" ;;
+            *) echo "Unable to compute SHA-256 for $1" >&2; exit 1 ;;
+          esac
+        }
+        printf "===APOLLO_PACK_SECTION:DIGEST===\n"
+        cat "$resolved/.apollo-pack-digest"
+        printf "\n===APOLLO_PACK_SECTION:CATALOG===\n"
+        cat "$resolved/pack-catalog.json"
+        printf "\n===APOLLO_PACK_SECTION:MANIFEST===\n"
+        cat "$resolved/.apollo-pack-manifest.json"
+        printf "\n===APOLLO_PACK_SECTION:FILES===\n"
+        cd "$resolved"
+        find . -type f | LC_ALL=C sort | while IFS= read -r rel; do
+          clean=${rel#./}
+          case "$clean" in
+            .apollo-pack-digest|.apollo-pack-manifest.json) continue ;;
+          esac
+          h=$(hash_file "$clean")
+          printf "%s  %s\n" "$h" "$clean"
+        done
+        printf "===APOLLO_PACK_END===\n"
+      ' -- "$packs_dir" >"$out_file"
+  }
+
+  local ready_pods=() pod
+  discover_pack_ready_pods "$work/ready-pods.txt"
+  while IFS= read -r pod; do
+    [[ -n $pod ]] && ready_pods+=("$pod")
+  done <"$work/ready-pods.txt"
+  [[ ${#ready_pods[@]} -ge 1 ]]
+
   local live_pack_digest=""
   if [[ $flow_op == apply ]]; then
     mkdir -p "$work/extracted"
@@ -404,58 +603,78 @@ agents_k8s_pack_flow() {
     "$node_bin" "$agents_helper" parse-pack "$work/extracted" --extract-subdir "$extract_subdir" >"$work/pack.json"
 
     if [[ $agents_k8s_packs_mode != configmap ]]; then
-      # Zero-downtime hot-apply into the running API pod packs dir WITHOUT restarting any Deployment!
-      "${k[@]}" exec -i "deployment/$api_dep" -c "$api_container" -- \
-        sh -ec '
-          packs_dir=$1 digest=$2 subdir=$3
-          case "$packs_dir" in
-            ""|"/"|*"/.."*|*"../"*|*../*)
-              echo "Refusing unsafe packs_dir inside container: $packs_dir" >&2
-              exit 1
-              ;;
-            /*) ;;
-            *)
-              echo "Refusing non-absolute packs_dir inside container: $packs_dir" >&2
-              exit 1
-              ;;
-          esac
-          parent=$(dirname "$packs_dir")
-          releases_dir="$parent/.packs-releases"
-          mkdir -p "$releases_dir"
-          stage="$releases_dir/.stage.$digest.$$"
-          rm -rf "$stage"
-          mkdir -p "$stage"
-          tar -xzf - -C "$stage"
-          if [ -n "$(find "$stage" -type l 2>/dev/null)" ]; then
-            echo "Refusing agent-pack archive containing symlinks" >&2
-            rm -rf "$stage"
-            exit 1
+      if [[ $mount_read_only == 1 ]]; then
+        echo "Deployment/$api_dep mounts $packs_dir read-only; cannot hot-apply agent-pack in exec mode" >&2
+        exit 1
+      fi
+      local manifest_json=""
+      manifest_json=$("$node_bin" "$agents_helper" build-pack-manifest --pack-file "$work/pack.json" --digest "$digest")
+
+      # Zero-downtime hot-apply WITHOUT restarting any Deployment:
+      # either write once into verified shared RWX PVC or fan out to EVERY running Ready pod,
+      # then read back and verify digest + content integrity across EVERY running Ready pod!
+      local applied_pods=() applied_prev_targets=()
+      local apply_pods_target=()
+      if (( shared_pack_volume == 1 )); then
+        apply_pods_target=("${ready_pods[0]}")
+      else
+        apply_pods_target=("${ready_pods[@]}")
+      fi
+
+      local pod_apply_failed=0
+      for pod in "${apply_pods_target[@]}"; do
+        local prev_file="$work/prev-${pod}.txt"
+        if exec_apply_pod_packs "$pod" "$manifest_json" "$prev_file"; then
+          applied_pods+=("$pod")
+          applied_prev_targets+=("$(cat "$prev_file" 2>/dev/null || true)")
+        else
+          pod_apply_failed=1
+          break
+        fi
+      done
+
+      if (( pod_apply_failed == 0 )); then
+        # Re-check running Ready pods to guarantee no replica drift or pod churn occurred during fan-out.
+        local post_pods=()
+        discover_pack_ready_pods "$work/post-ready-pods.txt"
+        while IFS= read -r pod; do
+          [[ -n $pod ]] && post_pods+=("$pod")
+        done <"$work/post-ready-pods.txt"
+        if [[ "${post_pods[*]}" != "${ready_pods[*]}" ]]; then
+          echo "Deployment/$api_dep pod set changed during agent-pack rollout (before: [${ready_pods[*]}], after: [${post_pods[*]}]); failing closed" >&2
+          pod_apply_failed=1
+        fi
+      fi
+
+      if (( pod_apply_failed == 0 )); then
+        mkdir -p "$work/readbacks"
+        local pods_csv=""
+        for pod in "${ready_pods[@]}"; do
+          if ! exec_readback_pod_packs "$pod" "$work/readbacks/${pod}.readback"; then
+            pod_apply_failed=1
+            break
           fi
-          final="$releases_dir/$digest"
-          rm -rf "$final"
-          mkdir -p "$final"
-          if [ -d "$stage/$subdir" ]; then
-            cp -R "$stage/$subdir/." "$final/"
+          pods_csv="${pods_csv:+${pods_csv},}${pod}"
+        done
+        if (( pod_apply_failed == 0 )); then
+          if ! "$node_bin" "$agents_helper" verify-k8s-pod-readbacks \
+            --readback-dir "$work/readbacks" \
+            --pods "$pods_csv" \
+            --digest "$digest" \
+            --extract-subdir "$extract_subdir" \
+            --pack-file "$work/pack.json" >/dev/null; then
+            pod_apply_failed=1
           fi
-          if [ -f "$stage/pack-catalog.json" ]; then
-            cp "$stage/pack-catalog.json" "$final/pack-catalog.json"
-          fi
-          if [ -d "$stage/schemas" ]; then
-            cp -R "$stage/schemas" "$final/schemas"
-          fi
-          printf "%s\n" "$digest" > "$final/.apollo-pack-digest"
-          rm -rf "$stage"
-          if [ -d "$packs_dir" ] && [ ! -L "$packs_dir" ]; then
-            rm -rf "$packs_dir"
-          fi
-          ln -s "$final" "$packs_dir.next.$$"
-          if mv -Tf "$packs_dir.next.$$" "$packs_dir" 2>/dev/null; then
-            :
-          else
-            ln -sfn "$final" "$packs_dir"
-            rm -f "$packs_dir.next.$$"
-          fi
-        ' -- "$packs_dir" "$digest" "$extract_subdir" <"$archive" >&2
+        fi
+      fi
+
+      if (( pod_apply_failed != 0 )); then
+        local idx
+        for (( idx = ${#applied_pods[@]} - 1; idx >= 0; idx-- )); do
+          revert_pod_packs "${applied_pods[$idx]}" "${applied_prev_targets[$idx]}"
+        done
+        exit 1
+      fi
     fi
   else
     if [[ $agents_k8s_packs_mode == configmap ]]; then
@@ -486,17 +705,33 @@ agents_k8s_pack_flow() {
         exit 1
       fi
     else
-      # Default exec mode: MUST read live pack catalog & digest directly from the running pod (never fall back to ConfigMap!).
-      local live_catalog=""
-      live_catalog=$("${k[@]}" exec "deployment/$api_dep" -c "$api_container" -- cat "$packs_dir/pack-catalog.json")
-      if [[ -z $live_catalog ]]; then
-        echo "Live pod pack-catalog.json readback returned empty output from deployment/$api_dep:$packs_dir" >&2
-        exit 1
+      # Default exec mode: MUST read live pack catalog, digest, manifest, and file SHA-256 digests
+      # from EVERY running Ready pod of Deployment/$api_dep (never fall back to ConfigMap or a single pod!).
+      mkdir -p "$work/readbacks"
+      local pods_csv=""
+      for pod in "${ready_pods[@]}"; do
+        exec_readback_pod_packs "$pod" "$work/readbacks/${pod}.readback"
+        pods_csv="${pods_csv:+${pods_csv},}${pod}"
+      done
+      local verify_summary_args=(
+        --readback-dir "$work/readbacks"
+        --pods "$pods_csv"
+        --digest "$digest"
+        --extract-subdir "$extract_subdir"
+        --out-catalog-file "$work/live-pack-catalog.json"
+        --out-manifest-file "$work/live-pack-manifest.json"
+        --out-files-file "$work/live-pack-files.json"
+      )
+      if [[ -f $existing_file ]]; then
+        verify_summary_args+=(--existing-file "$existing_file")
       fi
-      printf '%s' "$live_catalog" >"$work/live-pack-catalog.json"
-      live_pack_digest=$("${k[@]}" exec "deployment/$api_dep" -c "$api_container" -- cat "$packs_dir/.apollo-pack-digest" | tr -d '[:space:]')
+      "$node_bin" "$agents_helper" verify-k8s-pod-readbacks "${verify_summary_args[@]}" >"$work/pod-verify-summary.json"
+      live_pack_digest=$("$node_bin" -e '
+        const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        process.stdout.write(String(s.digest || ""));
+      ' "$work/pod-verify-summary.json")
       if [[ -z $live_pack_digest ]]; then
-        echo "Live pod .apollo-pack-digest readback returned empty output from deployment/$api_dep:$packs_dir" >&2
+        echo "Live multi-replica pod verification returned empty digest for deployment/$api_dep:$packs_dir" >&2
         exit 1
       fi
     fi
@@ -528,6 +763,12 @@ agents_k8s_pack_flow() {
   else
     if [[ -f "$work/live-pack-catalog.json" ]]; then
       receipt_args+=(--live-pack-catalog-file "$work/live-pack-catalog.json")
+    fi
+    if [[ -f "$work/live-pack-manifest.json" ]]; then
+      receipt_args+=(--live-pack-manifest-file "$work/live-pack-manifest.json")
+    fi
+    if [[ -f "$work/live-pack-files.json" ]]; then
+      receipt_args+=(--live-pack-files-file "$work/live-pack-files.json")
     fi
     if [[ -n $live_pack_digest ]]; then
       receipt_args+=(--live-pack-digest "$live_pack_digest")
