@@ -252,7 +252,7 @@ function allParentPrefixesStayWithinRoot(canonical, realRoot) {
       return false;
     }
   }
-  return true;
+  return enteredRoot;
 }
 
 export function validatePackTargetDir(
@@ -310,10 +310,24 @@ export function validatePackTargetDir(
       throw new Error(`Invalid MDN_AGENTS_PACKS_DIR: resolves into system path (${overrideReal})`);
     }
     if (
-      pathIsWithinRoot(resolvedCandidate, overrideReal, { allowExact: true }) &&
+      pathIsWithinRoot(resolvedCandidate, overrideReal, { allowExact: false }) &&
       allParentPrefixesStayWithinRoot(canonical, overrideReal)
     ) {
       return canonical;
+    }
+    if (resolvedCandidate === overrideReal) {
+      const overrideParentReal = resolveDeepestExistingRealPath(posix.dirname(normOverride));
+      const candidateParentReal = resolveDeepestExistingRealPath(posix.dirname(canonical));
+      const parentPrefixesAligned = overrideParentReal === '/'
+        ? canonical === normOverride
+        : allParentPrefixesStayWithinRoot(canonical, overrideParentReal);
+      if (
+        candidateParentReal === overrideParentReal &&
+        parentPrefixesAligned &&
+        posix.basename(canonical) === posix.basename(normOverride)
+      ) {
+        return canonical;
+      }
     }
   }
 

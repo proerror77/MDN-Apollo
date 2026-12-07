@@ -1899,3 +1899,204 @@ exit 1
     assert.equal(diskRec.components.eigos.ociImage, oci15, `${rt}: disk receipt component ociImage must be oci15`);
   }
 });
+
+// =============================================================================
+// [P1-R3] Outside leaf symlinks pointing into allowedRoots or MDN_AGENTS_PACKS_DIR
+// =============================================================================
+test('P1-R3: validatePackTargetDir and installPackVm reject outside leaf symlinks into allowedRoots or MDN_AGENTS_PACKS_DIR while preserving legitimate nested/alias paths', t => {
+  const rawDir = mkdtempSync(join(tmpdir(), 'apollo-p1-r3-'));
+  const dir = realpathSync(rawDir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const allowedRoot = join(dir, 'allowed');
+  const outsideDir = join(dir, 'outside');
+  const existingAllowedTarget = join(allowedRoot, 'lure-existing');
+  const overrideParent = join(dir, 'override-parent');
+  const overridePacks = join(overrideParent, 'packs');
+  mkdirSync(existingAllowedTarget, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(overrideParent, { recursive: true });
+
+  const packSrc = join(dir, 'pack-src');
+  makeMinimalPackDir(packSrc, { version: '1.0.0', packId: 'r3-pack' });
+  const d1 = sha256('r3-pack-v1');
+  const d2 = sha256('r3-pack-v2');
+
+  // 1. Outside leaf symlink pointing to an EXISTING directory inside allowedRoots -> REJECTED
+  const lureExisting = join(outsideDir, 'lure-link');
+  symlinkSync(existingAllowedTarget, lureExisting);
+  assert.throws(
+    () => validatePackTargetDir(lureExisting, { allowedRoots: [allowedRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.throws(
+    () => installPackVm(packSrc, lureExisting, d1, { allowedRoots: [allowedRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.equal(existsSync(join(outsideDir, '.packs-releases')), false, 'installPackVm must never create .packs-releases outside allowedRoots');
+
+  // 2. Outside leaf symlink pointing to a NONEXISTENT target inside allowedRoots -> REJECTED
+  const lureMissing = join(outsideDir, 'lure-missing');
+  symlinkSync(join(allowedRoot, 'nonexistent-target'), lureMissing);
+  assert.throws(
+    () => validatePackTargetDir(lureMissing, { allowedRoots: [allowedRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.throws(
+    () => installPackVm(packSrc, lureMissing, d1, { allowedRoots: [allowedRoot], env: {} }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.equal(existsSync(join(outsideDir, '.packs-releases')), false, 'installPackVm must never create .packs-releases for broken outside lure symlink');
+
+  // 3. Outside leaf symlink pointing to MDN_AGENTS_PACKS_DIR explicit override (before & after install) -> REJECTED
+  const lureOverride = join(outsideDir, 'lure-ov');
+  symlinkSync(overridePacks, lureOverride);
+  const lureOverrideSameName = join(outsideDir, 'packs');
+  symlinkSync(overridePacks, lureOverrideSameName);
+  const siblingOverrideLure = join(overrideParent, 'lure-sibling');
+  symlinkSync(overridePacks, siblingOverrideLure);
+
+  for (const lure of [lureOverride, lureOverrideSameName, siblingOverrideLure]) {
+    assert.throws(
+      () => validatePackTargetDir(lure, {
+        allowedRoots: [allowedRoot],
+        env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+        allowExplicitOverride: true,
+      }),
+      /outside allowed safe packs roots/i,
+      `Expected outside/sibling override lure ${lure} to be rejected`,
+    );
+    assert.throws(
+      () => installPackVm(packSrc, lure, d1, {
+        allowedRoots: [allowedRoot],
+        env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+      }),
+      /outside allowed safe packs roots/i,
+    );
+  }
+  assert.equal(existsSync(join(outsideDir, '.packs-releases')), false, 'installPackVm must never write .packs-releases outside MDN_AGENTS_PACKS_DIR');
+
+  // Outside leaf symlink pointing to a descendant of MDN_AGENTS_PACKS_DIR -> REJECTED
+  const lureOverrideChild = join(outsideDir, 'lure-ov-child');
+  symlinkSync(join(overridePacks, 'sub'), lureOverrideChild);
+  assert.throws(
+    () => validatePackTargetDir(lureOverrideChild, {
+      allowedRoots: [allowedRoot],
+      env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+      allowExplicitOverride: true,
+    }),
+    /outside allowed safe packs roots/i,
+  );
+
+  // 4. Legitimate exact MDN_AGENTS_PACKS_DIR override (install + upgrade) still PASSES
+  installPackVm(packSrc, overridePacks, d1, {
+    allowedRoots: [allowedRoot],
+    env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+  });
+  installPackVm(packSrc, overridePacks, d2, {
+    allowedRoots: [allowedRoot],
+    env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+  });
+  assert.equal(realpathSync(overridePacks), join(overrideParent, '.packs-releases', d2));
+
+  // Outside leaf symlink pointing to overridePacks AFTER it became a symlink to .packs-releases/<d2> -> STILL REJECTED
+  assert.throws(
+    () => validatePackTargetDir(lureOverride, {
+      allowedRoots: [allowedRoot],
+      env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+      allowExplicitOverride: true,
+    }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.throws(
+    () => validatePackTargetDir(lureOverrideSameName, {
+      allowedRoots: [allowedRoot],
+      env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+      allowExplicitOverride: true,
+    }),
+    /outside allowed safe packs roots/i,
+  );
+  assert.equal(existsSync(join(outsideDir, '.packs-releases')), false);
+
+  // 5. Legitimate nonexistent nested subdirs under allowedRoots & canonical root aliases (incl. macOS /var vs /private/var) PASS
+  assert.equal(
+    validatePackTargetDir('/var/lib/mdn-agents/nested/deep/packs', { env: {} }),
+    '/var/lib/mdn-agents/nested/deep/packs',
+  );
+  const nestedNonexistent = join(allowedRoot, 'nonexistent-a', 'nonexistent-b', 'packs');
+  assert.equal(
+    validatePackTargetDir(nestedNonexistent, { allowedRoots: [allowedRoot], env: {} }),
+    nestedNonexistent,
+  );
+
+  // Portable symlink-prefix alias parity (models /var -> /private/var on all OSes)
+  const aliasBase = join(dir, 'alias-prefix');
+  symlinkSync(dir, aliasBase);
+  const aliasAllowedRoot = join(aliasBase, 'allowed');
+  const aliasNestedTarget = join(aliasAllowedRoot, 'sub1', 'sub2', 'packs');
+  const realNestedTarget = join(allowedRoot, 'sub1', 'sub2', 'packs');
+  assert.equal(
+    validatePackTargetDir(aliasNestedTarget, { allowedRoots: [allowedRoot], env: {} }),
+    aliasNestedTarget,
+  );
+  assert.equal(
+    validatePackTargetDir(realNestedTarget, { allowedRoots: [aliasAllowedRoot], env: {} }),
+    realNestedTarget,
+  );
+
+  // Exact MDN_AGENTS_PACKS_DIR override through canonical parent alias (both directions) PASSES
+  const aliasOverridePacks = join(aliasBase, 'override-parent', 'packs');
+  assert.equal(
+    validatePackTargetDir(aliasOverridePacks, {
+      allowedRoots: [allowedRoot],
+      env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+      allowExplicitOverride: true,
+    }),
+    aliasOverridePacks,
+  );
+  assert.equal(
+    validatePackTargetDir(overridePacks, {
+      allowedRoots: [allowedRoot],
+      env: { MDN_AGENTS_PACKS_DIR: aliasOverridePacks },
+      allowExplicitOverride: true,
+    }),
+    overridePacks,
+  );
+
+  // macOS explicit /var <-> /private/var parity checks
+  if (rawDir !== dir) {
+    const rawAllowedRoot = join(rawDir, 'allowed');
+    const rawNested = join(rawAllowedRoot, 'nested', 'packs');
+    assert.equal(
+      validatePackTargetDir(rawNested, { allowedRoots: [allowedRoot], env: {} }),
+      rawNested,
+    );
+    assert.equal(
+      validatePackTargetDir(join(allowedRoot, 'nested', 'packs'), { allowedRoots: [rawAllowedRoot], env: {} }),
+      join(allowedRoot, 'nested', 'packs'),
+    );
+    const rawOverridePacks = join(rawDir, 'override-parent', 'packs');
+    assert.equal(
+      validatePackTargetDir(rawOverridePacks, {
+        allowedRoots: [allowedRoot],
+        env: { MDN_AGENTS_PACKS_DIR: overridePacks },
+        allowExplicitOverride: true,
+      }),
+      rawOverridePacks,
+    );
+    assert.equal(
+      validatePackTargetDir(overridePacks, {
+        allowedRoots: [allowedRoot],
+        env: { MDN_AGENTS_PACKS_DIR: rawOverridePacks },
+        allowExplicitOverride: true,
+      }),
+      overridePacks,
+    );
+  }
+  if (existsSync('/private/var') && lstatSync('/var').isSymbolicLink()) {
+    assert.equal(
+      validatePackTargetDir('/private/var/lib/mdn-agents/nested/packs', { env: {} }),
+      '/private/var/lib/mdn-agents/nested/packs',
+    );
+  }
+});
