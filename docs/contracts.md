@@ -1,4 +1,4 @@
-# MDN Apollo Cross-Repository Contracts (`v0.9.0`)
+# MDN Apollo Cross-Repository Contracts (`v0.10.0`)
 
 MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, and CLI contracts. It never imports runtime code from `MDN-Foundry`, `MDN-Agents`, or any Solution repository.
 
@@ -140,3 +140,35 @@ All adapters share a common CLI invocation contract:
 - **stdout**: Single JSON receipt:
   `{ target, digest, installation: { instance, storage, release, projection, bindings, runtime, foundryVersion?, ontologyRelease?, definitionDigest?, overlayDigest?, overlayConfigDigest?, components?, health? } }`
 - **stderr**: Operator diagnostics only (no secrets).
+
+---
+
+## 8. Commercial Distribution & IP Protection Contracts (`>=0.10.0 <1.0.0`)
+
+Introduced in `v0.10.0` using zero third-party cryptographic dependencies (`node:crypto`). Full schema examples, CLI workflows, and threat-model boundaries live in [`docs/commercial-protection.md`](commercial-protection.md).
+
+### Offline Ed25519 Commercial License (`mdn-license-v1`)
+- **Modules & CLI**: `license.mjs`, `bin/apollo-license.mjs` (`apollo-license`).
+- **Signing**: Ed25519 over deterministic canonical JSON (`canonicalJson`) of the unsigned payload (including `keyId`, preventing key substitution). Supports single PEM keys or multi-key rotation keyrings with `revokedKeyIds`.
+- **Fields**: `format: "mdn-license-v1"`, `licenseId`, `customer`, `tenantId`, `product`, `edition` (`"commercial" | "enterprise" | "trial"`), `issuedAt`, `notBefore`, `expiresAt`, `gracePeriodHours` (`0..8760`), `entitlements` (boolean feature flags and numeric quotas), `binding` (`mode: "strict" | "advisory" | "unbound"`, `machineFingerprint` via `mdn-host-fingerprint-v1`, `clusterUid`), `keyId`, `signature`.
+- **Fail-Closed Verification Order (`verifyLicense`)**:
+  1. JSON & schema validation (`malformed` -> `deny`).
+  2. Ed25519 signature & keyring/revocation check (`invalid_signature` -> `deny`).
+  3. Caller scope expectations (`expectedProduct`, `expectedCustomer`, `expectedTenantId`, `expectedEdition` -> `binding_mismatch` / `deny`).
+  4. Host/cluster binding via constant-time comparison (`strict` mismatch -> `binding_mismatch` / `deny`, evaluated *before* expiry so transplanted licenses cannot degrade to read-only).
+  5. Validity window & grace period with configurable `clockSkewSeconds` (default `300`): `not_yet_valid` (`deny`), `expired` (`readOnly: true`, `recommendedAccess: "read_only"`), `grace_period` (`valid: true`, `recommendedAccess: "grace_warning"`), or `valid` (`recommendedAccess: "full"`).
+- **Entitlements (`evaluateEntitlement`)**: fails closed whenever `!verification.valid`, a boolean flag is absent/false, or numeric `usage > limit`.
+
+### Per-Customer Envelope-Encrypted Release Bundles (`mdn-sealed-bundle-v1`)
+- **Modules & CLI**: `bundle-crypto.mjs`, `bin/apollo-seal.mjs` (`apollo-seal`).
+- **Binary Container (`MDNSB1\x00\x01`)**: 8-byte magic header + 4-byte big-endian envelope length (`<= 1 MiB`) + UTF-8 canonical JSON envelope + exact raw ciphertext bytes.
+- **Payload Encryption**: Fresh CSPRNG 256-bit DEK and 96-bit IV per bundle using `AES-256-GCM` (128-bit auth tag) authenticated with canonical AAD `{ customer, format: "mdn-sealed-bundle-v1", plaintextSha256, product, tenantId, version }`.
+- **DEK Wrapping (zero plaintext key material in container)**:
+  - `x25519-hkdf-sha256-aes-256-gcm`: per-recipient ephemeral-static X25519 ECDH + HKDF-SHA256 (32-byte random salt + canonical `info` binding ephemeral/recipient key fingerprints, `recipientId`, `product`, `version`, `customer`, `tenantId`) + AES-256-GCM wrap.
+  - `aes-256-gcm-kek`: domain-separated HKDF-SHA256 key derivation from a 32-byte pre-shared KEK + AES-256-GCM wrap for air-gapped KMS/vaults.
+  - All DEKs, ECDH shared secrets, KEK copies, and wrap keys are explicitly zeroized in `finally` blocks.
+- **Encrypt-then-Sign & In-Memory Unsealing**: Vendor Ed25519 publisher signature over the canonical envelope header (including `ciphertextSha256`, `iv`, `authTag`, `ciphertextSize`, `plaintextSha256`, `recipients`, and metadata) is verified *before* any DEK unwrap or decryption; `unsealBundleToBuffer` decrypts and verifies `plaintextSize` and `plaintextSha256` strictly in memory without writing plaintext to disk.
+
+### Commercial Stripped Packaging & Rust Spoke Hardening
+- **`scripts/pack-release.mjs --commercial` (`npm run pack:commercial`)**: excludes `tests/`, `__tests__/`, `*.test.*`, `*.spec.*`, `*.d.ts`/`*.d.mts`/`*.d.cts`, `*.map`, and dev docs (`docs/`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `config.example.json`), enforces a fail-closed post-pack `tar -tzf` audit, and optionally seals the tarball directly for a target customer (`--seal` / `--seal-only`).
+- **`spoke-rs` Release Profile (`spoke-rs/Cargo.toml`)**: release builds compile with `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = true`, and `panic = "abort"`.
