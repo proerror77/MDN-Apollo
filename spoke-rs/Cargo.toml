@@ -1,6 +1,6 @@
 [package]
 name = "apollo-spoke"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Zero-dependency static Rust Pull Agent for MDN Apollo installations"
 license = "Apache-2.0"
