@@ -140,7 +140,7 @@ node bin/apollo-license.mjs inspect --license ./acme-license.json
      "plaintextSha256": "<64-hex>",
      "product": "mdn-apollo",
      "tenantId": "tenant-acme-prod",
-     "version": "0.9.0"
+     "version": "0.10.0"
    }
    ```
    Because customer, tenant, product, version, and plaintext SHA-256 are authenticated as AAD, ciphertext cannot be transplanted across customers, tenants, or versions even if an attacker re-wraps or alters envelope metadata.
@@ -192,10 +192,10 @@ node bin/apollo-seal.mjs keygen --type ed25519 --id pub-2026 --out-dir ./pub-key
 
 # Seal a commercial release archive for customer site(s)
 node bin/apollo-seal.mjs seal \
-  --input ./dist/commercial-packs/mdn-apollo-0.9.0-commercial.tgz \
-  --output ./dist/acme-apollo-0.9.0.mdn-sealed \
+  --input ./dist/commercial-packs/mdn-apollo-0.10.0-commercial.tgz \
+  --output ./dist/acme-apollo-0.10.0.mdn-sealed \
   --product mdn-apollo \
-  --version 0.9.0 \
+  --version 0.10.0 \
   --customer "Acme Corp" \
   --tenant-id tenant-acme-prod \
   --publisher-key ./pub-keys/pub-2026.ed25519.private.pem \
@@ -204,13 +204,13 @@ node bin/apollo-seal.mjs seal \
 
 # Verify publisher signature & ciphertext integrity without decrypting
 node bin/apollo-seal.mjs verify \
-  --bundle ./dist/acme-apollo-0.9.0.mdn-sealed \
+  --bundle ./dist/acme-apollo-0.10.0.mdn-sealed \
   --publisher-key ./pub-keys/pub-2026.ed25519.public.pem \
   --expected-customer "Acme Corp"
 
 # Unseal and verify strictly in memory (omit --output to avoid writing plaintext to disk)
 node bin/apollo-seal.mjs unseal \
-  --bundle ./dist/acme-apollo-0.9.0.mdn-sealed \
+  --bundle ./dist/acme-apollo-0.10.0.mdn-sealed \
   --recipient-key ./site-keys/acme-prod.x25519.private.pem \
   --publisher-key ./pub-keys/pub-2026.ed25519.public.pem \
   --expected-customer "Acme Corp"

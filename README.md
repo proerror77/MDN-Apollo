@@ -1,17 +1,17 @@
 # MDN Apollo
 
-**MDN Apollo** (`v0.9.0`) is the standalone autonomous continuous delivery control plane, Hub/Spoke pull engine, multi-product dependency constraint solver, hardened release governance engine, autonomous wave orchestrator, air-gapped sync toolkit, and strict-CSP Fleet Console UI for the **MDN Platform** ([MDN Foundry](https://github.com/proerror77/MDN-Foundry) + **MDN Apollo** + [MDN Agents](https://github.com/proerror77/MDN-Agents)) and downstream domain Solutions (such as [EIGOS](https://github.com/proerror77/eigos)).
+**MDN Apollo** (`v0.10.0`) is the standalone autonomous continuous delivery control plane, Hub/Spoke pull engine, multi-product dependency constraint solver, hardened release governance engine, autonomous wave orchestrator, air-gapped sync toolkit, commercial IP protection & licensing layer, and strict-CSP Fleet Console UI for the **MDN Platform** ([MDN Foundry](https://github.com/proerror77/MDN-Foundry) + **MDN Apollo** + [MDN Agents](https://github.com/proerror77/MDN-Agents)) and downstream domain Solutions (such as [EIGOS](https://github.com/proerror77/eigos)).
 
 ## MDN Platform Architecture (3-Repo Core + Solutions)
 
 MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, and CLI contracts ([`docs/contracts.md`](docs/contracts.md)) and never imports runtime code from other repositories:
 
 - **MDN Foundry (`proerror77/MDN-Foundry`)** — Generic data-plane, storage, and Ontology runtime engine (`kind: engine`) plus HTTP Ontology/Solution control plane.
-- **MDN Apollo (`proerror77/MDN-Apollo`)** — Enterprise autonomous continuous delivery & fleet control plane (`v0.9.0`), governing releases, recalls, rollouts, health verification, and auditability across VMs, macOS hosts, Kubernetes clusters, and air-gapped sites.
+- **MDN Apollo (`proerror77/MDN-Apollo`)** — Enterprise autonomous continuous delivery & fleet control plane (`v0.10.0`), governing releases, recalls, rollouts, health verification, commercial licensing/sealing, and auditability across VMs, macOS hosts, Kubernetes clusters, and air-gapped sites.
 - **MDN Agents (`proerror77/MDN-Agents`)** — Agent OS runtime (`kind: agent`), workflow/skill packs (`kind: agent-pack`), harness, Evals/Evolve, and proposal-only AI FDE platform.
 - **Solution Repositories (e.g. `proerror77/eigos`)** — Domain Ontologies, overlays, WASM functions, external connectors, Workbench extensions, and verified VM/OCI bundles conforming to [`docs/contracts.md`](docs/contracts.md).
 
-## Core Capabilities (`v0.9.0`)
+## Core Capabilities (`v0.10.0`)
 
 ### 1. High-Scale Hub Control Plane & Storage (`hub.mjs`, `fleet.mjs`, `pg-fleet.mjs`, `reconciler.mjs`, `auth.mjs`)
 - **PostgreSQL 17 HA + SQLite WAL Storage**: Multi-Hub High-Availability PostgreSQL 17 backend (`--database-url` / `APOLLO_DATABASE_URL`) with batched zero-N+1 queries, `pg_advisory_xact_lock` audit-chain serialization, and atomic leader-election leases — plus zero-dependency SQLite WAL (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`) for single-node/CLI/airgap deployments and one-shot SQLite→PostgreSQL migration (`scripts/migrate-sqlite-to-pg.mjs`).
@@ -51,6 +51,11 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Strict-CSP Fleet Console UI (`/console/`)**: Zero inline scripts and zero `innerHTML`, live Hub version badge from `/health`, full installation telemetry (`blockedReason`, `components`, `ociImage`, `continuousHealthySince`, `rollbackStatus`, `healthChecks`, `failedTargetDigest`), and RBAC-aware operator actions (Logout, Pause/Resume, Approve/Reject CR, Halt & Restore wave, on-demand Audit Chain verification).
 - **Publisher Keyring, DNS-Pinned Webhooks & Tamper-Evident Audit Log**: Ed25519 key rotation & instant revocation, HMAC-SHA256 signed outbound webhooks with socket-level DNS-pinned SSRF protection blocking private/metadata/CGNAT/IPv4-mapped IPv6 targets, SHA-256 hash-chained `fleet_events`, and JSON/NDJSON compliance export.
 - **Air-Gapped Offline Sync (`airgap.mjs`)**: Supports both SQLite (`--fleet-db`) and PostgreSQL 17 (`--database-url` / `--pg-schema`) exports, forwards `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and `MDN_OCI_IMAGE` to local adapters, verifies publisher signatures + SHA-256 offline, executes configured live health probes (`--probes-file` / `--health-url`), and produces signed `mdn-fleet-report-v1` receipts for sneakernet Hub ingestion.
+
+### 6. Commercial Distribution & IP Protection (Layer 3) (`license.mjs`, `bundle-crypto.mjs`, `bin/apollo-license.mjs`, `bin/apollo-seal.mjs`, `scripts/pack-release.mjs`)
+- **Offline Ed25519 Commercial Licensing (`mdn-license-v1`)**: Zero-dependency (`node:crypto`) canonical-JSON customer licenses with fail-closed verification (schema -> Ed25519 signature & multi-key rotation/revocation -> scope expectations -> strict/advisory/unbound host `machineFingerprint` or `clusterUid` binding -> validity window & grace period), read-only degradation signaling (`full` / `grace_warning` / `read_only` / `deny`), feature and numeric quota entitlement evaluation (`evaluateEntitlement`), and the `apollo-license` CLI (`keygen`, `fingerprint`, `issue`, `verify`, `inspect`).
+- **Per-Customer Envelope-Encrypted Release Bundles (`mdn-sealed-bundle-v1`)**: Binary container (`MDNSB1\x00\x01`) with AES-256-GCM authenticated encryption bound to canonical customer/tenant/product/version/`plaintextSha256` AAD, X25519 ephemeral-static ECDH + HKDF-SHA256 + AES-256-GCM DEK wrapping (or explicit KEK for air-gapped KMS/vaults) with explicit key-material zeroization, Ed25519 encrypt-then-sign publisher attestation verified before any unwrap or decryption, strict zero-disk-write in-memory unsealing (`unsealBundleToBuffer`), and the `apollo-seal` CLI (`keygen`, `seal`, `verify`, `unseal`).
+- **Commercial Stripped Packaging & Rust Spoke Release Hardening**: `npm run pack:commercial` (`scripts/pack-release.mjs --commercial`) produces commercial tarballs stripped of tests, `.d.ts` declarations, `.map` source maps, and development docs with a fail-closed post-pack `tar -tzf` audit and optional per-customer sealing (`--seal` / `--seal-only`); `spoke-rs` release builds enforce `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = true`, and `panic = "abort"`. See [`docs/commercial-protection.md`](docs/commercial-protection.md) for schema details, CLI examples, and threat-model boundaries.
 
 ## Palantir Apollo Alignment
 
@@ -115,6 +120,19 @@ node airgap.mjs apply --bundle=/mnt/transfer/bundle --installation-id=cust-airga
 node fleet.mjs ingest-report /var/lib/mdn-apollo/fleet.sqlite --report=/mnt/transfer/receipt.json
 ```
 
+### Commercial Licensing, Envelope Sealing & Stripped Packaging
+
+```sh
+# Issue & verify an offline Ed25519 customer license (mdn-license-v1):
+node bin/apollo-license.mjs keygen --out-dir ./keys --key-id license-2026-q4
+node bin/apollo-license.mjs fingerprint --verbose
+node bin/apollo-license.mjs verify --license ./acme-license.json --keyring ./public-keyring.json
+
+# Build a stripped commercial tarball (and optionally seal per customer via mdn-sealed-bundle-v1):
+npm run pack:commercial
+node bin/apollo-seal.mjs verify --bundle ./dist/acme-apollo-0.10.0.mdn-sealed --publisher-key ./pub-keys/pub-2026.ed25519.public.pem
+```
+
 ### Verification & Release Packaging
 
 ```sh
@@ -123,5 +141,6 @@ cargo clippy --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path spoke-rs/Cargo.toml
 helm lint deploy/chart/apollo-hub
 npm run pack:release
+npm run pack:commercial
 node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
 ```

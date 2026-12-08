@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.9.0).
+// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.10.0).
 // Supports PostgreSQL 17 HA backend (--database-url / APOLLO_DATABASE_URL) or zero-dep SQLite (--db / APOLLO_HUB_DB).
 // - /api/v1/* & /metrics : Multi-principal RBAC (viewer/operator/approver/admin) via Bearer token (SHA-256 + timing-safe).
 // - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures (fail-closed, dual-key rotation supported).
@@ -21,9 +21,9 @@ import { computePlanDigest } from './solver.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HUB_VERSION = (() => {
   try {
-    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.9.0';
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.10.0';
   } catch {
-    return '0.9.0';
+    return '0.10.0';
   }
 })();
 const sha256Regex = /^[a-f0-9]{64}$/;
