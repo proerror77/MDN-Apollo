@@ -147,6 +147,107 @@ export async function verifySpokeArtifactRequest(req, digest, registry, nowMs = 
   return { ok: false, reason: 'invalid_spoke_signature' };
 }
 
+const TRANSIENT_STORAGE_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'SQLITE_BUSY',
+  'SQLITE_LOCKED',
+]);
+const INTERNAL_OS_ERROR_CODES = new Set([
+  'EACCES',
+  'EPERM',
+  'ENOSPC',
+  'EROFS',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'EISDIR',
+]);
+
+export function classifyHubError(error) {
+  const msg = typeof error?.message === 'string' ? error.message : 'Internal server error';
+  const errCode = typeof error?.code === 'string' ? error.code : null;
+
+  if (Number.isInteger(error?.statusCode)) {
+    const statusCode = error.statusCode;
+    if (statusCode >= 500) {
+      return {
+        statusCode,
+        message: statusCode === 503 ? 'Service temporarily unavailable' : 'Internal server error',
+        code: statusCode === 503 ? 'service_unavailable' : 'internal_error',
+      };
+    }
+    return {
+      statusCode,
+      message: msg,
+      ...(errCode ? { code: errCode } : {}),
+    };
+  }
+
+  // PostgreSQL SQLSTATE (5-char alphanumeric) or pg DatabaseError metadata
+  const isPgSqlState = Boolean(errCode && /^[0-9A-Z]{5}$/.test(errCode));
+  const isPgUnavailable = isPgSqlState && (
+    errCode.startsWith('08') || // Connection exception
+    errCode.startsWith('53') || // Insufficient resources
+    errCode.startsWith('57')    // Operator intervention / admin shutdown
+  );
+  const isPgError = isPgSqlState || Boolean(error?.severity && error?.routine);
+
+  // Node SQLite errors
+  const isSqliteError = errCode === 'ERR_SQLITE_ERROR' ||
+    error?.errcode !== undefined ||
+    /\bSQLITE_[A-Z_]+\b|database is locked|database is not open|disk I\/O error/i.test(msg);
+  const isSqliteBusy = /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database is not open/i.test(msg) ||
+    error?.errcode === 5 ||
+    error?.errcode === 6;
+
+  // Connection / pool unavailable errors
+  const isConnUnavailable = Boolean(errCode && TRANSIENT_STORAGE_ERROR_CODES.has(errCode)) ||
+    /connection terminated|timeout exceeded when trying to connect|cannot use a pool after calling end|client has encountered a connection error|sorry, too many clients/i.test(msg);
+
+  if (isPgUnavailable || isSqliteBusy || isConnUnavailable) {
+    return {
+      statusCode: 503,
+      message: 'Storage backend temporarily unavailable',
+      code: 'storage_unavailable',
+    };
+  }
+
+  if (
+    isPgError ||
+    isSqliteError ||
+    (errCode && INTERNAL_OS_ERROR_CODES.has(errCode)) ||
+    error instanceof TypeError ||
+    error instanceof ReferenceError ||
+    error instanceof RangeError
+  ) {
+    return {
+      statusCode: 500,
+      message: 'Internal storage error',
+      code: 'internal_error',
+    };
+  }
+
+  if (/signature verification failed|signature_required/i.test(msg)) {
+    return {
+      statusCode: 401,
+      message: msg,
+      ...(errCode ? { code: errCode } : {}),
+    };
+  }
+
+  return {
+    statusCode: 400,
+    message: msg,
+    ...(errCode ? { code: errCode } : {}),
+  };
+}
+
 export function createApolloHubServer({
   dbPath = null,
   databaseUrl = null,
@@ -164,6 +265,9 @@ export function createApolloHubServer({
   reconcileIntervalMs = 0,
   defaultHeartbeatTimeoutSeconds = 0,
   allowLoopbackWebhooks = false,
+  heartbeatAuditCheckpointMs = undefined,
+  maxReportsPerInstallation = undefined,
+  reportRetentionMs = undefined,
   nowFn = () => new Date(),
 }) {
   const authenticator = new ApolloAuthenticator({ operatorToken, principals });
@@ -234,9 +338,18 @@ export function createApolloHubServer({
   };
 
   const storageBackend = databaseUrl ? 'postgresql' : 'sqlite';
+  const registryOpts = {
+    publisherPublicKeys,
+    requireSignature,
+    onEvent,
+    nowFn,
+    ...(heartbeatAuditCheckpointMs !== undefined ? { heartbeatAuditCheckpointMs } : {}),
+    ...(maxReportsPerInstallation !== undefined ? { maxReportsPerInstallation } : {}),
+    ...(reportRetentionMs !== undefined ? { reportRetentionMs } : {}),
+  };
   const registry = databaseUrl
-    ? new PgFleetRegistry(databaseUrl, { schema: pgSchema, publisherPublicKeys, requireSignature, onEvent })
-    : new FleetRegistry(dbPath, { publisherPublicKeys, requireSignature, onEvent });
+    ? new PgFleetRegistry(databaseUrl, { schema: pgSchema, ...registryOpts })
+    : new FleetRegistry(dbPath, registryOpts);
 
   const reconciler = new ApolloReconciler({
     registry,
@@ -265,10 +378,80 @@ export function createApolloHubServer({
   async function evaluateSpokeDirective(installationId, now) {
     const entry = await registry.statusOne(installationId);
     const desiredDigest = entry.desired.archiveDigest;
+    const actualDigest = entry.actual?.archiveDigest ?? null;
+
+    // Evaluate active recalls & revoked publisher keys on the currently running release
+    // BEFORE any `in_sync` noop early return so compromised spokes always receive remediation.
+    if (actualDigest) {
+      const recalls = await registry.listRecalls();
+      const actualRecall = recalls.find(r => r.archiveDigest === actualDigest) ?? null;
+      const actualRel = await registry.getRelease(actualDigest);
+      const actualKeyId = actualRel?.signature?.signature?.keyId ?? null;
+      const actualRevokedReason = actualKeyId
+        ? await registry._isPublisherKeyRevoked(actualKeyId)
+        : false;
+      if (actualRecall || actualRevokedReason) {
+        const compromisedReason = actualRecall
+          ? `running_release_recalled: ${actualRecall.reason}`
+          : `running_release_revoked_key: ${actualKeyId} (${actualRevokedReason})`;
+        const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
+          excludeDigest: actualDigest,
+        });
+        let safeTarget = null;
+        if (desiredDigest && desiredDigest !== actualDigest) {
+          const matchingDesired = safeCandidates.find(
+            rel => rel.archiveDigest === desiredDigest && (hasDeliverableArtifact(rel.archiveDigest) || Boolean(rel.ociImage)),
+          );
+          if (matchingDesired) safeTarget = matchingDesired;
+        }
+        if (!safeTarget) {
+          safeTarget = safeCandidates.find(
+            rel => hasDeliverableArtifact(rel.archiveDigest) || Boolean(rel.ociImage),
+          ) ?? null;
+        }
+        if (safeTarget) {
+          const safeKind = safeTarget.kind ?? 'solution';
+          const safeOciImage = safeTarget.ociImage ?? null;
+          const safeHasArtifact = hasDeliverableArtifact(safeTarget.archiveDigest);
+          return {
+            action: 'rollback',
+            reason: compromisedReason,
+            recalledDigest: actualDigest,
+            kind: safeKind,
+            product: safeTarget.solution,
+            productVersion: safeTarget.solutionVersion,
+            solution: entry.desired.solution,
+            solutionVersion: safeTarget.solutionVersion,
+            archiveDigest: safeTarget.archiveDigest,
+            ...(safeOciImage ? { ociImage: safeOciImage } : {}),
+            artifactPath: safeHasArtifact ? `/spoke/v1/artifacts/${safeTarget.archiveDigest}` : null,
+            migrationMode: safeTarget.migration?.mode ?? defaultMigrationMode(safeKind),
+            reversible: safeTarget.migration ? Boolean(safeTarget.migration.reversible) : true,
+            releaseSignature: safeTarget.signature ?? null,
+          };
+        }
+        if (!entry.paused) {
+          try {
+            await registry.pause(installationId, `quarantined: ${compromisedReason}`);
+          } catch {
+            // Non-fatal if concurrently paused
+          }
+        }
+        return {
+          action: 'recalled',
+          quarantine: true,
+          paused: true,
+          reason: compromisedReason,
+          recalledDigest: actualDigest,
+          archiveDigest: actualDigest,
+        };
+      }
+    }
+
     if (!desiredDigest) {
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
-    if (entry.actual?.archiveDigest === desiredDigest) {
+    if (actualDigest === desiredDigest) {
       if (entry.healthStatus === 'unhealthy' || entry.blockedReason) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
@@ -312,6 +495,7 @@ export function createApolloHubServer({
             ...(ovPlanDigest ? { planDigest: ovPlanDigest } : {}),
             artifactPath: hasOvArtifact ? `/spoke/v1/artifacts/${ovDigest}` : null,
             migrationMode: ovMigrationMode,
+            reversible: ovRel?.migration ? Boolean(ovRel.migration.reversible) : true,
             releaseSignature: ovRel?.signature ?? null,
           };
         } catch (error) {
@@ -325,6 +509,13 @@ export function createApolloHubServer({
         }
       }
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
+    }
+    if (entry.failedTargetDigest && entry.failedTargetDigest === desiredDigest) {
+      return {
+        action: 'blocked',
+        reason: `circuit_breaker: desired digest ${desiredDigest} previously failed/rolled back; resume installation or promote a new release`,
+        archiveDigest: desiredDigest,
+      };
     }
     try {
       const release = await registry.getRelease(desiredDigest);
@@ -394,6 +585,7 @@ export function createApolloHubServer({
         ...(singleStepPlanDigest ? { planDigest: singleStepPlanDigest } : {}),
         artifactPath: hasArtifact ? `/spoke/v1/artifacts/${desiredDigest}` : null,
         migrationMode: gate.migrationMode ?? defaultMigrationMode(relKind),
+        reversible: release?.migration ? Boolean(release.migration.reversible) : true,
         releaseSignature: release?.signature ?? null,
       };
     } catch (error) {
@@ -597,6 +789,42 @@ export function createApolloHubServer({
       const path = url.pathname;
       const method = req.method ?? 'GET';
 
+      if (method === 'GET' && path === '/livez') {
+        return sendJson(res, 200, {
+          ok: true,
+          status: 'live',
+          service: 'mdn-apollo-hub',
+          version: '0.8.0',
+          hubId: reconciler.hubId,
+          now: nowFn().toISOString(),
+        });
+      }
+
+      if (method === 'GET' && path === '/readyz') {
+        try {
+          await registry.ping();
+          return sendJson(res, 200, {
+            ok: true,
+            status: 'ready',
+            service: 'mdn-apollo-hub',
+            version: '0.8.0',
+            storageBackend,
+            hubId: reconciler.hubId,
+            now: nowFn().toISOString(),
+          });
+        } catch {
+          return sendJson(res, 503, {
+            ok: false,
+            status: 'not_ready',
+            error: 'Storage backend unavailable',
+            service: 'mdn-apollo-hub',
+            storageBackend,
+            hubId: reconciler.hubId,
+            now: nowFn().toISOString(),
+          });
+        }
+      }
+
       if (method === 'GET' && path === '/health') {
         return sendJson(res, 200, {
           ok: true,
@@ -612,7 +840,11 @@ export function createApolloHubServer({
       if (method === 'POST' && path === '/spoke/v1/heartbeat') {
         const report = await readJsonBody(req);
         counters.heartbeats += 1;
-        const ingested = await registry.ingestReport(report, { requireSignature: true });
+        const ingested = await registry.ingestReport(report, {
+          requireSignature: true,
+          nowMs: nowFn().getTime(),
+          maxClockSkewMs: SPOKE_AUTH_MAX_SKEW_MS,
+        });
         const directive = await evaluateSpokeDirective(report.installationId, nowFn());
         return sendJson(res, 200, { ingested, directive });
       }
@@ -960,15 +1192,15 @@ export function createApolloHubServer({
 
       return sendJson(res, 404, { error: 'Not found' });
     } catch (error) {
-      const code = error.statusCode ?? (/signature verification failed|signature_required/i.test(error.message) ? 401 : 400);
+      const classified = classifyHubError(error);
       return sendJson(
         res,
-        code,
+        classified.statusCode,
         {
-          error: error.message,
-          ...(error.code ? { code: error.code } : {}),
+          error: classified.message,
+          ...(classified.code ? { code: classified.code } : {}),
         },
-        { closeConnection: !req.complete || code === 413 },
+        { closeConnection: !req.complete || classified.statusCode === 413 || classified.statusCode >= 500 },
       );
     }
   });

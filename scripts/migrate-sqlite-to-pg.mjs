@@ -41,12 +41,16 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
         'installation_id', 'customer', 'stage', 'channel', 'desired_solution', 'desired_solution_version', 'desired_archive_digest',
         'paused', 'pause_reason', 'auto_pause_on_unhealthy', 'require_approval', 'min_approvals',
         'maintenance_window_json', 'components_json', 'desired_overlay_digest', 'desired_overlay_config_digest',
-        'heartbeat_timeout_seconds', 'stale_notified_at', 'public_key_pem', 'secondary_public_key_pem', 'created_at', 'updated_at',
+        'heartbeat_timeout_seconds', 'stale_notified_at', 'public_key_pem', 'secondary_public_key_pem',
+        'continuous_healthy_digest', 'continuous_healthy_since_ms', 'last_heartbeat_at', 'last_heartbeat_at_ms',
+        'last_audit_event_at_ms', 'failed_target_digest', 'created_at', 'updated_at',
       ], r => [
         r.installation_id, r.customer, r.stage, r.channel, r.desired_solution, r.desired_solution_version, r.desired_archive_digest,
         toBool(r.paused), r.pause_reason ?? null, toBool(r.auto_pause_on_unhealthy), toBool(r.require_approval), r.min_approvals ?? 1,
         r.maintenance_window_json ?? null, r.components_json ?? null, r.desired_overlay_digest ?? null, r.desired_overlay_config_digest ?? null,
         r.heartbeat_timeout_seconds ?? null, toIso(r.stale_notified_at), r.public_key_pem ?? null, r.secondary_public_key_pem ?? null,
+        r.continuous_healthy_digest ?? null, r.continuous_healthy_since_ms ?? null, toIso(r.last_heartbeat_at), r.last_heartbeat_at_ms ?? null,
+        r.last_audit_event_at_ms ?? null, r.failed_target_digest ?? null,
         toIso(r.created_at), toIso(r.updated_at),
       ], 'installation_id');
 
@@ -60,10 +64,11 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
 
       await copy('fleet_releases', [
         'archive_digest', 'solution', 'solution_version', 'kind', 'channel', 'foundry_version',
-        'dependencies_json', 'compatibility_json', 'migration_json', 'signature_json', 'registered_at',
+        'dependencies_json', 'compatibility_json', 'migration_json', 'signature_json', 'oci_image', 'registered_at',
       ], r => [
         r.archive_digest, r.solution, r.solution_version, r.kind ?? 'solution', r.channel, r.foundry_version ?? null,
-        r.dependencies_json ?? null, r.compatibility_json ?? null, r.migration_json ?? null, r.signature_json ?? null, toIso(r.registered_at),
+        r.dependencies_json ?? null, r.compatibility_json ?? null, r.migration_json ?? null, r.signature_json ?? null,
+        r.oci_image ?? null, toIso(r.registered_at),
       ], 'archive_digest');
 
       await copy('fleet_recalls', [

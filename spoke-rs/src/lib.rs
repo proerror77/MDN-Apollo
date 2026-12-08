@@ -146,6 +146,7 @@ mod tests {
             archive_digest: digest.clone(),
             artifact_path: None,
             migration_mode: "online".to_string(),
+            reversible: Some(true),
             oci_image: Some(oci),
             release_signature: Some(envelope.clone()),
         };

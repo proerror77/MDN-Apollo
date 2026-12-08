@@ -18,6 +18,7 @@ import {
   requireId,
   requireSpokeSignatureError,
   resolveInstalledAgentsVersion,
+  resolveInstalledFoundryVersion,
   verifyAuditRows,
 } from './fleet-store.mjs';
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
@@ -39,10 +40,29 @@ export class PgFleetRegistry {
     this.publisherPublicKeys = options.publisherPublicKeys ?? null;
     this.requireSignature = Boolean(options.requireSignature);
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
+    this.nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => new Date();
+    const rawCheckpoint = options.heartbeatAuditCheckpointMs ?? process.env.APOLLO_HEARTBEAT_AUDIT_CHECKPOINT_MS;
+    this.heartbeatAuditCheckpointMs = rawCheckpoint !== undefined && rawCheckpoint !== null && rawCheckpoint !== ''
+      ? Math.max(0, Number(rawCheckpoint) || 0)
+      : 3_600_000;
+    const rawMaxReports = options.maxReportsPerInstallation ?? process.env.APOLLO_MAX_REPORTS_PER_INSTALLATION;
+    this.maxReportsPerInstallation = rawMaxReports !== undefined && rawMaxReports !== null && rawMaxReports !== ''
+      ? Math.max(0, Number(rawMaxReports) || 0)
+      : 200;
+    const rawRetention = options.reportRetentionMs ?? process.env.APOLLO_REPORT_RETENTION_MS;
+    this.reportRetentionMs = rawRetention !== undefined && rawRetention !== null && rawRetention !== ''
+      ? Math.max(0, Number(rawRetention) || 0)
+      : 0;
     this.pool = null;
     this._initialized = false;
     this._auditCheckpoint = null;
     this._auditRowsHashed = 0;
+  }
+
+  async ping() {
+    if (!this.pool) throw new Error('PostgreSQL pool not initialized');
+    await this.pool.query('SELECT 1 AS ok');
+    return true;
   }
 
   _t(table) {
@@ -83,6 +103,12 @@ export class PgFleetRegistry {
         stale_notified_at TIMESTAMPTZ,
         public_key_pem TEXT,
         secondary_public_key_pem TEXT,
+        continuous_healthy_digest TEXT,
+        continuous_healthy_since_ms BIGINT,
+        last_heartbeat_at TIMESTAMPTZ,
+        last_heartbeat_at_ms BIGINT,
+        last_audit_event_at_ms BIGINT,
+        failed_target_digest TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -239,6 +265,12 @@ export class PgFleetRegistry {
       );
       ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS oci_image TEXT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_digest TEXT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_since_ms BIGINT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at_ms BIGINT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_audit_event_at_ms BIGINT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS failed_target_digest TEXT;
     `);
     this._initialized = true;
   }
@@ -646,14 +678,14 @@ export class PgFleetRegistry {
 
     await this._withTx(async (client, events) => {
       const exRes = await client.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1 FOR UPDATE`, [archiveDigest]);
-      assertImmutableReleaseMetadata(exRes.rows[0], normalized);
+      const existing = exRes.rows[0] ?? null;
+      assertImmutableReleaseMetadata(existing, normalized);
       await client.query(
         `INSERT INTO ${this._t('fleet_releases')} (
            archive_digest, solution, solution_version, kind, channel, foundry_version,
            dependencies_json, compatibility_json, migration_json, signature_json, oci_image
          ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11)
          ON CONFLICT (archive_digest) DO UPDATE SET
-           channel = EXCLUDED.channel,
            signature_json = COALESCE(EXCLUDED.signature_json, ${this._t('fleet_releases')}.signature_json),
            oci_image = COALESCE(EXCLUDED.oci_image, ${this._t('fleet_releases')}.oci_image)`,
         [
@@ -670,13 +702,14 @@ export class PgFleetRegistry {
           ociImage,
         ],
       );
+      const effectiveChannel = existing ? existing.channel : channel;
       await this._emitEvent(client, events, '__catalog__', 'release_registered', {
         archiveDigest,
         solution,
         solutionVersion,
         kind,
         ...(ociImage ? { ociImage } : {}),
-        channel,
+        channel: effectiveChannel,
         foundryVersion,
         signed: Boolean(signatureEnvelope),
       }, input.actor ?? 'operator');
@@ -877,8 +910,18 @@ export class PgFleetRegistry {
       if (!inst) throw new Error(`Unknown installation: ${installationId}`);
       const recall = await this._getActiveRecall(archiveDigest, client);
       if (recall) throw new Error(`Cannot request change for recalled archive ${archiveDigest} (${recall.reason})`);
-      const minApprovals = Math.max(1, Number(input.minApprovals ?? inst.min_approvals ?? 1));
-      const preventSelf = input.preventSelfApproval === undefined ? true : Boolean(input.preventSelfApproval);
+      const instMinApprovals = Number(inst.min_approvals ?? 1);
+      const requestedMinApprovals = input.minApprovals !== undefined && input.minApprovals !== null
+        ? Number(input.minApprovals)
+        : 1;
+      const minApprovals = Math.max(
+        1,
+        Number.isFinite(instMinApprovals) ? Math.floor(instMinApprovals) : 1,
+        Number.isFinite(requestedMinApprovals) ? Math.floor(requestedMinApprovals) : 1,
+      );
+      const preventSelf = inst.require_approval
+        ? true
+        : (input.preventSelfApproval === undefined ? true : Boolean(input.preventSelfApproval));
       const expiresAt = input.expiresAt ? new Date(Date.parse(input.expiresAt)).toISOString() : null;
       await client.query(
         `INSERT INTO ${this._t('fleet_change_requests')} (
@@ -1031,6 +1074,10 @@ export class PgFleetRegistry {
            desired_overlay_config_digest = COALESCE(EXCLUDED.desired_overlay_config_digest, ${this._t('fleet_installations')}.desired_overlay_config_digest),
            heartbeat_timeout_seconds = COALESCE(EXCLUDED.heartbeat_timeout_seconds, ${this._t('fleet_installations')}.heartbeat_timeout_seconds),
            public_key_pem = COALESCE(EXCLUDED.public_key_pem, ${this._t('fleet_installations')}.public_key_pem),
+           failed_target_digest = CASE
+             WHEN EXCLUDED.desired_archive_digest IS DISTINCT FROM ${this._t('fleet_installations')}.desired_archive_digest THEN NULL
+             ELSE ${this._t('fleet_installations')}.failed_target_digest
+           END,
            updated_at = NOW()`,
         [
           installationId, customer, stage, channel, desiredSolution, input.desiredSolutionVersion.trim(), desiredArchiveDigest,
@@ -1106,7 +1153,7 @@ export class PgFleetRegistry {
         if (recall) throw new Error(`Cannot set desired digest ${desiredArchiveDigest}: release is recalled (${recall.reason})`);
       }
       await client.query(
-        `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, updated_at=NOW() WHERE installation_id=$3`,
+        `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, failed_target_digest=NULL, updated_at=NOW() WHERE installation_id=$3`,
         [input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId],
       );
       await this._emitEvent(client, events, installationId, 'desired_updated', { desiredSolutionVersion: input.desiredSolutionVersion.trim(), desiredArchiveDigest }, input.actor ?? 'operator');
@@ -1129,7 +1176,80 @@ export class PgFleetRegistry {
     return this.statusOne(installationId);
   }
 
-  async ingestReport(rawReport, { requireSignature = false } = {}) {
+  async _pruneInstallationReports(client, installationId, nowMs) {
+    if (this.maxReportsPerInstallation > 0) {
+      await client.query(
+        `DELETE FROM ${this._t('fleet_reports')}
+         WHERE installation_id = $1
+           AND id NOT IN (
+             SELECT id FROM ${this._t('fleet_reports')}
+             WHERE installation_id = $1
+             ORDER BY reported_at_ms DESC, received_at DESC
+             LIMIT $2
+           )`,
+        [installationId, Math.max(1, Math.floor(this.maxReportsPerInstallation))],
+      );
+    }
+    if (this.reportRetentionMs > 0) {
+      const cutoffMs = nowMs - this.reportRetentionMs;
+      await client.query(
+        `DELETE FROM ${this._t('fleet_reports')}
+         WHERE installation_id = $1
+           AND reported_at_ms < $2
+           AND id NOT IN (
+             SELECT id FROM ${this._t('fleet_reports')}
+             WHERE installation_id = $1
+             ORDER BY reported_at_ms DESC, received_at DESC
+             LIMIT 1
+           )`,
+        [installationId, cutoffMs],
+      );
+    }
+  }
+
+  async pruneReports({ installationId = null, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs, nowMs = this.nowFn().getTime() } = {}) {
+    return this._withTx(async (client) => {
+      const ids = installationId
+        ? [requireId(installationId, 'installationId')]
+        : (await client.query(`SELECT installation_id FROM ${this._t('fleet_installations')}`)).rows.map(r => r.installation_id);
+      let deleted = 0;
+      for (const id of ids) {
+        if (maxPerInstallation > 0) {
+          const res = await client.query(
+            `DELETE FROM ${this._t('fleet_reports')}
+             WHERE installation_id = $1
+               AND id NOT IN (
+                 SELECT id FROM ${this._t('fleet_reports')}
+                 WHERE installation_id = $1
+                 ORDER BY reported_at_ms DESC, received_at DESC
+                 LIMIT $2
+               )`,
+            [id, Math.max(1, Math.floor(maxPerInstallation))],
+          );
+          deleted += Number(res.rowCount ?? 0);
+        }
+        if (olderThanMs > 0) {
+          const cutoffMs = nowMs - olderThanMs;
+          const res = await client.query(
+            `DELETE FROM ${this._t('fleet_reports')}
+             WHERE installation_id = $1
+               AND reported_at_ms < $2
+               AND id NOT IN (
+                 SELECT id FROM ${this._t('fleet_reports')}
+                 WHERE installation_id = $1
+                 ORDER BY reported_at_ms DESC, received_at DESC
+                 LIMIT 1
+               )`,
+            [id, cutoffMs],
+          );
+          deleted += Number(res.rowCount ?? 0);
+        }
+      }
+      return { deleted };
+    });
+  }
+
+  async ingestReport(rawReport, { requireSignature = false, nowMs = undefined, maxClockSkewMs = 5 * 60 * 1000 } = {}) {
     const report = validateFleetReport(rawReport);
     const txOut = await this._withTx(async (client, events) => {
       const instRes = await client.query(
@@ -1158,7 +1278,7 @@ export class PgFleetRegistry {
       }
 
       const prevRes = await client.query(
-        `SELECT reported_at, reported_at_ms, report_digest FROM ${this._t('fleet_reports')}
+        `SELECT reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason FROM ${this._t('fleet_reports')}
          WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 1`,
         [report.installationId],
       );
@@ -1166,6 +1286,17 @@ export class PgFleetRegistry {
       const digest = reportDigest(report);
       const reportedAtMs = Date.parse(report.reportedAt);
       const normalizedReportedAt = new Date(reportedAtMs).toISOString();
+      const refNowMs = nowMs !== undefined && nowMs !== null ? Number(nowMs) : this.nowFn().getTime();
+      if (maxClockSkewMs !== null && maxClockSkewMs !== undefined && Number.isFinite(Number(maxClockSkewMs)) && Number(maxClockSkewMs) >= 0) {
+        if (Math.abs(reportedAtMs - refNowMs) > Number(maxClockSkewMs)) {
+          const err = new Error(
+            `Fleet report reportedAt (${normalizedReportedAt}) outside allowed clock skew window (±${Math.round(Number(maxClockSkewMs) / 1000)}s)`,
+          );
+          err.statusCode = 400;
+          err.code = 'clock_skew';
+          throw err;
+        }
+      }
       if (prev && reportedAtMs < Number(prev.reported_at_ms)) {
         throw new Error(`Stale fleet report rejected (${normalizedReportedAt} < ${new Date(prev.reported_at).toISOString()})`);
       }
@@ -1173,20 +1304,97 @@ export class PgFleetRegistry {
         return { duplicate: true, digest };
       }
 
+      const activeRecalls = await this._activeRecallsSet(client);
+      const normalizedLastVerifiedAt = report.health.lastVerifiedAt
+        ? new Date(Date.parse(report.health.lastVerifiedAt)).toISOString()
+        : null;
+      const actualJson = JSON.stringify(report.actual);
+      const nextReportRow = {
+        actual_json: report.actual,
+        health_status: report.health.status,
+        last_verified_at: normalizedLastVerifiedAt,
+        blocked_reason: report.blockedReason ?? null,
+      };
+      const prevActual = prev ? parseMaybeJson(prev.actual_json, {}) : null;
+      const prevDrift = prev ? computeDrift(inst, prev, activeRecalls) : null;
+      const nextDrift = computeDrift(inst, nextReportRow, activeRecalls);
+      const isSteadyStateInSync = Boolean(
+        prev &&
+        prevDrift === 'in_sync' &&
+        nextDrift === 'in_sync' &&
+        !inst.stale_notified_at &&
+        prev.health_status === report.health.status &&
+        (prev.blocked_reason ?? null) === (report.blockedReason ?? null) &&
+        (prevActual?.solution ?? null) === (report.actual.solution ?? null) &&
+        (prevActual?.solutionVersion ?? null) === (report.actual.solutionVersion ?? null) &&
+        (prevActual?.archiveDigest ?? null) === (report.actual.archiveDigest ?? null) &&
+        (prevActual?.overlayDigest ?? null) === (report.actual.overlayDigest ?? null) &&
+        (prevActual?.overlayConfigDigest ?? null) === (report.actual.overlayConfigDigest ?? null) &&
+        !report.health.checks?._rolloutInProgress,
+      );
+      const lastAuditMs = inst.last_audit_event_at_ms !== null && inst.last_audit_event_at_ms !== undefined
+        ? Number(inst.last_audit_event_at_ms)
+        : null;
+      const checkpointDue = this.heartbeatAuditCheckpointMs > 0 &&
+        (lastAuditMs === null || (reportedAtMs - lastAuditMs) >= this.heartbeatAuditCheckpointMs);
+      const shouldAudit = !isSteadyStateInSync || checkpointDue;
+
       const id = randomUUID();
       await client.query(
         `INSERT INTO ${this._t('fleet_reports')} (
            id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, report_digest, signature_valid
          ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10)`,
         [
-          id, report.installationId, normalizedReportedAt, reportedAtMs, JSON.stringify(report.actual),
-          report.health.status, report.health.lastVerifiedAt ? new Date(Date.parse(report.health.lastVerifiedAt)).toISOString() : null,
+          id, report.installationId, normalizedReportedAt, reportedAtMs, actualJson,
+          report.health.status, normalizedLastVerifiedAt,
           report.blockedReason ?? null, digest, signatureValid,
         ],
       );
-      await this._emitEvent(client, events, report.installationId, 'report_ingested', {
-        id, digest, healthStatus: report.health.status, blockedReason: report.blockedReason ?? null,
-      }, 'spoke');
+      let auditRecorded = false;
+      if (shouldAudit) {
+        await this._emitEvent(client, events, report.installationId, 'report_ingested', {
+          id,
+          digest,
+          healthStatus: report.health.status,
+          blockedReason: report.blockedReason ?? null,
+          ...(isSteadyStateInSync ? { checkpoint: true } : {}),
+        }, 'spoke');
+        auditRecorded = true;
+      }
+
+      const isHealthyVerified =
+        report.health.status === 'healthy' &&
+        Boolean(normalizedLastVerifiedAt) &&
+        !report.blockedReason &&
+        Boolean(report.actual.archiveDigest);
+      let nextContinuousDigest = null;
+      let nextContinuousSinceMs = null;
+      if (isHealthyVerified) {
+        if (
+          inst.continuous_healthy_digest === report.actual.archiveDigest &&
+          inst.continuous_healthy_since_ms !== null &&
+          inst.continuous_healthy_since_ms !== undefined
+        ) {
+          nextContinuousDigest = inst.continuous_healthy_digest;
+          nextContinuousSinceMs = Number(inst.continuous_healthy_since_ms);
+        } else {
+          nextContinuousDigest = report.actual.archiveDigest;
+          nextContinuousSinceMs = reportedAtMs;
+        }
+      }
+
+      const blockedStr = report.blockedReason ?? '';
+      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked):/.test(blockedStr);
+      const isFailedDesiredTarget = Boolean(
+        inst.desired_archive_digest &&
+        report.actual.archiveDigest !== inst.desired_archive_digest &&
+        (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
+      );
+      const nextFailedTargetDigest = isFailedDesiredTarget
+        ? inst.desired_archive_digest
+        : (inst.desired_archive_digest && report.actual.archiveDigest === inst.desired_archive_digest && report.health.status === 'healthy' && !report.blockedReason
+          ? null
+          : (inst.failed_target_digest ?? null));
 
       const mergedComponents = {
         ...parseMaybeJson(inst.components_json, {}),
@@ -1197,14 +1405,33 @@ export class PgFleetRegistry {
         `UPDATE ${this._t('fleet_installations')}
          SET stale_notified_at = NULL,
              components_json = COALESCE($1::jsonb, components_json),
+             continuous_healthy_digest = $2,
+             continuous_healthy_since_ms = $3,
+             last_heartbeat_at = $4,
+             last_heartbeat_at_ms = $5,
+             last_audit_event_at_ms = COALESCE($6, last_audit_event_at_ms),
+             failed_target_digest = $7,
              updated_at = NOW()
-         WHERE installation_id = $2`,
-        [hasMerged ? JSON.stringify(mergedComponents) : null, report.installationId],
+         WHERE installation_id = $8`,
+        [
+          hasMerged ? JSON.stringify(mergedComponents) : null,
+          nextContinuousDigest,
+          nextContinuousSinceMs,
+          normalizedReportedAt,
+          reportedAtMs,
+          auditRecorded ? reportedAtMs : null,
+          nextFailedTargetDigest,
+          report.installationId,
+        ],
       );
 
+      await this._pruneInstallationReports(client, report.installationId, refNowMs);
+
       let autoPaused = false;
-      if (inst.auto_pause_on_unhealthy && !inst.paused && (report.health.status === 'unhealthy' || report.blockedReason)) {
-        const autoReason = `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;
+      if (!inst.paused && (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))) {
+        const autoReason = isRollbackCircuitBreak && !inst.auto_pause_on_unhealthy
+          ? `circuit_breaker: ${blockedStr}`
+          : `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;
         await client.query(
           `UPDATE ${this._t('fleet_installations')} SET paused=TRUE, pause_reason=$1, updated_at=NOW() WHERE installation_id=$2`,
           [autoReason, report.installationId],
@@ -1212,7 +1439,7 @@ export class PgFleetRegistry {
         await this._emitEvent(client, events, report.installationId, 'auto_paused', { reason: autoReason, reportId: id }, 'system');
         autoPaused = true;
       }
-      return { duplicate: false, id, digest, autoPaused };
+      return { duplicate: false, id, digest, autoPaused, auditRecorded };
     });
     return { ...txOut, status: await this.statusOne(report.installationId) };
   }
@@ -1235,13 +1462,73 @@ export class PgFleetRegistry {
     requireId(installationId, 'installationId');
     await this._withTx(async (client, events) => {
       const res = await client.query(
-        `UPDATE ${this._t('fleet_installations')} SET paused=FALSE, pause_reason=NULL, updated_at=NOW() WHERE installation_id=$1`,
+        `UPDATE ${this._t('fleet_installations')} SET paused=FALSE, pause_reason=NULL, failed_target_digest=NULL, updated_at=NOW() WHERE installation_id=$1`,
         [installationId],
       );
       if (res.rowCount === 0) throw new Error(`Unknown installation: ${installationId}`);
       await this._emitEvent(client, events, installationId, 'resumed', {}, actor);
     });
     return this.statusOne(installationId);
+  }
+
+  async listSafeFallbackReleases(installationId, { excludeDigest = null } = {}) {
+    const entry = await this.statusOne(installationId);
+    const recalls = await this._activeRecallsSet();
+    const revokedKeys = new Set(
+      (await this.listPublisherKeys()).filter(k => k.status === 'revoked').map(k => k.keyId),
+    );
+    const isSafe = (rel) => {
+      if (!rel || !rel.archiveDigest) return false;
+      if (excludeDigest && rel.archiveDigest === excludeDigest) return false;
+      if (recalls.has(rel.archiveDigest) || rel.recalled) return false;
+      if (rel.solution !== entry.desired.solution) return false;
+      if (CHANNEL_ORDER[rel.channel] < CHANNEL_ORDER[entry.channel]) return false;
+      if (this.requireSignature && !rel.signed) return false;
+      if (rel.signature?.signature?.keyId && revokedKeys.has(rel.signature.signature.keyId)) {
+        return false;
+      }
+      return true;
+    };
+
+    const ordered = [];
+    const seen = new Set();
+    const addCandidate = (rel) => {
+      if (!isSafe(rel) || seen.has(rel.archiveDigest)) return;
+      seen.add(rel.archiveDigest);
+      ordered.push(rel);
+    };
+
+    const priorRes = await this.pool.query(
+      `SELECT actual_json, health_status, last_verified_at FROM ${this._t('fleet_reports')}
+       WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 100`,
+      [installationId],
+    );
+    for (const row of priorRes.rows) {
+      if (row.health_status !== 'healthy' || !row.last_verified_at) continue;
+      const actual = parseMaybeJson(row.actual_json, {});
+      if (!actual?.archiveDigest || actual.archiveDigest === excludeDigest) continue;
+      const rel = await this.getRelease(actual.archiveDigest);
+      if (rel) addCandidate(rel);
+    }
+
+    const catalog = (await this.listReleases({ solution: entry.desired.solution }))
+      .filter(isSafe)
+      .sort((a, b) => {
+        const sa = parseSemver(a.solutionVersion);
+        const sb = parseSemver(b.solutionVersion);
+        if (sa && sb) return compareSemver(sb, sa);
+        return String(b.registeredAt ?? '').localeCompare(String(a.registeredAt ?? ''));
+      });
+    const curVer = entry.actual?.solutionVersion ? parseSemver(entry.actual.solutionVersion) : null;
+    if (curVer) {
+      for (const rel of catalog) {
+        const sv = parseSemver(rel.solutionVersion);
+        if (sv && compareSemver(sv, curVer) < 0) addCandidate(rel);
+      }
+    }
+    for (const rel of catalog) addCandidate(rel);
+
+    return ordered;
   }
 
   async checkGate(installationId, options = {}) {
@@ -1361,9 +1648,16 @@ export class PgFleetRegistry {
         throw new Error(`Promotion blocked: plan step ${step.product} channel ${stepRel.channel} cannot promote to ${entry.channel} channel installation`);
       }
       if (stepRel.compatibility?.foundry) {
-        const fVer = stepRel.foundryVersion ?? plannedVersions.get('mdn-foundry') ?? entry.actual?.foundryVersion ?? entry.components?.['mdn-foundry']?.version ?? null;
-        if (fVer && !satisfiesRange(fVer, stepRel.compatibility.foundry)) {
-          throw new Error(`Promotion blocked: plan step ${step.product} foundryVersion ${fVer} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`);
+        const fVer = resolveInstalledFoundryVersion(entry, plannedVersions);
+        if (!fVer) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} lacks installed or planned mdn-foundry version required by compatibility.foundry ${stepRel.compatibility.foundry}`,
+          );
+        }
+        if (!satisfiesRange(fVer, stepRel.compatibility.foundry)) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} foundryVersion ${fVer} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`,
+          );
         }
       }
       const stepKind = stepRel.kind ?? step.kind ?? 'solution';
@@ -1822,18 +2116,19 @@ export class PgFleetRegistry {
 
   async getContinuousHealthySinceMs(installationId, archiveDigest) {
     const res = await this.pool.query(
-      `SELECT reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason FROM ${this._t('fleet_reports')}
-       WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 50`,
+      `SELECT continuous_healthy_digest, continuous_healthy_since_ms FROM ${this._t('fleet_installations')} WHERE installation_id=$1`,
       [installationId],
     );
-    let earliest = null;
-    for (const r of res.rows) {
-      const actual = parseMaybeJson(r.actual_json, {});
-      if (actual.archiveDigest === archiveDigest && r.health_status === 'healthy' && Boolean(r.last_verified_at) && !r.blocked_reason) {
-        earliest = Number(r.reported_at_ms);
-      } else break;
+    const inst = res.rows[0];
+    if (!inst) return null;
+    if (
+      inst.continuous_healthy_digest === archiveDigest &&
+      inst.continuous_healthy_since_ms !== null &&
+      inst.continuous_healthy_since_ms !== undefined
+    ) {
+      return Number(inst.continuous_healthy_since_ms);
     }
-    return earliest;
+    return null;
   }
 
   async recordStaleObservation(installationId, ageSeconds, timeoutSeconds) {
@@ -1897,6 +2192,10 @@ export class PgFleetRegistry {
       components: parseMaybeJson(inst.components_json, null),
       heartbeatTimeoutSeconds: inst.heartbeat_timeout_seconds ?? null,
       staleNotifiedAt: inst.stale_notified_at ? new Date(inst.stale_notified_at).toISOString() : null,
+      continuousHealthySinceMs: inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
+        ? Number(inst.continuous_healthy_since_ms)
+        : null,
+      failedTargetDigest: inst.failed_target_digest ?? null,
       spokeKeyRotationInProgress: Boolean(inst.secondary_public_key_pem),
       drift: computeDrift(inst, latest, recalls),
     };

@@ -147,6 +147,7 @@ console.log(JSON.stringify({
       '--solution=eigos',
       '--desired-version=0.2.0',
       `--desired-digest=${d1}`,
+      '--components={"mdn-foundry":{"version":"0.11.1"}}',
     );
   }
 
@@ -159,6 +160,7 @@ console.log(JSON.stringify({
     '--solution=eigos',
     '--desired-version=0.2.0',
     `--desired-digest=${d1}`,
+    '--components={"mdn-foundry":{"version":"0.11.1"}}',
     `--public-key=${pubB}`,
     '--auto-pause',
   );
@@ -172,6 +174,7 @@ console.log(JSON.stringify({
     '--solution=eigos',
     '--desired-version=0.2.0',
     `--desired-digest=${d1}`,
+    '--components={"mdn-foundry":{"version":"0.11.1"}}',
   );
 
   // 1. Channel gate: dev-channel archive can plan on dev, but MUST be blocked on staging (rc) and production (release)
