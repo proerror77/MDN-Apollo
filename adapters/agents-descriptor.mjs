@@ -775,6 +775,16 @@ export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
     : DEFAULT_AGENT_PACK_CONFIG.verifyEndpoint;
   const validatedVerifyEndpoint = validateVerifyEndpoint(rawVerifyEndpoint);
 
+  const launchdLabelsRaw = Array.isArray(vmSpec.launchdLabels) && vmSpec.launchdLabels.length > 0
+    ? vmSpec.launchdLabels.map(raw => {
+      const label = String(raw ?? '').trim();
+      if (!/^[a-zA-Z0-9._-]{1,128}$/.test(label)) {
+        throw new Error(`Invalid launchd label: ${label}`);
+      }
+      return label;
+    })
+    : null;
+
   return {
     solution,
     solutionVersion,
@@ -786,6 +796,7 @@ export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
     rolloutDescriptor: rolloutRelPath,
     vm: {
       systemdUnits,
+      ...(launchdLabelsRaw ? { launchdLabels: launchdLabelsRaw } : {}),
       shellRunner: vmSpec.shellRunner ?? null,
       installRoot: vmSpec.installRoot ?? '/opt/mdn-agents',
     },

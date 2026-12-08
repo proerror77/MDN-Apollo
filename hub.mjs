@@ -19,6 +19,13 @@ import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const HUB_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.8.1';
+  } catch {
+    return '0.8.1';
+  }
+})();
 const sha256Regex = /^[a-f0-9]{64}$/;
 const MAX_JSON_BYTES = 1024 * 1024;
 const DEFAULT_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -327,7 +334,91 @@ export function createApolloHubServer({
     return { ok: true, stat: stAfter, fromCache: false };
   }
 
+  // O(1) cached/incremental audit-chain status updated on audit writes and explicit `/api/v1/audit/verify`.
+  // Keeps `/metrics` and `/api/v1/overview` strictly O(1) with zero synchronous full-table scans.
+  const auditChainStatus = {
+    valid: true,
+    verified: false,
+    status: 'tracked',
+    checked: 0,
+    lastSeq: 0,
+    headHash: 'GENESIS',
+    brokenAtSeq: null,
+    reason: null,
+    verifiedAt: null,
+    updatedAt: null,
+  };
+
+  function updateAuditStatusFromEvent(event) {
+    if (!event) return;
+    const seq = Number(event.seq) || 0;
+    const nowIso = nowFn().toISOString();
+    if (auditChainStatus.valid !== false) {
+      if (
+        auditChainStatus.lastSeq > 0 &&
+        seq === auditChainStatus.lastSeq + 1 &&
+        event.prevHash &&
+        auditChainStatus.headHash &&
+        event.prevHash !== auditChainStatus.headHash
+      ) {
+        auditChainStatus.valid = false;
+        auditChainStatus.status = 'broken';
+        auditChainStatus.brokenAtSeq = seq;
+        auditChainStatus.reason = 'prev_hash_mismatch';
+      } else {
+        if (seq > auditChainStatus.lastSeq) {
+          auditChainStatus.lastSeq = seq;
+          if (event.eventHash) auditChainStatus.headHash = event.eventHash;
+        }
+        auditChainStatus.checked = Math.max(auditChainStatus.checked + 1, seq);
+        auditChainStatus.status = auditChainStatus.verified ? 'incremental' : 'tracked';
+      }
+    }
+    auditChainStatus.updatedAt = nowIso;
+  }
+
+  function recordExplicitAuditVerification(result) {
+    const nowIso = nowFn().toISOString();
+    auditChainStatus.valid = Boolean(result.valid);
+    auditChainStatus.verified = true;
+    auditChainStatus.status = result.valid ? 'verified' : 'broken';
+    auditChainStatus.checked = Number(result.checked) || 0;
+    if (result.headHash) auditChainStatus.headHash = result.headHash;
+    if (registry._auditCheckpoint?.lastSeq) {
+      auditChainStatus.lastSeq = registry._auditCheckpoint.lastSeq;
+    }
+    auditChainStatus.brokenAtSeq = result.brokenAtSeq ?? null;
+    auditChainStatus.reason = result.reason ?? null;
+    auditChainStatus.verifiedAt = nowIso;
+    auditChainStatus.updatedAt = nowIso;
+  }
+
+  function getCachedAuditChain() {
+    const cp = registry._auditCheckpoint;
+    if (auditChainStatus.valid !== false && cp && cp.lastSeq >= auditChainStatus.lastSeq && cp.lastSeq > 0) {
+      auditChainStatus.lastSeq = cp.lastSeq;
+      auditChainStatus.headHash = cp.headHash;
+      auditChainStatus.checked = Math.max(auditChainStatus.checked, cp.checkedCount);
+      auditChainStatus.verified = true;
+      if (auditChainStatus.status === 'tracked') {
+        auditChainStatus.status = 'verified';
+      }
+    }
+    return {
+      valid: auditChainStatus.valid,
+      verified: auditChainStatus.verified,
+      status: auditChainStatus.status,
+      checked: auditChainStatus.checked,
+      headHash: auditChainStatus.headHash,
+      ...(auditChainStatus.brokenAtSeq !== null ? { brokenAtSeq: auditChainStatus.brokenAtSeq } : {}),
+      ...(auditChainStatus.reason !== null ? { reason: auditChainStatus.reason } : {}),
+      verifiedAt: auditChainStatus.verifiedAt,
+      updatedAt: auditChainStatus.updatedAt,
+    };
+  }
+
   const onEvent = (event) => {
+    updateAuditStatusFromEvent(event);
     const p = dispatchEventWebhooks({
       registry,
       event,
@@ -598,31 +689,13 @@ export function createApolloHubServer({
     }
   }
 
-  async function buildOverview(principal = null) {
-    const [
-      installations,
-      releases,
-      recalls,
-      freezes,
-      changeRequests,
-      waves,
-      channelRules,
-      publisherKeys,
-      webhooks,
-      auditChain,
-      events,
-    ] = await Promise.all([
+  async function buildMetricsSnapshot() {
+    const [installations, recalls, freezes, changeRequests, waves] = await Promise.all([
       registry.status(),
-      registry.listReleases(),
       registry.listRecalls(),
       registry.listFreezes(),
       registry.listChangeRequests(),
       registry.listWaves(),
-      registry.listChannelRules(),
-      registry.listPublisherKeys(),
-      registry.listWebhooks({ redactSecret: true }),
-      registry.verifyAuditChain(),
-      registry.listEvents({ limit: 50 }),
     ]);
     const summary = {
       totalInstallations: installations.length,
@@ -637,6 +710,53 @@ export function createApolloHubServer({
       activeWaves: waves.filter(w => ['pending', 'rolling', 'soaking'].includes(w.state)).length,
     };
     return {
+      summary,
+      installations,
+      waves,
+      changeRequests,
+      auditChain: getCachedAuditChain(),
+    };
+  }
+
+  async function buildOverview(principal = null) {
+    const [
+      installations,
+      releases,
+      recalls,
+      freezes,
+      changeRequests,
+      waves,
+      channelRules,
+      publisherKeys,
+      webhooks,
+      events,
+    ] = await Promise.all([
+      registry.status(),
+      registry.listReleases(),
+      registry.listRecalls(),
+      registry.listFreezes(),
+      registry.listChangeRequests(),
+      registry.listWaves(),
+      registry.listChannelRules(),
+      registry.listPublisherKeys(),
+      registry.listWebhooks({ redactSecret: true }),
+      registry.listEvents({ limit: 50 }),
+    ]);
+    const auditChain = getCachedAuditChain();
+    const summary = {
+      totalInstallations: installations.length,
+      inSync: installations.filter(i => i.drift === 'in_sync').length,
+      outdated: installations.filter(i => i.drift === 'outdated' || i.drift === 'overlay_outdated').length,
+      paused: installations.filter(i => i.paused).length,
+      stale: installations.filter(i => Boolean(i.staleNotifiedAt)).length,
+      unhealthyOrBlocked: installations.filter(i => i.drift === 'unhealthy' || i.drift === 'blocked' || i.drift === 'recalled').length,
+      activeRecalls: recalls.length,
+      activeFreezes: freezes.length,
+      pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
+      activeWaves: waves.filter(w => ['pending', 'rolling', 'soaking'].includes(w.state)).length,
+    };
+    return {
+      version: HUB_VERSION,
       principal,
       storageBackend,
       summary,
@@ -794,7 +914,7 @@ export function createApolloHubServer({
           ok: true,
           status: 'live',
           service: 'mdn-apollo-hub',
-          version: '0.8.1',
+          version: HUB_VERSION,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
         });
@@ -807,7 +927,7 @@ export function createApolloHubServer({
             ok: true,
             status: 'ready',
             service: 'mdn-apollo-hub',
-            version: '0.8.1',
+            version: HUB_VERSION,
             storageBackend,
             hubId: reconciler.hubId,
             now: nowFn().toISOString(),
@@ -829,7 +949,7 @@ export function createApolloHubServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
-          version: '0.8.1',
+          version: HUB_VERSION,
           storageBackend,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
@@ -890,12 +1010,12 @@ export function createApolloHubServer({
         return serveUi(path, res);
       }
 
-      // --- Prometheus Metrics (viewer+) ---
+      // --- Prometheus Metrics (viewer+, strictly O(1) cached audit status) ---
       if (method === 'GET' && path === '/metrics') {
         const principal = authenticator.authenticate(req);
         if (!principal) return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' });
         if (!requirePerm(principal, 'read', res)) return;
-        const text = renderPrometheusMetrics(await buildOverview(principal), counters);
+        const text = renderPrometheusMetrics(await buildMetricsSnapshot(), counters);
         res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
         return res.end(text);
       }
@@ -1107,7 +1227,12 @@ export function createApolloHubServer({
         if (method === 'POST' && waveHalt) {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 200, await registry.haltWave(decodeURIComponent(waveHalt[1]), body.reason));
+          const restoreDesired = body.restoreDesired === undefined ? true : Boolean(body.restoreDesired);
+          const includeCompleted = Boolean(body.includeCompleted);
+          return sendJson(res, 200, await registry.haltWave(decodeURIComponent(waveHalt[1]), body.reason, {
+            restoreDesired,
+            includeCompleted,
+          }));
         }
 
         if (method === 'POST' && path === '/api/v1/solve') {
@@ -1164,7 +1289,9 @@ export function createApolloHubServer({
         if (method === 'GET' && path === '/api/v1/audit/verify') {
           if (!requirePerm(principal, 'read', res)) return;
           const full = url.searchParams.get('incremental') !== 'true';
-          return sendJson(res, 200, await registry.verifyAuditChain({ full }));
+          const result = await registry.verifyAuditChain({ full });
+          recordExplicitAuditVerification(result);
+          return sendJson(res, 200, result);
         }
         if (method === 'GET' && path === '/api/v1/audit/export') {
           if (!requirePerm(principal, 'read', res)) return;

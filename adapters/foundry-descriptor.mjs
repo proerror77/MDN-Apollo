@@ -1,0 +1,720 @@
+#!/usr/bin/env node
+// Shared zero-dependency descriptor, topology config, archive extraction, and HTTP control-plane
+// helpers for native MDN-Foundry Engine (`kind: engine`) and Foundry Ontology/Solution/Overlay/Function
+// (`kind: solution | overlay | function`) adapters.
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import process from 'node:process';
+import { assertNoSymlinksRecursive, resolveSafeRelativePath } from './agents-descriptor.mjs';
+import { resolveLaunchdDomain, validateLaunchdLabel } from './launchd/launchd-helper.mjs';
+
+const SHA256_REGEX = /^[a-f0-9]{64}$/;
+const UNIT_NAME_REGEX = /^[a-zA-Z0-9@_][a-zA-Z0-9@_.:-]{0,127}$/;
+const INSTANCE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+const ALLOWED_ROLES = new Set(['indexer', 'worker', 'gateway', 'mcp', 'engine', 'custom']);
+const DEFAULT_ROLLING_ORDER = ['indexer', 'worker', 'gateway', 'mcp', 'engine', 'custom'];
+
+export const DEFAULT_CONTROL_PLANE_ENDPOINTS = {
+  health: '/health',
+  installedSolutionViews: '/ontology/services/installed_solution_views',
+  appliedComponents: '/ontology/services/applied_components',
+  installSolution: '/ontology/services/install_solution',
+  activateCandidateBundle: '/ontology/services/activate_candidate_bundle',
+  evaluateBundleGate: '/ontology/services/evaluate_bundle_gate',
+  applyComponent: '/ontology/services/apply_component',
+  publishOntology: '/ontology/services/publish_ontology',
+};
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export function validateHttpUrl(raw, label = 'URL') {
+  if (typeof raw !== 'string' || !raw.trim() || CONTROL_CHAR_REGEX.test(raw)) {
+    throw new Error(`Invalid ${label}: ${raw}`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch (err) {
+    throw new Error(`Invalid ${label} "${raw}": ${err.message}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported protocol for ${label}: ${parsed.protocol}`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function validateEndpointPath(raw, label = 'endpoint') {
+  if (typeof raw !== 'string' || !raw.trim() || CONTROL_CHAR_REGEX.test(raw) || /\s/.test(raw)) {
+    throw new Error(`Invalid ${label}: ${raw}`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('..') || trimmed.includes('://')) {
+    throw new Error(`Invalid ${label} path: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+export function joinUrlPath(baseUrl, endpointPath) {
+  const base = validateHttpUrl(baseUrl, 'controlPlaneUrl');
+  const ep = validateEndpointPath(endpointPath, 'endpoint');
+  const parsedBase = new URL(base);
+  const combined = new URL(`${base}${ep}`);
+  if (combined.origin !== parsedBase.origin) {
+    throw new Error(`Endpoint "${ep}" escapes base origin ${parsedBase.origin}`);
+  }
+  return combined.href;
+}
+
+/**
+ * Extracts a `.tar.gz`/`.tgz` archive into `destDir` and fails closed if any symlinks
+ * or special files exist inside the extracted tree.
+ */
+export function extractTarGzSafe(archivePath, destDir) {
+  if (!archivePath || !existsSync(archivePath) || !statSync(archivePath).isFile()) {
+    throw new Error(`Archive file not found: ${archivePath}`);
+  }
+  mkdirSync(destDir, { recursive: true });
+  const tarArgs = ['-xzf', archivePath, '-C', destDir];
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    tarArgs.push('--no-same-owner');
+  }
+  execFileSync('tar', tarArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+  assertNoSymlinksRecursive(destDir, 'extracted foundry archive');
+  return destDir;
+}
+
+/**
+ * If an archive extracted a single `package/` directory (standard `npm pack` layout),
+ * return that inner root; otherwise return `dir`.
+ */
+export function unwrapPackageRoot(dir) {
+  const entries = readdirSync(dir).filter(name => !name.startsWith('.'));
+  if (entries.length === 1 && entries[0] === 'package') {
+    const candidate = join(dir, 'package');
+    if (lstatSync(candidate).isDirectory()) {
+      return candidate;
+    }
+  }
+  return dir;
+}
+
+/**
+ * Computes a deterministic SHA-256 tree digest over regular files in `rootDir`.
+ */
+export function computeDirectoryDigest(rootDir) {
+  assertNoSymlinksRecursive(rootDir, 'foundry directory');
+  const files = [];
+  const walk = (dir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name);
+      const st = lstatSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (st.isFile()) files.push(full);
+    }
+  };
+  walk(rootDir);
+  const hasher = createHash('sha256');
+  for (const full of files) {
+    const rel = relative(rootDir, full).replace(/\\/g, '/');
+    const fileHash = createHash('sha256').update(readFileSync(full)).digest('hex');
+    hasher.update(`${rel}\t${fileHash}\n`);
+  }
+  return hasher.digest('hex');
+}
+
+function readJsonIfExists(filePath) {
+  if (!existsSync(filePath)) return null;
+  const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Expected JSON object in ${filePath}`);
+  }
+  return parsed;
+}
+
+/**
+ * Detects whether an extracted directory is a native MDN-Foundry engine bundle/directory.
+ */
+export function isFoundryEngineDir(dir) {
+  if (!dir || !existsSync(dir) || !statSync(dir).isDirectory()) return false;
+  if (existsSync(join(dir, 'install.mjs')) || existsSync(join(dir, 'apps/eigos-vm.js'))) {
+    return false;
+  }
+  const root = unwrapPackageRoot(dir);
+  const relDesc = readJsonIfExists(join(root, 'release-descriptor.json'));
+  if (relDesc?.kind === 'engine') return true;
+  const manifest = readJsonIfExists(join(root, 'manifest.json'));
+  if (manifest && (manifest.kind === 'engine' || manifest.engine === true || manifest.implementationDigest || manifest.engineDigest || manifest.product === 'mdn-foundry' || manifest.solution === 'mdn-foundry' || /^mdn-foundry-engine-/.test(Object.keys(manifest.artifacts ?? {})[0] ?? ''))) {
+    return true;
+  }
+  const pkg = readJsonIfExists(join(root, 'package.json'));
+  if (pkg && typeof pkg.name === 'string' && /^(?:@mdn\/)?mdn-foundry(?:-engine)?$/.test(pkg.name)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parses a native MDN-Foundry engine release archive directory or pre-built engine directory.
+ * Supports:
+ * - Standard `MDN-Foundry` release archives (`mdn-foundry-engine-<version>.tgz` + `manifest.json`)
+ * - `release-descriptor.json` (`kind: "engine"`)
+ * - Pre-built engine directories (`package.json` / `manifest.json`)
+ */
+export function parseFoundryEngineDescriptor(releaseDir) {
+  assertNoSymlinksRecursive(releaseDir, 'mdn-foundry engine directory');
+  const root = unwrapPackageRoot(releaseDir);
+
+  const manifest = readJsonIfExists(join(root, 'manifest.json'));
+  const relDesc = readJsonIfExists(join(root, 'release-descriptor.json'));
+  const pkg = readJsonIfExists(join(root, 'package.json'));
+
+  if (!manifest && !relDesc && !pkg) {
+    throw new Error(`Missing manifest.json, release-descriptor.json, or package.json in Foundry engine directory ${root}`);
+  }
+  if (relDesc && relDesc.kind && relDesc.kind !== 'engine') {
+    throw new Error(`Unsupported release-descriptor.json kind for Foundry engine adapter: ${relDesc.kind}`);
+  }
+
+  const product = String(
+    relDesc?.solution ??
+    manifest?.solution ??
+    manifest?.product ??
+    pkg?.name ??
+    'mdn-foundry',
+  ).trim();
+  const version = String(
+    relDesc?.solutionVersion ??
+    manifest?.version ??
+    manifest?.engineVersion ??
+    pkg?.version ??
+    '',
+  ).trim();
+  if (!version) {
+    throw new Error(`Unable to determine Foundry engine version from ${root}`);
+  }
+
+  const implementationDigest = String(
+    manifest?.implementationDigest ??
+    relDesc?.implementationDigest ??
+    manifest?.engineDigest ??
+    relDesc?.engineDigest ??
+    '',
+  ).trim() || null;
+
+  const migrationCommand = Array.isArray(manifest?.migration?.command)
+    ? manifest.migration.command.map(String)
+    : (Array.isArray(relDesc?.migration?.command) ? relDesc.migration.command.map(String) : null);
+
+  let engineRoot = root;
+  if (typeof manifest?.engineSubdir === 'string' && manifest.engineSubdir.trim()) {
+    engineRoot = resolveSafeRelativePath(root, manifest.engineSubdir.trim(), 'manifest.engineSubdir');
+    if (!existsSync(engineRoot) || !statSync(engineRoot).isDirectory()) {
+      throw new Error(`manifest.engineSubdir does not exist: ${manifest.engineSubdir}`);
+    }
+  }
+
+  return {
+    kind: 'engine',
+    product,
+    version,
+    gitRevision: manifest?.source ?? relDesc?.gitRevision ?? null,
+    implementationDigest,
+    treeDigest: computeDirectoryDigest(engineRoot),
+    engineRoot,
+    defaultMigrationMode: relDesc?.migration?.mode ?? manifest?.migration?.mode ?? 'online',
+    migrationCommand,
+    manifest,
+    releaseDescriptor: relDesc,
+  };
+}
+
+/**
+ * Parses a Foundry Ontology / Solution / Overlay / Function package directory.
+ */
+export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solution' } = {}) {
+  assertNoSymlinksRecursive(packageDir, 'foundry ontology package');
+  const root = unwrapPackageRoot(packageDir);
+
+  const candidates = [
+    'solution-package.json',
+    'ontology-package.json',
+    'release-descriptor.json',
+    'overlay.json',
+    'function.json',
+    'bundle.json',
+    'manifest.json',
+  ];
+  let descriptor = null;
+  let descriptorFile = null;
+  for (const name of candidates) {
+    const parsed = readJsonIfExists(join(root, name));
+    if (parsed) {
+      descriptor = parsed;
+      descriptorFile = name;
+      break;
+    }
+  }
+  if (!descriptor) {
+    throw new Error(`Missing Foundry ontology/solution package descriptor (${candidates.join(', ')}) in ${root}`);
+  }
+
+  const kind = String(descriptor.kind ?? defaultKind).trim();
+  if (!['solution', 'overlay', 'function'].includes(kind)) {
+    throw new Error(`Unsupported Foundry ontology package kind: ${kind}`);
+  }
+
+  const solution = String(
+    descriptor.solution ??
+    descriptor.solutionId ??
+    descriptor.packageId ??
+    descriptor.componentId ??
+    descriptor.ontologyId ??
+    descriptor.name ??
+    '',
+  ).trim();
+  if (!solution) {
+    throw new Error(`Foundry package ${descriptorFile} requires solution / solutionId / packageId`);
+  }
+
+  const solutionVersion = String(
+    descriptor.solutionVersion ??
+    descriptor.version ??
+    descriptor.ontologyRelease ??
+    '',
+  ).trim();
+  if (!solutionVersion) {
+    throw new Error(`Foundry package ${descriptorFile} requires solutionVersion or version`);
+  }
+
+  let operation = descriptor.operation ? String(descriptor.operation).trim() : null;
+  if (!operation) {
+    if (descriptor.candidateBundleId || descriptor.bundleId || descriptor.candidateBundle) {
+      operation = 'activate_candidate_bundle';
+    } else if (kind === 'overlay' || kind === 'function') {
+      operation = 'apply_component';
+    } else if (descriptor.ontologyDefinition || descriptor.definitions) {
+      operation = 'publish_ontology';
+    } else {
+      operation = 'install_solution';
+    }
+  }
+  const validOps = new Set(['install_solution', 'activate_candidate_bundle', 'apply_component', 'publish_ontology']);
+  if (!validOps.has(operation)) {
+    throw new Error(`Unsupported Foundry ontology operation: ${operation}`);
+  }
+
+  let payload = descriptor.payload ?? null;
+  if (!payload && typeof descriptor.payloadFile === 'string' && descriptor.payloadFile.trim()) {
+    const pFile = resolveSafeRelativePath(root, descriptor.payloadFile.trim(), 'payloadFile');
+    payload = JSON.parse(readFileSync(pFile, 'utf8'));
+  }
+  if (!payload) {
+    payload = descriptor;
+  }
+
+  const definitionDigest = descriptor.definitionDigest
+    ? String(descriptor.definitionDigest).trim()
+    : (descriptor.ontology?.digest ? String(descriptor.ontology.digest).trim() : null);
+  const overlayDigest = descriptor.overlayDigest ? String(descriptor.overlayDigest).trim() : null;
+  const overlayConfigDigest = descriptor.overlayConfigDigest ? String(descriptor.overlayConfigDigest).trim() : null;
+  const ontologyRelease = descriptor.ontologyRelease
+    ? String(descriptor.ontologyRelease).trim()
+    : (descriptor.ontology?.release ?? descriptor.ontology?.version ?? null);
+  const bundleId = descriptor.candidateBundleId ?? descriptor.bundleId ?? null;
+  const componentId = descriptor.componentId ?? (kind === 'overlay' || kind === 'function' ? solution : null);
+  const targetInstance = descriptor.instance ?? descriptor.targetInstance ?? null;
+
+  return {
+    root,
+    descriptorFile,
+    kind,
+    solution,
+    solutionVersion,
+    operation,
+    bundleId: bundleId ? String(bundleId).trim() : null,
+    componentId: componentId ? String(componentId).trim() : null,
+    targetInstance: targetInstance ? String(targetInstance).trim() : null,
+    ontologyRelease: ontologyRelease ? String(ontologyRelease).trim() : null,
+    definitionDigest,
+    overlayDigest,
+    overlayConfigDigest,
+    migrationMode: descriptor.migration?.mode ?? (kind === 'overlay' || kind === 'function' ? 'online' : 'online'),
+    payload,
+    raw: descriptor,
+  };
+}
+
+function validateServiceName(service, serviceManager) {
+  const clean = String(service ?? '').trim();
+  if (!clean) return null;
+  if (serviceManager === 'launchd') {
+    return validateLaunchdLabel(clean);
+  }
+  if (!UNIT_NAME_REGEX.test(clean)) {
+    throw new Error(`Invalid service unit name: ${clean}`);
+  }
+  return clean;
+}
+
+/**
+ * Loads and validates a declarative Foundry multi-instance target configuration.
+ */
+export function loadFoundryTargetConfig({
+  configPath = null,
+  target = null,
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const resolvedConfigPath = configPath || env.MDN_FOUNDRY_CONFIG || null;
+  let raw = {};
+  if (resolvedConfigPath) {
+    if (!existsSync(resolvedConfigPath)) {
+      throw new Error(`Foundry target config not found: ${resolvedConfigPath}`);
+    }
+    raw = JSON.parse(readFileSync(resolvedConfigPath, 'utf8'));
+    if (!isPlainObject(raw)) {
+      throw new Error(`Foundry target config must be a JSON object: ${resolvedConfigPath}`);
+    }
+  } else if (env.MDN_FOUNDRY_INSTANCES_JSON) {
+    const parsedInstances = JSON.parse(env.MDN_FOUNDRY_INSTANCES_JSON);
+    raw = { instances: parsedInstances };
+  }
+
+  const serviceManager = String(
+    env.MDN_SERVICE_MANAGER ||
+    raw.serviceManager ||
+    (platform === 'darwin' ? 'launchd' : 'systemd'),
+  ).trim().toLowerCase();
+  if (!['launchd', 'systemd', 'none'].includes(serviceManager)) {
+    throw new Error(`Unsupported serviceManager: ${serviceManager}`);
+  }
+
+  const launchdDomain = serviceManager === 'launchd'
+    ? resolveLaunchdDomain(raw.launchdDomain ?? env.MDN_LAUNCHD_DOMAIN ?? null, env)
+    : null;
+
+  const baseDir = String(env.MDN_FOUNDRY_BASE_DIR || env.MDN_BASE_DIR || raw.baseDir || '/opt/mdn-foundry').trim();
+  const stateDir = String(env.MDN_FOUNDRY_STATE_DIR || env.MDN_STATE_DIR || raw.stateDir || '/var/lib/mdn-foundry').trim();
+  if (!isAbsolute(baseDir)) throw new Error(`baseDir must be an absolute path: ${baseDir}`);
+  if (!isAbsolute(stateDir)) throw new Error(`stateDir must be an absolute path: ${stateDir}`);
+
+  const envFile = (env.MDN_FOUNDRY_ENV_FILE || raw.envFile || null)
+    ? String(env.MDN_FOUNDRY_ENV_FILE || raw.envFile).trim()
+    : null;
+  if (envFile && !isAbsolute(envFile)) {
+    throw new Error(`envFile must be an absolute path: ${envFile}`);
+  }
+
+  const engineDirVar = String(raw.engineDirVar || env.MDN_FOUNDRY_ENGINE_DIR_VAR || 'MDN_FOUNDRY_ENGINE_DIR').trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(engineDirVar)) {
+    throw new Error(`Invalid engineDirVar: ${engineDirVar}`);
+  }
+
+  const engineDirMode = String(raw.engineDirMode || 'release').trim();
+  if (!['release', 'symlink'].includes(engineDirMode)) {
+    throw new Error(`Invalid engineDirMode: ${engineDirMode} (expected release or symlink)`);
+  }
+
+  const endpoints = {
+    ...DEFAULT_CONTROL_PLANE_ENDPOINTS,
+    ...(isPlainObject(raw.endpoints) ? raw.endpoints : {}),
+  };
+  for (const [k, v] of Object.entries(endpoints)) {
+    endpoints[k] = validateEndpointPath(v, `endpoints.${k}`);
+  }
+
+  let rawInstances = Array.isArray(raw.instances) ? raw.instances : [];
+  if (rawInstances.length === 0) {
+    const singleUrl = env.MDN_FOUNDRY_URL || raw.controlPlaneUrl || null;
+    const singleHealth = env.MDN_FOUNDRY_HEALTH_URL || raw.healthUrl || (singleUrl ? joinUrlPath(singleUrl, endpoints.health) : null);
+    const singleService = env.MDN_FOUNDRY_SERVICE || raw.service || null;
+    if (singleUrl || singleHealth || singleService) {
+      rawInstances = [{
+        name: env.MDN_FOUNDRY_INSTANCE || raw.instance || target || 'default',
+        service: singleService,
+        plistPath: env.MDN_FOUNDRY_PLIST || raw.plistPath || null,
+        envFile,
+        controlPlaneUrl: singleUrl,
+        healthUrl: singleHealth,
+        role: raw.role || 'gateway',
+      }];
+    }
+  }
+
+  const instances = rawInstances.map((item, idx) => {
+    if (!isPlainObject(item)) {
+      throw new Error(`Invalid Foundry instance entry at index ${idx}`);
+    }
+    const name = String(item.name ?? `instance-${idx}`).trim();
+    if (!INSTANCE_NAME_REGEX.test(name)) {
+      throw new Error(`Invalid Foundry instance name: ${name}`);
+    }
+    const role = String(item.role ?? 'gateway').trim().toLowerCase();
+    if (!ALLOWED_ROLES.has(role)) {
+      throw new Error(`Invalid role "${role}" for instance ${name}`);
+    }
+    const instControlPlane = item.controlPlaneUrl ? validateHttpUrl(item.controlPlaneUrl, `instances[${name}].controlPlaneUrl`) : null;
+    const instHealth = item.healthUrl
+      ? validateHttpUrl(item.healthUrl, `instances[${name}].healthUrl`)
+      : (instControlPlane ? joinUrlPath(instControlPlane, endpoints.health) : null);
+    const instService = item.service ? validateServiceName(item.service, serviceManager) : null;
+    const instPlist = item.plistPath ? String(item.plistPath).trim() : null;
+    if (instPlist && !isAbsolute(instPlist)) {
+      throw new Error(`plistPath must be absolute for instance ${name}: ${instPlist}`);
+    }
+    const instEnvFile = item.envFile ? String(item.envFile).trim() : null;
+    if (instEnvFile && !isAbsolute(instEnvFile)) {
+      throw new Error(`envFile must be absolute for instance ${name}: ${instEnvFile}`);
+    }
+    const authToken = item.authToken ?? env.MDN_FOUNDRY_TOKEN ?? raw.authToken ?? null;
+    return {
+      name,
+      role,
+      service: instService,
+      plistPath: instPlist,
+      envFile: instEnvFile,
+      controlPlaneUrl: instControlPlane,
+      healthUrl: instHealth,
+      authToken: authToken ? String(authToken) : null,
+      launchdDomain: serviceManager === 'launchd'
+        ? resolveLaunchdDomain(item.launchdDomain ?? launchdDomain, env)
+        : null,
+      verifyImplementationDigest: item.verifyImplementationDigest !== false,
+    };
+  });
+
+  const rollingOrder = Array.isArray(raw.rollingOrder) && raw.rollingOrder.length > 0
+    ? raw.rollingOrder.map(r => String(r).trim().toLowerCase())
+    : DEFAULT_ROLLING_ORDER;
+
+  const migrationCommand = Array.isArray(raw.migrationCommand)
+    ? raw.migrationCommand.map(String)
+    : null;
+
+  return {
+    target: raw.target ? String(raw.target).trim() : target,
+    configPath: resolvedConfigPath,
+    serviceManager,
+    launchdDomain,
+    launchctlBin: raw.launchctlBin ?? env.MDN_LAUNCHCTL_BIN ?? null,
+    systemctlBin: raw.systemctlBin ?? env.MDN_SYSTEMCTL_BIN ?? 'systemctl',
+    baseDir,
+    stateDir,
+    envFile,
+    engineDirVar,
+    engineDirMode,
+    endpoints,
+    instances,
+    rollingOrder,
+    migrationCommand,
+    verifyImplementationDigest: raw.verifyImplementationDigest !== false,
+    healthTimeoutMs: Math.max(200, Number(raw.healthTimeoutMs ?? env.MDN_FOUNDRY_HEALTH_TIMEOUT_MS ?? 30_000)),
+    healthPollIntervalMs: Math.max(25, Number(raw.healthPollIntervalMs ?? env.MDN_FOUNDRY_HEALTH_POLL_MS ?? 200)),
+    serviceTimeoutMs: Math.max(200, Number(raw.serviceTimeoutMs ?? env.MDN_FOUNDRY_SERVICE_TIMEOUT_MS ?? 15_000)),
+    authToken: env.MDN_FOUNDRY_TOKEN ?? raw.authToken ?? null,
+    authHeader: raw.authHeader ?? env.MDN_FOUNDRY_AUTH_HEADER ?? 'authorization',
+  };
+}
+
+/**
+ * Orders instances deterministically according to `rollingOrder` (indexer -> worker -> gateway -> mcp).
+ */
+export function sortInstancesByRole(instances, rollingOrder = DEFAULT_ROLLING_ORDER) {
+  const rank = (role) => {
+    const idx = rollingOrder.indexOf(role);
+    return idx === -1 ? rollingOrder.length : idx;
+  };
+  return instances
+    .map((inst, index) => ({ inst, index }))
+    .sort((a, b) => rank(a.inst.role) - rank(b.inst.role) || a.index - b.index)
+    .map(x => x.inst);
+}
+
+/**
+ * Zero-dependency HTTP/HTTPS JSON request helper for Foundry control plane & `/health` checks.
+ */
+export function foundryHttpJson(rawUrl, {
+  method = 'GET',
+  headers = {},
+  body = undefined,
+  authToken = null,
+  authHeader = 'authorization',
+  timeoutMs = 10_000,
+} = {}) {
+  const normalizedUrl = validateHttpUrl(rawUrl, 'Foundry HTTP URL');
+  const parsed = new URL(normalizedUrl);
+  const transport = parsed.protocol === 'https:' ? httpsRequest : httpRequest;
+  const bodyBuf = body === undefined
+    ? null
+    : (Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8'));
+
+  const reqHeaders = {
+    accept: 'application/json',
+    connection: 'close',
+    ...headers,
+  };
+  if (bodyBuf !== null && !reqHeaders['content-type']) {
+    reqHeaders['content-type'] = 'application/json; charset=utf-8';
+  }
+  if (bodyBuf !== null) {
+    reqHeaders['content-length'] = String(bodyBuf.length);
+  }
+  if (authToken) {
+    const lowerHeader = String(authHeader || 'authorization').toLowerCase();
+    reqHeaders[lowerHeader] = lowerHeader === 'authorization' && !/^Bearer\s+/i.test(authToken)
+      ? `Bearer ${authToken}`
+      : authToken;
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(result);
+    };
+
+    const req = transport(
+      parsed,
+      {
+        method,
+        agent: false,
+        headers: reqHeaders,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = text ? JSON.parse(text) : null;
+          } catch {
+            json = null;
+          }
+          const status = res.statusCode ?? 0;
+          finish(null, {
+            ok: status >= 200 && status < 300,
+            status,
+            text,
+            json,
+          });
+        });
+        res.on('error', err => finish(err));
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Foundry HTTP ${method} ${parsed.pathname} timed out after ${timeoutMs}ms`));
+    }, Math.max(100, Number(timeoutMs) || 10_000));
+
+    req.on('error', err => finish(err));
+    if (bodyBuf !== null) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+/**
+ * Extracts normalized telemetry fields from a Foundry `/health` JSON response.
+ */
+export function extractFoundryHealthFields(payload) {
+  if (!isPlainObject(payload)) {
+    return {
+      ok: false,
+      status: 'invalid',
+      foundryVersion: null,
+      ontologyRelease: null,
+      definitionDigest: null,
+      implementationDigest: null,
+      overlayDigest: null,
+      overlayConfigDigest: null,
+    };
+  }
+  const status = String(payload.status ?? (payload.ok === true ? 'ok' : 'unknown')).toLowerCase();
+  const ok = (status === 'ok' || status === 'healthy') && payload.ok !== false;
+  return {
+    ok,
+    status,
+    foundryVersion: payload.foundryVersion ?? payload.engineVersion ?? payload.version ?? payload.foundry?.version ?? null,
+    ontologyRelease: payload.ontologyRelease ?? payload.release ?? payload.ontology?.release ?? payload.ontology?.version ?? null,
+    definitionDigest: payload.definitionDigest ?? payload.ontology?.definitionDigest ?? payload.ontology?.digest ?? null,
+    implementationDigest: payload.implementationDigest ?? payload.engineDigest ?? payload.foundry?.implementationDigest ?? null,
+    overlayDigest: payload.overlayDigest ?? payload.overlay?.digest ?? null,
+    overlayConfigDigest: payload.overlayConfigDigest ?? payload.overlay?.configDigest ?? null,
+  };
+}
+
+/**
+ * Polls a Foundry instance `/health` endpoint until healthy and (optionally) matching expected digests.
+ */
+export async function pollFoundryHealth(healthUrl, {
+  authToken = null,
+  authHeader = 'authorization',
+  timeoutMs = 30_000,
+  pollIntervalMs = 200,
+  expectedImplementationDigest = null,
+  expectedDefinitionDigest = null,
+  expectedOntologyRelease = null,
+} = {}) {
+  const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 30_000);
+  const interval = Math.max(25, Number(pollIntervalMs) || 200);
+  let lastError = 'no response';
+
+  while (Date.now() <= deadline) {
+    try {
+      const res = await foundryHttpJson(healthUrl, {
+        method: 'GET',
+        authToken,
+        authHeader,
+        timeoutMs: Math.min(5000, Math.max(200, deadline - Date.now() + 100)),
+      });
+      if (!res.ok) {
+        lastError = `HTTP ${res.status}: ${res.text.slice(0, 200)}`;
+      } else {
+        const fields = extractFoundryHealthFields(res.json);
+        if (!fields.ok) {
+          lastError = `unhealthy status=${fields.status}`;
+        } else if (expectedImplementationDigest && fields.implementationDigest !== expectedImplementationDigest) {
+          lastError = `implementationDigest mismatch: expected ${expectedImplementationDigest}, got ${fields.implementationDigest ?? 'null'}`;
+        } else if (expectedDefinitionDigest && fields.definitionDigest !== expectedDefinitionDigest) {
+          lastError = `definitionDigest mismatch: expected ${expectedDefinitionDigest}, got ${fields.definitionDigest ?? 'null'}`;
+        } else if (expectedOntologyRelease && fields.ontologyRelease !== expectedOntologyRelease) {
+          lastError = `ontologyRelease mismatch: expected ${expectedOntologyRelease}, got ${fields.ontologyRelease ?? 'null'}`;
+        } else {
+          return { ...fields, raw: res.json };
+        }
+      }
+    } catch (err) {
+      lastError = err.message;
+    }
+    if (Date.now() + interval > deadline) break;
+    await new Promise(resolvePromise => setTimeout(resolvePromise, interval));
+  }
+
+  throw new Error(`Foundry health check failed for ${healthUrl}: ${lastError}`);
+}
+
+export function validateSha256(digest, label = 'digest') {
+  const clean = String(digest ?? '').trim().toLowerCase();
+  if (!SHA256_REGEX.test(clean)) {
+    throw new Error(`Invalid ${label} SHA-256: ${digest}`);
+  }
+  return clean;
+}

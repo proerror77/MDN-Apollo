@@ -76,6 +76,7 @@ function openFleetDb(dbPath) {
       health_status TEXT NOT NULL,
       last_verified_at TEXT,
       blocked_reason TEXT,
+      health_checks_json TEXT,
       report_digest TEXT NOT NULL,
       signature_valid INTEGER NOT NULL,
       received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -162,6 +163,9 @@ function openFleetDb(dbPath) {
       state TEXT NOT NULL DEFAULT 'pending',
       healthy_since_ms INTEGER,
       detail TEXT,
+      previous_desired_version TEXT,
+      previous_desired_archive_digest TEXT,
+      previous_desired_oci_image TEXT,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (wave_id, installation_id)
     );
@@ -294,6 +298,22 @@ function openFleetDb(dbPath) {
   }
   if (!relCols.has('oci_image')) {
     db.exec('ALTER TABLE fleet_releases ADD COLUMN oci_image TEXT');
+  }
+
+  const repCols = new Set(db.prepare('PRAGMA table_info(fleet_reports)').all().map(col => col.name));
+  if (!repCols.has('health_checks_json')) {
+    db.exec('ALTER TABLE fleet_reports ADD COLUMN health_checks_json TEXT');
+  }
+
+  const wtCols = new Set(db.prepare('PRAGMA table_info(fleet_wave_targets)').all().map(col => col.name));
+  if (!wtCols.has('previous_desired_version')) {
+    db.exec('ALTER TABLE fleet_wave_targets ADD COLUMN previous_desired_version TEXT');
+  }
+  if (!wtCols.has('previous_desired_archive_digest')) {
+    db.exec('ALTER TABLE fleet_wave_targets ADD COLUMN previous_desired_archive_digest TEXT');
+  }
+  if (!wtCols.has('previous_desired_oci_image')) {
+    db.exec('ALTER TABLE fleet_wave_targets ADD COLUMN previous_desired_oci_image TEXT');
   }
 
   return db;
@@ -1316,10 +1336,13 @@ export class FleetRegistry {
       const shouldAudit = !isSteadyStateInSync || checkpointDue;
 
       const id = randomUUID();
+      const healthChecksJson = report.health?.checks && typeof report.health.checks === 'object'
+        ? JSON.stringify(report.health.checks)
+        : null;
       this.db.prepare(`
         INSERT INTO fleet_reports (
-          id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, report_digest, signature_valid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json, report_digest, signature_valid
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         report.installationId,
@@ -1329,6 +1352,7 @@ export class FleetRegistry {
         report.health.status,
         normalizedLastVerifiedAt,
         report.blockedReason ?? null,
+        healthChecksJson,
         digest,
         signatureValid,
       );
@@ -1810,6 +1834,63 @@ export class FleetRegistry {
     };
   }
 
+  _snapshotInstallationDesired(installationId) {
+    const row = this.db.prepare(`
+      SELECT i.desired_solution_version, i.desired_archive_digest, r.oci_image AS desired_oci_image
+      FROM fleet_installations i
+      LEFT JOIN fleet_releases r ON r.archive_digest = i.desired_archive_digest
+      WHERE i.installation_id = ?
+    `).get(installationId);
+    return {
+      version: row?.desired_solution_version ?? null,
+      archiveDigest: row?.desired_archive_digest ?? null,
+      ociImage: row?.desired_oci_image ?? null,
+    };
+  }
+
+  _restoreWaveTargetDesiredStates(waveRow, { includeCompleted = false } = {}) {
+    const targets = this.db.prepare(
+      'SELECT * FROM fleet_wave_targets WHERE wave_id=? ORDER BY batch_index, installation_id',
+    ).all(waveRow.id);
+    const eligibleStates = includeCompleted
+      ? new Set(['rolling', 'soaking', 'failed', 'completed'])
+      : new Set(['rolling', 'soaking', 'failed']);
+    const restored = [];
+    for (const t of targets) {
+      if (!eligibleStates.has(t.state)) continue;
+      if (!t.previous_desired_version) continue;
+      const upd = this.db.prepare(`
+        UPDATE fleet_installations
+        SET desired_solution_version = ?,
+            desired_archive_digest = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE installation_id = ?
+          AND desired_archive_digest = ?
+      `).run(
+        t.previous_desired_version,
+        t.previous_desired_archive_digest ?? null,
+        t.installation_id,
+        waveRow.archive_digest,
+      );
+      if (upd.changes > 0) {
+        if (t.state !== 'failed') {
+          this.db.prepare(`
+            UPDATE fleet_wave_targets
+            SET state = 'rolled_back', detail = COALESCE(detail, 'restored_previous_desired'), updated_at = CURRENT_TIMESTAMP
+            WHERE wave_id = ? AND installation_id = ?
+          `).run(waveRow.id, t.installation_id);
+        }
+        restored.push({
+          installationId: t.installation_id,
+          restoredVersion: t.previous_desired_version,
+          restoredArchiveDigest: t.previous_desired_archive_digest ?? null,
+          restoredOciImage: t.previous_desired_oci_image ?? null,
+        });
+      }
+    }
+    return restored;
+  }
+
   _formatWave(row) {
     if (!row) return null;
     const targets = this.db.prepare(
@@ -1820,6 +1901,9 @@ export class FleetRegistry {
       state: t.state,
       healthySinceMs: t.healthy_since_ms ?? null,
       detail: t.detail,
+      previousDesiredVersion: t.previous_desired_version ?? null,
+      previousDesiredArchiveDigest: t.previous_desired_archive_digest ?? null,
+      previousDesiredOciImage: t.previous_desired_oci_image ?? null,
       updatedAt: t.updated_at,
     }));
     return {
@@ -1880,10 +1964,21 @@ export class FleetRegistry {
         const size = batchSizes[Math.min(batchIndex, batchSizes.length - 1)];
         const slice = ordered.slice(cursor, cursor + size);
         for (const item of slice) {
+          const prevDesired = this._snapshotInstallationDesired(item.installationId);
           this.db.prepare(`
-            INSERT INTO fleet_wave_targets (wave_id, installation_id, batch_index, state)
-            VALUES (?, ?, ?, 'pending')
-          `).run(id, item.installationId, batchIndex);
+            INSERT INTO fleet_wave_targets (
+              wave_id, installation_id, batch_index, state,
+              previous_desired_version, previous_desired_archive_digest, previous_desired_oci_image
+            )
+            VALUES (?, ?, ?, 'pending', ?, ?, ?)
+          `).run(
+            id,
+            item.installationId,
+            batchIndex,
+            prevDesired.version,
+            prevDesired.archiveDigest,
+            prevDesired.ociImage,
+          );
         }
         cursor += slice.length;
         batchIndex += 1;
@@ -1912,14 +2007,23 @@ export class FleetRegistry {
     return this.db.prepare(sql).all(...params).map(row => this._formatWave(row));
   }
 
-  haltWave(waveId, reason) {
+  haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false } = {}) {
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('haltWave requires a non-empty reason');
     return transaction(this.db, () => {
+      const waveRow = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
       const res = this.db.prepare(`
         UPDATE fleet_waves SET state='halted', halt_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND state IN ('pending','rolling','soaking')
       `).run(reason.trim(), waveId);
       if (!res.changes) throw new Error(`Wave ${waveId} cannot be halted (not active)`);
-      this._emitEvent('__wave__', 'wave_halted', { id: waveId, reason: reason.trim() }, 'operator');
+      const restoredTargets = restoreDesired && waveRow
+        ? this._restoreWaveTargetDesiredStates(waveRow, { includeCompleted })
+        : [];
+      this._emitEvent(
+        '__wave__',
+        'wave_halted',
+        { id: waveId, reason: reason.trim(), restoreDesired: Boolean(restoreDesired), restoredTargets },
+        'operator',
+      );
       return this.getWave(waveId);
     });
   }
@@ -1946,12 +2050,28 @@ export class FleetRegistry {
       if (wave.state === 'pending' || batchTargets.some(t => t.state === 'pending')) {
         for (const t of batchTargets) {
           if (t.state === 'pending') {
+            const snap = this._snapshotInstallationDesired(t.installation_id);
+            const keepPrevVersion = snap.archiveDigest !== wave.archive_digest
+              ? (snap.version ?? t.previous_desired_version ?? null)
+              : (t.previous_desired_version ?? null);
+            const keepPrevDigest = snap.archiveDigest !== wave.archive_digest
+              ? (snap.archiveDigest ?? t.previous_desired_archive_digest ?? null)
+              : (t.previous_desired_archive_digest ?? null);
+            const keepPrevOci = snap.archiveDigest !== wave.archive_digest
+              ? (snap.ociImage ?? t.previous_desired_oci_image ?? null)
+              : (t.previous_desired_oci_image ?? null);
             this.db.prepare(`
               UPDATE fleet_installations SET desired_solution_version=?, desired_archive_digest=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
             `).run(wave.solution_version, wave.archive_digest, t.installation_id);
             this.db.prepare(`
-              UPDATE fleet_wave_targets SET state='rolling', updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
-            `).run(waveId, t.installation_id);
+              UPDATE fleet_wave_targets
+              SET state='rolling',
+                  previous_desired_version=?,
+                  previous_desired_archive_digest=?,
+                  previous_desired_oci_image=?,
+                  updated_at=CURRENT_TIMESTAMP
+              WHERE wave_id=? AND installation_id=?
+            `).run(keepPrevVersion, keepPrevDigest, keepPrevOci, waveId, t.installation_id);
           }
         }
         this.db.prepare(`UPDATE fleet_waves SET state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(waveId);
@@ -1970,12 +2090,18 @@ export class FleetRegistry {
           this.db.prepare(`
             UPDATE fleet_waves SET state='halted', halt_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?
           `).run(reason, waveId);
+          const restoredTargets = this._restoreWaveTargetDesiredStates(wave, { includeCompleted: false });
           if (!status.paused) {
             this.db.prepare(`
               UPDATE fleet_installations SET paused=1, pause_reason=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
             `).run(`wave_halted: ${reason}`, t.installation_id);
           }
-          this._emitEvent('__wave__', 'wave_auto_halted', { id: waveId, batch: activeBatch, installationId: t.installation_id, reason }, 'reconciler');
+          this._emitEvent(
+            '__wave__',
+            'wave_auto_halted',
+            { id: waveId, batch: activeBatch, installationId: t.installation_id, reason, restoredTargets },
+            'reconciler',
+          );
           if (activeBatch === 0 && wave.auto_recall_on_canary_failure) {
             this.db.prepare(`
               INSERT INTO fleet_recalls (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
@@ -2027,12 +2153,28 @@ export class FleetRegistry {
           const nextBatch = activeBatch + 1;
           const nextTargets = targets.filter(t => t.batch_index === nextBatch);
           for (const nt of nextTargets) {
+            const snap = this._snapshotInstallationDesired(nt.installation_id);
+            const keepPrevVersion = snap.archiveDigest !== wave.archive_digest
+              ? (snap.version ?? nt.previous_desired_version ?? null)
+              : (nt.previous_desired_version ?? null);
+            const keepPrevDigest = snap.archiveDigest !== wave.archive_digest
+              ? (snap.archiveDigest ?? nt.previous_desired_archive_digest ?? null)
+              : (nt.previous_desired_archive_digest ?? null);
+            const keepPrevOci = snap.archiveDigest !== wave.archive_digest
+              ? (snap.ociImage ?? nt.previous_desired_oci_image ?? null)
+              : (nt.previous_desired_oci_image ?? null);
             this.db.prepare(`
               UPDATE fleet_installations SET desired_solution_version=?, desired_archive_digest=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
             `).run(wave.solution_version, wave.archive_digest, nt.installation_id);
             this.db.prepare(`
-              UPDATE fleet_wave_targets SET state='rolling', updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
-            `).run(waveId, nt.installation_id);
+              UPDATE fleet_wave_targets
+              SET state='rolling',
+                  previous_desired_version=?,
+                  previous_desired_archive_digest=?,
+                  previous_desired_oci_image=?,
+                  updated_at=CURRENT_TIMESTAMP
+              WHERE wave_id=? AND installation_id=?
+            `).run(keepPrevVersion, keepPrevDigest, keepPrevOci, waveId, nt.installation_id);
           }
           this.db.prepare(`
             UPDATE fleet_waves SET current_batch=?, state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?
@@ -2185,7 +2327,11 @@ export class FleetRegistry {
 
   // --- Status & Audit Views ---
 
-  _formatInstallationStatus(inst, latest, recalls) {
+  _formatInstallationStatus(inst, latest, recalls, desiredOciImage = null) {
+    const healthChecks = latest?.health_checks_json ? JSON.parse(latest.health_checks_json) : null;
+    const continuousHealthySinceMs = inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
+      ? Number(inst.continuous_healthy_since_ms)
+      : null;
     return {
       installationId: inst.installation_id,
       customer: inst.customer,
@@ -2195,12 +2341,15 @@ export class FleetRegistry {
         solution: inst.desired_solution,
         solutionVersion: inst.desired_solution_version,
         archiveDigest: inst.desired_archive_digest,
+        ociImage: desiredOciImage ?? null,
         overlayDigest: inst.desired_overlay_digest ?? null,
         overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
         recalled: Boolean(inst.desired_archive_digest && recalls.has(inst.desired_archive_digest)),
       },
       actual: latest ? JSON.parse(latest.actual_json) : null,
       healthStatus: latest ? latest.health_status : 'unknown',
+      healthChecks,
+      rollbackStatus: healthChecks?.rollback ?? null,
       lastReportedAt: latest ? latest.reported_at : null,
       lastHeartbeatAt: latest ? latest.reported_at : null,
       lastVerifiedAt: latest ? latest.last_verified_at : null,
@@ -2216,9 +2365,8 @@ export class FleetRegistry {
       components: inst.components_json ? JSON.parse(inst.components_json) : null,
       heartbeatTimeoutSeconds: inst.heartbeat_timeout_seconds ?? null,
       staleNotifiedAt: inst.stale_notified_at ?? null,
-      continuousHealthySinceMs: inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
-        ? Number(inst.continuous_healthy_since_ms)
-        : null,
+      continuousHealthySinceMs,
+      continuousHealthySince: continuousHealthySinceMs !== null ? new Date(continuousHealthySinceMs).toISOString() : null,
       failedTargetDigest: inst.failed_target_digest ?? null,
       spokeKeyRotationInProgress: Boolean(inst.secondary_public_key_pem),
       drift: computeDrift(inst, latest, recalls),
@@ -2231,8 +2379,11 @@ export class FleetRegistry {
     const latest = this.db.prepare(
       'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
     ).get(installationId);
+    const desiredRel = inst.desired_archive_digest
+      ? this.db.prepare('SELECT oci_image FROM fleet_releases WHERE archive_digest=?').get(inst.desired_archive_digest)
+      : null;
     const recalls = this._activeRecallsSet();
-    return this._formatInstallationStatus(inst, latest, recalls);
+    return this._formatInstallationStatus(inst, latest, recalls, desiredRel?.oci_image ?? null);
   }
 
   status(filter = {}) {
@@ -2253,8 +2404,18 @@ export class FleetRegistry {
     const latestStmt = this.db.prepare(
       'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
     );
+    const ociByDigest = new Map(
+      this.db.prepare('SELECT archive_digest, oci_image FROM fleet_releases WHERE oci_image IS NOT NULL')
+        .all()
+        .map(r => [r.archive_digest, r.oci_image]),
+    );
     return this.db.prepare(sql).all(...params).map(inst =>
-      this._formatInstallationStatus(inst, latestStmt.get(inst.installation_id), recalls),
+      this._formatInstallationStatus(
+        inst,
+        latestStmt.get(inst.installation_id),
+        recalls,
+        inst.desired_archive_digest ? (ociByDigest.get(inst.desired_archive_digest) ?? null) : null,
+      ),
     );
   }
 

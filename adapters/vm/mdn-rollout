@@ -28,6 +28,41 @@ for candidate in "$script_dir/../agents-descriptor.mjs" "$script_dir/agents-desc
     break
   fi
 done
+launchd_helper=""
+for candidate in "$script_dir/../launchd/launchd-helper.mjs" "$script_dir/launchd-helper.mjs"; do
+  if [[ -f $candidate ]]; then
+    launchd_helper=$candidate
+    break
+  fi
+done
+foundry_engine_adapter=""
+for candidate in "$script_dir/../foundry/mdn-foundry-rollout.mjs" "$script_dir/mdn-foundry-rollout.mjs"; do
+  if [[ -f $candidate ]]; then
+    foundry_engine_adapter=$candidate
+    break
+  fi
+done
+foundry_ontology_adapter=""
+for candidate in "$script_dir/../foundry/mdn-ontology-rollout.mjs" "$script_dir/mdn-ontology-rollout.mjs"; do
+  if [[ -f $candidate ]]; then
+    foundry_ontology_adapter=$candidate
+    break
+  fi
+done
+host_os=$(uname -s 2>/dev/null || echo Linux)
+if [[ -n ${MDN_SERVICE_MANAGER:-} ]]; then
+  service_manager=$MDN_SERVICE_MANAGER
+elif command -v systemctl >/dev/null 2>&1; then
+  service_manager=systemd
+elif [[ $host_os == Darwin ]]; then
+  service_manager=launchd
+else
+  service_manager=systemd
+fi
+has_gnu_mv=0
+if [[ $host_os != Darwin ]] || mv --version >/dev/null 2>&1; then
+  has_gnu_mv=1
+fi
 
 archive_input=""
 if [[ -z ${4:-} || ${4:-} == maintenance || ${4:-} == online ]]; then
@@ -46,16 +81,119 @@ dest=$base/releases/$digest
 units=("${unit_prefix}@gateway.service" "${unit_prefix}@worker.service" "${unit_prefix}@indexer.service")
 rolling_order=("${unit_prefix}@indexer.service" "${unit_prefix}@worker.service" "${unit_prefix}@gateway.service")
 install -d -m 0755 "$base" "$base/releases"
-exec 9>"$base/.rollout-lock"
-flock -x 9
+lock_dir=""
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$base/.rollout-lock"
+  flock -x 9
+else
+  lock_dir="$base/.rollout-lock.d"
+  lock_attempts=0
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    lock_attempts=$((lock_attempts + 1))
+    if (( lock_attempts > 300 )); then
+      echo "Timed out waiting for rollout lock $lock_dir" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+fi
 
 cleanup_dirs=()
 cleanup() {
   if (( ${#cleanup_dirs[@]} > 0 )); then
     rm -rf -- "${cleanup_dirs[@]}"
   fi
+  if [[ -n $lock_dir ]]; then
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
+
+verify_sha256_file() {
+  local expected=$1 file=$2
+  if [[ $host_os != Darwin ]] && command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$expected" "$file" | sha256sum --check --status
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c -s
+  elif [[ -n $launchd_helper ]]; then
+    "$node_bin" "$launchd_helper" sha256 "$file" "$expected" >/dev/null
+  else
+    echo "No SHA-256 verification tool available" >&2
+    return 1
+  fi
+}
+
+portable_realpath() {
+  local p=$1 out=""
+  if out=$(readlink -f "$p" 2>/dev/null) && [[ -n $out ]]; then
+    printf '%s\n' "$out"
+  elif [[ -n $launchd_helper ]]; then
+    "$node_bin" "$launchd_helper" realpath "$p"
+  else
+    "$node_bin" -e 'console.log(require("node:fs").realpathSync(process.argv[1]))' "$p"
+  fi
+}
+
+portable_swap_symlink() {
+  local target_path=$1 link_path=$2 tmp_holder=$3
+  if (( has_gnu_mv == 1 )); then
+    rm -f "$tmp_holder"
+    ln -s "$target_path" "$tmp_holder"
+    mv -Tf "$tmp_holder" "$link_path"
+  elif [[ -n $launchd_helper ]]; then
+    "$node_bin" "$launchd_helper" swap-symlink "$target_path" "$link_path"
+  else
+    "$node_bin" -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const tmp = path.join(path.dirname(process.argv[2]), `.link.${process.pid}.${Date.now()}`);
+      fs.symlinkSync(process.argv[1], tmp);
+      fs.renameSync(tmp, process.argv[2]);
+    ' "$target_path" "$link_path"
+  fi
+}
+
+portable_place_dir() {
+  local src_dir=$1 dest_dir=$2
+  if (( has_gnu_mv == 1 )); then
+    mv -T "$src_dir" "$dest_dir"
+  elif [[ -n $launchd_helper ]]; then
+    "$node_bin" "$launchd_helper" place-dir "$src_dir" "$dest_dir"
+  else
+    mv "$src_dir" "$dest_dir"
+  fi
+}
+
+tar_extract_safe() {
+  local archive=$1 out_dir=$2
+  if [[ $host_os == Darwin && $(id -u) -ne 0 ]]; then
+    tar -xzf "$archive" -C "$out_dir"
+  else
+    tar -xzf "$archive" -C "$out_dir" --no-same-owner
+  fi
+}
+
+# Route native MDN-Foundry Engine (`kind: engine`) and Foundry Ontology/Solution/Overlay/Function
+# (`kind: solution|overlay|function`) targets to their first-class Foundry adapters when configured.
+foundry_config_path=${MDN_FOUNDRY_CONFIG:-}
+if [[ -z $foundry_config_path && -f "$etc_dir/foundry-target.json" ]]; then
+  foundry_config_path="$etc_dir/foundry-target.json"
+fi
+if [[ -n $foundry_config_path || -n ${MDN_FOUNDRY_URL:-} || ${MDN_FOUNDRY_ROLLOUT:-0} == 1 ]]; then
+  if [[ $product_kind == engine && -n $foundry_engine_adapter ]]; then
+    foundry_args=("$op" "$target" "$digest")
+    [[ -n $archive_input ]] && foundry_args+=("$archive_input")
+    foundry_args+=("$migration_mode")
+    [[ -n $foundry_config_path ]] && foundry_args+=(--config "$foundry_config_path")
+    exec "$node_bin" "$foundry_engine_adapter" "${foundry_args[@]}"
+  elif [[ ( $product_kind == solution || $product_kind == overlay || $product_kind == function ) && -n $foundry_ontology_adapter ]]; then
+    foundry_args=("$op" "$target" "$digest")
+    [[ -n $archive_input ]] && foundry_args+=("$archive_input")
+    foundry_args+=("$migration_mode" "$product_kind")
+    [[ -n $foundry_config_path ]] && foundry_args+=(--config "$foundry_config_path")
+    exec "$node_bin" "$foundry_ontology_adapter" "${foundry_args[@]}"
+  fi
+fi
 
 make_temp_dir() {
   local prefix=$1 d
@@ -97,14 +235,26 @@ agents_verify_units() {
   local records_file unit pid cwd
   records_file="${out_file}.tsv"
   : >"$records_file"
-  for unit in "$@"; do
-    systemctl is-active --quiet "$unit"
-    pid=$(systemctl show --property=MainPID --value "$unit")
-    [[ -n $pid && $pid != 0 ]]
-    cwd=$(readlink -f "/proc/$pid/cwd")
-    [[ $cwd == "$expected_dir" ]]
-    printf '%s\t%s\t%s\t%s\n' "$unit" "$pid" "$cwd" "$expected_version" >>"$records_file"
-  done
+  if [[ $service_manager == launchd ]]; then
+    [[ -n $launchd_helper ]] || { echo "Missing adapters/launchd/launchd-helper.mjs" >&2; return 1; }
+    local info_json
+    for unit in "$@"; do
+      info_json=$("$node_bin" "$launchd_helper" verify --label "$unit" --expected-cwd "$expected_dir")
+      pid=$("$node_bin" -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.pid || ""));' "$info_json")
+      [[ -n $pid && $pid != 0 ]]
+      cwd=$("$node_bin" -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(String(d.workingDirectory || process.argv[2]));' "$info_json" "$expected_dir")
+      printf '%s\t%s\t%s\t%s\n' "$unit" "$pid" "$cwd" "$expected_version" >>"$records_file"
+    done
+  else
+    for unit in "$@"; do
+      systemctl is-active --quiet "$unit"
+      pid=$(systemctl show --property=MainPID --value "$unit")
+      [[ -n $pid && $pid != 0 ]]
+      cwd=$(portable_realpath "/proc/$pid/cwd")
+      [[ $cwd == "$expected_dir" ]]
+      printf '%s\t%s\t%s\t%s\n' "$unit" "$pid" "$cwd" "$expected_version" >>"$records_file"
+    done
+  fi
   "$node_bin" -e '
     const fs = require("node:fs");
     const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
@@ -117,12 +267,76 @@ agents_verify_units() {
   ' "$records_file" "$out_file"
 }
 
+agents_service_control() {
+  local action=$1
+  shift
+  local unit
+  if [[ $service_manager == launchd ]]; then
+    [[ -n $launchd_helper ]] || { echo "Missing adapters/launchd/launchd-helper.mjs" >&2; return 1; }
+    for unit in "$@"; do
+      case "$action" in
+        restart|start)
+          local plist_args=()
+          if [[ -n ${MDN_LAUNCHD_PLIST_DIR:-} && -f "${MDN_LAUNCHD_PLIST_DIR}/${unit}.plist" ]]; then
+            plist_args=(--plist "${MDN_LAUNCHD_PLIST_DIR}/${unit}.plist")
+          fi
+          "$node_bin" "$launchd_helper" kickstart --label "$unit" "${plist_args[@]}" >/dev/null
+          ;;
+        stop)
+          "$node_bin" "$launchd_helper" bootout --label "$unit" >/dev/null
+          ;;
+        *)
+          return 2
+          ;;
+      esac
+    done
+  else
+    case "$action" in
+      restart)
+        systemctl restart "$@"
+        ;;
+      start)
+        systemctl start "$@"
+        ;;
+      stop)
+        systemctl stop "$@"
+        ;;
+      *)
+        return 2
+        ;;
+    esac
+  fi
+}
+
+agents_service_is_active() {
+  local unit=$1
+  if [[ $service_manager == launchd ]]; then
+    [[ -n $launchd_helper ]] || return 1
+    local info_json
+    info_json=$("$node_bin" "$launchd_helper" inspect --label "$unit" 2>/dev/null) || return 1
+    "$node_bin" -e 'const d = JSON.parse(process.argv[1]); process.exit(d && d.active ? 0 : 1);' "$info_json"
+  else
+    systemctl is-active --quiet "$unit"
+  fi
+}
+
 agents_read_desc_units() {
   local desc_json=$1
+  if [[ $service_manager == launchd && -n ${MDN_AGENTS_LAUNCHD_LABELS:-${MDN_LAUNCHD_LABELS:-}} ]]; then
+    "$node_bin" -e '
+      const raw = String(process.argv[1] || "").trim();
+      for (const u of raw.split(/[\s,]+/).filter(Boolean)) console.log(u);
+    ' "${MDN_AGENTS_LAUNCHD_LABELS:-${MDN_LAUNCHD_LABELS:-}}"
+    return 0
+  fi
   "$node_bin" -e '
     const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-    for (const u of (d.vm?.systemdUnits || [])) console.log(u);
-  ' "$desc_json"
+    const sm = process.argv[2];
+    const list = (sm === "launchd" && Array.isArray(d.vm?.launchdLabels) && d.vm.launchdLabels.length > 0)
+      ? d.vm.launchdLabels
+      : (d.vm?.systemdUnits || []);
+    for (const u of list) console.log(u);
+  ' "$desc_json" "$service_manager"
 }
 
 agents_read_desc_field() {
@@ -148,12 +362,12 @@ agents_vm_agent_flow() {
       [[ -n $staged_pkg && -d $staged_pkg ]]
       "$node_bin" "$agents_helper" parse-release "$staged_pkg" >"$desc_json"
       chmod -R a+rX "$staged_pkg"
-      mv -T "$staged_pkg" "$dest"
+      portable_place_dir "$staged_pkg" "$dest"
     else
       "$node_bin" "$agents_helper" parse-release "$dest" >"$desc_json"
     fi
   else
-    [[ -L $base/current && $(readlink -f "$base/current") == "$dest" ]]
+    [[ -L $base/current && $(portable_realpath "$base/current") == "$(portable_realpath "$dest")" ]]
     "$node_bin" "$agents_helper" parse-release "$dest" >"$desc_json"
   fi
 
@@ -168,7 +382,7 @@ agents_vm_agent_flow() {
     install -d -m 0755 "$state_dir"
     local prev_target=""
     if [[ -L $base/current ]]; then
-      prev_target=$(readlink -f "$base/current" 2>/dev/null || true)
+      prev_target=$(portable_realpath "$base/current" 2>/dev/null || true)
     fi
     action=install
     if [[ -e $base/current || -f $state_dir/installation.json ]]; then
@@ -178,33 +392,30 @@ agents_vm_agent_flow() {
 
     local apply_failed=0
     if [[ $action == upgrade && $migration_mode == online ]]; then
-      ln -s "$dest" "$meta_dir/current"
-      mv -Tf "$meta_dir/current" "$base/current"
+      portable_swap_symlink "$dest" "$base/current" "$meta_dir/current"
       for unit in "${agents_units[@]}"; do
-        if ! systemctl restart "$unit" || ! systemctl is-active --quiet "$unit"; then
+        if ! agents_service_control restart "$unit" || ! agents_service_is_active "$unit"; then
           apply_failed=1
           break
         fi
       done
     elif [[ $action == upgrade ]]; then
-      systemctl stop "${agents_units[@]}"
+      agents_service_control stop "${agents_units[@]}"
       run_optional_site_hook backup "$digest"
-      ln -s "$dest" "$meta_dir/current"
-      mv -Tf "$meta_dir/current" "$base/current"
-      if ! systemctl start "${agents_units[@]}"; then
+      portable_swap_symlink "$dest" "$base/current" "$meta_dir/current"
+      if ! agents_service_control start "${agents_units[@]}"; then
         apply_failed=1
       fi
     else
-      ln -s "$dest" "$meta_dir/current"
-      mv -Tf "$meta_dir/current" "$base/current"
-      if ! systemctl start "${agents_units[@]}"; then
+      portable_swap_symlink "$dest" "$base/current" "$meta_dir/current"
+      if ! agents_service_control start "${agents_units[@]}"; then
         apply_failed=1
       fi
     fi
 
     if (( apply_failed == 0 )); then
-      if [[ $(readlink -f "$base/current") != "$dest" ]] || \
-         ! agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}" || \
+      if [[ $(portable_realpath "$base/current") != "$(portable_realpath "$dest")" ]] || \
+         ! agents_verify_units "$(portable_realpath "$dest")" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}" || \
          ! run_optional_site_hook health-check "$digest"; then
         apply_failed=1
       fi
@@ -212,25 +423,14 @@ agents_vm_agent_flow() {
 
     if (( apply_failed != 0 )); then
       local reverted_clean=0
-      if [[ -n $prev_target && $prev_target != "$dest" && -d $prev_target ]]; then
-        rm -f "$meta_dir/revert-current"
-        if ln -s "$prev_target" "$meta_dir/revert-current" && \
-           mv -Tf "$meta_dir/revert-current" "$base/current" && \
-           systemctl restart "${agents_units[@]}"; then
-          local prev_ok=1 u_pid u_cwd
-          for unit in "${agents_units[@]}"; do
-            if ! systemctl is-active --quiet "$unit"; then
-              prev_ok=0
-              break
-            fi
-            u_pid=$(systemctl show --property=MainPID --value "$unit" 2>/dev/null || true)
-            u_cwd=$(readlink -f "/proc/$u_pid/cwd" 2>/dev/null || true)
-            if [[ -z $u_pid || $u_pid == 0 || $u_cwd != "$prev_target" ]]; then
-              prev_ok=0
-              break
-            fi
-          done
-          if (( prev_ok == 1 )) && [[ $(readlink -f "$base/current" 2>/dev/null || true) == "$prev_target" ]]; then
+      if [[ -n $prev_target && $prev_target != "$(portable_realpath "$dest")" && -d $prev_target ]]; then
+        if portable_swap_symlink "$prev_target" "$base/current" "$meta_dir/revert-current" && \
+           agents_service_control restart "${agents_units[@]}"; then
+          local prev_ok=1
+          if ! agents_verify_units "$prev_target" "$solution_version" "$meta_dir/revert-units.json" "${agents_units[@]}" 2>/dev/null; then
+            prev_ok=0
+          fi
+          if (( prev_ok == 1 )) && [[ $(portable_realpath "$base/current" 2>/dev/null || true) == "$prev_target" ]]; then
             reverted_clean=1
           fi
         fi
@@ -238,7 +438,7 @@ agents_vm_agent_flow() {
       if (( reverted_clean == 0 )); then
         # Live host could not be reverted; persist truthful unhealthy state matching live $base/current.
         local live_dir
-        live_dir=$(readlink -f "$base/current" 2>/dev/null || echo "$dest")
+        live_dir=$(portable_realpath "$base/current" 2>/dev/null || echo "$dest")
         local live_digest=$digest
         if [[ $live_dir == "$base/releases/"* ]]; then
           live_digest=$(basename "$live_dir")
@@ -258,8 +458,8 @@ agents_vm_agent_flow() {
       exit 1
     fi
   else
-    [[ $(readlink -f "$base/current") == "$dest" ]]
-    agents_verify_units "$dest" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}"
+    [[ $(portable_realpath "$base/current") == "$(portable_realpath "$dest")" ]]
+    agents_verify_units "$(portable_realpath "$dest")" "$solution_version" "$meta_dir/units.json" "${agents_units[@]}"
     run_optional_site_hook health-check "$digest"
   fi
   "$node_bin" "$agents_helper" build-vm-receipt \
@@ -335,12 +535,12 @@ agents_vm_pack_flow() {
   if [[ $flow_op == apply ]]; then
     install -d -m 0755 "$state_dir"
     if [[ -L $packs_dir ]]; then
-      prev_packs_target=$(readlink -f "$packs_dir" 2>/dev/null || true)
+      prev_packs_target=$(portable_realpath "$packs_dir" 2>/dev/null || true)
     fi
     if [[ -z $extracted_dir || ! -d $extracted_dir ]]; then
       extracted_dir="$hot_tmp/extracted"
       mkdir -p "$extracted_dir"
-      tar -xzf "$hot_tmp/package.tar.gz" -C "$extracted_dir" --no-same-owner
+      tar_extract_safe "$hot_tmp/package.tar.gz" "$extracted_dir"
     fi
     "$node_bin" "$agents_helper" install-pack-vm "$extracted_dir" "$packs_dir" "$digest" \
       --extract-subdir "$extract_subdir" >"$hot_tmp/pack.json"
@@ -397,10 +597,7 @@ agents_vm_pack_flow() {
   if (( pack_verify_failed != 0 )); then
     if [[ $flow_op == apply ]]; then
       if [[ -n $prev_packs_target && -d $prev_packs_target ]]; then
-        rm -f "$hot_tmp/revert-packs"
-        if ln -s "$prev_packs_target" "$hot_tmp/revert-packs"; then
-          mv -Tf "$hot_tmp/revert-packs" "$packs_dir" || true
-        fi
+        portable_swap_symlink "$prev_packs_target" "$packs_dir" "$hot_tmp/revert-packs" || true
       elif [[ -L $packs_dir ]]; then
         rm -f "$packs_dir" || true
       fi
@@ -436,7 +633,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
   # Zero-downtime hot-apply & verification channel for independent Overlay / WASM Function / Agent-Pack small packages:
   # operates directly against the live $base/current release with ZERO service stops or restarts.
   [[ -L $base/current ]]
-  active_dir=$(readlink -f "$base/current")
+  active_dir=$(portable_realpath "$base/current")
   hot_tmp=$(make_temp_dir ".hot")
   chmod 0755 "$hot_tmp"
   extracted_pack=""
@@ -447,7 +644,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     else
       cat >"$hot_tmp/package.tar.gz"
     fi
-    printf '%s  %s\n' "$digest" "$hot_tmp/package.tar.gz" | sha256sum --check --status
+    verify_sha256_file "$digest" "$hot_tmp/package.tar.gz"
     chmod 0644 "$hot_tmp/package.tar.gz"
   fi
 
@@ -458,7 +655,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
     elif [[ $op == apply && ! -f "$active_dir/$app_entry" ]]; then
       extracted_pack="$hot_tmp/extracted"
       mkdir -p "$extracted_pack"
-      tar -xzf "$hot_tmp/package.tar.gz" -C "$extracted_pack" --no-same-owner
+      tar_extract_safe "$hot_tmp/package.tar.gz" "$extracted_pack"
       if [[ -f "$extracted_pack/pack-catalog.json" ]]; then
         is_real_agents_pack=1
       fi
@@ -511,24 +708,35 @@ if [[ $op == apply ]]; then
   else
     cat >"$tmp/bundle"
   fi
-  printf '%s  %s\n' "$digest" "$tmp/bundle" | sha256sum --check --status
+  verify_sha256_file "$digest" "$tmp/bundle"
 
   if [[ ! -d $dest ]]; then
     mkdir "$tmp/package"
-    tar -xzf "$tmp/bundle" -C "$tmp/package" --no-same-owner
+    tar_extract_safe "$tmp/bundle" "$tmp/package"
     if [[ $product_kind == agent ]] && is_agents_release_dir "$tmp/package"; then
       agents_vm_agent_flow apply "$tmp/package"
       exit 0
+    fi
+    if [[ $product_kind == engine && -n $foundry_engine_adapter ]] && \
+       "$node_bin" -e '
+         import(process.argv[1]).then(m => process.exit(m.isFoundryEngineDir(process.argv[2]) ? 0 : 1)).catch(() => process.exit(1));
+       ' "$script_dir/../foundry-descriptor.mjs" "$tmp/package" 2>/dev/null; then
+      exec "$node_bin" "$foundry_engine_adapter" apply "$target" "$digest" "$tmp/bundle" "$migration_mode"
     fi
     "$node_bin" "$tmp/package/install.mjs" "$tmp/installed" >&2
     if [[ ! -d "$tmp/installed/node_modules" && -f "$tmp/installed/package.json" ]]; then
       (cd "$tmp/installed" && npm ci --prefer-offline --omit=dev --ignore-scripts >&2)
     fi
     chmod -R a+rX "$tmp/installed"
-    mv -T "$tmp/installed" "$dest"
+    portable_place_dir "$tmp/installed" "$dest"
   elif [[ $product_kind == agent ]] && is_agents_release_dir "$dest"; then
     agents_vm_agent_flow apply ""
     exit 0
+  fi
+
+  prev_target=""
+  if [[ -L $base/current ]]; then
+    prev_target=$(portable_realpath "$base/current" 2>/dev/null || true)
   fi
 
   action=install
@@ -537,16 +745,18 @@ if [[ $op == apply ]]; then
     "$etc_dir/before-upgrade" "$digest" >&2
     action=upgrade
   fi
+  eigos_apply_failed=0
   if [[ $action == upgrade && $migration_mode == online ]]; then
     # Zero-downtime online rolling mode: expand-and-contract migration runs while services stay up,
     # symlink flips atomically, then roles restart sequentially (indexer -> worker -> gateway).
     role_command administration "$dest" "$action" >&2
     role_command installation "$dest" verify >&2
-    ln -s "$dest" "$tmp/current"
-    mv -Tf "$tmp/current" "$base/current"
+    portable_swap_symlink "$dest" "$base/current" "$tmp/current"
     for unit in "${rolling_order[@]}"; do
-      systemctl restart "$unit"
-      systemctl is-active --quiet "$unit"
+      if ! systemctl restart "$unit" || ! systemctl is-active --quiet "$unit"; then
+        eigos_apply_failed=1
+        break
+      fi
     done
   else
     systemctl stop "${units[@]}"
@@ -556,31 +766,65 @@ if [[ $op == apply ]]; then
     fi
     role_command administration "$dest" "$action" >&2
     role_command installation "$dest" verify >&2
-    ln -s "$dest" "$tmp/current"
-    mv -Tf "$tmp/current" "$base/current"
-    systemctl start "${units[@]}"
+    portable_swap_symlink "$dest" "$base/current" "$tmp/current"
+    if ! systemctl start "${units[@]}"; then
+      eigos_apply_failed=1
+    fi
+  fi
+
+  if (( eigos_apply_failed == 0 )); then
+    if [[ $(portable_realpath "$base/current") != "$(portable_realpath "$dest")" ]]; then
+      eigos_apply_failed=1
+    else
+      for unit in "${units[@]}"; do
+        if ! systemctl is-active --quiet "$unit"; then
+          eigos_apply_failed=1
+          break
+        fi
+        pid=$(systemctl show --property=MainPID --value "$unit" 2>/dev/null || true)
+        if [[ -z $pid || $pid == 0 || $(portable_realpath "/proc/$pid/cwd" 2>/dev/null || true) != "$(portable_realpath "$dest")" ]]; then
+          eigos_apply_failed=1
+          break
+        fi
+      done
+    fi
+  fi
+  if (( eigos_apply_failed == 0 )); then
+    if ! "$etc_dir/health-check" "$digest" >&2; then
+      eigos_apply_failed=1
+    fi
+  fi
+
+  if (( eigos_apply_failed != 0 )); then
+    if [[ -n $prev_target && $prev_target != "$(portable_realpath "$dest")" && -d $prev_target ]]; then
+      echo "EIGOS post-switch restart/health-check failed; reverting $base/current to $prev_target" >&2
+      if portable_swap_symlink "$prev_target" "$base/current" "$tmp/revert-current"; then
+        systemctl restart "${units[@]}" >&2 || true
+      fi
+    fi
+    exit 1
   fi
 elif [[ $op == verify ]]; then
   if [[ $product_kind == agent || $product_kind == solution ]]; then
     if is_agents_release_dir "$dest"; then
       agents_vm_agent_flow verify ""
       exit 0
-    elif [[ -L $base/current ]] && is_agents_release_dir "$(readlink -f "$base/current")"; then
+    elif [[ -L $base/current ]] && is_agents_release_dir "$(portable_realpath "$base/current")"; then
       agents_vm_agent_flow verify ""
       exit 0
     fi
   fi
+  [[ $(portable_realpath "$base/current") == "$(portable_realpath "$dest")" ]]
+  for unit in "${units[@]}"; do
+    systemctl is-active --quiet "$unit"
+    pid=$(systemctl show --property=MainPID --value "$unit")
+    [[ $(portable_realpath "/proc/$pid/cwd") == "$(portable_realpath "$dest")" ]]
+  done
+  "$etc_dir/health-check" "$digest" >&2
 else
   exit 2
 fi
 
-[[ $(readlink -f "$base/current") == "$dest" ]]
-for unit in "${units[@]}"; do
-  systemctl is-active --quiet "$unit"
-  pid=$(systemctl show --property=MainPID --value "$unit")
-  [[ $(readlink -f "/proc/$pid/cwd") == "$dest" ]]
-done
-"$etc_dir/health-check" "$digest" >&2
 receipt=$(role_command installation "$dest" verify)
 printf '%s' "$receipt" | "$node_bin" -e '
   const fs=require("node:fs");

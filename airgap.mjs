@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 // Air-Gapped / Disconnected Bundle Sync (`mdn-apollo-airgap-v1`).
-// Exports a signed, tamper-evident offline rollout bundle from Apollo Hub (enforcing Fleet gates)
-// and applies it on a zero-network target host, producing a signed `mdn-fleet-report-v1` receipt
-// for sneakernet import back into Hub via `fleet.mjs ingest-report`.
+// Exports a signed, tamper-evident offline rollout bundle from Apollo Hub (SQLite or PostgreSQL 17,
+// enforcing Fleet gates) and applies it on a zero-network target host, executing configured health
+// probes and producing a signed `mdn-fleet-report-v1` receipt for sneakernet import back into Hub.
 import { createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { FleetRegistry } from './fleet.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
-import { fileSha256, signReleaseAttestation, verifySignedArchive } from './signing.mjs';
+import { PgFleetRegistry } from './pg-fleet.mjs';
+import { defaultMigrationMode, fileSha256, signReleaseAttestation, verifySignedArchive } from './signing.mjs';
+import { runConfiguredProbes } from './spoke.mjs';
 
 export const AIRGAP_BUNDLE_FORMAT = 'mdn-apollo-airgap-v1';
 
 export async function exportAirgapBundle({
-  fleetDbPath,
+  fleetDbPath = null,
+  databaseUrl = null,
+  pgSchema = 'apollo',
+  registry: injectedRegistry = null,
   installationId,
   archivePath,
   archiveDigest,
@@ -24,21 +29,41 @@ export async function exportAirgapBundle({
   now = new Date(),
 }) {
   if (!isAbsolute(outputDir)) throw new Error('outputDir must be an absolute path');
+  if (!injectedRegistry && !databaseUrl && !fleetDbPath) {
+    throw new Error('exportAirgapBundle requires fleetDbPath (SQLite), databaseUrl (PostgreSQL), or a registry instance');
+  }
   const actualSha = await fileSha256(archivePath);
   if (actualSha !== archiveDigest) {
     throw new Error(`Archive SHA-256 mismatch: expected ${archiveDigest}, got ${actualSha}`);
   }
 
-  const registry = new FleetRegistry(fleetDbPath);
+  let registry = injectedRegistry;
+  const ownsRegistry = !injectedRegistry;
+  if (!registry) {
+    if (databaseUrl) {
+      registry = new PgFleetRegistry(databaseUrl, { schema: pgSchema });
+      await registry.initialize();
+    } else {
+      registry = new FleetRegistry(fleetDbPath);
+    }
+  }
+
   try {
-    const entry = registry.statusOne(installationId);
-    const gate = registry.checkGate(installationId, { archiveDigest, solution: entry.desired.solution, now });
-    const release = registry.getRelease(archiveDigest);
+    const entry = await registry.statusOne(installationId);
+    const release = await registry.getRelease(archiveDigest);
+    const productKind = release?.kind ?? 'solution';
+    const productName = release?.solution ?? entry.desired.solution;
+    const gate = await registry.checkGate(installationId, {
+      archiveDigest,
+      kind: productKind,
+      solution: entry.desired.solution,
+      now,
+    });
     const solutionVersion = release?.solutionVersion ?? entry.desired.solutionVersion;
     const releaseSignature = release?.signature ?? signReleaseAttestation({
-      solution: entry.desired.solution,
+      solution: productName,
       solutionVersion,
-      kind: release?.kind ?? 'solution',
+      kind: productKind,
       archiveDigest,
       ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
       channel: release?.channel ?? entry.channel,
@@ -62,9 +87,11 @@ export async function exportAirgapBundle({
       channel: entry.channel,
       solution: entry.desired.solution,
       solutionVersion,
+      productName,
+      productKind,
       archiveDigest,
       ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
-      migrationMode: gate.migrationMode ?? 'maintenance',
+      migrationMode: gate.migrationMode ?? release?.migration?.mode ?? defaultMigrationMode(productKind),
       expectedPreviousDigest: entry.actual?.archiveDigest ?? null,
     };
     const sig = cryptoSign(null, Buffer.from(canonicalJson(manifestPayload), 'utf8'), createPrivateKey(publisherPrivateKeyPem)).toString('base64');
@@ -75,7 +102,9 @@ export async function exportAirgapBundle({
     writeFileSync(join(outputDir, 'bundle-manifest.json'), JSON.stringify(signedManifest, null, 2) + '\n');
     return signedManifest;
   } finally {
-    registry.close();
+    if (ownsRegistry && registry) {
+      await registry.close();
+    }
   }
 }
 
@@ -88,6 +117,9 @@ export async function applyAirgapBundle({
   spokePrivateKeyPem,
   spokeKeyId = 'spoke-default',
   receiptOutPath = null,
+  healthProbes = null,
+  probes = null,
+  healthUrl = null,
   now = new Date(),
 }) {
   if (!isAbsolute(adapter)) throw new Error('adapter must be an absolute path');
@@ -117,17 +149,70 @@ export async function applyAirgapBundle({
     throw new Error('Airgap archive digest does not match signed bundle manifest');
   }
 
+  const productKind = manifest.productKind ?? releaseSig.kind ?? 'solution';
+  const productName = manifest.productName ?? releaseSig.solution ?? manifest.solution;
+  const migrationMode = manifest.migrationMode ?? releaseSig.migration?.mode ?? defaultMigrationMode(productKind);
+  const ociImage = releaseSig.ociImage ?? manifest.ociImage ?? null;
+
   const out = execFileSync(adapter, ['apply', target, manifest.archiveDigest, archivePath], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      ...(releaseSig.ociImage ? { MDN_OCI_IMAGE: releaseSig.ociImage } : {}),
+      MDN_MIGRATION_MODE: migrationMode,
+      MDN_PRODUCT_NAME: productName,
+      MDN_PRODUCT_KIND: productKind,
+      ...(ociImage ? { MDN_OCI_IMAGE: ociImage } : {}),
     },
   });
   const receipt = JSON.parse(out);
   if (receipt.target !== target || receipt.digest !== manifest.archiveDigest) {
     throw new Error('Offline adapter receipt mismatch');
+  }
+
+  const ontologyRelease = receipt.installation?.release ?? receipt.installation?.ontologyRelease ?? null;
+  const projectionFingerprint = receipt.installation?.projection ?? receipt.installation?.definitionDigest ?? null;
+  const foundryVersion = receipt.installation?.foundry?.version
+    ?? receipt.installation?.foundryVersion
+    ?? releaseSig.foundryVersion
+    ?? null;
+  const overlayDigest = receipt.installation?.overlayDigest ?? undefined;
+  const overlayConfigDigest = receipt.installation?.overlayConfigDigest ?? undefined;
+  const components = receipt.installation?.components ?? undefined;
+
+  const probeResult = await runConfiguredProbes(
+    { healthProbes, probes, healthUrl },
+    {
+      archiveDigest: manifest.archiveDigest,
+      ontologyRelease,
+      lastVerifiedAt: null,
+    },
+    () => now,
+  );
+
+  let healthStatus;
+  let lastVerifiedAt;
+  let blockedReason;
+  let checks;
+  if (probeResult !== null) {
+    healthStatus = probeResult.healthStatus;
+    lastVerifiedAt = probeResult.lastVerifiedAt;
+    blockedReason = probeResult.blockedReason;
+    checks = probeResult.checks;
+  } else {
+    const receiptHealth = receipt.installation?.health?.status ?? null;
+    const receiptBlocked = receipt.installation?.blockedReason ?? null;
+    if (receiptHealth === 'unhealthy' || receiptHealth === 'degraded' || receiptBlocked) {
+      healthStatus = receiptHealth === 'degraded' ? 'degraded' : 'unhealthy';
+      lastVerifiedAt = null;
+      blockedReason = receiptBlocked ?? `adapter_reported_${healthStatus}`;
+      checks = receipt.installation?.health?.checks ?? {};
+    } else {
+      healthStatus = 'healthy';
+      lastVerifiedAt = now.toISOString();
+      blockedReason = null;
+      checks = receipt.installation?.health?.checks ?? {};
+    }
   }
 
   const signedReport = buildFleetReport({
@@ -137,13 +222,18 @@ export async function applyAirgapBundle({
     solution: manifest.solution,
     solutionVersion: manifest.solutionVersion,
     archiveDigest: manifest.archiveDigest,
-    foundryVersion: receipt.installation?.foundry?.version ?? releaseSig.foundryVersion ?? null,
-    ontologyRelease: receipt.installation?.release ?? null,
-    projectionFingerprint: receipt.installation?.projection ?? null,
-    healthStatus: 'healthy',
-    blockedReason: null,
+    ...(ociImage ? { ociImage } : {}),
+    foundryVersion,
+    ontologyRelease,
+    projectionFingerprint,
+    ...(overlayDigest !== undefined ? { overlayDigest } : {}),
+    ...(overlayConfigDigest !== undefined ? { overlayConfigDigest } : {}),
+    ...(components !== undefined ? { components } : {}),
+    healthStatus,
+    checks,
+    blockedReason,
     reportedAt: now.toISOString(),
-    lastVerifiedAt: now.toISOString(),
+    lastVerifiedAt,
     privateKeyPem: spokePrivateKeyPem,
     keyId: spokeKeyId,
   });
@@ -151,7 +241,13 @@ export async function applyAirgapBundle({
   if (receiptOutPath) {
     writeFileSync(resolve(receiptOutPath), JSON.stringify(signedReport, null, 2) + '\n');
   }
-  return { applied: true, receipt, signedReport };
+  return {
+    applied: true,
+    probeOk: probeResult ? probeResult.ok : healthStatus === 'healthy',
+    probeResult,
+    receipt,
+    signedReport,
+  };
 }
 
 function parseFlags(argv) {
@@ -173,7 +269,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const flags = parseFlags(rest);
   if (command === 'export') {
     const out = await exportAirgapBundle({
-      fleetDbPath: flags['fleet-db'],
+      fleetDbPath: flags['fleet-db'] ?? process.env.APOLLO_HUB_DB ?? null,
+      databaseUrl: flags['database-url'] ?? process.env.APOLLO_DATABASE_URL ?? null,
+      pgSchema: flags['pg-schema'] ?? process.env.APOLLO_PG_SCHEMA ?? 'apollo',
       installationId: flags['installation-id'],
       archivePath: flags.archive,
       archiveDigest: flags.digest,
@@ -183,6 +281,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     });
     console.log(JSON.stringify(out, null, 2));
   } else if (command === 'apply') {
+    const probesFile = flags['probes-file'] ?? flags['health-probes-file'] ?? null;
+    const healthProbes = probesFile ? JSON.parse(readFileSync(probesFile, 'utf8')) : null;
     const out = await applyAirgapBundle({
       bundleDir: flags.bundle,
       installationId: flags['installation-id'],
@@ -191,6 +291,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       publisherPublicKeys: readFileSync(flags['publisher-public-key'], 'utf8'),
       spokePrivateKeyPem: readFileSync(flags['spoke-sign-key'], 'utf8'),
       receiptOutPath: flags['receipt-out'] ?? null,
+      healthUrl: flags['health-url'] ?? null,
+      healthProbes,
     });
     console.log(JSON.stringify(out, null, 2));
   } else {

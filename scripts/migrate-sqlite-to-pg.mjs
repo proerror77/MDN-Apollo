@@ -56,10 +56,10 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
 
       await copy('fleet_reports', [
         'id', 'installation_id', 'reported_at', 'reported_at_ms', 'actual_json', 'health_status',
-        'last_verified_at', 'blocked_reason', 'report_digest', 'signature_valid', 'received_at',
+        'last_verified_at', 'blocked_reason', 'health_checks_json', 'report_digest', 'signature_valid', 'received_at',
       ], r => [
         r.id, r.installation_id, toIso(r.reported_at), r.reported_at_ms, r.actual_json, r.health_status,
-        toIso(r.last_verified_at), r.blocked_reason ?? null, r.report_digest, toBool(r.signature_valid), toIso(r.received_at),
+        toIso(r.last_verified_at), r.blocked_reason ?? null, r.health_checks_json ?? null, r.report_digest, toBool(r.signature_valid), toIso(r.received_at),
       ], 'id');
 
       await copy('fleet_releases', [
@@ -105,8 +105,12 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
         toIso(r.created_at), toIso(r.updated_at),
       ], 'id');
 
-      await copy('fleet_wave_targets', ['wave_id', 'installation_id', 'batch_index', 'state', 'healthy_since_ms', 'detail', 'updated_at'], r => [
-        r.wave_id, r.installation_id, r.batch_index, r.state, r.healthy_since_ms ?? null, r.detail ?? null, toIso(r.updated_at),
+      await copy('fleet_wave_targets', [
+        'wave_id', 'installation_id', 'batch_index', 'state', 'healthy_since_ms', 'detail',
+        'previous_desired_version', 'previous_desired_archive_digest', 'previous_desired_oci_image', 'updated_at',
+      ], r => [
+        r.wave_id, r.installation_id, r.batch_index, r.state, r.healthy_since_ms ?? null, r.detail ?? null,
+        r.previous_desired_version ?? null, r.previous_desired_archive_digest ?? null, r.previous_desired_oci_image ?? null, toIso(r.updated_at),
       ]);
 
       await copy('fleet_channel_rules', ['id', 'solution', 'from_channel', 'to_channel', 'min_healthy_installations', 'soak_seconds', 'enabled', 'created_at'], r => [

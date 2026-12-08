@@ -121,6 +121,7 @@ export class PgFleetRegistry {
         health_status TEXT NOT NULL,
         last_verified_at TIMESTAMPTZ,
         blocked_reason TEXT,
+        health_checks_json JSONB,
         report_digest TEXT NOT NULL,
         signature_valid BOOLEAN NOT NULL,
         received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -207,6 +208,9 @@ export class PgFleetRegistry {
         state TEXT NOT NULL DEFAULT 'pending',
         healthy_since_ms BIGINT,
         detail TEXT,
+        previous_desired_version TEXT,
+        previous_desired_archive_digest TEXT,
+        previous_desired_oci_image TEXT,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (wave_id, installation_id)
       );
@@ -271,6 +275,10 @@ export class PgFleetRegistry {
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at_ms BIGINT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_audit_event_at_ms BIGINT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS failed_target_digest TEXT;
+      ALTER TABLE "${s}".fleet_reports ADD COLUMN IF NOT EXISTS health_checks_json JSONB;
+      ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_version TEXT;
+      ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_archive_digest TEXT;
+      ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_oci_image TEXT;
     `);
     this._initialized = true;
   }
@@ -1340,14 +1348,17 @@ export class PgFleetRegistry {
       const shouldAudit = !isSteadyStateInSync || checkpointDue;
 
       const id = randomUUID();
+      const healthChecksJson = report.health?.checks && typeof report.health.checks === 'object'
+        ? JSON.stringify(report.health.checks)
+        : null;
       await client.query(
         `INSERT INTO ${this._t('fleet_reports')} (
-           id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, report_digest, signature_valid
-         ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10)`,
+           id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, report_digest, signature_valid, health_checks_json
+         ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11::jsonb)`,
         [
           id, report.installationId, normalizedReportedAt, reportedAtMs, actualJson,
           report.health.status, normalizedLastVerifiedAt,
-          report.blockedReason ?? null, digest, signatureValid,
+          report.blockedReason ?? null, digest, signatureValid, healthChecksJson,
         ],
       );
       let auditRecorded = false;
@@ -1785,6 +1796,68 @@ export class PgFleetRegistry {
     return { solution, archiveDigest, release: releaseMeta, canary: eligible.slice(0, canaryLimit), remaining: eligible.slice(canaryLimit), skipped };
   }
 
+  async _snapshotInstallationDesired(installationId, client = this.pool) {
+    const res = await client.query(
+      `SELECT i.desired_solution_version, i.desired_archive_digest, r.oci_image AS desired_oci_image
+       FROM ${this._t('fleet_installations')} i
+       LEFT JOIN ${this._t('fleet_releases')} r ON r.archive_digest = i.desired_archive_digest
+       WHERE i.installation_id = $1`,
+      [installationId],
+    );
+    const row = res.rows[0];
+    return {
+      version: row?.desired_solution_version ?? null,
+      archiveDigest: row?.desired_archive_digest ?? null,
+      ociImage: row?.desired_oci_image ?? null,
+    };
+  }
+
+  async _restoreWaveTargetDesiredStates(client, waveRow, { includeCompleted = false } = {}) {
+    const tRes = await client.query(
+      `SELECT * FROM ${this._t('fleet_wave_targets')} WHERE wave_id=$1 ORDER BY batch_index, installation_id`,
+      [waveRow.id],
+    );
+    const eligibleStates = includeCompleted
+      ? new Set(['rolling', 'soaking', 'failed', 'completed'])
+      : new Set(['rolling', 'soaking', 'failed']);
+    const restored = [];
+    for (const t of tRes.rows) {
+      if (!eligibleStates.has(t.state)) continue;
+      if (!t.previous_desired_version) continue;
+      const upd = await client.query(
+        `UPDATE ${this._t('fleet_installations')}
+         SET desired_solution_version=$1,
+             desired_archive_digest=$2,
+             updated_at=NOW()
+         WHERE installation_id=$3
+           AND desired_archive_digest=$4`,
+        [
+          t.previous_desired_version,
+          t.previous_desired_archive_digest ?? null,
+          t.installation_id,
+          waveRow.archive_digest,
+        ],
+      );
+      if (upd.rowCount > 0) {
+        if (t.state !== 'failed') {
+          await client.query(
+            `UPDATE ${this._t('fleet_wave_targets')}
+             SET state='rolled_back', detail=COALESCE(detail, 'restored_previous_desired'), updated_at=NOW()
+             WHERE wave_id=$1 AND installation_id=$2`,
+            [waveRow.id, t.installation_id],
+          );
+        }
+        restored.push({
+          installationId: t.installation_id,
+          restoredVersion: t.previous_desired_version,
+          restoredArchiveDigest: t.previous_desired_archive_digest ?? null,
+          restoredOciImage: t.previous_desired_oci_image ?? null,
+        });
+      }
+    }
+    return restored;
+  }
+
   _formatWaveSync(row, targetRows = []) {
     if (!row) return null;
     return {
@@ -1806,6 +1879,9 @@ export class PgFleetRegistry {
         state: t.state,
         healthySinceMs: t.healthy_since_ms !== null ? Number(t.healthy_since_ms) : null,
         detail: t.detail,
+        previousDesiredVersion: t.previous_desired_version ?? null,
+        previousDesiredArchiveDigest: t.previous_desired_archive_digest ?? null,
+        previousDesiredOciImage: t.previous_desired_oci_image ?? null,
         updatedAt: new Date(t.updated_at).toISOString(),
       })),
       createdAt: new Date(row.created_at).toISOString(),
@@ -1854,9 +1930,13 @@ export class PgFleetRegistry {
         const size = batchSizes[Math.min(batchIndex, batchSizes.length - 1)];
         const slice = ordered.slice(cursor, cursor + size);
         for (const item of slice) {
+          const prevDesired = await this._snapshotInstallationDesired(item.installationId, client);
           await client.query(
-            `INSERT INTO ${this._t('fleet_wave_targets')} (wave_id, installation_id, batch_index, state) VALUES ($1,$2,$3,'pending')`,
-            [id, item.installationId, batchIndex],
+            `INSERT INTO ${this._t('fleet_wave_targets')} (
+               wave_id, installation_id, batch_index, state,
+               previous_desired_version, previous_desired_archive_digest, previous_desired_oci_image
+             ) VALUES ($1,$2,$3,'pending',$4,$5,$6)`,
+            [id, item.installationId, batchIndex, prevDesired.version, prevDesired.archiveDigest, prevDesired.ociImage],
           );
         }
         cursor += slice.length;
@@ -1907,16 +1987,27 @@ export class PgFleetRegistry {
     return res.rows.map(r => this._formatWaveSync(r, targetsByWave.get(r.id) ?? []));
   }
 
-  async haltWave(waveId, reason) {
+  async haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false } = {}) {
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('haltWave requires a non-empty reason');
     await this._withTx(async (client, events) => {
+      const waveRow = (await client.query(`SELECT * FROM ${this._t('fleet_waves')} WHERE id=$1 FOR UPDATE`, [waveId])).rows[0];
       const res = await client.query(
         `UPDATE ${this._t('fleet_waves')} SET state='halted', halt_reason=$1, updated_at=NOW()
          WHERE id=$2 AND state IN ('pending','rolling','soaking')`,
         [reason.trim(), waveId],
       );
       if (res.rowCount === 0) throw new Error(`Wave ${waveId} cannot be halted (not active)`);
-      await this._emitEvent(client, events, '__wave__', 'wave_halted', { id: waveId, reason: reason.trim() }, 'operator');
+      const restoredTargets = restoreDesired && waveRow
+        ? await this._restoreWaveTargetDesiredStates(client, waveRow, { includeCompleted })
+        : [];
+      await this._emitEvent(
+        client,
+        events,
+        '__wave__',
+        'wave_halted',
+        { id: waveId, reason: reason.trim(), restoreDesired: Boolean(restoreDesired), restoredTargets },
+        'operator',
+      );
     });
     return this.getWave(waveId);
   }
@@ -1943,13 +2034,29 @@ export class PgFleetRegistry {
       if (w.state === 'pending' || batchTargets.some(t => t.state === 'pending')) {
         for (const t of batchTargets) {
           if (t.state === 'pending') {
+            const snap = await this._snapshotInstallationDesired(t.installation_id, client);
+            const keepPrevVersion = snap.archiveDigest !== w.archive_digest
+              ? (snap.version ?? t.previous_desired_version ?? null)
+              : (t.previous_desired_version ?? null);
+            const keepPrevDigest = snap.archiveDigest !== w.archive_digest
+              ? (snap.archiveDigest ?? t.previous_desired_archive_digest ?? null)
+              : (t.previous_desired_archive_digest ?? null);
+            const keepPrevOci = snap.archiveDigest !== w.archive_digest
+              ? (snap.ociImage ?? t.previous_desired_oci_image ?? null)
+              : (t.previous_desired_oci_image ?? null);
             await client.query(
               `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, updated_at=NOW() WHERE installation_id=$3`,
               [w.solution_version, w.archive_digest, t.installation_id],
             );
             await client.query(
-              `UPDATE ${this._t('fleet_wave_targets')} SET state='rolling', updated_at=NOW() WHERE wave_id=$1 AND installation_id=$2`,
-              [waveId, t.installation_id],
+              `UPDATE ${this._t('fleet_wave_targets')}
+               SET state='rolling',
+                   previous_desired_version=$1,
+                   previous_desired_archive_digest=$2,
+                   previous_desired_oci_image=$3,
+                   updated_at=NOW()
+               WHERE wave_id=$4 AND installation_id=$5`,
+              [keepPrevVersion, keepPrevDigest, keepPrevOci, waveId, t.installation_id],
             );
           }
         }
@@ -1968,13 +2075,21 @@ export class PgFleetRegistry {
             [reason, waveId, t.installation_id],
           );
           await client.query(`UPDATE ${this._t('fleet_waves')} SET state='halted', halt_reason=$1, updated_at=NOW() WHERE id=$2`, [reason, waveId]);
+          const restoredTargets = await this._restoreWaveTargetDesiredStates(client, w, { includeCompleted: false });
           if (!status.paused) {
             await client.query(
               `UPDATE ${this._t('fleet_installations')} SET paused=TRUE, pause_reason=$1, updated_at=NOW() WHERE installation_id=$2`,
               [`wave_halted: ${reason}`, t.installation_id],
             );
           }
-          await this._emitEvent(client, events, '__wave__', 'wave_auto_halted', { id: waveId, batch: activeBatch, installationId: t.installation_id, reason }, 'reconciler');
+          await this._emitEvent(
+            client,
+            events,
+            '__wave__',
+            'wave_auto_halted',
+            { id: waveId, batch: activeBatch, installationId: t.installation_id, reason, restoredTargets },
+            'reconciler',
+          );
           if (activeBatch === 0 && w.auto_recall_on_canary_failure) {
             await client.query(
               `INSERT INTO ${this._t('fleet_recalls')} (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
@@ -2027,13 +2142,29 @@ export class PgFleetRegistry {
           const nextBatch = activeBatch + 1;
           const nextTargets = targets.filter(t => t.batch_index === nextBatch);
           for (const nt of nextTargets) {
+            const snap = await this._snapshotInstallationDesired(nt.installation_id, client);
+            const keepPrevVersion = snap.archiveDigest !== w.archive_digest
+              ? (snap.version ?? nt.previous_desired_version ?? null)
+              : (nt.previous_desired_version ?? null);
+            const keepPrevDigest = snap.archiveDigest !== w.archive_digest
+              ? (snap.archiveDigest ?? nt.previous_desired_archive_digest ?? null)
+              : (nt.previous_desired_archive_digest ?? null);
+            const keepPrevOci = snap.archiveDigest !== w.archive_digest
+              ? (snap.ociImage ?? nt.previous_desired_oci_image ?? null)
+              : (nt.previous_desired_oci_image ?? null);
             await client.query(
               `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, updated_at=NOW() WHERE installation_id=$3`,
               [w.solution_version, w.archive_digest, nt.installation_id],
             );
             await client.query(
-              `UPDATE ${this._t('fleet_wave_targets')} SET state='rolling', updated_at=NOW() WHERE wave_id=$1 AND installation_id=$2`,
-              [waveId, nt.installation_id],
+              `UPDATE ${this._t('fleet_wave_targets')}
+               SET state='rolling',
+                   previous_desired_version=$1,
+                   previous_desired_archive_digest=$2,
+                   previous_desired_oci_image=$3,
+                   updated_at=NOW()
+               WHERE wave_id=$4 AND installation_id=$5`,
+              [keepPrevVersion, keepPrevDigest, keepPrevOci, waveId, nt.installation_id],
             );
           }
           await client.query(`UPDATE ${this._t('fleet_waves')} SET current_batch=$1, state='rolling', updated_at=NOW() WHERE id=$2`, [nextBatch, waveId]);
@@ -2161,7 +2292,11 @@ export class PgFleetRegistry {
 
   // --- Status & Audit Views (Batched Lateral Join, Zero N+1 Loops) ---
 
-  _formatInstallationStatusRow(inst, latest, recalls) {
+  _formatInstallationStatusRow(inst, latest, recalls, desiredOciImage = null) {
+    const healthChecks = latest?.health_checks_json ? parseMaybeJson(latest.health_checks_json, null) : null;
+    const continuousHealthySinceMs = inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
+      ? Number(inst.continuous_healthy_since_ms)
+      : null;
     return {
       installationId: inst.installation_id,
       customer: inst.customer,
@@ -2171,12 +2306,15 @@ export class PgFleetRegistry {
         solution: inst.desired_solution,
         solutionVersion: inst.desired_solution_version,
         archiveDigest: inst.desired_archive_digest,
+        ociImage: desiredOciImage ?? inst.desired_oci_image ?? null,
         overlayDigest: inst.desired_overlay_digest ?? null,
         overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
         recalled: Boolean(inst.desired_archive_digest && recalls.has(inst.desired_archive_digest)),
       },
       actual: latest ? parseMaybeJson(latest.actual_json, null) : null,
       healthStatus: latest ? latest.health_status : 'unknown',
+      healthChecks,
+      rollbackStatus: healthChecks?.rollback ?? null,
       lastReportedAt: latest ? new Date(latest.reported_at).toISOString() : null,
       lastHeartbeatAt: latest ? new Date(latest.reported_at).toISOString() : null,
       lastVerifiedAt: latest?.last_verified_at ? new Date(latest.last_verified_at).toISOString() : null,
@@ -2192,9 +2330,8 @@ export class PgFleetRegistry {
       components: parseMaybeJson(inst.components_json, null),
       heartbeatTimeoutSeconds: inst.heartbeat_timeout_seconds ?? null,
       staleNotifiedAt: inst.stale_notified_at ? new Date(inst.stale_notified_at).toISOString() : null,
-      continuousHealthySinceMs: inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
-        ? Number(inst.continuous_healthy_since_ms)
-        : null,
+      continuousHealthySinceMs,
+      continuousHealthySince: continuousHealthySinceMs !== null ? new Date(continuousHealthySinceMs).toISOString() : null,
       failedTargetDigest: inst.failed_target_digest ?? null,
       spokeKeyRotationInProgress: Boolean(inst.secondary_public_key_pem),
       drift: computeDrift(inst, latest, recalls),
@@ -2210,8 +2347,24 @@ export class PgFleetRegistry {
       [installationId],
     );
     const latest = latestRes.rows[0] ?? null;
+    let desiredOciImage = null;
+    if (inst.desired_archive_digest) {
+      try {
+        const relRes = await client.query(
+          `SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`,
+          [inst.desired_archive_digest],
+        );
+        const relRow = relRes.rows[0];
+        if (relRow) {
+          const sig = parseMaybeJson(relRow.signature_json, null);
+          desiredOciImage = relRow.oci_image ?? sig?.ociImage ?? null;
+        }
+      } catch {
+        desiredOciImage = null;
+      }
+    }
     const recalls = await this._activeRecallsSet(client);
-    return this._formatInstallationStatusRow(inst, latest, recalls);
+    return this._formatInstallationStatusRow(inst, latest, recalls, desiredOciImage);
   }
 
   async status(filter = {}) {
@@ -2225,16 +2378,19 @@ export class PgFleetRegistry {
       this.pool.query(
         `SELECT
            i.*,
+           rel.oci_image AS desired_oci_image,
            r.id AS latest_report_id,
            r.actual_json AS latest_actual_json,
            r.health_status AS latest_health_status,
            r.reported_at AS latest_reported_at,
            r.last_verified_at AS latest_last_verified_at,
            r.blocked_reason AS latest_blocked_reason,
+           r.health_checks_json AS latest_health_checks_json,
            r.signature_valid AS latest_signature_valid
          FROM ${this._t('fleet_installations')} i
+         LEFT JOIN ${this._t('fleet_releases')} rel ON rel.archive_digest = i.desired_archive_digest
          LEFT JOIN LATERAL (
-           SELECT id, actual_json, health_status, reported_at, last_verified_at, blocked_reason, signature_valid
+           SELECT id, actual_json, health_status, reported_at, last_verified_at, blocked_reason, health_checks_json, signature_valid
            FROM ${this._t('fleet_reports')} fr
            WHERE fr.installation_id = i.installation_id
            ORDER BY fr.reported_at_ms DESC, fr.received_at DESC
@@ -2253,10 +2409,11 @@ export class PgFleetRegistry {
           reported_at: row.latest_reported_at,
           last_verified_at: row.latest_last_verified_at,
           blocked_reason: row.latest_blocked_reason,
+          health_checks_json: row.latest_health_checks_json,
           signature_valid: row.latest_signature_valid,
         }
         : null;
-      return this._formatInstallationStatusRow(row, latest, recalls);
+      return this._formatInstallationStatusRow(row, latest, recalls, row.desired_oci_image ?? null);
     });
   }
 

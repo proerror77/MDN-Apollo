@@ -66,6 +66,20 @@ export function renderPrometheusMetrics(overview, counters = {}) {
   lines.push(`apollo_webhook_deliveries_total{outcome="ok"} ${counters.webhooksOk ?? 0}`);
   lines.push(`apollo_webhook_deliveries_total{outcome="error"} ${counters.webhooksErr ?? 0}`);
 
+  const auditChain = overview.auditChain ?? null;
+  const auditValidVal = auditChain ? (auditChain.valid === false ? 0 : 1) : 1;
+  const auditVerifiedVal = auditChain?.verified ? 1 : 0;
+  const auditCheckedVal = Number(auditChain?.checked) || 0;
+  lines.push('# HELP apollo_audit_chain_valid Cached tamper-evident audit chain validity (1=valid, 0=broken).');
+  lines.push('# TYPE apollo_audit_chain_valid gauge');
+  lines.push(`apollo_audit_chain_valid ${auditValidVal}`);
+  lines.push('# HELP apollo_audit_chain_verified Whether audit chain has been explicitly verified (1=verified, 0=tracked).');
+  lines.push('# TYPE apollo_audit_chain_verified gauge');
+  lines.push(`apollo_audit_chain_verified ${auditVerifiedVal}`);
+  lines.push('# HELP apollo_audit_chain_checked_events Cached number of audit events tracked or verified.');
+  lines.push('# TYPE apollo_audit_chain_checked_events gauge');
+  lines.push(`apollo_audit_chain_checked_events ${auditCheckedVal}`);
+
   return lines.join('\n') + '\n';
 }
 
