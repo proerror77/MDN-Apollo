@@ -11,7 +11,7 @@
     <div class="brand">
       <span class="brand-mark">∞</span>
       <div>
-        <h1>MDN Apollo <span class="badge">v0.4</span></h1>
+        <h1>MDN Apollo <span id="hub-version-badge" class="badge">v0.8</span></h1>
         <p class="subtitle">Autonomous Continuous Delivery &amp; Fleet Control Plane</p>
       </div>
     </div>
@@ -19,6 +19,7 @@
       <span id="principal-badge" class="badge hidden"></span>
       <input id="operator-token" type="password" placeholder="RBAC Bearer Token" autocomplete="off" />
       <button type="submit" class="btn primary">Connect</button>
+      <button type="button" id="logout-btn" class="btn hidden">Logout</button>
       <button type="button" id="reconcile-btn" class="btn">Reconcile</button>
       <button type="button" id="refresh-btn" class="btn">Refresh</button>
     </form>
@@ -50,10 +51,10 @@
               <th>Installation</th>
               <th>Customer / Stage</th>
               <th>Channel</th>
-              <th>Desired</th>
-              <th>Actual</th>
-              <th>Health</th>
-              <th>Drift</th>
+              <th>Desired / OCI</th>
+              <th>Actual &amp; Components</th>
+              <th>Health &amp; Rollback</th>
+              <th>Drift / Soak</th>
               <th>Window / Approval</th>
               <th>Actions</th>
             </tr>
@@ -78,6 +79,7 @@
               <th>Foundry</th>
               <th>Migration</th>
               <th>Signed</th>
+              <th>OCI Image</th>
               <th>Digest</th>
               <th>Status / Action</th>
             </tr>
@@ -155,6 +157,7 @@
         <h2>Tamper-Evident Chained Audit Log</h2>
         <div class="inline-form">
           <span id="chain-badge" class="badge">chain: unknown</span>
+          <button type="button" id="verify-audit-btn" class="btn small">Verify Chain</button>
           <button type="button" id="export-audit-btn" class="btn small">Export JSON</button>
         </div>
       </div>

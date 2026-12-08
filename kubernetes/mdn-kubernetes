@@ -927,9 +927,33 @@ if [[ $op == apply ]]; then
     exit 2
   fi
   existing_deploys=()
+  eigos_saved_replicas=()
   while IFS= read -r dep; do
-    [[ -n $dep ]] && existing_deploys+=("$dep")
+    if [[ -n $dep ]]; then
+      existing_deploys+=("$dep")
+      cur_rep=$("${k[@]}" get deployment "$dep" -o 'jsonpath={.spec.replicas}' 2>/dev/null || echo 1)
+      [[ $cur_rep =~ ^[0-9]+$ && $cur_rep -ge 1 ]] || cur_rep=1
+      eigos_saved_replicas+=("${dep}:${cur_rep}")
+    fi
   done < <(runtime_deployments)
+
+  restore_eigos_scaled_replicas() {
+    local entry r_dep orig_rep now_rep
+    for entry in "${eigos_saved_replicas[@]}"; do
+      r_dep=${entry%%:*}
+      orig_rep=${entry#*:}
+      now_rep=$("${k[@]}" get deployment "$r_dep" -o 'jsonpath={.spec.replicas}' 2>/dev/null || echo 0)
+      if [[ ! $now_rep =~ ^[0-9]+$ || $now_rep -ne $orig_rep ]]; then
+        "${k[@]}" scale "deployment/$r_dep" --replicas="$orig_rep" >&2 || true
+      fi
+    done
+    for entry in "${eigos_saved_replicas[@]}"; do
+      r_dep=${entry%%:*}
+      "${k[@]}" rollout status "deployment/$r_dep" --timeout=5m >&2 || true
+    done
+  }
+
+  eigos_scaled_down=0
   action=install
   if (( ${#existing_deploys[@]} > 0 )); then
     action=upgrade
@@ -938,29 +962,63 @@ if [[ $op == apply ]]; then
       for dep in "${existing_deploys[@]}"; do
         "${k[@]}" scale "deployment/$dep" --replicas=0 >&2
       done
+      eigos_scaled_down=1
       for dep in "${existing_deploys[@]}"; do
-        "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2
+        if ! "${k[@]}" rollout status "deployment/$dep" --timeout=5m >&2; then
+          restore_eigos_scaled_replicas
+          exit 1
+        fi
       done
       # Wait for terminating pods as well, so no old writer can outlive the backup.
       if [[ -n $("${k[@]}" get pods -l app=eigos-runtime -o name) ]]; then
-        "${k[@]}" wait --for=delete pod -l app=eigos-runtime --timeout=5m >&2
+        if ! "${k[@]}" wait --for=delete pod -l app=eigos-runtime --timeout=5m >&2; then
+          restore_eigos_scaled_replicas
+          exit 1
+        fi
       fi
-      "$site/backup" "$digest" >&2
+      if ! "$site/backup" "$digest" >&2; then
+        restore_eigos_scaled_replicas
+        exit 1
+      fi
     fi
   fi
-  job=$("${h[@]}" template eigos "$chart" "${values[@]}" --set migration=true --set-string "action=$action" |
-    "${k[@]}" create -f - -o name)
+  if ! job=$("${h[@]}" template eigos "$chart" "${values[@]}" --set migration=true --set-string "action=$action" |
+    "${k[@]}" create -f - -o name); then
+    if (( eigos_scaled_down == 1 )); then
+      restore_eigos_scaled_replicas
+    fi
+    exit 1
+  fi
   deadline=$((SECONDS + 960))
+  state=""
   while ((SECONDS < deadline)); do
     state=$("${k[@]}" get "$job" -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')
     case " $state " in
-      *" Failed "*|*" FailureTarget "*) echo "$job failed" >&2; exit 1 ;;
+      *" Failed "*|*" FailureTarget "*)
+        echo "$job failed" >&2
+        if (( eigos_scaled_down == 1 )); then
+          echo "Restoring scaled-down deployments after failed maintenance migration job $job" >&2
+          restore_eigos_scaled_replicas
+        fi
+        exit 1
+        ;;
       *" Complete "*) break ;;
     esac
     sleep 3
   done
-  [[ " $state " == *" Complete "* ]]
-  "${h[@]}" upgrade --install eigos "$chart" "${values[@]}" --set migration=false --wait --timeout=5m >&2
+  if [[ " $state " != *" Complete "* ]]; then
+    echo "$job did not complete before timeout" >&2
+    if (( eigos_scaled_down == 1 )); then
+      restore_eigos_scaled_replicas
+    fi
+    exit 1
+  fi
+  if ! "${h[@]}" upgrade --install eigos "$chart" "${values[@]}" --set migration=false --wait --timeout=5m >&2; then
+    if (( eigos_scaled_down == 1 )); then
+      restore_eigos_scaled_replicas
+    fi
+    exit 1
+  fi
 elif [[ $op != verify ]]; then
   exit 2
 fi

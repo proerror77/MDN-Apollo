@@ -158,6 +158,7 @@ export function buildFleetReport(options) {
       ontologyRelease: options.ontologyRelease ?? receipt.release ?? null,
       pipelineDigests: options.pipelineDigests ?? receipt.pipelineDigests ?? {},
       projectionFingerprint: options.projectionFingerprint ?? receipt.projection ?? null,
+      ...(options.ociImage !== undefined && options.ociImage !== null ? { ociImage: options.ociImage } : {}),
       ...(options.overlayDigest !== undefined ? { overlayDigest: options.overlayDigest } : {}),
       ...(options.overlayConfigDigest !== undefined ? { overlayConfigDigest: options.overlayConfigDigest } : {}),
       ...(options.components !== undefined ? { components: options.components } : {}),
