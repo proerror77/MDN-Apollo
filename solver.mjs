@@ -497,7 +497,7 @@ export function solveUpgradePlan({
       ...(rel.ociImage ? { ociImage: rel.ociImage } : {}),
       channel: rel.channel,
       migrationMode: rel.migration?.mode ?? defaultMigrationMode(stepKind),
-      reversible: Boolean(rel.migration?.reversible),
+      reversible: rel.migration ? Boolean(rel.migration.reversible) : true,
       dependencies: rel.dependencies ?? {},
     });
   }

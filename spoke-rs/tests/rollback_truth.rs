@@ -405,6 +405,8 @@ async fn multistep_midflight_failure_missing_prior_engine_archive_reports_partia
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -603,6 +605,8 @@ async fn multistep_midflight_failure_with_cached_prior_engine_archive_performs_f
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -778,6 +782,8 @@ async fn multistep_failure_without_prior_archives_reports_spoke_apply_failed_wit
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -952,6 +958,8 @@ exit 1
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1117,6 +1125,8 @@ printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","release"
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1319,6 +1329,8 @@ printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s"}}}}\n' "$
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1423,6 +1435,8 @@ async fn oci_only_rollout_auto_rolls_back_without_archive_cache() {
     .unwrap();
 
     let log_path = dir.join("oci-adapter.log");
+    let active_digest_file = dir.join("active-digest");
+    fs::write(&active_digest_file, &d1).unwrap();
     let adapter_path = dir.join("oci-adapter.sh");
     let script = format!(
         r#"#!/bin/sh
@@ -1433,29 +1447,31 @@ DIGEST="$3"
 ARCHIVE="${{4:-}}"
 OCI="${{MDN_OCI_IMAGE:-}}"
 RB="${{MDN_ROLLBACK:-false}}"
+printf '%s' "$DIGEST" > "{active}"
 printf '%s|%s|%s|%s|%s\n' "$OP" "$RB" "$DIGEST" "$ARCHIVE" "$OCI" >> "{log}"
 printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","ociImage":"%s"}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$OCI"
 "#,
+        active = active_digest_file.display(),
         log = log_path.display(),
     );
     fs::write(&adapter_path, script).unwrap();
     fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Command probe that succeeds on initial heartbeat (v1) and fails after apply (v2).
-    let probe_flag = dir.join("probe-count");
+    // Command probe that succeeds on v1 (initial and post-rollback) and fails on v2.
     let probe_script = dir.join("probe.sh");
     fs::write(
         &probe_script,
         format!(
             r#"#!/bin/sh
-if [ ! -f "{flag}" ]; then
-  touch "{flag}"
+CUR="$(cat "{active}")"
+if [ "$CUR" = "{d1}" ]; then
   exit 0
 fi
 echo "v2_unhealthy" >&2
 exit 1
 "#,
-            flag = probe_flag.display()
+            active = active_digest_file.display(),
+            d1 = d1,
         ),
     )
     .unwrap();
@@ -1488,6 +1504,8 @@ exit 1
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1573,6 +1591,8 @@ async fn adapter_timeout_aborts_hung_adapter_and_pins_all_active_component_diges
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 5_000,
         adapter_timeout_ms: 250,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1670,6 +1690,8 @@ async fn adapter_timeout_aborts_hung_adapter_and_pins_all_active_component_diges
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,
@@ -1831,6 +1853,8 @@ async fn partial_rollback_preserves_version_and_oci_when_step_receipt_omits_them
         interval_ms: 30_000,
         heartbeat_keepalive_ms: 15_000,
         adapter_timeout_ms: 300_000,
+        shutdown_grace_ms: 30_000,
+        verbose: false,
         daemon: false,
         health_status_override: None,
         last_verified_at_override: None,

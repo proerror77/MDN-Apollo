@@ -29,7 +29,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { buildFleetReport } from './fleet-report.mjs';
-import { defaultMigrationMode, verifyReleaseAttestation } from './signing.mjs';
+import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
 
 const sha256Regex = /^[a-f0-9]{64}$/;
 const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
@@ -163,7 +163,7 @@ function buildPersistedReceipt(
   prevReceipt,
   installation,
   activeState,
-  { lastVerifiedAt, healthStatus, checks, blockedReason },
+  { lastVerifiedAt, healthStatus, checks, blockedReason, failedTargetDigest = undefined },
 ) {
   const doc = {
     ...(isPlainObject(prevReceipt) ? cloneJson(prevReceipt) : {}),
@@ -219,6 +219,11 @@ function buildPersistedReceipt(
     ...(checks !== undefined ? { checks } : {}),
   };
   doc.blockedReason = blockedReason ?? null;
+  if (failedTargetDigest === null) {
+    delete doc.failedTargetDigest;
+  } else if (typeof failedTargetDigest === 'string' && sha256Regex.test(failedTargetDigest)) {
+    doc.failedTargetDigest = failedTargetDigest;
+  }
   return doc;
 }
 
@@ -290,6 +295,7 @@ export function readLocalState(config) {
     lastVerifiedAt,
     checks: receipt.health?.checks ?? {},
     blockedReason,
+    failedTargetDigest: validSha256(receipt.failedTargetDigest),
   };
 }
 
@@ -579,6 +585,11 @@ function assertStepMatchesReleaseSignature(step, releaseSignature) {
       `Refusing rollout: directive ociImage (${stepOci}) diverges from publisher signature ociImage (${sigOci})`,
     );
   }
+  if (isPlainObject(releaseSignature.migration) && releaseSignature.migration.reversible === false && step.reversible === true) {
+    throw new Error(
+      'Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)',
+    );
+  }
 }
 
 async function streamResponseToFileWithSha256(webBody, destPath) {
@@ -660,8 +671,46 @@ async function pullAndVerifyArtifact({
   }
 
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
+  if (step?.preferVerifiedCache && archiveCacheDir) {
+    const cached = join(archiveCacheDir, `${archiveDigest}.tar.gz`);
+    if (existsSync(cached)) {
+      const cachedSha = await fileSha256(cached);
+      if (cachedSha === archiveDigest) {
+        copyFileSync(cached, destPath);
+        chmodSync(destPath, 0o600);
+        return destPath;
+      }
+    }
+  }
   const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
-  const dlRes = await spokeFetch(`${baseUrl}${artifactPath}`, { headers });
+  const MAX_REDIRECT_HOPS = 5;
+  let currentUrl = `${baseUrl}${artifactPath}`;
+  let dlRes = await spokeFetch(currentUrl, { headers, redirect: 'manual' });
+  let hops = 0;
+  while (dlRes.status >= 300 && dlRes.status < 400) {
+    const location = dlRes.headers.get('location');
+    if (!location) {
+      throw new Error(`Artifact pull redirect (${dlRes.status}) missing Location header`);
+    }
+    if (hops >= MAX_REDIRECT_HOPS) {
+      throw new Error(`Artifact pull exceeded maximum redirects (${MAX_REDIRECT_HOPS})`);
+    }
+    // Drain redirect body before following.
+    try { await dlRes.arrayBuffer(); } catch {}
+    let nextUrl;
+    try {
+      nextUrl = new URL(location, currentUrl);
+    } catch {
+      throw new Error(`Artifact pull redirect returned invalid Location URL: ${location}`);
+    }
+    if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+      throw new Error(`Artifact pull redirect uses unsupported protocol: ${nextUrl.protocol}`);
+    }
+    currentUrl = nextUrl.toString();
+    hops += 1;
+    // Strip ALL x-apollo-* signed headers before following redirect URLs (S3/OSS/CDN).
+    dlRes = await spokeFetch(currentUrl, { redirect: 'manual' });
+  }
   if (!dlRes.ok) {
     const errText = await dlRes.text();
     throw new Error(`Artifact pull failed (${dlRes.status}): ${errText}`);
@@ -873,8 +922,147 @@ export async function reconcileOnce(config) {
   }
 
   const directive = hbBody.directive;
-  if (!directive || (directive.action !== 'apply' && directive.action !== 'apply_plan')) {
-    return { action: directive?.action ?? 'noop', reason: directive?.reason ?? 'none', report: initialReport, directive };
+  if (!directive) {
+    return { action: 'noop', reason: 'none', report: initialReport, directive };
+  }
+
+  // Handle Hub-issued `recalled` quarantine directives explicitly (never silently treat as noop).
+  if (directive.action === 'recalled') {
+    const runningRecalled = Boolean(
+      directive.quarantine ||
+      (state.archiveDigest && (state.archiveDigest === directive.recalledDigest || state.archiveDigest === directive.archiveDigest)),
+    );
+    if (runningRecalled) {
+      const quarantineBlocked = truncateChars(`recalled_quarantined: ${directive.reason ?? 'release_recalled'}`, 480);
+      let quarantineReport = initialReport;
+      if (config.receiptFile && existsSync(config.receiptFile)) {
+        try {
+          const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+          writeJsonAtomic0600(config.receiptFile, {
+            ...prevRec,
+            health: {
+              ...(isPlainObject(prevRec.health) ? prevRec.health : {}),
+              status: 'unhealthy',
+              lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+              checks: {
+                ...(isPlainObject(prevRec.health?.checks) ? prevRec.health.checks : effectiveChecks),
+                recalled: {
+                  quarantined: true,
+                  recalledDigest: directive.recalledDigest ?? directive.archiveDigest ?? state.archiveDigest,
+                  reason: directive.reason ?? 'release_recalled',
+                },
+              },
+            },
+            blockedReason: quarantineBlocked,
+          });
+        } catch {
+          // Ignore receipt write failures during quarantine reporting
+        }
+      }
+      if (effectiveBlockedReason !== quarantineBlocked || effectiveHealthStatus !== 'unhealthy') {
+        const qTime = advanceClock(now().getTime());
+        quarantineReport = buildFleetReport({
+          installationId,
+          customer,
+          stage,
+          solution: state.solution,
+          solutionVersion: state.solutionVersion,
+          archiveDigest: state.archiveDigest,
+          foundryVersion: state.foundryVersion,
+          ontologyRelease: state.ontologyRelease,
+          projectionFingerprint: state.projectionFingerprint,
+          overlayDigest: state.overlayDigest ?? undefined,
+          overlayConfigDigest: state.overlayConfigDigest ?? undefined,
+          components: state.components ?? undefined,
+          healthStatus: 'unhealthy',
+          checks: {
+            ...effectiveChecks,
+            recalled: {
+              quarantined: true,
+              recalledDigest: directive.recalledDigest ?? directive.archiveDigest ?? state.archiveDigest,
+              reason: directive.reason ?? 'release_recalled',
+            },
+          },
+          blockedReason: quarantineBlocked,
+          reportedAt: qTime.toISOString(),
+          lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+          privateKeyPem,
+          keyId,
+        });
+        await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(quarantineReport),
+        }).catch(() => {});
+      }
+      return {
+        action: 'recalled',
+        quarantined: true,
+        reason: directive.reason ?? 'release_recalled',
+        report: quarantineReport,
+        directive,
+      };
+    }
+    return {
+      action: 'recalled',
+      quarantined: false,
+      reason: directive.reason ?? 'release_recalled',
+      report: initialReport,
+      directive,
+    };
+  }
+
+  const isRollbackDirective = directive.action === 'rollback';
+  if (directive.action !== 'apply' && directive.action !== 'apply_plan' && !isRollbackDirective) {
+    return { action: directive.action ?? 'noop', reason: directive.reason ?? 'none', report: initialReport, directive };
+  }
+
+  // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
+  if (!isRollbackDirective && state.failedTargetDigest && directive.archiveDigest && state.failedTargetDigest === directive.archiveDigest) {
+    const cbBlocked = truncateChars(
+      `circuit_breaker: refusing to retry failed target digest ${directive.archiveDigest}`,
+      480,
+    );
+    let cbReport = initialReport;
+    if (effectiveBlockedReason !== cbBlocked) {
+      const cbTime = advanceClock(now().getTime());
+      cbReport = buildFleetReport({
+        installationId,
+        customer,
+        stage,
+        solution: state.solution,
+        solutionVersion: state.solutionVersion,
+        archiveDigest: state.archiveDigest,
+        foundryVersion: state.foundryVersion,
+        ontologyRelease: state.ontologyRelease,
+        projectionFingerprint: state.projectionFingerprint,
+        overlayDigest: state.overlayDigest ?? undefined,
+        overlayConfigDigest: state.overlayConfigDigest ?? undefined,
+        components: state.components ?? undefined,
+        healthStatus: effectiveHealthStatus,
+        checks: {
+          ...effectiveChecks,
+          circuitBreaker: { failedTargetDigest: state.failedTargetDigest },
+        },
+        blockedReason: cbBlocked,
+        reportedAt: cbTime.toISOString(),
+        lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+        privateKeyPem,
+        keyId,
+      });
+      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(cbReport),
+      }).catch(() => {});
+    }
+    return {
+      action: 'blocked',
+      reason: 'circuit_breaker_failed_target_digest',
+      archiveDigest: directive.archiveDigest,
+      report: cbReport,
+      directive,
+    };
   }
 
   if (!adapter || !isAbsolute(adapter)) {
@@ -882,7 +1070,7 @@ export async function reconcileOnce(config) {
   }
 
   const singleKind = directive.kind ?? 'solution';
-  const isHotSmallPackage = directive.action === 'apply' && isHotSmallPackageKind(singleKind);
+  const isHotSmallPackage = (directive.action === 'apply' || isRollbackDirective) && isHotSmallPackageKind(singleKind);
   if (directive.action === 'apply_plan') {
     if (!Array.isArray(directive.steps)) {
       throw new Error('apply_plan directive missing steps array');
@@ -902,6 +1090,8 @@ export async function reconcileOnce(config) {
       artifactPath: directive.artifactPath ?? null,
       ociImage: directive.ociImage ?? null,
       migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
+      reversible: directive.reversible,
+      preferVerifiedCache: isRollbackDirective,
       releaseSignature: directive.releaseSignature ?? null,
     }];
 
@@ -977,6 +1167,44 @@ export async function reconcileOnce(config) {
       }
     } catch (pullErr) {
       await stopKeepalive();
+      const pullBlockedReason = truncateChars(`artifact_pull_failed: ${pullErr.message}`, 480);
+      const pullFailTime = advanceClock(now().getTime());
+      try {
+        const pullFailReport = buildFleetReport({
+          installationId,
+          customer,
+          stage,
+          solution: state.solution,
+          solutionVersion: state.solutionVersion,
+          archiveDigest: state.archiveDigest,
+          foundryVersion: state.foundryVersion,
+          ontologyRelease: state.ontologyRelease,
+          projectionFingerprint: state.projectionFingerprint,
+          overlayDigest: state.overlayDigest ?? undefined,
+          overlayConfigDigest: state.overlayConfigDigest ?? undefined,
+          components: state.components ?? undefined,
+          healthStatus: effectiveHealthStatus,
+          checks: {
+            ...effectiveChecks,
+            pullError: {
+              targetDigest: directive.archiveDigest ?? null,
+              error: truncateChars(pullErr.message, 240),
+            },
+          },
+          blockedReason: pullBlockedReason,
+          reportedAt: pullFailTime.toISOString(),
+          lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+          privateKeyPem,
+          keyId,
+        });
+        await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(pullFailReport),
+        }).catch(() => {});
+      } catch {
+        // Ignore report construction failure so original pull error surfaces
+      }
       throw pullErr;
     }
 
@@ -1077,6 +1305,9 @@ export async function reconcileOnce(config) {
           : null;
         const priorOciImage = priorCompOci ?? (mutatesMain ? stateOci : null);
 
+        const sigMig = isPlainObject(step.releaseSignature?.migration) ? step.releaseSignature.migration : null;
+        const stepReversible = (step.reversible === false || sigMig?.reversible === false) ? false : true;
+
         const stepRecord = {
           order: step.order,
           product: step.product,
@@ -1084,6 +1315,7 @@ export async function reconcileOnce(config) {
           toVersion: step.toVersion,
           archiveDigest: step.archiveDigest,
           ociImage: step.ociImage ?? null,
+          reversible: stepReversible,
           mutatesMain,
           mutatesOverlay,
           hadPriorComponent,
@@ -1106,7 +1338,7 @@ export async function reconcileOnce(config) {
             productName: step.product,
             productKind: stepKind,
             ociImage: step.ociImage,
-            isRollback: false,
+            isRollback: isRollbackDirective,
           }),
           adapterTimeoutMs,
         );
@@ -1217,7 +1449,8 @@ export async function reconcileOnce(config) {
         probeErr.probeChecks = postProbe.checks;
         throw probeErr;
       }
-      const verifiedAtIso = postProbe?.lastVerifiedAt ?? postTime.toISOString();
+      const verifiedAtIso = postProbe?.lastVerifiedAt
+        ?? (isRollbackDirective ? (effectiveLastVerifiedAt ?? null) : postTime.toISOString());
       const verifiedChecks = postProbe?.checks ?? { adapterApplyVerified: true };
 
       if (config.receiptFile && finalReceipt) {
@@ -1228,6 +1461,7 @@ export async function reconcileOnce(config) {
             healthStatus: 'healthy',
             checks: verifiedChecks,
             blockedReason: null,
+            failedTargetDigest: null,
           }),
         );
       }
@@ -1262,6 +1496,7 @@ export async function reconcileOnce(config) {
       const revertedProducts = [];
       const unrevertedProducts = [];
       const unrevertedLabels = [];
+      const irreversibleProducts = [];
       const addUnique = (arr, item) => {
         if (item && !arr.includes(item)) arr.push(item);
       };
@@ -1276,21 +1511,63 @@ export async function reconcileOnce(config) {
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
 
-      if (rollbackOnFailure && touchedSteps.length > 0) {
+      if (!isRollbackDirective && rollbackOnFailure && touchedSteps.length > 0) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
           const priorDigest = step.priorArchiveDigest;
+
+          // Refuse automatic binary rollback for steps marked `reversible: false` once `apply` has executed.
+          if (step.reversible === false) {
+            unrevertedStepsCount += 1;
+            addUnique(irreversibleProducts, step.product);
+            addUnique(unrevertedProducts, step.product);
+            unrevertedLabels.push(`${step.product}@${step.toVersion}(irreversible)`);
+            rollbackSteps.push({
+              order: step.order,
+              product: step.product,
+              kind: step.kind,
+              applied: step.applied,
+              mutatesMain: step.mutatesMain,
+              reversible: false,
+              fromVersion: step.priorVersion,
+              toVersion: step.toVersion,
+              priorArchiveDigest: priorDigest,
+              targetArchiveDigest: step.archiveDigest,
+              status: 'irreversible_rollback_refused',
+              reason: 'irreversible_migration_requires_manual_remediation',
+              remainingVersion: step.applied ? step.toVersion : step.priorVersion,
+              remainingArchiveDigest: step.applied ? step.archiveDigest : priorDigest,
+            });
+            continue;
+          }
+
           const priorArchive = archiveCacheDir && priorDigest
             ? join(archiveCacheDir, `${priorDigest}.tar.gz`)
             : null;
-          const hasPriorArchive = Boolean(archiveCacheDir && priorDigest && priorArchive && existsSync(priorArchive));
+          const priorArchiveExists = Boolean(archiveCacheDir && priorDigest && priorArchive && existsSync(priorArchive));
+          let hasPriorArchive = false;
+          let corruptedArchive = false;
+          if (priorArchiveExists) {
+            try {
+              const cachedSha = await fileSha256(priorArchive);
+              if (cachedSha === priorDigest) {
+                hasPriorArchive = true;
+              } else {
+                corruptedArchive = true;
+              }
+            } catch {
+              corruptedArchive = true;
+            }
+          }
           const hasPriorOci = Boolean(priorDigest && step.priorOciImage && ociImageRegex.test(step.priorOciImage));
           const rbMigrationMode = isHotSmallPackageKind(step.priorKind) ? 'online' : 'maintenance';
 
           if (!hasPriorArchive && !hasPriorOci) {
-            const missingReason = !priorDigest
-              ? 'no_prior_digest'
-              : (!archiveCacheDir ? 'no_archive_cache_dir' : 'archive_not_in_cache');
+            const missingReason = corruptedArchive
+              ? 'cached_archive_sha256_mismatch'
+              : (!priorDigest
+                ? 'no_prior_digest'
+                : (!archiveCacheDir ? 'no_archive_cache_dir' : 'archive_not_in_cache'));
             unrevertedStepsCount += 1;
             addUnique(unrevertedProducts, step.product);
             unrevertedLabels.push(
@@ -1308,7 +1585,7 @@ export async function reconcileOnce(config) {
               toVersion: step.toVersion,
               priorArchiveDigest: priorDigest,
               targetArchiveDigest: step.archiveDigest,
-              status: 'missing_prior_archive',
+              status: corruptedArchive ? 'corrupted_prior_archive' : 'missing_prior_archive',
               reason: missingReason,
               remainingVersion: step.applied ? step.toVersion : step.priorVersion,
               remainingArchiveDigest: step.applied ? step.archiveDigest : priorDigest,
@@ -1435,34 +1712,6 @@ export async function reconcileOnce(config) {
         }
       }
 
-      const fullRollback = Boolean(rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
-      const partialRollback = Boolean(rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
-      const rollbackStatus = !rollbackOnFailure
-        ? 'disabled'
-        : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed'));
-      const rollbackSummary = {
-        enabled: Boolean(rollbackOnFailure),
-        status: rollbackStatus,
-        fullRollback,
-        partialRollback,
-        revertedProducts: disjointRevertedProducts,
-        unrevertedProducts,
-        steps: rollbackSteps,
-      };
-
-      const failTime = advanceClock(now().getTime());
-      const failStatus = fullRollback ? 'degraded' : 'unhealthy';
-      const failBlockedReason = fullRollback
-        ? truncateChars(`auto_rolled_back: ${rolloutError.message}`, 480)
-        : (partialRollback
-          ? truncateChars(`partial_rollback: unreverted=[${unrevertedLabels.join(',')}]; ${rolloutError.message}`, 480)
-          : truncateChars(`spoke_apply_failed: ${rolloutError.message}`, 480));
-      const failVerifiedAt = fullRollback ? failTime.toISOString() : (effectiveLastVerifiedAt ?? null);
-      const failChecks = {
-        ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
-        rollback: rollbackSummary,
-      };
-
       const activeComponents = (Object.keys(postFailureComponents).length > 0 || hadInitialComponentsMap)
         ? postFailureComponents
         : null;
@@ -1560,6 +1809,93 @@ export async function reconcileOnce(config) {
         installation: activeInstallation,
       };
 
+      const failTime = advanceClock(now().getTime());
+      let fullRollback = Boolean(!isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
+      const partialRollback = Boolean(!isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
+      let rollbackProbe = null;
+      let rollbackProbeFailed = false;
+      if (fullRollback) {
+        rollbackProbe = await runConfiguredProbes(
+          config,
+          {
+            ...state,
+            archiveDigest: activeAfterFailure.archiveDigest,
+            ontologyRelease: activeAfterFailure.ontologyRelease,
+            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+          },
+          () => failTime,
+        );
+        if (rollbackProbe && !rollbackProbe.ok) {
+          rollbackProbeFailed = true;
+          fullRollback = false;
+        }
+      }
+
+      const rollbackStatus = isRollbackDirective
+        ? 'failed'
+        : (!rollbackOnFailure
+          ? 'disabled'
+          : (rollbackProbeFailed
+            ? 'probe_failed'
+            : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed'))));
+      const rollbackSummary = {
+        enabled: Boolean(rollbackOnFailure && !isRollbackDirective),
+        status: rollbackStatus,
+        fullRollback,
+        partialRollback,
+        ...(rollbackProbe !== null ? { postRollbackProbeOk: Boolean(rollbackProbe.ok) } : {}),
+        ...(irreversibleProducts.length > 0 ? { irreversibleProducts } : {}),
+        revertedProducts: disjointRevertedProducts,
+        unrevertedProducts,
+        steps: rollbackSteps,
+      };
+
+      const failStatus = fullRollback ? 'degraded' : 'unhealthy';
+      let failBlockedReason;
+      if (isRollbackDirective) {
+        const isProbeErr = Boolean(rolloutError.probeChecks);
+        failBlockedReason = isProbeErr
+          ? truncateChars(`rollback_probe_failed: ${rolloutError.message}`, 480)
+          : truncateChars(`recall_rollback_failed: ${rolloutError.message}`, 480);
+      } else if (rollbackProbeFailed) {
+        failBlockedReason = truncateChars(
+          `rollback_probe_failed: ${rollbackProbe?.blockedReason ?? 'post_rollback_health_probe_failed'}; ${rolloutError.message}`,
+          480,
+        );
+      } else if (fullRollback) {
+        failBlockedReason = truncateChars(`auto_rolled_back: ${rolloutError.message}`, 480);
+      } else if (partialRollback && irreversibleProducts.length > 0) {
+        failBlockedReason = truncateChars(
+          `partial_rollback: irreversible_migration_blocked=[${irreversibleProducts.join(',')}], unreverted=[${unrevertedLabels.join(',')}]; manual/forward remediation required; ${rolloutError.message}`,
+          480,
+        );
+      } else if (partialRollback) {
+        failBlockedReason = truncateChars(
+          `partial_rollback: unreverted=[${unrevertedLabels.join(',')}]; ${rolloutError.message}`,
+          480,
+        );
+      } else if (irreversibleProducts.length > 0) {
+        failBlockedReason = truncateChars(
+          `irreversible_migration_blocked: manual/forward remediation required for [${irreversibleProducts.join(',')}]; ${rolloutError.message}`,
+          480,
+        );
+      } else {
+        failBlockedReason = truncateChars(`spoke_apply_failed: ${rolloutError.message}`, 480);
+      }
+
+      // Never fabricate failVerifiedAt = failTime without passing post-rollback probes.
+      const failVerifiedAt = (fullRollback && rollbackProbe?.ok)
+        ? rollbackProbe.lastVerifiedAt
+        : (effectiveLastVerifiedAt ?? null);
+      const failChecks = {
+        ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
+        ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
+        rollback: rollbackSummary,
+      };
+      const nextFailedTargetDigest = !isRollbackDirective && validSha256(directive.archiveDigest)
+        ? directive.archiveDigest
+        : undefined;
+
       if (config.receiptFile && (initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
         try {
           const baseReceipt = initialReceipt ?? {};
@@ -1570,6 +1906,7 @@ export async function reconcileOnce(config) {
               healthStatus: failStatus,
               checks: failChecks,
               blockedReason: failBlockedReason,
+              failedTargetDigest: nextFailedTargetDigest,
             }),
           );
         } catch {
@@ -1603,6 +1940,14 @@ export async function reconcileOnce(config) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(postReport),
       }).catch(() => {});
+      if (rollbackProbeFailed || isRollbackDirective) {
+        return {
+          action: 'rollback_failed',
+          error: rolloutError.message,
+          rollback: rollbackSummary,
+          postReport,
+        };
+      }
       if (fullRollback) {
         return { action: 'rolled_back', error: rolloutError.message, rollback: rollbackSummary, postReport };
       }
@@ -1626,7 +1971,9 @@ export async function reconcileOnce(config) {
       ? pruneArchiveCache(archiveCacheDir, pinnedDigests, maxCachedArchives)
       : [];
     return {
-      action: directive.action === 'apply_plan' ? 'applied_plan' : 'applied',
+      action: isRollbackDirective
+        ? 'rolled_back'
+        : (directive.action === 'apply_plan' ? 'applied_plan' : 'applied'),
       directive,
       receipt: finalReceipt,
       appliedReceipts,
@@ -1641,28 +1988,50 @@ export async function reconcileOnce(config) {
 }
 
 export function startSpokeDaemon(runtimeCfg, {
-  onResult = res => console.log(JSON.stringify(res)),
+  onResult = undefined,
   onError = err => console.error(JSON.stringify({ error: err.message })),
   reconcileFn = reconcileOnce,
 } = {}) {
   let inFlight = false;
   let stopped = false;
   let skippedTicks = 0;
+  let activeTickPromise = null;
+  let lastNoopSignature = null;
 
-  const tick = async () => {
+  const verbose = Boolean(runtimeCfg?.verbose);
+  const handleResult = typeof onResult === 'function'
+    ? onResult
+    : (res) => {
+      if (!verbose && res?.action === 'noop') {
+        const sig = `${res.action}:${res.reason ?? 'none'}`;
+        if (sig === lastNoopSignature) return;
+        lastNoopSignature = sig;
+        console.log(JSON.stringify({ action: res.action, reason: res.reason ?? 'none' }));
+        return;
+      }
+      lastNoopSignature = null;
+      console.log(JSON.stringify(res));
+    };
+
+  const tick = () => {
     if (stopped || inFlight) {
       if (inFlight) skippedTicks += 1;
-      return;
+      return activeTickPromise ?? Promise.resolve();
     }
     inFlight = true;
-    try {
-      const res = await reconcileFn(runtimeCfg);
-      if (!stopped) onResult(res);
-    } catch (err) {
-      if (!stopped) onError(err);
-    } finally {
-      inFlight = false;
-    }
+    const run = (async () => {
+      try {
+        const res = await reconcileFn(runtimeCfg);
+        if (!stopped || res?.action !== 'noop') handleResult(res);
+      } catch (err) {
+        if (!stopped) onError(err);
+      } finally {
+        inFlight = false;
+        if (activeTickPromise === run) activeTickPromise = null;
+      }
+    })();
+    activeTickPromise = run;
+    return run;
   };
 
   const initialPromise = tick();
@@ -1675,6 +2044,22 @@ export function startSpokeDaemon(runtimeCfg, {
     stop() {
       stopped = true;
       clearInterval(timer);
+    },
+    async drain(graceMs = runtimeCfg?.shutdownGraceMs ?? 30_000) {
+      stopped = true;
+      clearInterval(timer);
+      if (!activeTickPromise) return { drained: true };
+      const boundedGrace = Math.max(50, Number(graceMs) || 30_000);
+      let timeoutHandle = null;
+      const outcome = await Promise.race([
+        activeTickPromise.then(() => ({ drained: true })),
+        new Promise((resolvePromise) => {
+          timeoutHandle = setTimeout(() => resolvePromise({ drained: false }), boundedGrace);
+          if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
+        }),
+      ]);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      return outcome;
     },
   };
 }
@@ -1737,6 +2122,11 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     },
     env,
   );
+  const rawGrace = flags['shutdown-grace-ms'] ?? cfg.shutdownGraceMs ?? env.APOLLO_SHUTDOWN_GRACE_MS;
+  const shutdownGraceMs = rawGrace !== undefined && rawGrace !== null && rawGrace !== '' && Number.isFinite(Number(rawGrace)) && Number(rawGrace) > 0
+    ? Math.max(100, Math.floor(Number(rawGrace)))
+    : 30_000;
+  const verbose = Boolean(flags.verbose || cfg.verbose || env.APOLLO_VERBOSE === 'true');
   const daemon = flags.once
     ? false
     : Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
@@ -1769,6 +2159,8 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     intervalMs,
     heartbeatKeepaliveMs,
     adapterTimeoutMs,
+    shutdownGraceMs,
+    verbose,
     daemon,
   };
 }
@@ -1779,13 +2171,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
   if (runtimeCfg.daemon) {
     const runner = startSpokeDaemon(runtimeCfg);
-    await runner.initialPromise;
-    const shutdown = () => {
-      runner.stop();
-      process.exit(0);
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const { drained } = await runner.drain(runtimeCfg.shutdownGraceMs);
+      process.exit(drained ? 0 : 1);
     };
-    process.on('SIGTERM', shutdown);
-    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', () => { void shutdown(); });
+    process.on('SIGINT', () => { void shutdown(); });
+    await runner.initialPromise;
   } else {
     console.log(JSON.stringify(await reconcileOnce(runtimeCfg), null, 2));
   }

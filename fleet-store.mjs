@@ -143,7 +143,24 @@ export function resolveInstalledAgentsVersion(entry, plannedVersions = null) {
   return null;
 }
 
-export function evaluateCompatibility(entry, releaseMeta) {
+export function resolveInstalledFoundryVersion(entry, plannedVersions = null) {
+  if (plannedVersions && plannedVersions.has('mdn-foundry')) {
+    return plannedVersions.get('mdn-foundry');
+  }
+  const actualFoundry = typeof entry?.actual?.foundryVersion === 'string' && entry.actual.foundryVersion.trim()
+    ? entry.actual.foundryVersion.trim()
+    : null;
+  if (actualFoundry) return actualFoundry;
+  const compFoundry = entry?.components?.['mdn-foundry']?.version
+    ?? entry?.actual?.components?.['mdn-foundry']?.version
+    ?? null;
+  if (typeof compFoundry === 'string' && compFoundry.trim()) {
+    return compFoundry.trim();
+  }
+  return null;
+}
+
+export function evaluateCompatibility(entry, releaseMeta, plannedVersions = null) {
   if (!releaseMeta) return null;
   const kind = releaseMeta.kind ?? 'solution';
   const isAddonProduct = ADDON_PRODUCT_KINDS.has(kind);
@@ -154,16 +171,16 @@ export function evaluateCompatibility(entry, releaseMeta) {
     return `Release channel ${releaseMeta.channel} cannot promote to ${entry.channel} channel installation`;
   }
   if (releaseMeta.compatibility?.foundry) {
-    const foundryVer = releaseMeta.foundryVersion
-      ?? entry.actual?.foundryVersion
-      ?? entry.components?.['mdn-foundry']?.version
-      ?? null;
-    if (foundryVer && !satisfiesRange(foundryVer, releaseMeta.compatibility.foundry)) {
-      return `Release foundryVersion ${foundryVer} does not satisfy compatibility.foundry ${releaseMeta.compatibility.foundry}`;
+    const foundryVer = resolveInstalledFoundryVersion(entry, plannedVersions);
+    if (!foundryVer) {
+      return `Installation lacks installed mdn-foundry version required by compatibility.foundry ${releaseMeta.compatibility.foundry}`;
+    }
+    if (!satisfiesRange(foundryVer, releaseMeta.compatibility.foundry)) {
+      return `Installed foundryVersion ${foundryVer} does not satisfy compatibility.foundry ${releaseMeta.compatibility.foundry}`;
     }
   }
   if (releaseMeta.compatibility?.agents && kind !== 'agent') {
-    const agentsVer = resolveInstalledAgentsVersion(entry);
+    const agentsVer = resolveInstalledAgentsVersion(entry, plannedVersions);
     if (!agentsVer) {
       return `Installation lacks installed mdn-agents version required by compatibility.agents ${releaseMeta.compatibility.agents}`;
     }
@@ -252,13 +269,24 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
       }
     }
 
+    const hasSigChannel = signatureEnvelope.channel !== undefined && signatureEnvelope.channel !== null && signatureEnvelope.channel !== '';
+    const sigChannel = hasSigChannel ? requireChannel(signatureEnvelope.channel) : null;
+    if (sigChannel && input.channel !== undefined && input.channel !== null && input.channel !== '') {
+      const inChannel = requireChannel(input.channel);
+      if (inChannel !== sigChannel) {
+        const err = new Error(`Release channel (${inChannel}) does not match signed attestation channel (${sigChannel})`);
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
     return {
       archiveDigest: sigDigest,
       solution: sigSolution,
       solutionVersion: sigVersion,
       kind: sigKind,
       ociImage: sigOciImage,
-      channel: requireChannel(input.channel ?? signatureEnvelope.channel),
+      channel: sigChannel ?? requireChannel(input.channel),
       foundryVersion: sigFoundry,
       dependencies: Object.keys(sigDepsObj).length > 0 ? sigDepsObj : null,
       compatibility: sigCompat,
@@ -329,6 +357,13 @@ export function assertImmutableReleaseMetadata(existing, normalized) {
   }
   if (existing.signature_json && !signatureEnvelope) {
     throw new Error(`Cannot downgrade signed release ${archiveDigest} to unsigned`);
+  }
+  if (existing.channel && normalized.channel && CHANNEL_ORDER[normalized.channel] > CHANNEL_ORDER[existing.channel]) {
+    const err = new Error(
+      `Cannot advance release channel from ${existing.channel} to ${normalized.channel} via registerRelease; use promoteReleaseChannel`,
+    );
+    err.statusCode = 403;
+    throw err;
   }
 }
 

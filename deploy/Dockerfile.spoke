@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 ARG RUST_IMAGE=rust:1-bookworm
-ARG RUNTIME_IMAGE=debian:bookworm-slim
+ARG RUNTIME_IMAGE=node:22.22.3-bookworm-slim
 
 FROM ${RUST_IMAGE} AS spoke-builder
 WORKDIR /src/spoke-rs
@@ -12,7 +12,11 @@ FROM ${RUNTIME_IMAGE}
 ARG INSTALL_K8S_TOOLS=false
 ARG TARGETARCH=amd64
 ARG KUBECTL_VERSION=v1.32.2
+ARG KUBECTL_SHA256_AMD64=4f6a959dcc5b702135f8354cc7109b542a2933c46b808b248a214c1f69f817ea
+ARG KUBECTL_SHA256_ARM64=7381bea99c83c264100f324c2ca6e7e13738a73b8928477ac805991440a065cd
 ARG HELM_VERSION=v3.17.1
+ARG HELM_SHA256_AMD64=3b66f3cd28409f29832b1b35b43d9922959a32d795003149707fea84cbcd4469
+ARG HELM_SHA256_ARM64=c86c9b23602d4abbfae39d9634e25ab1d0ea6c4c16c5b154113efe316a402547
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
@@ -22,12 +26,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     tar \
   && if [ "${INSTALL_K8S_TOOLS}" = "true" ]; then \
-       curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
-       && chmod 0755 /usr/local/bin/kubectl \
-       && curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" | tar -xz -C /tmp \
-       && mv "/tmp/linux-${TARGETARCH}/helm" /usr/local/bin/helm \
-       && chmod 0755 /usr/local/bin/helm \
-       && rm -rf /tmp/linux-*; \
+       case "${TARGETARCH}" in \
+         amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
+         arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
+         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+       && curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" -o /tmp/kubectl \
+       && echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c - \
+       && install -m 0755 /tmp/kubectl /usr/local/bin/kubectl \
+       && rm -f /tmp/kubectl \
+       && curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" -o /tmp/helm.tar.gz \
+       && echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - \
+       && tar -xzf /tmp/helm.tar.gz -C /tmp \
+       && install -m 0755 "/tmp/linux-${TARGETARCH}/helm" /usr/local/bin/helm \
+       && rm -rf /tmp/helm.tar.gz /tmp/linux-*; \
      fi \
   && apt-get purge -y --auto-remove curl \
   && rm -rf /var/lib/apt/lists/* \

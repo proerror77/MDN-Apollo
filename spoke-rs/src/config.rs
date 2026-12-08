@@ -88,6 +88,8 @@ struct RawSpokeFileConfig {
     interval_ms: Option<u64>,
     heartbeat_keepalive_ms: Option<u64>,
     adapter_timeout_ms: Option<u64>,
+    shutdown_grace_ms: Option<u64>,
+    verbose: Option<bool>,
     daemon: Option<bool>,
     health_status: Option<String>,
     #[serde(default)]
@@ -135,6 +137,8 @@ pub struct SpokeRuntimeConfig {
     pub interval_ms: u64,
     pub heartbeat_keepalive_ms: u64,
     pub adapter_timeout_ms: u64,
+    pub shutdown_grace_ms: u64,
+    pub verbose: bool,
     pub daemon: bool,
     pub health_status_override: Option<String>,
     pub last_verified_at_override: Option<Option<String>>,
@@ -320,6 +324,22 @@ pub fn load_spoke_runtime_config(
         .unwrap_or(300_000)
         .max(100);
 
+    let shutdown_grace_ms = flags
+        .get("shutdown-grace-ms")
+        .and_then(FlagValue::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(raw_cfg.shutdown_grace_ms)
+        .or_else(|| {
+            env_non_empty("APOLLO_SHUTDOWN_GRACE_MS").and_then(|s| s.parse::<u64>().ok())
+        })
+        .filter(|&v| v > 0)
+        .unwrap_or(30_000)
+        .max(100);
+
+    let verbose = flags.get("verbose").is_some_and(FlagValue::is_truthy)
+        || raw_cfg.verbose.unwrap_or(false)
+        || env_non_empty("APOLLO_VERBOSE").as_deref() == Some("true");
+
     let force_once = flags.get("once").is_some_and(FlagValue::is_truthy);
     let daemon = if force_once {
         false
@@ -360,6 +380,8 @@ pub fn load_spoke_runtime_config(
         interval_ms,
         heartbeat_keepalive_ms,
         adapter_timeout_ms,
+        shutdown_grace_ms,
+        verbose,
         daemon,
         health_status_override: raw_cfg.health_status,
         last_verified_at_override: raw_cfg.last_verified_at,
@@ -386,6 +408,7 @@ pub struct LocalState {
     pub last_verified_at: VerifiedTimestamp,
     pub checks: Value,
     pub blocked_reason: Option<String>,
+    pub failed_target_digest: Option<String>,
 }
 
 fn read_json_object_if_exists(path: Option<&Path>) -> Result<Map<String, Value>, String> {
@@ -519,6 +542,9 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
 
+    let failed_target_digest = get_opt_str(&receipt, "failedTargetDigest")
+        .filter(|s| is_sha256_hex(s));
+
     Ok(LocalState {
         solution,
         solution_version,
@@ -535,6 +561,7 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         last_verified_at,
         checks,
         blocked_reason,
+        failed_target_digest,
     })
 }
 

@@ -614,18 +614,21 @@ test('P1-3: OCI-only auto-rollback succeeds without archiveCacheDir in BOTH Node
     }));
 
     const logFile = join(subDir, 'adapter.log');
+    const activeDigestFile = join(subDir, 'active-digest');
+    writeFileSync(activeDigestFile, d1);
     const adapterPath = join(subDir, 'adapter.sh');
     writeFileSync(adapterPath, `#!/bin/sh
 set -eu
 OP="$1"; TARGET="$2"; DIGEST="$3"; ARCHIVE="\${4:-}"; OCI="\${MDN_OCI_IMAGE:-}"; RB="\${MDN_ROLLBACK:-false}"
+printf '%s' "$DIGEST" > ${JSON.stringify(activeDigestFile)}
 printf '%s|%s|%s|%s|%s\\n' "$OP" "$RB" "$DIGEST" "$ARCHIVE" "$OCI" >> ${JSON.stringify(logFile)}
 printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","ociImage":"%s"}}\\n' "$TARGET" "$DIGEST" "$TARGET" "$OCI"
 `, { mode: 0o755 });
 
-    const flagFile = join(subDir, 'probe-ran');
     const probeScript = join(subDir, 'probe.sh');
     writeFileSync(probeScript, `#!/bin/sh
-if [ ! -f ${JSON.stringify(flagFile)} ]; then touch ${JSON.stringify(flagFile)}; exit 0; fi
+CUR="$(cat ${JSON.stringify(activeDigestFile)})"
+if [ "$CUR" = ${JSON.stringify(d1)} ]; then exit 0; fi
 echo "post_probe_unhealthy" >&2; exit 1
 `, { mode: 0o755 });
     const healthProbes = { commands: [{ name: 'live', command: probeScript, timeoutMs: 2000 }] };

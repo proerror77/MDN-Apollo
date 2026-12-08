@@ -21,6 +21,7 @@ import {
   requireId,
   requireSpokeSignatureError,
   resolveInstalledAgentsVersion,
+  resolveInstalledFoundryVersion,
   verifyAuditRows,
 } from './fleet-store.mjs';
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
@@ -32,7 +33,9 @@ export { CHANNEL_ORDER };
 function openFleetDb(dbPath) {
   if (!dbPath || !isAbsolute(dbPath)) throw new Error('Fleet registry database path must be absolute');
   const db = new DatabaseSync(dbPath);
-  db.exec(`PRAGMA busy_timeout=5000;
+  db.exec(`PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=NORMAL;
+    PRAGMA busy_timeout=5000;
     PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS fleet_installations (
       installation_id TEXT PRIMARY KEY,
@@ -55,6 +58,12 @@ function openFleetDb(dbPath) {
       stale_notified_at TEXT,
       public_key_pem TEXT,
       secondary_public_key_pem TEXT,
+      continuous_healthy_digest TEXT,
+      continuous_healthy_since_ms INTEGER,
+      last_heartbeat_at TEXT,
+      last_heartbeat_at_ms INTEGER,
+      last_audit_event_at_ms INTEGER,
+      failed_target_digest TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
@@ -246,6 +255,24 @@ function openFleetDb(dbPath) {
   if (!instCols.has('secondary_public_key_pem')) {
     db.exec('ALTER TABLE fleet_installations ADD COLUMN secondary_public_key_pem TEXT');
   }
+  if (!instCols.has('continuous_healthy_digest')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN continuous_healthy_digest TEXT');
+  }
+  if (!instCols.has('continuous_healthy_since_ms')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN continuous_healthy_since_ms INTEGER');
+  }
+  if (!instCols.has('last_heartbeat_at')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN last_heartbeat_at TEXT');
+  }
+  if (!instCols.has('last_heartbeat_at_ms')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN last_heartbeat_at_ms INTEGER');
+  }
+  if (!instCols.has('last_audit_event_at_ms')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN last_audit_event_at_ms INTEGER');
+  }
+  if (!instCols.has('failed_target_digest')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN failed_target_digest TEXT');
+  }
 
   const crCols = new Set(db.prepare('PRAGMA table_info(fleet_change_requests)').all().map(col => col.name));
   if (!crCols.has('expires_at')) {
@@ -290,8 +317,26 @@ export class FleetRegistry {
     this.publisherPublicKeys = options.publisherPublicKeys ?? null;
     this.requireSignature = Boolean(options.requireSignature);
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
+    this.nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => new Date();
+    const rawCheckpoint = options.heartbeatAuditCheckpointMs ?? process.env.APOLLO_HEARTBEAT_AUDIT_CHECKPOINT_MS;
+    this.heartbeatAuditCheckpointMs = rawCheckpoint !== undefined && rawCheckpoint !== null && rawCheckpoint !== ''
+      ? Math.max(0, Number(rawCheckpoint) || 0)
+      : 3_600_000;
+    const rawMaxReports = options.maxReportsPerInstallation ?? process.env.APOLLO_MAX_REPORTS_PER_INSTALLATION;
+    this.maxReportsPerInstallation = rawMaxReports !== undefined && rawMaxReports !== null && rawMaxReports !== ''
+      ? Math.max(0, Number(rawMaxReports) || 0)
+      : 200;
+    const rawRetention = options.reportRetentionMs ?? process.env.APOLLO_REPORT_RETENTION_MS;
+    this.reportRetentionMs = rawRetention !== undefined && rawRetention !== null && rawRetention !== ''
+      ? Math.max(0, Number(rawRetention) || 0)
+      : 0;
     this._auditCheckpoint = null;
     this._auditRowsHashed = 0;
+  }
+
+  ping() {
+    this.db.prepare('SELECT 1 AS ok').get();
+    return true;
   }
 
   close() {
@@ -628,7 +673,6 @@ export class FleetRegistry {
           dependencies_json, compatibility_json, migration_json, signature_json, oci_image
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(archive_digest) DO UPDATE SET
-          channel = excluded.channel,
           signature_json = COALESCE(excluded.signature_json, fleet_releases.signature_json),
           oci_image = COALESCE(excluded.oci_image, fleet_releases.oci_image)
       `).run(
@@ -644,6 +688,7 @@ export class FleetRegistry {
         signatureEnvelope ? JSON.stringify(signatureEnvelope) : null,
         ociImage,
       );
+      const effectiveChannel = existing ? existing.channel : channel;
       this._emitEvent(
         '__catalog__',
         'release_registered',
@@ -653,7 +698,7 @@ export class FleetRegistry {
           solutionVersion,
           kind,
           ...(ociImage ? { ociImage } : {}),
-          channel,
+          channel: effectiveChannel,
           foundryVersion,
           signed: Boolean(signatureEnvelope),
         },
@@ -845,8 +890,18 @@ export class FleetRegistry {
       if (!inst) throw new Error(`Unknown installation: ${installationId}`);
       const recall = this._getActiveRecall(archiveDigest);
       if (recall) throw new Error(`Cannot request change for recalled archive ${archiveDigest} (${recall.reason})`);
-      const minApprovals = Math.max(1, Number(input.minApprovals ?? inst.min_approvals ?? 1));
-      const preventSelf = input.preventSelfApproval === undefined ? 1 : (input.preventSelfApproval ? 1 : 0);
+      const instMinApprovals = Number(inst.min_approvals ?? 1);
+      const requestedMinApprovals = input.minApprovals !== undefined && input.minApprovals !== null
+        ? Number(input.minApprovals)
+        : 1;
+      const minApprovals = Math.max(
+        1,
+        Number.isFinite(instMinApprovals) ? Math.floor(instMinApprovals) : 1,
+        Number.isFinite(requestedMinApprovals) ? Math.floor(requestedMinApprovals) : 1,
+      );
+      const preventSelf = inst.require_approval
+        ? 1
+        : (input.preventSelfApproval === undefined ? 1 : (input.preventSelfApproval ? 1 : 0));
       const expiresAt = input.expiresAt ? new Date(Date.parse(input.expiresAt)).toISOString() : null;
       const id = randomUUID();
       this.db.prepare(`
@@ -973,6 +1028,10 @@ export class FleetRegistry {
           desired_overlay_config_digest = COALESCE(excluded.desired_overlay_config_digest, fleet_installations.desired_overlay_config_digest),
           heartbeat_timeout_seconds = COALESCE(excluded.heartbeat_timeout_seconds, fleet_installations.heartbeat_timeout_seconds),
           public_key_pem = COALESCE(excluded.public_key_pem, fleet_installations.public_key_pem),
+          failed_target_digest = CASE
+            WHEN excluded.desired_archive_digest IS NOT fleet_installations.desired_archive_digest THEN NULL
+            ELSE fleet_installations.failed_target_digest
+          END,
           updated_at = CURRENT_TIMESTAMP
       `).run(
         installationId,
@@ -1092,7 +1151,7 @@ export class FleetRegistry {
       }
       this.db.prepare(`
         UPDATE fleet_installations
-        SET desired_solution_version = ?, desired_archive_digest = ?, updated_at = CURRENT_TIMESTAMP
+        SET desired_solution_version = ?, desired_archive_digest = ?, failed_target_digest = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId);
       this._emitEvent(installationId, 'desired_updated', { desiredSolutionVersion: input.desiredSolutionVersion.trim(), desiredArchiveDigest }, input.actor ?? 'operator');
@@ -1100,7 +1159,76 @@ export class FleetRegistry {
     });
   }
 
-  ingestReport(rawReport, { requireSignature = false } = {}) {
+  _pruneInstallationReports(installationId, nowMs) {
+    if (this.maxReportsPerInstallation > 0) {
+      this.db.prepare(`
+        DELETE FROM fleet_reports
+        WHERE installation_id = ?
+          AND id NOT IN (
+            SELECT id FROM fleet_reports
+            WHERE installation_id = ?
+            ORDER BY reported_at_ms DESC, rowid DESC
+            LIMIT ?
+          )
+      `).run(installationId, installationId, this.maxReportsPerInstallation);
+    }
+    if (this.reportRetentionMs > 0) {
+      const cutoffMs = nowMs - this.reportRetentionMs;
+      this.db.prepare(`
+        DELETE FROM fleet_reports
+        WHERE installation_id = ?
+          AND reported_at_ms < ?
+          AND id NOT IN (
+            SELECT id FROM fleet_reports
+            WHERE installation_id = ?
+            ORDER BY reported_at_ms DESC, rowid DESC
+            LIMIT 1
+          )
+      `).run(installationId, cutoffMs, installationId);
+    }
+  }
+
+  pruneReports({ installationId = null, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs, nowMs = this.nowFn().getTime() } = {}) {
+    return transaction(this.db, () => {
+      const ids = installationId
+        ? [requireId(installationId, 'installationId')]
+        : this.db.prepare('SELECT installation_id FROM fleet_installations').all().map(r => r.installation_id);
+      let deleted = 0;
+      for (const id of ids) {
+        if (maxPerInstallation > 0) {
+          const res = this.db.prepare(`
+            DELETE FROM fleet_reports
+            WHERE installation_id = ?
+              AND id NOT IN (
+                SELECT id FROM fleet_reports
+                WHERE installation_id = ?
+                ORDER BY reported_at_ms DESC, rowid DESC
+                LIMIT ?
+              )
+          `).run(id, id, Math.max(1, Math.floor(maxPerInstallation)));
+          deleted += Number(res.changes ?? 0);
+        }
+        if (olderThanMs > 0) {
+          const cutoffMs = nowMs - olderThanMs;
+          const res = this.db.prepare(`
+            DELETE FROM fleet_reports
+            WHERE installation_id = ?
+              AND reported_at_ms < ?
+              AND id NOT IN (
+                SELECT id FROM fleet_reports
+                WHERE installation_id = ?
+                ORDER BY reported_at_ms DESC, rowid DESC
+                LIMIT 1
+              )
+          `).run(id, cutoffMs, id);
+          deleted += Number(res.changes ?? 0);
+        }
+      }
+      return { deleted };
+    });
+  }
+
+  ingestReport(rawReport, { requireSignature = false, nowMs = undefined, maxClockSkewMs = 5 * 60 * 1000 } = {}) {
     const report = validateFleetReport(rawReport);
     return transaction(this.db, () => {
       const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(report.installationId);
@@ -1129,17 +1257,63 @@ export class FleetRegistry {
       }
 
       const prev = this.db.prepare(
-        'SELECT reported_at, reported_at_ms, report_digest FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
+        'SELECT reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
       ).get(report.installationId);
       const digest = reportDigest(report);
       const reportedAtMs = Date.parse(report.reportedAt);
       const normalizedReportedAt = new Date(reportedAtMs).toISOString();
+      const refNowMs = nowMs !== undefined && nowMs !== null ? Number(nowMs) : this.nowFn().getTime();
+      if (maxClockSkewMs !== null && maxClockSkewMs !== undefined && Number.isFinite(Number(maxClockSkewMs)) && Number(maxClockSkewMs) >= 0) {
+        if (Math.abs(reportedAtMs - refNowMs) > Number(maxClockSkewMs)) {
+          const err = new Error(
+            `Fleet report reportedAt (${normalizedReportedAt}) outside allowed clock skew window (±${Math.round(Number(maxClockSkewMs) / 1000)}s)`,
+          );
+          err.statusCode = 400;
+          err.code = 'clock_skew';
+          throw err;
+        }
+      }
       if (prev && reportedAtMs < prev.reported_at_ms) {
         throw new Error(`Stale fleet report rejected (${normalizedReportedAt} < ${prev.reported_at})`);
       }
       if (prev && prev.report_digest === digest && prev.reported_at_ms === reportedAtMs) {
         return { duplicate: true, digest, status: this.statusOne(report.installationId) };
       }
+
+      const activeRecalls = this._activeRecallsSet();
+      const normalizedLastVerifiedAt = report.health.lastVerifiedAt
+        ? new Date(Date.parse(report.health.lastVerifiedAt)).toISOString()
+        : null;
+      const actualJson = JSON.stringify(report.actual);
+      const nextReportRow = {
+        actual_json: actualJson,
+        health_status: report.health.status,
+        last_verified_at: normalizedLastVerifiedAt,
+        blocked_reason: report.blockedReason ?? null,
+      };
+      const prevActual = prev ? JSON.parse(prev.actual_json) : null;
+      const prevDrift = prev ? computeDrift(inst, prev, activeRecalls) : null;
+      const nextDrift = computeDrift(inst, nextReportRow, activeRecalls);
+      const isSteadyStateInSync = Boolean(
+        prev &&
+        prevDrift === 'in_sync' &&
+        nextDrift === 'in_sync' &&
+        !inst.stale_notified_at &&
+        prev.health_status === report.health.status &&
+        (prev.blocked_reason ?? null) === (report.blockedReason ?? null) &&
+        (prevActual?.solution ?? null) === (report.actual.solution ?? null) &&
+        (prevActual?.solutionVersion ?? null) === (report.actual.solutionVersion ?? null) &&
+        (prevActual?.archiveDigest ?? null) === (report.actual.archiveDigest ?? null) &&
+        (prevActual?.overlayDigest ?? null) === (report.actual.overlayDigest ?? null) &&
+        (prevActual?.overlayConfigDigest ?? null) === (report.actual.overlayConfigDigest ?? null) &&
+        !report.health.checks?._rolloutInProgress,
+      );
+      const lastAuditMs = inst.last_audit_event_at_ms !== null && inst.last_audit_event_at_ms !== undefined
+        ? Number(inst.last_audit_event_at_ms)
+        : null;
+      const checkpointDue = this.heartbeatAuditCheckpointMs > 0 &&
+        (lastAuditMs === null || (reportedAtMs - lastAuditMs) >= this.heartbeatAuditCheckpointMs);
+      const shouldAudit = !isSteadyStateInSync || checkpointDue;
 
       const id = randomUUID();
       this.db.prepare(`
@@ -1151,14 +1325,64 @@ export class FleetRegistry {
         report.installationId,
         normalizedReportedAt,
         reportedAtMs,
-        JSON.stringify(report.actual),
+        actualJson,
         report.health.status,
-        report.health.lastVerifiedAt ? new Date(Date.parse(report.health.lastVerifiedAt)).toISOString() : null,
+        normalizedLastVerifiedAt,
         report.blockedReason ?? null,
         digest,
         signatureValid,
       );
-      this._emitEvent(report.installationId, 'report_ingested', { id, digest, healthStatus: report.health.status, blockedReason: report.blockedReason ?? null }, 'spoke');
+      let auditRecorded = false;
+      if (shouldAudit) {
+        this._emitEvent(
+          report.installationId,
+          'report_ingested',
+          {
+            id,
+            digest,
+            healthStatus: report.health.status,
+            blockedReason: report.blockedReason ?? null,
+            ...(isSteadyStateInSync ? { checkpoint: true } : {}),
+          },
+          'spoke',
+        );
+        auditRecorded = true;
+      }
+
+      // Persist continuous healthy soak tracking directly on fleet_installations (no LIMIT 50 cap).
+      const isHealthyVerified =
+        report.health.status === 'healthy' &&
+        Boolean(normalizedLastVerifiedAt) &&
+        !report.blockedReason &&
+        Boolean(report.actual.archiveDigest);
+      let nextContinuousDigest = null;
+      let nextContinuousSinceMs = null;
+      if (isHealthyVerified) {
+        if (
+          inst.continuous_healthy_digest === report.actual.archiveDigest &&
+          inst.continuous_healthy_since_ms !== null &&
+          inst.continuous_healthy_since_ms !== undefined
+        ) {
+          nextContinuousDigest = inst.continuous_healthy_digest;
+          nextContinuousSinceMs = Number(inst.continuous_healthy_since_ms);
+        } else {
+          nextContinuousDigest = report.actual.archiveDigest;
+          nextContinuousSinceMs = reportedAtMs;
+        }
+      }
+
+      const blockedStr = report.blockedReason ?? '';
+      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked):/.test(blockedStr);
+      const isFailedDesiredTarget = Boolean(
+        inst.desired_archive_digest &&
+        report.actual.archiveDigest !== inst.desired_archive_digest &&
+        (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
+      );
+      const nextFailedTargetDigest = isFailedDesiredTarget
+        ? inst.desired_archive_digest
+        : (inst.desired_archive_digest && report.actual.archiveDigest === inst.desired_archive_digest && report.health.status === 'healthy' && !report.blockedReason
+          ? null
+          : (inst.failed_target_digest ?? null));
 
       // Merge reported component versions & clear stale marker
       const mergedComponents = {
@@ -1170,13 +1394,32 @@ export class FleetRegistry {
         UPDATE fleet_installations
         SET stale_notified_at = NULL,
             components_json = COALESCE(?, components_json),
+            continuous_healthy_digest = ?,
+            continuous_healthy_since_ms = ?,
+            last_heartbeat_at = ?,
+            last_heartbeat_at_ms = ?,
+            last_audit_event_at_ms = COALESCE(?, last_audit_event_at_ms),
+            failed_target_digest = ?,
             updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
-      `).run(hasMergedComponents ? JSON.stringify(mergedComponents) : null, report.installationId);
+      `).run(
+        hasMergedComponents ? JSON.stringify(mergedComponents) : null,
+        nextContinuousDigest,
+        nextContinuousSinceMs,
+        normalizedReportedAt,
+        reportedAtMs,
+        auditRecorded ? reportedAtMs : null,
+        nextFailedTargetDigest,
+        report.installationId,
+      );
+
+      this._pruneInstallationReports(report.installationId, refNowMs);
 
       let autoPaused = false;
-      if (inst.auto_pause_on_unhealthy && !inst.paused && (report.health.status === 'unhealthy' || report.blockedReason)) {
-        const autoReason = `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;
+      if (!inst.paused && (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))) {
+        const autoReason = isRollbackCircuitBreak && !inst.auto_pause_on_unhealthy
+          ? `circuit_breaker: ${blockedStr}`
+          : `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;
         this.db.prepare(`
           UPDATE fleet_installations SET paused=1, pause_reason=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
         `).run(autoReason, report.installationId);
@@ -1184,7 +1427,7 @@ export class FleetRegistry {
         autoPaused = true;
       }
 
-      return { duplicate: false, id, digest, autoPaused, status: this.statusOne(report.installationId) };
+      return { duplicate: false, id, digest, autoPaused, auditRecorded, status: this.statusOne(report.installationId) };
     });
   }
 
@@ -1205,12 +1448,69 @@ export class FleetRegistry {
     requireId(installationId, 'installationId');
     return transaction(this.db, () => {
       const res = this.db.prepare(`
-        UPDATE fleet_installations SET paused=0, pause_reason=NULL, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
+        UPDATE fleet_installations SET paused=0, pause_reason=NULL, failed_target_digest=NULL, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
       `).run(installationId);
       if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
       this._emitEvent(installationId, 'resumed', {}, 'operator');
       return this.statusOne(installationId);
     });
+  }
+
+  listSafeFallbackReleases(installationId, { excludeDigest = null } = {}) {
+    const entry = this.statusOne(installationId);
+    const recalls = this._activeRecallsSet();
+    const isSafe = (rel) => {
+      if (!rel || !rel.archiveDigest) return false;
+      if (excludeDigest && rel.archiveDigest === excludeDigest) return false;
+      if (recalls.has(rel.archiveDigest) || rel.recalled) return false;
+      if (rel.solution !== entry.desired.solution) return false;
+      if (CHANNEL_ORDER[rel.channel] < CHANNEL_ORDER[entry.channel]) return false;
+      if (this.requireSignature && !rel.signed) return false;
+      if (rel.signature?.signature?.keyId && this._isPublisherKeyRevoked(rel.signature.signature.keyId)) {
+        return false;
+      }
+      return true;
+    };
+
+    const ordered = [];
+    const seen = new Set();
+    const addCandidate = (rel) => {
+      if (!isSafe(rel) || seen.has(rel.archiveDigest)) return;
+      seen.add(rel.archiveDigest);
+      ordered.push(rel);
+    };
+
+    // 1. Prefer previously verified healthy releases actually observed on this installation.
+    const priorReports = this.db.prepare(
+      'SELECT actual_json, health_status, last_verified_at FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 100',
+    ).all(installationId);
+    for (const row of priorReports) {
+      if (row.health_status !== 'healthy' || !row.last_verified_at) continue;
+      const actual = JSON.parse(row.actual_json);
+      if (!actual?.archiveDigest || actual.archiveDigest === excludeDigest) continue;
+      const rel = this.getRelease(actual.archiveDigest);
+      if (rel) addCandidate(rel);
+    }
+
+    // 2. Fall back to non-recalled, non-revoked catalog releases for the installation's solution & channel.
+    const catalog = this.listReleases({ solution: entry.desired.solution })
+      .filter(isSafe)
+      .sort((a, b) => {
+        const sa = parseSemver(a.solutionVersion);
+        const sb = parseSemver(b.solutionVersion);
+        if (sa && sb) return compareSemver(sb, sa);
+        return String(b.registeredAt ?? '').localeCompare(String(a.registeredAt ?? ''));
+      });
+    const curVer = entry.actual?.solutionVersion ? parseSemver(entry.actual.solutionVersion) : null;
+    if (curVer) {
+      for (const rel of catalog) {
+        const sv = parseSemver(rel.solutionVersion);
+        if (sv && compareSemver(sv, curVer) < 0) addCandidate(rel);
+      }
+    }
+    for (const rel of catalog) addCandidate(rel);
+
+    return ordered;
   }
 
   checkGate(installationId, options = {}) {
@@ -1346,9 +1646,16 @@ export class FleetRegistry {
         throw new Error(`Promotion blocked: plan step ${step.product} channel ${stepRel.channel} cannot promote to ${entry.channel} channel installation`);
       }
       if (stepRel.compatibility?.foundry) {
-        const fVer = stepRel.foundryVersion ?? plannedVersions.get('mdn-foundry') ?? entry.actual?.foundryVersion ?? entry.components?.['mdn-foundry']?.version ?? null;
-        if (fVer && !satisfiesRange(fVer, stepRel.compatibility.foundry)) {
-          throw new Error(`Promotion blocked: plan step ${step.product} foundryVersion ${fVer} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`);
+        const fVer = resolveInstalledFoundryVersion(entry, plannedVersions);
+        if (!fVer) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} lacks installed or planned mdn-foundry version required by compatibility.foundry ${stepRel.compatibility.foundry}`,
+          );
+        }
+        if (!satisfiesRange(fVer, stepRel.compatibility.foundry)) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} foundryVersion ${fVer} does not satisfy compatibility.foundry ${stepRel.compatibility.foundry}`,
+          );
         }
       }
       const stepKind = stepRel.kind ?? step.kind ?? 'solution';
@@ -1836,19 +2143,18 @@ export class FleetRegistry {
   }
 
   getContinuousHealthySinceMs(installationId, archiveDigest) {
-    const rows = this.db.prepare(
-      'SELECT reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 50',
-    ).all(installationId);
-    let earliest = null;
-    for (const r of rows) {
-      const actual = JSON.parse(r.actual_json);
-      if (actual.archiveDigest === archiveDigest && r.health_status === 'healthy' && Boolean(r.last_verified_at) && !r.blocked_reason) {
-        earliest = r.reported_at_ms;
-      } else {
-        break;
-      }
+    const inst = this.db.prepare(
+      'SELECT continuous_healthy_digest, continuous_healthy_since_ms FROM fleet_installations WHERE installation_id=?',
+    ).get(installationId);
+    if (!inst) return null;
+    if (
+      inst.continuous_healthy_digest === archiveDigest &&
+      inst.continuous_healthy_since_ms !== null &&
+      inst.continuous_healthy_since_ms !== undefined
+    ) {
+      return Number(inst.continuous_healthy_since_ms);
     }
-    return earliest;
+    return null;
   }
 
   recordStaleObservation(installationId, ageSeconds, timeoutSeconds) {
@@ -1910,6 +2216,10 @@ export class FleetRegistry {
       components: inst.components_json ? JSON.parse(inst.components_json) : null,
       heartbeatTimeoutSeconds: inst.heartbeat_timeout_seconds ?? null,
       staleNotifiedAt: inst.stale_notified_at ?? null,
+      continuousHealthySinceMs: inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
+        ? Number(inst.continuous_healthy_since_ms)
+        : null,
+      failedTargetDigest: inst.failed_target_digest ?? null,
       spokeKeyRotationInProgress: Boolean(inst.secondary_public_key_pem),
       drift: computeDrift(inst, latest, recalls),
     };
@@ -2028,7 +2338,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       case 'ingest-report': {
         const file = flags.report ?? rest.find(arg => !arg.startsWith('--'));
         if (!file) throw new Error('ingest-report requires a report JSON file path');
-        console.log(JSON.stringify(registry.ingestReport(JSON.parse(readFileSync(file, 'utf8'))), null, 2));
+        const maxClockSkewMs = flags['max-clock-skew-ms'] !== undefined
+          ? Number(flags['max-clock-skew-ms'])
+          : null;
+        console.log(JSON.stringify(registry.ingestReport(JSON.parse(readFileSync(file, 'utf8')), { maxClockSkewMs }), null, 2));
         break;
       }
       case 'status':

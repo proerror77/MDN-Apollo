@@ -395,6 +395,7 @@ pub struct RolloutStepSpec {
     pub archive_digest: String,
     pub artifact_path: Option<String>,
     pub migration_mode: String,
+    pub reversible: Option<bool>,
     pub oci_image: Option<String>,
     pub release_signature: Option<Value>,
 }
@@ -569,6 +570,18 @@ pub fn assert_step_matches_release_signature(
             "Refusing rollout: directive ociImage ({:?}) diverges from publisher signature ociImage ({:?})",
             step_oci, sig_oci
         ));
+    }
+
+    let sig_reversible = sig_obj
+        .get("migration")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("reversible"))
+        .and_then(Value::as_bool);
+    if sig_reversible == Some(false) && step.reversible == Some(true) {
+        return Err(
+            "Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)"
+                .to_string(),
+        );
     }
 
     Ok(())

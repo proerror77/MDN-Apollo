@@ -209,7 +209,7 @@ test('Declarative governance enforces maintenance windows (including timezone & 
   // Inside window + approved CR -> allowed!
   assert.equal(registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T15:30:00Z' }).allowed, true);
 
-  // Online migration passes even OUTSIDE maintenance window (once CR approved)
+  // Online migration passes even OUTSIDE maintenance window (once CR approved; minApprovals cannot be weakened below installation's 2)
   const crOnline = registry.createChangeRequest({
     installationId: 'ent-prod',
     archiveDigest: dOnline,
@@ -217,7 +217,9 @@ test('Declarative governance enforces maintenance windows (including timezone & 
     requestedBy: 'alice',
     minApprovals: 1,
   });
+  assert.equal(crOnline.minApprovals, 2);
   registry.approveChangeRequest(crOnline.id, { approver: 'bob' });
+  registry.approveChangeRequest(crOnline.id, { approver: 'carol' });
   assert.equal(registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T18:30:00Z' }).allowed, true);
 
   // 4. Global or customer freeze immediately blocks even approved online rollouts

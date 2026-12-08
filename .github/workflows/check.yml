@@ -34,6 +34,18 @@ jobs:
         run: npm test
       - run: helm lint deploy/chart/apollo-hub
       - run: docker build -f deploy/Dockerfile.hub -t mdn-apollo-hub:ci .
+      - run: docker build -f deploy/Dockerfile.spoke --build-arg INSTALL_K8S_TOOLS=true -t mdn-apollo-spoke:ci .
+      - run: |
+          docker run --rm --entrypoint /bin/sh mdn-apollo-spoke:ci -c '
+            set -eu
+            node --version
+            test -x /usr/local/bin/apollo-spoke
+            test -x /usr/local/bin/kubectl
+            test -x /usr/local/bin/helm
+            bash -n /opt/mdn-apollo/adapters/vm/mdn-rollout
+            bash -n /opt/mdn-apollo/kubernetes/mdn-kubernetes
+            node --check /opt/mdn-apollo/adapters/agents-descriptor.mjs
+          '
       - run: npm run pack:release
       - run: node scripts/verify-release-packs.mjs dist/packs "$(node -p "require('./package.json').version")" "$(git rev-parse HEAD)"
       - run: sudo bash tests/systemd-test.sh "$(command -v node)" "$(command -v npm)"

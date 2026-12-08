@@ -28,6 +28,30 @@ use crate::probes::{is_transient_reqwest_error, run_configured_probes};
 
 static WORKDIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub fn build_spoke_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+}
+
+async fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hex::encode(hasher.finalize()) == expected_hex
+}
+
 #[derive(Clone)]
 struct MonotonicClock {
     last_ms: Arc<Mutex<i64>>,
@@ -172,6 +196,7 @@ struct PullArtifactParams<'a> {
     private_key_pem: &'a str,
     publisher_public_keys: Option<&'a PublisherKeys>,
     require_publisher_signature: bool,
+    prefer_verified_cache: bool,
     work_dir: &'a Path,
     archive_cache_dir: Option<&'a Path>,
 }
@@ -235,6 +260,25 @@ async fn pull_and_verify_artifact(
         );
     };
 
+    let dest_path = params
+        .work_dir
+        .join(format!("{}.tar.gz", params.step.archive_digest));
+
+    if params.prefer_verified_cache {
+        if let Some(cache_dir) = params.archive_cache_dir {
+            let cached_path = cache_dir.join(format!("{}.tar.gz", params.step.archive_digest));
+            if cached_path.exists()
+                && verify_file_sha256(&cached_path, &params.step.archive_digest).await
+            {
+                tokio::fs::copy(&cached_path, &dest_path)
+                    .await
+                    .map_err(|e| format!("Failed copying verified cached archive: {e}"))?;
+                let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o600));
+                return Ok(Some(dest_path));
+            }
+        }
+    }
+
     let now_iso = format_millis_utc(Utc::now().timestamp_millis());
     let signed_headers = sign_artifact_headers(
         params.installation_id,
@@ -243,35 +287,80 @@ async fn pull_and_verify_artifact(
         &now_iso,
     )?;
 
-    let full_url = format!("{}{artifact_path}", params.base_url);
-    let send_get = || async {
-        let mut req = params
-            .client
-            .get(&full_url)
-            .header("connection", "close");
-        for (k, v) in &signed_headers {
-            req = req.header(k, v);
+    let initial_url = format!("{}{artifact_path}", params.base_url);
+    let send_get = |target_url: String, with_signed_headers: bool| {
+        let client = params.client.clone();
+        let headers_clone = signed_headers.clone();
+        async move {
+            let mut req = client.get(&target_url).header("connection", "close");
+            if with_signed_headers {
+                for (k, v) in &headers_clone {
+                    req = req.header(k, v);
+                }
+            }
+            req.send().await
         }
-        req.send().await
     };
 
-    let resp = match send_get().await {
+    let mut current_url = initial_url;
+    let mut resp = match send_get(current_url.clone(), true).await {
         Ok(r) => r,
-        Err(err) if is_transient_reqwest_error(&err) => {
-            send_get().await.map_err(|e| e.to_string())?
-        }
+        Err(err) if is_transient_reqwest_error(&err) => send_get(current_url.clone(), true)
+            .await
+            .map_err(|e| e.to_string())?,
         Err(err) => return Err(err.to_string()),
     };
+
+    const MAX_REDIRECT_HOPS: usize = 5;
+    let mut hops = 0usize;
+    while resp.status().is_redirection() {
+        let status = resp.status().as_u16();
+        let Some(loc_hdr) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!(
+                "Artifact pull redirect ({status}) missing Location header"
+            ));
+        };
+        if hops >= MAX_REDIRECT_HOPS {
+            return Err(format!(
+                "Artifact pull exceeded maximum redirects ({MAX_REDIRECT_HOPS})"
+            ));
+        }
+        let base_parsed = reqwest::Url::parse(&current_url)
+            .map_err(|e| format!("Invalid artifact URL '{current_url}': {e}"))?;
+        let next_parsed = base_parsed
+            .join(loc_hdr)
+            .map_err(|e| format!("Artifact pull redirect returned invalid Location URL '{loc_hdr}': {e}"))?;
+        if next_parsed.scheme() != "http" && next_parsed.scheme() != "https" {
+            return Err(format!(
+                "Artifact pull redirect uses unsupported protocol: {}",
+                next_parsed.scheme()
+            ));
+        }
+        current_url = next_parsed.to_string();
+        hops += 1;
+        // Strip ALL x-apollo-* signed headers before following redirect URLs (S3/OSS/CDN).
+        resp = match send_get(current_url.clone(), false).await {
+            Ok(r) => r,
+            Err(err) if is_transient_reqwest_error(&err) => {
+                send_get(current_url.clone(), false)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+    }
 
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let err_text = resp.text().await.unwrap_or_default();
         return Err(format!("Artifact pull failed ({status}): {err_text}"));
     }
-
-    let dest_path = params
-        .work_dir
-        .join(format!("{}.tar.gz", params.step.archive_digest));
 
     let mut open_opts = tokio::fs::OpenOptions::new();
     open_opts
@@ -468,6 +557,7 @@ struct TouchedStep {
     kind: String,
     to_version: String,
     archive_digest: String,
+    reversible: bool,
     mutates_main: bool,
     mutates_overlay: bool,
     had_prior_component: bool,
@@ -607,6 +697,7 @@ fn receipt_foundry_version(receipt: Option<&Value>) -> Option<String> {
         .map(String::from)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_persisted_receipt(
     prev_receipt: &Map<String, Value>,
     installation: &Map<String, Value>,
@@ -615,6 +706,7 @@ fn build_persisted_receipt(
     health_status: &str,
     checks: Option<&Value>,
     blocked_reason: Option<&str>,
+    failed_target_digest: Option<Option<&str>>,
 ) -> Value {
     let mut doc = prev_receipt.clone();
     for (k, v) in installation {
@@ -709,6 +801,15 @@ fn build_persisted_receipt(
             .map(|s| Value::String(s.to_string()))
             .unwrap_or(Value::Null),
     );
+    match failed_target_digest {
+        Some(Some(d)) if is_sha256_hex(d) => {
+            doc.insert("failedTargetDigest".to_string(), Value::String(d.to_string()));
+        }
+        Some(None) => {
+            doc.remove("failedTargetDigest");
+        }
+        _ => {}
+    }
     Value::Object(doc)
 }
 
@@ -763,6 +864,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| default_migration_mode(&kind))
                 .to_string();
+            let reversible = obj.get("reversible").and_then(Value::as_bool);
             let release_signature = obj
                 .get("releaseSignature")
                 .filter(|v| !v.is_null())
@@ -789,6 +891,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
                 archive_digest,
                 artifact_path,
                 migration_mode,
+                reversible,
                 oci_image,
                 release_signature,
             });
@@ -826,6 +929,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
             .and_then(Value::as_str)
             .unwrap_or_else(|| default_migration_mode(&single_kind))
             .to_string();
+        let reversible = directive.get("reversible").and_then(Value::as_bool);
         let release_signature = directive
             .get("releaseSignature")
             .filter(|v| !v.is_null())
@@ -853,6 +957,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
             archive_digest,
             artifact_path,
             migration_mode,
+            reversible,
             oci_image,
             release_signature,
         }])
@@ -976,20 +1081,107 @@ pub async fn reconcile_once(
         .unwrap_or("none")
         .to_string();
 
-    if directive_action != "apply" && directive_action != "apply_plan" {
+    if directive_action == "recalled" {
+        let recalled_digest = directive_val
+            .get("recalledDigest")
+            .or_else(|| directive_val.get("archiveDigest"))
+            .and_then(Value::as_str);
+        let running_recalled = directive_val
+            .get("quarantine")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || (state.archive_digest.is_some()
+                && state.archive_digest.as_deref() == recalled_digest);
+        if running_recalled {
+            let quarantine_blocked =
+                truncate_chars(&format!("recalled_quarantined: {directive_reason}"), 480);
+            let mut q_checks = effective_checks
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            q_checks.insert(
+                "recalled".to_string(),
+                json!({
+                    "quarantined": true,
+                    "recalledDigest": recalled_digest.or(state.archive_digest.as_deref()),
+                    "reason": directive_reason,
+                }),
+            );
+            let q_checks_val = Value::Object(q_checks);
+            if let Some(ref receipt_path) = config.receipt_file {
+                if receipt_path.exists() {
+                    let mut prev = read_existing_receipt_map(receipt_path);
+                    prev.insert(
+                        "health".to_string(),
+                        json!({
+                            "status": "unhealthy",
+                            "lastVerifiedAt": effective_last_verified_at,
+                            "checks": q_checks_val,
+                        }),
+                    );
+                    prev.insert(
+                        "blockedReason".to_string(),
+                        Value::String(quarantine_blocked.clone()),
+                    );
+                    let _ = write_json_atomic_0600(receipt_path, &Value::Object(prev));
+                }
+            }
+            let mut out_report = initial_report;
+            if effective_blocked_reason.as_deref() != Some(quarantine_blocked.as_str())
+                || effective_health_status != "unhealthy"
+            {
+                let q_at = clock.current_iso();
+                if let Ok(q_report) = build_fleet_report(&FleetReportInput {
+                    installation_id: config.installation_id.clone(),
+                    customer: config.customer.clone(),
+                    stage: config.stage.clone(),
+                    solution: state.solution.clone(),
+                    solution_version: state.solution_version.clone(),
+                    archive_digest: state.archive_digest.clone(),
+                    foundry_version: state.foundry_version.clone(),
+                    ontology_release: state.ontology_release.clone(),
+                    projection_fingerprint: state.projection_fingerprint.clone(),
+                    pipeline_digests: state.pipeline_digests.clone(),
+                    overlay_digest: state.overlay_digest.clone(),
+                    overlay_config_digest: state.overlay_config_digest.clone(),
+                    components: state.components.clone(),
+                    health_status: "unhealthy".to_string(),
+                    checks: q_checks_val,
+                    blocked_reason: Some(quarantine_blocked),
+                    reported_at: q_at,
+                    last_verified_at: effective_last_verified_at.clone(),
+                    private_key_pem: config.private_key_pem.clone(),
+                    key_id: config.key_id.clone(),
+                }) {
+                    let _ = spoke_post_json(client, &heartbeat_url, &q_report).await;
+                    out_report = q_report;
+                }
+            }
+            return Ok(json!({
+                "action": "recalled",
+                "quarantined": true,
+                "reason": directive_reason,
+                "report": out_report,
+                "directive": directive_val,
+            }));
+        }
         return Ok(json!({
-            "action": directive_action,
+            "action": "recalled",
+            "quarantined": false,
             "reason": directive_reason,
             "report": initial_report,
             "directive": directive_val,
         }));
     }
 
-    let Some(ref adapter) = config.adapter else {
-        return Err("Spoke apply requires an absolute path to rollout adapter".to_string());
-    };
-    if !Path::new(adapter).is_absolute() {
-        return Err("Spoke apply requires an absolute path to rollout adapter".to_string());
+    let is_rollback_directive = directive_action == "rollback";
+    if directive_action != "apply" && directive_action != "apply_plan" && !is_rollback_directive {
+        return Ok(json!({
+            "action": directive_action,
+            "reason": directive_reason,
+            "report": initial_report,
+            "directive": directive_val,
+        }));
     }
 
     let directive_obj = directive_val
@@ -1001,7 +1193,8 @@ pub async fn reconcile_once(
         .unwrap_or("solution")
         .to_string();
     let is_hot_small_package =
-        directive_action == "apply" && is_hot_small_package_kind(&single_kind);
+        (directive_action == "apply" || is_rollback_directive)
+            && is_hot_small_package_kind(&single_kind);
 
     let directive_solution = directive_obj
         .get("solution")
@@ -1018,6 +1211,68 @@ pub async fn reconcile_once(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+
+    // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
+    if !is_rollback_directive
+        && !directive_archive_digest.is_empty()
+        && state.failed_target_digest.as_deref() == Some(directive_archive_digest.as_str())
+    {
+        let cb_blocked = truncate_chars(
+            &format!("circuit_breaker: refusing to retry failed target digest {directive_archive_digest}"),
+            480,
+        );
+        let mut out_report = initial_report;
+        if effective_blocked_reason.as_deref() != Some(cb_blocked.as_str()) {
+            let mut cb_checks = effective_checks
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            cb_checks.insert(
+                "circuitBreaker".to_string(),
+                json!({ "failedTargetDigest": directive_archive_digest }),
+            );
+            let cb_at = clock.current_iso();
+            if let Ok(cb_report) = build_fleet_report(&FleetReportInput {
+                installation_id: config.installation_id.clone(),
+                customer: config.customer.clone(),
+                stage: config.stage.clone(),
+                solution: state.solution.clone(),
+                solution_version: state.solution_version.clone(),
+                archive_digest: state.archive_digest.clone(),
+                foundry_version: state.foundry_version.clone(),
+                ontology_release: state.ontology_release.clone(),
+                projection_fingerprint: state.projection_fingerprint.clone(),
+                pipeline_digests: state.pipeline_digests.clone(),
+                overlay_digest: state.overlay_digest.clone(),
+                overlay_config_digest: state.overlay_config_digest.clone(),
+                components: state.components.clone(),
+                health_status: effective_health_status.clone(),
+                checks: Value::Object(cb_checks),
+                blocked_reason: Some(cb_blocked),
+                reported_at: cb_at,
+                last_verified_at: effective_last_verified_at.clone(),
+                private_key_pem: config.private_key_pem.clone(),
+                key_id: config.key_id.clone(),
+            }) {
+                let _ = spoke_post_json(client, &heartbeat_url, &cb_report).await;
+                out_report = cb_report;
+            }
+        }
+        return Ok(json!({
+            "action": "blocked",
+            "reason": "circuit_breaker_failed_target_digest",
+            "archiveDigest": directive_archive_digest,
+            "report": out_report,
+            "directive": directive_val,
+        }));
+    }
+
+    let Some(ref adapter) = config.adapter else {
+        return Err("Spoke apply requires an absolute path to rollout adapter".to_string());
+    };
+    if !Path::new(adapter).is_absolute() {
+        return Err("Spoke apply requires an absolute path to rollout adapter".to_string());
+    }
 
     let steps = parse_directive_steps(directive_obj, &directive_action)?;
     let work_dir = TempWorkDir::create()?;
@@ -1123,6 +1378,7 @@ pub async fn reconcile_once(
             private_key_pem: &config.private_key_pem,
             publisher_public_keys: config.publisher_public_keys.as_ref(),
             require_publisher_signature: config.require_publisher_signature,
+            prefer_verified_cache: is_rollback_directive,
             work_dir: &work_dir.path,
             archive_cache_dir: config.archive_cache_dir.as_deref(),
         })
@@ -1132,6 +1388,43 @@ pub async fn reconcile_once(
             Err(err) => {
                 let _ = stop_tx.send(true);
                 let _ = keepalive_handle.await;
+                let pull_blocked = truncate_chars(&format!("artifact_pull_failed: {err}"), 480);
+                let mut pull_checks = effective_checks
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                pull_checks.insert(
+                    "pullError".to_string(),
+                    json!({
+                        "targetDigest": if directive_archive_digest.is_empty() { Value::Null } else { Value::String(directive_archive_digest.clone()) },
+                        "error": truncate_chars(&err, 240),
+                    }),
+                );
+                let pull_fail_at = clock.current_iso();
+                if let Ok(pull_report) = build_fleet_report(&FleetReportInput {
+                    installation_id: config.installation_id.clone(),
+                    customer: config.customer.clone(),
+                    stage: config.stage.clone(),
+                    solution: state.solution.clone(),
+                    solution_version: state.solution_version.clone(),
+                    archive_digest: state.archive_digest.clone(),
+                    foundry_version: state.foundry_version.clone(),
+                    ontology_release: state.ontology_release.clone(),
+                    projection_fingerprint: state.projection_fingerprint.clone(),
+                    pipeline_digests: state.pipeline_digests.clone(),
+                    overlay_digest: state.overlay_digest.clone(),
+                    overlay_config_digest: state.overlay_config_digest.clone(),
+                    components: state.components.clone(),
+                    health_status: effective_health_status.clone(),
+                    checks: Value::Object(pull_checks),
+                    blocked_reason: Some(pull_blocked),
+                    reported_at: pull_fail_at,
+                    last_verified_at: effective_last_verified_at.clone(),
+                    private_key_pem: config.private_key_pem.clone(),
+                    key_id: config.key_id.clone(),
+                }) {
+                    let _ = spoke_post_json(client, &heartbeat_url, &pull_report).await;
+                }
                 return Err(err);
             }
         }
@@ -1230,6 +1523,7 @@ pub async fn reconcile_once(
             },
             checks: Value::Object(Map::new()),
             blocked_reason: Some(blocked.to_string()),
+            failed_target_digest: state.failed_target_digest.clone(),
         };
         let base_prev = initial_receipt.clone().unwrap_or_default();
         let rec_val = build_persisted_receipt(
@@ -1240,6 +1534,7 @@ pub async fn reconcile_once(
             "unhealthy",
             None,
             Some(blocked),
+            None,
         );
         let _ = write_json_atomic_0600(receipt_path, &rec_val);
     };
@@ -1307,12 +1602,23 @@ pub async fn reconcile_once(
                 .map(String::from)
                 .unwrap_or_else(|| step.kind.clone());
 
+            let sig_reversible = step
+                .release_signature
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("migration"))
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("reversible"))
+                .and_then(Value::as_bool);
+            let step_reversible = step.reversible != Some(false) && sig_reversible != Some(false);
+
             touched_steps.push(TouchedStep {
                 order: step.order,
                 product: step.product.clone(),
                 kind: step.kind.clone(),
                 to_version: step.to_version.clone(),
                 archive_digest: step.archive_digest.clone(),
+                reversible: step_reversible,
                 mutates_main,
                 mutates_overlay,
                 had_prior_component,
@@ -1336,7 +1642,7 @@ pub async fn reconcile_once(
                 product_name: Some(&step.product),
                 product_kind: Some(&step.kind),
                 oci_image: step.oci_image.as_deref(),
-                is_rollback: false,
+                is_rollback: is_rollback_directive,
                 timeout_ms: config.adapter_timeout_ms,
             })
             .await
@@ -1526,6 +1832,7 @@ pub async fn reconcile_once(
             },
             checks: Value::Object(Map::new()),
             blocked_reason: None,
+            failed_target_digest: None,
         };
         applied_state_snapshot = Some(next_state.clone());
         all_steps_applied = true;
@@ -1539,6 +1846,7 @@ pub async fn reconcile_once(
                 &next_state,
                 effective_last_verified_at.as_deref(),
                 "unknown",
+                None,
                 None,
                 None,
             );
@@ -1592,11 +1900,17 @@ pub async fn reconcile_once(
             let applied_state = applied_state_snapshot
                 .ok_or_else(|| "Internal missing applied state".to_string())?;
             let post_reported_at = clock.current_iso();
-            let verified_at_iso = probe_meta
+            let verified_at_opt: Option<String> = probe_meta
                 .get("verifiedAt")
                 .and_then(Value::as_str)
                 .map(String::from)
-                .unwrap_or_else(|| post_reported_at.clone());
+                .or_else(|| {
+                    if is_rollback_directive {
+                        effective_last_verified_at.clone()
+                    } else {
+                        Some(post_reported_at.clone())
+                    }
+                });
             let verified_checks = probe_meta
                 .get("checks")
                 .cloned()
@@ -1609,10 +1923,11 @@ pub async fn reconcile_once(
                     &empty_prev,
                     &applied_installation_obj,
                     &applied_state,
-                    Some(&verified_at_iso),
+                    verified_at_opt.as_deref(),
                     "healthy",
                     Some(&verified_checks),
                     None,
+                    Some(None),
                 );
                 write_json_atomic_0600(receipt_path, &rec_val)?;
             }
@@ -1635,7 +1950,7 @@ pub async fn reconcile_once(
                 checks: verified_checks,
                 blocked_reason: None,
                 reported_at: post_reported_at,
-                last_verified_at: Some(verified_at_iso),
+                last_verified_at: verified_at_opt,
                 private_key_pem: config.private_key_pem.clone(),
                 key_id: config.key_id.clone(),
             })?;
@@ -1664,7 +1979,13 @@ pub async fn reconcile_once(
             };
 
             Ok(json!({
-                "action": if directive_action == "apply_plan" { "applied_plan" } else { "applied" },
+                "action": if is_rollback_directive {
+                    "rolled_back"
+                } else if directive_action == "apply_plan" {
+                    "applied_plan"
+                } else {
+                    "applied"
+                },
                 "directive": directive_val,
                 "receipt": final_receipt,
                 "appliedReceipts": applied_receipts,
@@ -1679,6 +2000,7 @@ pub async fn reconcile_once(
             let mut reverted_products: Vec<String> = Vec::new();
             let mut unreverted_products: Vec<String> = Vec::new();
             let mut unreverted_labels: Vec<String> = Vec::new();
+            let mut irreversible_products: Vec<String> = Vec::new();
 
             let mut reverted_steps_count: usize = 0;
             let mut unreverted_steps_count: usize = 0;
@@ -1690,9 +2012,43 @@ pub async fn reconcile_once(
             let mut live_main_after = live_main.clone();
             let mut live_overlay_after = live_overlay.clone();
 
-            if config.rollback_on_failure && !touched_steps.is_empty() {
+            if !is_rollback_directive && config.rollback_on_failure && !touched_steps.is_empty() {
                 for step in touched_steps.iter_mut().rev() {
                     let prior_digest = step.prior_archive_digest.as_deref();
+
+                    // Refuse automatic binary rollback for steps marked `reversible: false` once `apply` has executed.
+                    if !step.reversible {
+                        unreverted_steps_count += 1;
+                        push_unique(&mut irreversible_products, &step.product);
+                        push_unique(&mut unreverted_products, &step.product);
+                        unreverted_labels.push(format!("{}@{}(irreversible)", step.product, step.to_version));
+                        rollback_steps.push(json!({
+                            "order": step.order,
+                            "product": step.product,
+                            "kind": step.kind,
+                            "applied": step.applied,
+                            "mutatesMain": step.mutates_main,
+                            "reversible": false,
+                            "fromVersion": step.prior_version,
+                            "toVersion": step.to_version,
+                            "priorArchiveDigest": prior_digest,
+                            "targetArchiveDigest": step.archive_digest,
+                            "status": "irreversible_rollback_refused",
+                            "reason": "irreversible_migration_requires_manual_remediation",
+                            "remainingVersion": if step.applied {
+                                Some(step.to_version.as_str())
+                            } else {
+                                step.prior_version.as_deref()
+                            },
+                            "remainingArchiveDigest": if step.applied {
+                                Some(step.archive_digest.as_str())
+                            } else {
+                                prior_digest
+                            },
+                        }));
+                        continue;
+                    }
+
                     let prior_archive = match (&config.archive_cache_dir, prior_digest) {
                         (Some(cache_dir), Some(digest)) => {
                             Some(cache_dir.join(format!("{digest}.tar.gz")))
@@ -1705,14 +2061,27 @@ pub async fn reconcile_once(
                         "maintenance"
                     };
 
-                    let archive_ready = prior_archive.as_ref().is_some_and(|p| p.exists());
+                    let archive_exists = prior_archive.as_ref().is_some_and(|p| p.exists());
+                    let mut archive_ready = false;
+                    let mut corrupted_archive = false;
+                    if archive_exists {
+                        if let (Some(p), Some(expected_d)) = (prior_archive.as_deref(), prior_digest) {
+                            if verify_file_sha256(p, expected_d).await {
+                                archive_ready = true;
+                            } else {
+                                corrupted_archive = true;
+                            }
+                        }
+                    }
                     let oci_ready = prior_digest.is_some()
                         && step
                             .prior_oci_image
                             .as_deref()
                             .is_some_and(is_valid_oci_image);
                     if !archive_ready && !oci_ready {
-                        let missing_reason = if prior_digest.is_none() {
+                        let missing_reason = if corrupted_archive {
+                            "cached_archive_sha256_mismatch"
+                        } else if prior_digest.is_none() {
                             "no_prior_digest"
                         } else if config.archive_cache_dir.is_none() {
                             "no_archive_cache_dir"
@@ -1736,7 +2105,7 @@ pub async fn reconcile_once(
                             "toVersion": step.to_version,
                             "priorArchiveDigest": prior_digest,
                             "targetArchiveDigest": step.archive_digest,
-                            "status": "missing_prior_archive",
+                            "status": if corrupted_archive { "corrupted_prior_archive" } else { "missing_prior_archive" },
                             "reason": missing_reason,
                             "remainingVersion": if step.applied {
                                 Some(step.to_version.as_str())
@@ -1948,62 +2317,6 @@ pub async fn reconcile_once(
                 }
             }
 
-            let full_rollback = config.rollback_on_failure
-                && reverted_steps_count > 0
-                && unreverted_steps_count == 0;
-            let partial_rollback = config.rollback_on_failure
-                && reverted_steps_count > 0
-                && unreverted_steps_count > 0;
-            let rollback_status = if !config.rollback_on_failure {
-                "disabled"
-            } else if full_rollback {
-                "full"
-            } else if partial_rollback {
-                "partial"
-            } else {
-                "failed"
-            };
-            let rollback_summary = json!({
-                "enabled": config.rollback_on_failure,
-                "status": rollback_status,
-                "fullRollback": full_rollback,
-                "partialRollback": partial_rollback,
-                "revertedProducts": reverted_products,
-                "unrevertedProducts": unreverted_products,
-                "steps": rollback_steps,
-            });
-
-            let fail_reported_at = clock.current_iso();
-            let fail_status = if full_rollback { "degraded" } else { "unhealthy" };
-            let fail_blocked = if full_rollback {
-                truncate_chars(&format!("auto_rolled_back: {}", failure.message), 480)
-            } else if partial_rollback {
-                truncate_chars(
-                    &format!(
-                        "partial_rollback: unreverted=[{}]; {}",
-                        unreverted_labels.join(","),
-                        failure.message
-                    ),
-                    480,
-                )
-            } else {
-                truncate_chars(&format!("spoke_apply_failed: {}", failure.message), 480)
-            };
-            let fail_verified_at = if full_rollback {
-                Some(fail_reported_at.clone())
-            } else {
-                effective_last_verified_at.clone()
-            };
-
-            let mut fail_checks_map = failure
-                .probe_checks
-                .as_ref()
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            fail_checks_map.insert("rollback".to_string(), rollback_summary.clone());
-            let fail_checks = Value::Object(fail_checks_map);
-
             let main_remains_upgraded = last_applied_main_step.is_some() && !main_step_reverted;
             let overlay_remains_upgraded =
                 last_applied_overlay_step.is_some() && !overlay_step_reverted;
@@ -2212,6 +2525,159 @@ pub async fn reconcile_once(
                 .or_else(|| receipt_foundry_version(last_rollback_receipt.as_ref()))
                 .or_else(|| state.foundry_version.clone());
 
+            let fail_reported_at = clock.current_iso();
+            let mut full_rollback = !is_rollback_directive
+                && config.rollback_on_failure
+                && reverted_steps_count > 0
+                && unreverted_steps_count == 0;
+            let partial_rollback = !is_rollback_directive
+                && config.rollback_on_failure
+                && reverted_steps_count > 0
+                && unreverted_steps_count > 0;
+
+            let mut rollback_probe_failed = false;
+            let mut rollback_probe_ok: Option<bool> = None;
+            let mut rollback_probe_checks: Option<Value> = None;
+            let mut rollback_probe_blocked: Option<String> = None;
+            let mut rollback_probe_verified_at: Option<String> = None;
+
+            if full_rollback {
+                let rb_probe_state = LocalState {
+                    archive_digest: active_archive_digest.clone(),
+                    ontology_release: active_ontology_release.clone(),
+                    last_verified_at: match effective_last_verified_at.clone() {
+                        Some(iso) => VerifiedTimestamp::Iso(iso),
+                        None => VerifiedTimestamp::ExplicitNone,
+                    },
+                    ..state.clone()
+                };
+                if let Some(rb_probe) =
+                    run_configured_probes(client, config, &rb_probe_state, &fail_reported_at).await
+                {
+                    rollback_probe_ok = Some(rb_probe.ok);
+                    rollback_probe_checks = Some(rb_probe.checks);
+                    if rb_probe.ok {
+                        rollback_probe_verified_at = rb_probe.last_verified_at;
+                    } else {
+                        rollback_probe_failed = true;
+                        rollback_probe_blocked = rb_probe.blocked_reason;
+                        full_rollback = false;
+                    }
+                }
+            }
+
+            let rollback_status = if is_rollback_directive {
+                "failed"
+            } else if !config.rollback_on_failure {
+                "disabled"
+            } else if rollback_probe_failed {
+                "probe_failed"
+            } else if full_rollback {
+                "full"
+            } else if partial_rollback {
+                "partial"
+            } else {
+                "failed"
+            };
+            let mut rb_summary_map = Map::new();
+            rb_summary_map.insert(
+                "enabled".to_string(),
+                Value::Bool(config.rollback_on_failure && !is_rollback_directive),
+            );
+            rb_summary_map.insert("status".to_string(), Value::String(rollback_status.to_string()));
+            rb_summary_map.insert("fullRollback".to_string(), Value::Bool(full_rollback));
+            rb_summary_map.insert("partialRollback".to_string(), Value::Bool(partial_rollback));
+            if let Some(ok) = rollback_probe_ok {
+                rb_summary_map.insert("postRollbackProbeOk".to_string(), Value::Bool(ok));
+            }
+            if !irreversible_products.is_empty() {
+                rb_summary_map.insert(
+                    "irreversibleProducts".to_string(),
+                    json!(irreversible_products),
+                );
+            }
+            rb_summary_map.insert("revertedProducts".to_string(), json!(reverted_products));
+            rb_summary_map.insert("unrevertedProducts".to_string(), json!(unreverted_products));
+            rb_summary_map.insert("steps".to_string(), Value::Array(rollback_steps));
+            let rollback_summary = Value::Object(rb_summary_map);
+
+            let fail_status = if full_rollback { "degraded" } else { "unhealthy" };
+            let fail_blocked = if is_rollback_directive {
+                if failure.probe_checks.is_some() {
+                    truncate_chars(&format!("rollback_probe_failed: {}", failure.message), 480)
+                } else {
+                    truncate_chars(&format!("recall_rollback_failed: {}", failure.message), 480)
+                }
+            } else if rollback_probe_failed {
+                truncate_chars(
+                    &format!(
+                        "rollback_probe_failed: {}; {}",
+                        rollback_probe_blocked
+                            .as_deref()
+                            .unwrap_or("post_rollback_health_probe_failed"),
+                        failure.message
+                    ),
+                    480,
+                )
+            } else if full_rollback {
+                truncate_chars(&format!("auto_rolled_back: {}", failure.message), 480)
+            } else if partial_rollback && !irreversible_products.is_empty() {
+                truncate_chars(
+                    &format!(
+                        "partial_rollback: irreversible_migration_blocked=[{}], unreverted=[{}]; manual/forward remediation required; {}",
+                        irreversible_products.join(","),
+                        unreverted_labels.join(","),
+                        failure.message
+                    ),
+                    480,
+                )
+            } else if partial_rollback {
+                truncate_chars(
+                    &format!(
+                        "partial_rollback: unreverted=[{}]; {}",
+                        unreverted_labels.join(","),
+                        failure.message
+                    ),
+                    480,
+                )
+            } else if !irreversible_products.is_empty() {
+                truncate_chars(
+                    &format!(
+                        "irreversible_migration_blocked: manual/forward remediation required for [{}]; {}",
+                        irreversible_products.join(","),
+                        failure.message
+                    ),
+                    480,
+                )
+            } else {
+                truncate_chars(&format!("spoke_apply_failed: {}", failure.message), 480)
+            };
+
+            // Never fabricate fail_verified_at = fail_reported_at without passing post-rollback probes.
+            let fail_verified_at = if full_rollback && rollback_probe_ok == Some(true) {
+                rollback_probe_verified_at.or_else(|| effective_last_verified_at.clone())
+            } else {
+                effective_last_verified_at.clone()
+            };
+
+            let mut fail_checks_map = failure
+                .probe_checks
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(rb_chk) = rollback_probe_checks {
+                fail_checks_map.insert("rollbackProbes".to_string(), rb_chk);
+            }
+            fail_checks_map.insert("rollback".to_string(), rollback_summary.clone());
+            let fail_checks = Value::Object(fail_checks_map);
+
+            let next_failed_target = if !is_rollback_directive && is_sha256_hex(&directive_archive_digest) {
+                Some(Some(directive_archive_digest.as_str()))
+            } else {
+                None
+            };
+
             let active_state = LocalState {
                 solution: active_solution,
                 solution_version: active_solution_version,
@@ -2231,6 +2697,10 @@ pub async fn reconcile_once(
                 },
                 checks: fail_checks.clone(),
                 blocked_reason: Some(fail_blocked.clone()),
+                failed_target_digest: next_failed_target
+                    .flatten()
+                    .map(String::from)
+                    .or_else(|| state.failed_target_digest.clone()),
             };
 
             if let Some(ref receipt_path) = config.receipt_file {
@@ -2248,6 +2718,7 @@ pub async fn reconcile_once(
                         fail_status,
                         Some(&fail_checks),
                         Some(&fail_blocked),
+                        next_failed_target,
                     );
                     let _ = write_json_atomic_0600(receipt_path, &rec_val);
                 }
@@ -2276,6 +2747,14 @@ pub async fn reconcile_once(
                 key_id: config.key_id.clone(),
             }) {
                 let _ = spoke_post_json(client, &heartbeat_url, &post_report).await;
+                if rollback_probe_failed || is_rollback_directive {
+                    return Ok(json!({
+                        "action": "rollback_failed",
+                        "error": failure.message,
+                        "rollback": rollback_summary,
+                        "postReport": post_report,
+                    }));
+                }
                 if full_rollback {
                     return Ok(json!({
                         "action": "rolled_back",
