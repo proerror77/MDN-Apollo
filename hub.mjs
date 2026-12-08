@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.8.0).
+// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.8.1).
 // Supports PostgreSQL 17 HA backend (--database-url / APOLLO_DATABASE_URL) or zero-dep SQLite (--db / APOLLO_HUB_DB).
 // - /api/v1/* & /metrics : Multi-principal RBAC (viewer/operator/approver/admin) via Bearer token (SHA-256 + timing-safe).
 // - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures (fail-closed, dual-key rotation supported).
@@ -794,7 +794,7 @@ export function createApolloHubServer({
           ok: true,
           status: 'live',
           service: 'mdn-apollo-hub',
-          version: '0.8.0',
+          version: '0.8.1',
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
         });
@@ -807,7 +807,7 @@ export function createApolloHubServer({
             ok: true,
             status: 'ready',
             service: 'mdn-apollo-hub',
-            version: '0.8.0',
+            version: '0.8.1',
             storageBackend,
             hubId: reconciler.hubId,
             now: nowFn().toISOString(),
@@ -829,7 +829,7 @@ export function createApolloHubServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
-          version: '0.8.0',
+          version: '0.8.1',
           storageBackend,
           hubId: reconciler.hubId,
           now: nowFn().toISOString(),
@@ -1292,7 +1292,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const listening = await hub.start(port, host);
   console.log(JSON.stringify({
     service: 'mdn-apollo-hub',
-    version: '0.8.0',
+    version: '0.8.1',
     storageBackend: hub.storageBackend,
     hubId: hub.reconciler.hubId,
     listening,
