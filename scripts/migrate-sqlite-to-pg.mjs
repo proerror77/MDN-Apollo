@@ -64,11 +64,11 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
 
       await copy('fleet_releases', [
         'archive_digest', 'solution', 'solution_version', 'kind', 'channel', 'foundry_version',
-        'dependencies_json', 'compatibility_json', 'migration_json', 'signature_json', 'oci_image', 'registered_at',
+        'dependencies_json', 'compatibility_json', 'migration_json', 'signature_json', 'oci_image', 'evolve_provenance_json', 'registered_at',
       ], r => [
         r.archive_digest, r.solution, r.solution_version, r.kind ?? 'solution', r.channel, r.foundry_version ?? null,
         r.dependencies_json ?? null, r.compatibility_json ?? null, r.migration_json ?? null, r.signature_json ?? null,
-        r.oci_image ?? null, toIso(r.registered_at),
+        r.oci_image ?? null, r.evolve_provenance_json ?? null, toIso(r.registered_at),
       ], 'archive_digest');
 
       await copy('fleet_recalls', [
@@ -97,10 +97,10 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
       ]);
 
       await copy('fleet_waves', [
-        'id', 'solution', 'solution_version', 'archive_digest', 'channel', 'stage',
+        'id', 'solution', 'solution_version', 'archive_digest', 'expected_candidate_digest', 'channel', 'stage',
         'batch_sizes_json', 'soak_seconds', 'auto_recall_on_canary_failure', 'current_batch', 'state', 'halt_reason', 'created_at', 'updated_at',
       ], r => [
-        r.id, r.solution, r.solution_version, r.archive_digest, r.channel ?? null, r.stage ?? null,
+        r.id, r.solution, r.solution_version, r.archive_digest, r.expected_candidate_digest ?? null, r.channel ?? null, r.stage ?? null,
         r.batch_sizes_json, r.soak_seconds, toBool(r.auto_recall_on_canary_failure), r.current_batch, r.state, r.halt_reason ?? null,
         toIso(r.created_at), toIso(r.updated_at),
       ], 'id');

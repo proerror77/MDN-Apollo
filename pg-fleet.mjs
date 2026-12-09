@@ -5,11 +5,14 @@
 import { randomUUID } from 'node:crypto';
 import { reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
 import {
+  assertExpectedCandidateDigestPrecondition,
   assertImmutableReleaseMetadata,
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
   evaluateCompatibility,
+  extractExpectedCandidateDigest,
+  inspectReleaseArchiveProvenance,
   normalizeReleaseRegistrationInput,
   optionalDigest,
   parseMaybeJson,
@@ -17,6 +20,7 @@ import {
   requireDigest,
   requireId,
   requireSpokeSignatureError,
+  resolveActiveEvolveReadback,
   resolveInstalledAgentsVersion,
   resolveInstalledFoundryVersion,
   verifyAuditRows,
@@ -139,6 +143,7 @@ export class PgFleetRegistry {
         migration_json JSONB,
         signature_json JSONB,
         oci_image TEXT,
+        evolve_provenance_json JSONB,
         registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS fleet_releases_solution_idx ON "${s}".fleet_releases(solution, channel, registered_at DESC);
@@ -190,6 +195,7 @@ export class PgFleetRegistry {
         solution TEXT NOT NULL,
         solution_version TEXT NOT NULL,
         archive_digest TEXT NOT NULL,
+        expected_candidate_digest TEXT,
         channel TEXT,
         stage TEXT,
         batch_sizes_json JSONB NOT NULL,
@@ -269,6 +275,8 @@ export class PgFleetRegistry {
       );
       ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS oci_image TEXT;
+      ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS evolve_provenance_json JSONB;
+      ALTER TABLE "${s}".fleet_waves ADD COLUMN IF NOT EXISTS expected_candidate_digest TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_digest TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_since_ms BIGINT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ;
@@ -627,6 +635,9 @@ export class PgFleetRegistry {
     if (!row) return null;
     const signature = parseMaybeJson(row.signature_json, null);
     const ociImage = row.oci_image ?? signature?.ociImage ?? null;
+    const evolveProvenance = parseMaybeJson(row.evolve_provenance_json, null)
+      ?? signature?.evolve_provenance
+      ?? null;
     return {
       archiveDigest: row.archive_digest,
       solution: row.solution,
@@ -638,6 +649,7 @@ export class PgFleetRegistry {
       dependencies: parseMaybeJson(row.dependencies_json, {}),
       compatibility: parseMaybeJson(row.compatibility_json, null),
       migration: parseMaybeJson(row.migration_json, null),
+      evolve_provenance: evolveProvenance,
       signature,
       signed: Boolean(signature?.signature?.value),
       registeredAt: new Date(row.registered_at).toISOString(),
@@ -670,7 +682,17 @@ export class PgFleetRegistry {
         : this.publisherPublicKeys;
     }
 
-    const normalized = normalizeReleaseRegistrationInput(input, { mustSign, verifierKey });
+    const expectedDigestForInspect = signatureEnvelope?.archiveDigest ?? input.archiveDigest ?? null;
+    const archiveManifestAttestation = input._verifiedArchiveManifestAttestation
+      ?? (input.archivePath && expectedDigestForInspect
+        ? await inspectReleaseArchiveProvenance(input.archivePath, expectedDigestForInspect)
+        : null);
+
+    const normalized = normalizeReleaseRegistrationInput(input, {
+      mustSign,
+      verifierKey,
+      archiveManifestAttestation,
+    });
     const {
       archiveDigest,
       solution,
@@ -682,6 +704,7 @@ export class PgFleetRegistry {
       dependencies,
       compatibility,
       migration,
+      evolveProvenance,
     } = normalized;
 
     await this._withTx(async (client, events) => {
@@ -691,11 +714,12 @@ export class PgFleetRegistry {
       await client.query(
         `INSERT INTO ${this._t('fleet_releases')} (
            archive_digest, solution, solution_version, kind, channel, foundry_version,
-           dependencies_json, compatibility_json, migration_json, signature_json, oci_image
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11)
+           dependencies_json, compatibility_json, migration_json, signature_json, oci_image, evolve_provenance_json
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11,$12::jsonb)
          ON CONFLICT (archive_digest) DO UPDATE SET
            signature_json = COALESCE(EXCLUDED.signature_json, ${this._t('fleet_releases')}.signature_json),
-           oci_image = COALESCE(EXCLUDED.oci_image, ${this._t('fleet_releases')}.oci_image)`,
+           oci_image = COALESCE(EXCLUDED.oci_image, ${this._t('fleet_releases')}.oci_image),
+           evolve_provenance_json = COALESCE(EXCLUDED.evolve_provenance_json, ${this._t('fleet_releases')}.evolve_provenance_json)`,
         [
           archiveDigest,
           solution,
@@ -708,6 +732,7 @@ export class PgFleetRegistry {
           migration ? JSON.stringify(migration) : null,
           signatureEnvelope ? JSON.stringify(signatureEnvelope) : null,
           ociImage,
+          evolveProvenance ? JSON.stringify(evolveProvenance) : null,
         ],
       );
       const effectiveChannel = existing ? existing.channel : channel;
@@ -717,6 +742,7 @@ export class PgFleetRegistry {
         solutionVersion,
         kind,
         ...(ociImage ? { ociImage } : {}),
+        ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
         channel: effectiveChannel,
         foundryVersion,
         signed: Boolean(signatureEnvelope),
@@ -747,7 +773,14 @@ export class PgFleetRegistry {
        ORDER BY registered_at DESC, rel.archive_digest`,
       params,
     );
-    return res.rows.map(row => this._formatReleaseSync(row, row.active_recall_reason ?? null));
+    let results = res.rows.map(row => this._formatReleaseSync(row, row.active_recall_reason ?? null));
+    const candFilter = filter.candidate_digest ?? filter.candidateDigest ?? null;
+    const propFilter = filter.proposal_id ?? filter.proposalId ?? null;
+    const evalFilter = filter.eval_run_id ?? filter.evalRunId ?? null;
+    if (candFilter) results = results.filter(r => r.evolve_provenance?.candidate_digest === candFilter);
+    if (propFilter) results = results.filter(r => r.evolve_provenance?.proposal_id === propFilter);
+    if (evalFilter) results = results.filter(r => r.evolve_provenance?.eval_run_id === evalFilter);
+    return results;
   }
 
   async recallRelease(input) {
@@ -1153,6 +1186,7 @@ export class PgFleetRegistry {
       throw new Error('Invalid desiredSolutionVersion');
     }
     const desiredArchiveDigest = optionalDigest(input.desiredArchiveDigest);
+    const expectedCandidateDigest = extractExpectedCandidateDigest(input);
     await this._withTx(async (client, events) => {
       const ex = await client.query(`SELECT installation_id FROM ${this._t('fleet_installations')} WHERE installation_id=$1`, [installationId]);
       if (ex.rowCount === 0) throw new Error(`Unknown installation: ${installationId}`);
@@ -1160,11 +1194,23 @@ export class PgFleetRegistry {
         const recall = await this._getActiveRecall(desiredArchiveDigest, client);
         if (recall) throw new Error(`Cannot set desired digest ${desiredArchiveDigest}: release is recalled (${recall.reason})`);
       }
+      if (expectedCandidateDigest) {
+        let rel = null;
+        if (desiredArchiveDigest) {
+          const rRes = await client.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`, [desiredArchiveDigest]);
+          rel = rRes.rows[0] ? this._formatReleaseSync(rRes.rows[0], null) : null;
+        }
+        assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, rel, desiredArchiveDigest);
+      }
       await client.query(
         `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, failed_target_digest=NULL, updated_at=NOW() WHERE installation_id=$3`,
         [input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId],
       );
-      await this._emitEvent(client, events, installationId, 'desired_updated', { desiredSolutionVersion: input.desiredSolutionVersion.trim(), desiredArchiveDigest }, input.actor ?? 'operator');
+      await this._emitEvent(client, events, installationId, 'desired_updated', {
+        desiredSolutionVersion: input.desiredSolutionVersion.trim(),
+        desiredArchiveDigest,
+        ...(expectedCandidateDigest ? { expected_candidate_digest: expectedCandidateDigest } : {}),
+      }, input.actor ?? 'operator');
     });
     return this.statusOne(installationId);
   }
@@ -1338,6 +1384,9 @@ export class PgFleetRegistry {
         (prevActual?.archiveDigest ?? null) === (report.actual.archiveDigest ?? null) &&
         (prevActual?.overlayDigest ?? null) === (report.actual.overlayDigest ?? null) &&
         (prevActual?.overlayConfigDigest ?? null) === (report.actual.overlayConfigDigest ?? null) &&
+        (prevActual?.active_candidate_digest ?? null) === (report.actual.active_candidate_digest ?? null) &&
+        (prevActual?.active_proposal_id ?? null) === (report.actual.active_proposal_id ?? null) &&
+        (prevActual?.active_eval_run_id ?? null) === (report.actual.active_eval_run_id ?? null) &&
         !report.health.checks?._rolloutInProgress,
       );
       const lastAuditMs = inst.last_audit_event_at_ms !== null && inst.last_audit_event_at_ms !== undefined
@@ -1550,7 +1599,11 @@ export class PgFleetRegistry {
     const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
     if (hitFreeze) throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
 
+    const expectedCandidateDigest = extractExpectedCandidateDigest(options);
     const digest = options.archiveDigest ?? entry.desired.archiveDigest ?? null;
+    if (expectedCandidateDigest && !digest) {
+      assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, null, null);
+    }
     if (digest) {
       requireDigest(digest);
       const recall = await this._getActiveRecall(digest);
@@ -1574,7 +1627,11 @@ export class PgFleetRegistry {
         foundryVersion: options.releaseManifest.foundry?.version ?? null,
         compatibility: options.releaseManifest.compatibility ?? null,
         migration: options.releaseManifest.migration ?? null,
+        evolve_provenance: options.releaseManifest.evolve_provenance ?? null,
       } : null);
+      if (expectedCandidateDigest) {
+        assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, digest);
+      }
       if (options.solution && options.solution !== entry.desired.solution) {
         throw new Error(`Promotion blocked: solution ${options.solution} does not match installation solution ${entry.desired.solution}`);
       }
@@ -1598,6 +1655,7 @@ export class PgFleetRegistry {
               toVersion: releaseMeta.solutionVersion,
               archiveDigest: digest,
               ...(releaseMeta.ociImage ? { ociImage: releaseMeta.ociImage } : {}),
+              ...(releaseMeta.evolve_provenance ? { evolve_provenance: releaseMeta.evolve_provenance } : {}),
               migrationMode,
             }])
             : null);
@@ -1763,9 +1821,13 @@ export class PgFleetRegistry {
   async planWave(options) {
     const solution = requireId(options.solution, 'solution');
     const archiveDigest = requireDigest(options.archiveDigest);
+    const expectedCandidateDigest = extractExpectedCandidateDigest(options);
     const recall = await this._getActiveRecall(archiveDigest);
     if (recall) throw new Error(`Cannot plan wave for recalled archive ${archiveDigest} (${recall.reason})`);
     const releaseMeta = await this.getRelease(archiveDigest);
+    if (expectedCandidateDigest) {
+      assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, archiveDigest);
+    }
     const channelFilter = options.channel ? requireChannel(options.channel) : null;
     const stageFilter = options.stage ? requireId(options.stage, 'stage') : null;
     const canaryLimit = Number.isInteger(options.canaryLimit) && options.canaryLimit >= 0 ? options.canaryLimit : 1;
@@ -1865,6 +1927,7 @@ export class PgFleetRegistry {
       solution: row.solution,
       solutionVersion: row.solution_version,
       archiveDigest: row.archive_digest,
+      expected_candidate_digest: row.expected_candidate_digest ?? null,
       channel: row.channel,
       stage: row.stage,
       batchSizes: parseMaybeJson(row.batch_sizes_json, [1, 100]),
@@ -1901,7 +1964,11 @@ export class PgFleetRegistry {
   async createWave(options) {
     const solution = requireId(options.solution, 'solution');
     const archiveDigest = requireDigest(options.archiveDigest);
+    const expectedCandidateDigest = extractExpectedCandidateDigest(options);
     const rel = await this.getRelease(archiveDigest);
+    if (expectedCandidateDigest) {
+      assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, rel, archiveDigest);
+    }
     const solutionVersion = options.solutionVersion ?? rel?.solutionVersion;
     if (!solutionVersion) throw new Error('createWave requires a registered release or explicit solutionVersion');
     const batchSizes = Array.isArray(options.batchSizes) && options.batchSizes.length
@@ -1911,7 +1978,7 @@ export class PgFleetRegistry {
     const autoRecall = options.autoRecallOnCanaryFailure === undefined ? true : Boolean(options.autoRecallOnCanaryFailure);
 
     const plan = await this.planWave({
-      solution, archiveDigest, channel: options.channel, stage: options.stage, canaryLimit: batchSizes[0], now: options.now,
+      solution, archiveDigest, expected_candidate_digest: expectedCandidateDigest, channel: options.channel, stage: options.stage, canaryLimit: batchSizes[0], now: options.now,
     });
     const ordered = [...plan.canary, ...plan.remaining];
     if (ordered.length === 0) throw new Error(`No eligible installations to roll out ${solution}@${solutionVersion}`);
@@ -1920,9 +1987,9 @@ export class PgFleetRegistry {
     await this._withTx(async (client, events) => {
       await client.query(
         `INSERT INTO ${this._t('fleet_waves')} (
-           id, solution, solution_version, archive_digest, channel, stage, batch_sizes_json, soak_seconds, auto_recall_on_canary_failure, current_batch, state
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,0,'pending')`,
-        [id, solution, solutionVersion, archiveDigest, options.channel ?? null, options.stage ?? null, JSON.stringify(batchSizes), soakSeconds, autoRecall],
+           id, solution, solution_version, archive_digest, expected_candidate_digest, channel, stage, batch_sizes_json, soak_seconds, auto_recall_on_canary_failure, current_batch, state
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,0,'pending')`,
+        [id, solution, solutionVersion, archiveDigest, expectedCandidateDigest, options.channel ?? null, options.stage ?? null, JSON.stringify(batchSizes), soakSeconds, autoRecall],
       );
       let cursor = 0;
       let batchIndex = 0;
@@ -1943,7 +2010,13 @@ export class PgFleetRegistry {
         batchIndex += 1;
       }
       await this._emitEvent(client, events, '__wave__', 'wave_created', {
-        id, solution, solutionVersion, archiveDigest, targetCount: ordered.length, batches: batchIndex,
+        id,
+        solution,
+        solutionVersion,
+        archiveDigest,
+        ...(expectedCandidateDigest ? { expected_candidate_digest: expectedCandidateDigest } : {}),
+        targetCount: ordered.length,
+        batches: batchIndex,
       }, 'operator');
     });
     return this.getWave(id);
@@ -2104,7 +2177,8 @@ export class PgFleetRegistry {
         const reached =
           status.actual?.archiveDigest === w.archive_digest &&
           status.healthStatus === 'healthy' &&
-          Boolean(status.lastVerifiedAt);
+          Boolean(status.lastVerifiedAt) &&
+          (!w.expected_candidate_digest || status.active_candidate_digest === w.expected_candidate_digest);
         if (!reached) {
           if (t.healthy_since_ms) {
             await client.query(
@@ -2292,11 +2366,24 @@ export class PgFleetRegistry {
 
   // --- Status & Audit Views (Batched Lateral Join, Zero N+1 Loops) ---
 
-  _formatInstallationStatusRow(inst, latest, recalls, desiredOciImage = null) {
+  _formatInstallationStatusRow(inst, latest, recalls, desiredReleaseMeta = null, actualReleaseMeta = null) {
     const healthChecks = latest?.health_checks_json ? parseMaybeJson(latest.health_checks_json, null) : null;
     const continuousHealthySinceMs = inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
       ? Number(inst.continuous_healthy_since_ms)
       : null;
+    const actual = latest ? parseMaybeJson(latest.actual_json, null) : null;
+    const desiredOciImage = typeof desiredReleaseMeta === 'string'
+      ? desiredReleaseMeta
+      : (desiredReleaseMeta?.ociImage ?? inst.desired_oci_image ?? null);
+    const desiredEvolveProvenance = typeof desiredReleaseMeta === 'object' && desiredReleaseMeta !== null
+      ? (desiredReleaseMeta.evolve_provenance ?? null)
+      : (parseMaybeJson(inst.desired_evolve_provenance_json, null) ?? null);
+    const resolvedActualMeta = actualReleaseMeta ?? (
+      inst.actual_evolve_provenance_json !== undefined
+        ? { evolve_provenance: parseMaybeJson(inst.actual_evolve_provenance_json, null) }
+        : null
+    );
+    const activeReadback = resolveActiveEvolveReadback(actual, resolvedActualMeta);
     return {
       installationId: inst.installation_id,
       customer: inst.customer,
@@ -2306,12 +2393,17 @@ export class PgFleetRegistry {
         solution: inst.desired_solution,
         solutionVersion: inst.desired_solution_version,
         archiveDigest: inst.desired_archive_digest,
-        ociImage: desiredOciImage ?? inst.desired_oci_image ?? null,
+        ociImage: desiredOciImage ?? null,
         overlayDigest: inst.desired_overlay_digest ?? null,
         overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
+        evolve_provenance: desiredEvolveProvenance,
+        candidate_digest: desiredEvolveProvenance?.candidate_digest ?? null,
         recalled: Boolean(inst.desired_archive_digest && recalls.has(inst.desired_archive_digest)),
       },
-      actual: latest ? parseMaybeJson(latest.actual_json, null) : null,
+      actual,
+      active_candidate_digest: activeReadback.active_candidate_digest,
+      active_proposal_id: activeReadback.active_proposal_id,
+      active_eval_run_id: activeReadback.active_eval_run_id,
       healthStatus: latest ? latest.health_status : 'unknown',
       healthChecks,
       rollbackStatus: healthChecks?.rollback ?? null,
@@ -2338,6 +2430,16 @@ export class PgFleetRegistry {
     };
   }
 
+  _extractCompactReleaseMeta(relRow) {
+    if (!relRow) return null;
+    const sig = parseMaybeJson(relRow.signature_json, null);
+    const evolveProv = parseMaybeJson(relRow.evolve_provenance_json, null) ?? sig?.evolve_provenance ?? null;
+    return {
+      ociImage: relRow.oci_image ?? sig?.ociImage ?? null,
+      evolve_provenance: evolveProv,
+    };
+  }
+
   async statusOne(installationId, client = this.pool) {
     const instRes = await client.query(`SELECT * FROM ${this._t('fleet_installations')} WHERE installation_id=$1`, [installationId]);
     const inst = instRes.rows[0];
@@ -2347,24 +2449,38 @@ export class PgFleetRegistry {
       [installationId],
     );
     const latest = latestRes.rows[0] ?? null;
-    let desiredOciImage = null;
+    let desiredRelMeta = null;
     if (inst.desired_archive_digest) {
       try {
         const relRes = await client.query(
           `SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`,
           [inst.desired_archive_digest],
         );
-        const relRow = relRes.rows[0];
-        if (relRow) {
-          const sig = parseMaybeJson(relRow.signature_json, null);
-          desiredOciImage = relRow.oci_image ?? sig?.ociImage ?? null;
-        }
+        desiredRelMeta = this._extractCompactReleaseMeta(relRes.rows[0] ?? null);
       } catch {
-        desiredOciImage = null;
+        desiredRelMeta = null;
+      }
+    }
+    let actualRelMeta = null;
+    const actualObj = latest ? parseMaybeJson(latest.actual_json, null) : null;
+    const actualDigest = actualObj?.archiveDigest ?? null;
+    if (actualDigest) {
+      if (actualDigest === inst.desired_archive_digest) {
+        actualRelMeta = desiredRelMeta;
+      } else {
+        try {
+          const arelRes = await client.query(
+            `SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`,
+            [actualDigest],
+          );
+          actualRelMeta = this._extractCompactReleaseMeta(arelRes.rows[0] ?? null);
+        } catch {
+          actualRelMeta = null;
+        }
       }
     }
     const recalls = await this._activeRecallsSet(client);
-    return this._formatInstallationStatusRow(inst, latest, recalls, desiredOciImage);
+    return this._formatInstallationStatusRow(inst, latest, recalls, desiredRelMeta, actualRelMeta);
   }
 
   async status(filter = {}) {
@@ -2379,6 +2495,10 @@ export class PgFleetRegistry {
         `SELECT
            i.*,
            rel.oci_image AS desired_oci_image,
+           rel.evolve_provenance_json AS desired_evolve_provenance_json,
+           rel.signature_json AS desired_signature_json,
+           arel.evolve_provenance_json AS actual_evolve_provenance_json,
+           arel.signature_json AS actual_signature_json,
            r.id AS latest_report_id,
            r.actual_json AS latest_actual_json,
            r.health_status AS latest_health_status,
@@ -2396,6 +2516,7 @@ export class PgFleetRegistry {
            ORDER BY fr.reported_at_ms DESC, fr.received_at DESC
            LIMIT 1
          ) r ON TRUE
+         LEFT JOIN ${this._t('fleet_releases')} arel ON arel.archive_digest = (r.actual_json->>'archiveDigest')
          ${where}
          ORDER BY i.customer, i.stage, i.installation_id`,
         params,
@@ -2413,7 +2534,20 @@ export class PgFleetRegistry {
           signature_valid: row.latest_signature_valid,
         }
         : null;
-      return this._formatInstallationStatusRow(row, latest, recalls, row.desired_oci_image ?? null);
+      const desiredMeta = (row.desired_oci_image || row.desired_evolve_provenance_json || row.desired_signature_json)
+        ? this._extractCompactReleaseMeta({
+          oci_image: row.desired_oci_image,
+          evolve_provenance_json: row.desired_evolve_provenance_json,
+          signature_json: row.desired_signature_json,
+        })
+        : null;
+      const actualMeta = (row.actual_evolve_provenance_json || row.actual_signature_json)
+        ? this._extractCompactReleaseMeta({
+          evolve_provenance_json: row.actual_evolve_provenance_json,
+          signature_json: row.actual_signature_json,
+        })
+        : null;
+      return this._formatInstallationStatusRow(row, latest, recalls, desiredMeta, actualMeta);
     });
   }
 

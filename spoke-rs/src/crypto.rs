@@ -55,6 +55,103 @@ pub fn is_valid_oci_image(s: &str) -> bool {
     is_sha256_hex(digest_part)
 }
 
+pub fn extract_oci_image_digest(s: &str) -> Option<&str> {
+    let (_, digest_part) = s.split_once("@sha256:")?;
+    if is_sha256_hex(digest_part) {
+        Some(digest_part)
+    } else {
+        None
+    }
+}
+
+pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Invalid evolve_provenance: must be a JSON object".to_string())?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "candidate_digest"
+                | "proposal_id"
+                | "eval_run_id"
+                | "holdout_eval_run_id"
+                | "agent_version_id"
+                | "delivery_mode"
+        ) {
+            return Err(format!("Unknown evolve_provenance field: {key}"));
+        }
+    }
+    let candidate_digest = obj
+        .get("candidate_digest")
+        .and_then(Value::as_str)
+        .filter(|s| is_sha256_hex(s))
+        .ok_or_else(|| "Invalid evolve_provenance.candidate_digest".to_string())?;
+    let proposal_id = obj
+        .get("proposal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_id(s))
+        .ok_or_else(|| "Invalid evolve_provenance.proposal_id".to_string())?;
+    let eval_run_id = obj
+        .get("eval_run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_id(s))
+        .ok_or_else(|| "Invalid evolve_provenance.eval_run_id".to_string())?;
+    let delivery_mode = obj
+        .get("delivery_mode")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "artifact_backed" | "behavior_config_only"))
+        .ok_or_else(|| "Invalid evolve_provenance.delivery_mode".to_string())?;
+
+    let mut out = Map::new();
+    out.insert(
+        "candidate_digest".to_string(),
+        Value::String(candidate_digest.to_string()),
+    );
+    out.insert(
+        "proposal_id".to_string(),
+        Value::String(proposal_id.to_string()),
+    );
+    out.insert(
+        "eval_run_id".to_string(),
+        Value::String(eval_run_id.to_string()),
+    );
+    if let Some(h_val) = obj.get("holdout_eval_run_id").filter(|v| !v.is_null()) {
+        let h_str = h_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Invalid evolve_provenance.holdout_eval_run_id".to_string())?;
+        if !is_valid_id(h_str) {
+            return Err("Invalid evolve_provenance.holdout_eval_run_id".to_string());
+        }
+        out.insert(
+            "holdout_eval_run_id".to_string(),
+            Value::String(h_str.to_string()),
+        );
+    }
+    if let Some(av_val) = obj.get("agent_version_id").filter(|v| !v.is_null()) {
+        let av_str = av_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Invalid evolve_provenance.agent_version_id".to_string())?;
+        if !is_valid_id(av_str) {
+            return Err("Invalid evolve_provenance.agent_version_id".to_string());
+        }
+        out.insert(
+            "agent_version_id".to_string(),
+            Value::String(av_str.to_string()),
+        );
+    }
+    out.insert(
+        "delivery_mode".to_string(),
+        Value::String(delivery_mode.to_string()),
+    );
+    Ok(Value::Object(out))
+}
+
 pub fn format_millis_utc(ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ms)
         .unwrap_or_else(Utc::now)
@@ -220,6 +317,10 @@ pub struct FleetReportInput {
     pub overlay_digest: Option<String>,
     pub overlay_config_digest: Option<String>,
     pub components: Option<Value>,
+    pub active_candidate_digest: Option<String>,
+    pub active_proposal_id: Option<String>,
+    pub active_eval_run_id: Option<String>,
+    pub evolve_provenance: Option<Value>,
     pub health_status: String,
     pub checks: Value,
     pub blocked_reason: Option<String>,
@@ -261,6 +362,25 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
             return Err("Invalid actual.overlayConfigDigest".to_string());
         }
     }
+    if let Some(ref d) = input.active_candidate_digest {
+        if !is_sha256_hex(d) {
+            return Err("Invalid actual.active_candidate_digest".to_string());
+        }
+    }
+    if let Some(ref id) = input.active_proposal_id {
+        if !is_valid_id(id) {
+            return Err("Invalid actual.active_proposal_id".to_string());
+        }
+    }
+    if let Some(ref id) = input.active_eval_run_id {
+        if !is_valid_id(id) {
+            return Err("Invalid actual.active_eval_run_id".to_string());
+        }
+    }
+    let validated_prov = match input.evolve_provenance.as_ref() {
+        Some(v) if !v.is_null() => Some(validate_evolve_provenance(v)?),
+        _ => None,
+    };
     if !matches!(
         input.health_status.as_str(),
         "healthy" | "degraded" | "unhealthy" | "unknown"
@@ -328,6 +448,18 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
         if !comps.is_null() {
             actual.insert("components".to_string(), comps.clone());
         }
+    }
+    if let Some(ref d) = input.active_candidate_digest {
+        actual.insert("active_candidate_digest".to_string(), Value::String(d.clone()));
+    }
+    if let Some(ref p) = input.active_proposal_id {
+        actual.insert("active_proposal_id".to_string(), Value::String(p.clone()));
+    }
+    if let Some(ref e) = input.active_eval_run_id {
+        actual.insert("active_eval_run_id".to_string(), Value::String(e.clone()));
+    }
+    if let Some(prov) = validated_prov {
+        actual.insert("evolve_provenance".to_string(), prov);
     }
 
     let payload = json!({
@@ -397,6 +529,7 @@ pub struct RolloutStepSpec {
     pub migration_mode: String,
     pub reversible: Option<bool>,
     pub oci_image: Option<String>,
+    pub evolve_provenance: Option<Value>,
     pub release_signature: Option<Value>,
 }
 
@@ -456,6 +589,11 @@ pub fn verify_release_attestation(
             if !is_valid_oci_image(oci_str) {
                 return Err("Invalid release signature ociImage".to_string());
             }
+        }
+    }
+    if let Some(prov_val) = obj.get("evolve_provenance") {
+        if !prov_val.is_null() {
+            validate_evolve_provenance(prov_val)?;
         }
     }
 
@@ -582,6 +720,26 @@ pub fn assert_step_matches_release_signature(
             "Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)"
                 .to_string(),
         );
+    }
+
+    if let Some(ref step_prov) = step.evolve_provenance {
+        if !step_prov.is_null() {
+            let norm_step = validate_evolve_provenance(step_prov)?;
+            let sig_prov = sig_obj
+                .get("evolve_provenance")
+                .filter(|v| !v.is_null())
+                .map(validate_evolve_provenance)
+                .transpose()?;
+            match sig_prov {
+                Some(norm_sig) if canonical_json(&norm_step) == canonical_json(&norm_sig) => {}
+                _ => {
+                    return Err(
+                        "Refusing rollout: directive evolve_provenance diverges from publisher signature evolve_provenance"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     Ok(())

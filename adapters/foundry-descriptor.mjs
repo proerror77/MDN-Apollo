@@ -21,6 +21,22 @@ import { assertNoSymlinksRecursive, resolveSafeRelativePath } from './agents-des
 import { resolveLaunchdDomain, validateLaunchdLabel } from './launchd/launchd-helper.mjs';
 
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
+const SAFE_ID_REGEX = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+const EVOLVE_DELIVERY_MODES = new Set(['artifact_backed', 'behavior_config_only']);
+const ALLOWED_EVOLVE_KEYS = new Set([
+  'candidate_digest',
+  'candidateDigest',
+  'proposal_id',
+  'proposalId',
+  'eval_run_id',
+  'evalRunId',
+  'holdout_eval_run_id',
+  'holdoutEvalRunId',
+  'agent_version_id',
+  'agentVersionId',
+  'delivery_mode',
+  'deliveryMode',
+]);
 const UNIT_NAME_REGEX = /^[a-zA-Z0-9@_][a-zA-Z0-9@_.:-]{0,127}$/;
 const INSTANCE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
@@ -40,6 +56,86 @@ export const DEFAULT_CONTROL_PLANE_ENDPOINTS = {
 
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function pickEvolveField(obj, snakeKey, camelKey, label) {
+  const hasSnake = Object.prototype.hasOwnProperty.call(obj, snakeKey) && obj[snakeKey] !== undefined;
+  const hasCamel = Object.prototype.hasOwnProperty.call(obj, camelKey) && obj[camelKey] !== undefined;
+  if (hasSnake && hasCamel && obj[snakeKey] !== obj[camelKey]) {
+    throw new Error(`Conflicting evolve_provenance.${label} fields (${snakeKey} vs ${camelKey})`);
+  }
+  return hasSnake ? obj[snakeKey] : (hasCamel ? obj[camelKey] : undefined);
+}
+
+/**
+ * Self-contained strict validator/normalizer for `evolve_provenance` metadata inside Foundry
+ * adapters (keeps `adapters/` self-contained for minimal Spoke container images).
+ */
+export function validateFoundryEvolveProvenance(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) {
+    throw new Error('Invalid evolve_provenance: must be a JSON object');
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_EVOLVE_KEYS.has(key)) {
+      throw new Error(`Unknown evolve_provenance field: ${key}`);
+    }
+  }
+  const candidateDigest = pickEvolveField(raw, 'candidate_digest', 'candidateDigest', 'candidate_digest');
+  if (typeof candidateDigest !== 'string' || !SHA256_REGEX.test(candidateDigest)) {
+    throw new Error('Invalid evolve_provenance.candidate_digest: expected 64-hex SHA-256');
+  }
+  const proposalIdRaw = pickEvolveField(raw, 'proposal_id', 'proposalId', 'proposal_id');
+  if (typeof proposalIdRaw !== 'string' || !SAFE_ID_REGEX.test(proposalIdRaw.trim())) {
+    throw new Error('Invalid evolve_provenance.proposal_id');
+  }
+  const evalRunIdRaw = pickEvolveField(raw, 'eval_run_id', 'evalRunId', 'eval_run_id');
+  if (typeof evalRunIdRaw !== 'string' || !SAFE_ID_REGEX.test(evalRunIdRaw.trim())) {
+    throw new Error('Invalid evolve_provenance.eval_run_id');
+  }
+  const holdoutRaw = pickEvolveField(raw, 'holdout_eval_run_id', 'holdoutEvalRunId', 'holdout_eval_run_id');
+  let holdoutEvalRunId = null;
+  if (holdoutRaw !== undefined && holdoutRaw !== null && holdoutRaw !== '') {
+    if (typeof holdoutRaw !== 'string' || !SAFE_ID_REGEX.test(holdoutRaw.trim())) {
+      throw new Error('Invalid evolve_provenance.holdout_eval_run_id');
+    }
+    holdoutEvalRunId = holdoutRaw.trim();
+  }
+  const agentVerRaw = pickEvolveField(raw, 'agent_version_id', 'agentVersionId', 'agent_version_id');
+  let agentVersionId = null;
+  if (agentVerRaw !== undefined && agentVerRaw !== null && agentVerRaw !== '') {
+    if (typeof agentVerRaw !== 'string' || !SAFE_ID_REGEX.test(agentVerRaw.trim())) {
+      throw new Error('Invalid evolve_provenance.agent_version_id');
+    }
+    agentVersionId = agentVerRaw.trim();
+  }
+  const deliveryMode = pickEvolveField(raw, 'delivery_mode', 'deliveryMode', 'delivery_mode');
+  if (typeof deliveryMode !== 'string' || !EVOLVE_DELIVERY_MODES.has(deliveryMode)) {
+    throw new Error('Invalid evolve_provenance.delivery_mode');
+  }
+  return {
+    candidate_digest: candidateDigest,
+    proposal_id: proposalIdRaw.trim(),
+    eval_run_id: evalRunIdRaw.trim(),
+    ...(holdoutEvalRunId ? { holdout_eval_run_id: holdoutEvalRunId } : {}),
+    ...(agentVersionId ? { agent_version_id: agentVersionId } : {}),
+    delivery_mode: deliveryMode,
+  };
+}
+
+export function extractFoundryEvolveProvenance(obj) {
+  if (!isPlainObject(obj)) return null;
+  const aliases = ['evolve_provenance', 'evolveProvenance', 'candidate_provenance', 'candidateProvenance'];
+  let found = null;
+  for (const key of aliases) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined || obj[key] === null) continue;
+    const norm = validateFoundryEvolveProvenance(obj[key]);
+    if (found && JSON.stringify(found) !== JSON.stringify(norm)) {
+      throw new Error(`Conflicting Evolve provenance metadata (${key})`);
+    }
+    found = norm;
+  }
+  return found;
 }
 
 export function validateHttpUrl(raw, label = 'URL') {
@@ -338,6 +434,18 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
   const bundleId = descriptor.candidateBundleId ?? descriptor.bundleId ?? null;
   const componentId = descriptor.componentId ?? (kind === 'overlay' || kind === 'function' ? solution : null);
   const targetInstance = descriptor.instance ?? descriptor.targetInstance ?? null;
+  const evolveProvenance = extractFoundryEvolveProvenance(descriptor);
+  const explicitCandidateDigest = (() => {
+    const rawCd = descriptor.candidate_digest ?? descriptor.candidateDigest ?? descriptor.attested_candidate_digest ?? null;
+    if (rawCd === null || rawCd === undefined || rawCd === '') return null;
+    if (typeof rawCd !== 'string' || !SHA256_REGEX.test(rawCd)) {
+      throw new Error(`Invalid candidate_digest in ${descriptorFile}`);
+    }
+    if (evolveProvenance && evolveProvenance.candidate_digest !== rawCd) {
+      throw new Error(`Conflicting candidate_digest and evolve_provenance.candidate_digest in ${descriptorFile}`);
+    }
+    return rawCd;
+  })();
 
   return {
     root,
@@ -353,6 +461,8 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
     definitionDigest,
     overlayDigest,
     overlayConfigDigest,
+    evolveProvenance,
+    candidateDigest: evolveProvenance?.candidate_digest ?? explicitCandidateDigest ?? null,
     migrationMode: descriptor.migration?.mode ?? (kind === 'overlay' || kind === 'function' ? 'online' : 'online'),
     payload,
     raw: descriptor,
@@ -645,10 +755,16 @@ export function extractFoundryHealthFields(payload) {
       implementationDigest: null,
       overlayDigest: null,
       overlayConfigDigest: null,
+      activeCandidateDigest: null,
+      activeProposalId: null,
+      activeEvalRunId: null,
     };
   }
   const status = String(payload.status ?? (payload.ok === true ? 'ok' : 'unknown')).toLowerCase();
   const ok = (status === 'ok' || status === 'healthy') && payload.ok !== false;
+  const healthProv = isPlainObject(payload.evolve_provenance)
+    ? payload.evolve_provenance
+    : (isPlainObject(payload.evolveProvenance) ? payload.evolveProvenance : null);
   return {
     ok,
     status,
@@ -658,6 +774,30 @@ export function extractFoundryHealthFields(payload) {
     implementationDigest: payload.implementationDigest ?? payload.engineDigest ?? payload.foundry?.implementationDigest ?? null,
     overlayDigest: payload.overlayDigest ?? payload.overlay?.digest ?? null,
     overlayConfigDigest: payload.overlayConfigDigest ?? payload.overlay?.configDigest ?? null,
+    activeCandidateDigest:
+      payload.active_candidate_digest ??
+      payload.activeCandidateDigest ??
+      healthProv?.candidate_digest ??
+      healthProv?.candidateDigest ??
+      payload.candidate_digest ??
+      payload.candidateDigest ??
+      null,
+    activeProposalId:
+      payload.active_proposal_id ??
+      payload.activeProposalId ??
+      healthProv?.proposal_id ??
+      healthProv?.proposalId ??
+      payload.proposal_id ??
+      payload.proposalId ??
+      null,
+    activeEvalRunId:
+      payload.active_eval_run_id ??
+      payload.activeEvalRunId ??
+      healthProv?.eval_run_id ??
+      healthProv?.evalRunId ??
+      payload.eval_run_id ??
+      payload.evalRunId ??
+      null,
   };
 }
 
@@ -672,6 +812,8 @@ export async function pollFoundryHealth(healthUrl, {
   expectedImplementationDigest = null,
   expectedDefinitionDigest = null,
   expectedOntologyRelease = null,
+  expectedCandidateDigest = null,
+  requireCandidateDigestMatch = false,
 } = {}) {
   const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 30_000);
   const interval = Math.max(25, Number(pollIntervalMs) || 200);
@@ -697,6 +839,12 @@ export async function pollFoundryHealth(healthUrl, {
           lastError = `definitionDigest mismatch: expected ${expectedDefinitionDigest}, got ${fields.definitionDigest ?? 'null'}`;
         } else if (expectedOntologyRelease && fields.ontologyRelease !== expectedOntologyRelease) {
           lastError = `ontologyRelease mismatch: expected ${expectedOntologyRelease}, got ${fields.ontologyRelease ?? 'null'}`;
+        } else if (
+          expectedCandidateDigest &&
+          ((fields.activeCandidateDigest !== null && fields.activeCandidateDigest !== expectedCandidateDigest) ||
+            (requireCandidateDigestMatch && fields.activeCandidateDigest !== expectedCandidateDigest))
+        ) {
+          lastError = `active_candidate_digest mismatch: expected ${expectedCandidateDigest}, got ${fields.activeCandidateDigest ?? 'null'}`;
         } else {
           return { ...fields, raw: res.json };
         }

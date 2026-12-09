@@ -66,6 +66,7 @@ export async function exportAirgapBundle({
       kind: productKind,
       archiveDigest,
       ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
+      ...(release?.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
       channel: release?.channel ?? entry.channel,
       foundryVersion: release?.foundryVersion ?? null,
       dependencies: release?.dependencies ?? {},
@@ -91,6 +92,7 @@ export async function exportAirgapBundle({
       productKind,
       archiveDigest,
       ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
+      ...(release?.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
       migrationMode: gate.migrationMode ?? release?.migration?.mode ?? defaultMigrationMode(productKind),
       expectedPreviousDigest: entry.actual?.archiveDigest ?? null,
     };
@@ -153,22 +155,55 @@ export async function applyAirgapBundle({
   const productName = manifest.productName ?? releaseSig.solution ?? manifest.solution;
   const migrationMode = manifest.migrationMode ?? releaseSig.migration?.mode ?? defaultMigrationMode(productKind);
   const ociImage = releaseSig.ociImage ?? manifest.ociImage ?? null;
+  const evolveProvenance = releaseSig.evolve_provenance ?? manifest.evolve_provenance ?? null;
+
+  const childEnv = {
+    ...process.env,
+    MDN_MIGRATION_MODE: migrationMode,
+    MDN_PRODUCT_NAME: productName,
+    MDN_PRODUCT_KIND: productKind,
+    ...(ociImage ? { MDN_OCI_IMAGE: ociImage } : {}),
+  };
+  if (evolveProvenance) {
+    childEnv.MDN_EVOLVE_CANDIDATE_DIGEST = evolveProvenance.candidate_digest;
+    childEnv.MDN_EVOLVE_PROPOSAL_ID = evolveProvenance.proposal_id;
+    childEnv.MDN_EVOLVE_EVAL_RUN_ID = evolveProvenance.eval_run_id;
+    childEnv.MDN_EVOLVE_DELIVERY_MODE = evolveProvenance.delivery_mode;
+    childEnv.MDN_EVOLVE_PROVENANCE_JSON = canonicalJson(evolveProvenance);
+  } else {
+    delete childEnv.MDN_EVOLVE_CANDIDATE_DIGEST;
+    delete childEnv.MDN_EVOLVE_PROPOSAL_ID;
+    delete childEnv.MDN_EVOLVE_EVAL_RUN_ID;
+    delete childEnv.MDN_EVOLVE_DELIVERY_MODE;
+    delete childEnv.MDN_EVOLVE_PROVENANCE_JSON;
+  }
 
   const out = execFileSync(adapter, ['apply', target, manifest.archiveDigest, archivePath], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      MDN_MIGRATION_MODE: migrationMode,
-      MDN_PRODUCT_NAME: productName,
-      MDN_PRODUCT_KIND: productKind,
-      ...(ociImage ? { MDN_OCI_IMAGE: ociImage } : {}),
-    },
+    env: childEnv,
   });
   const receipt = JSON.parse(out);
   if (receipt.target !== target || receipt.digest !== manifest.archiveDigest) {
     throw new Error('Offline adapter receipt mismatch');
   }
+  const liveCandidateDigest = receipt.installation?.active_candidate_digest
+    ?? receipt.installation?.evolve_provenance?.candidate_digest
+    ?? null;
+  if (evolveProvenance && liveCandidateDigest && liveCandidateDigest !== evolveProvenance.candidate_digest) {
+    throw new Error(
+      `Offline adapter live active_candidate_digest (${liveCandidateDigest}) diverges from signed evolve_provenance.candidate_digest (${evolveProvenance.candidate_digest})`,
+    );
+  }
+  const activeCandidateDigest = liveCandidateDigest ?? evolveProvenance?.candidate_digest ?? null;
+  const activeProposalId = receipt.installation?.active_proposal_id
+    ?? receipt.installation?.evolve_provenance?.proposal_id
+    ?? evolveProvenance?.proposal_id
+    ?? null;
+  const activeEvalRunId = receipt.installation?.active_eval_run_id
+    ?? receipt.installation?.evolve_provenance?.eval_run_id
+    ?? evolveProvenance?.eval_run_id
+    ?? null;
 
   const ontologyRelease = receipt.installation?.release ?? receipt.installation?.ontologyRelease ?? null;
   const projectionFingerprint = receipt.installation?.projection ?? receipt.installation?.definitionDigest ?? null;
@@ -229,6 +264,10 @@ export async function applyAirgapBundle({
     ...(overlayDigest !== undefined ? { overlayDigest } : {}),
     ...(overlayConfigDigest !== undefined ? { overlayConfigDigest } : {}),
     ...(components !== undefined ? { components } : {}),
+    ...(activeCandidateDigest ? { active_candidate_digest: activeCandidateDigest } : {}),
+    ...(activeProposalId ? { active_proposal_id: activeProposalId } : {}),
+    ...(activeEvalRunId ? { active_eval_run_id: activeEvalRunId } : {}),
+    ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
     healthStatus,
     checks,
     blockedReason,

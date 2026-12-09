@@ -28,8 +28,17 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { buildFleetReport } from './fleet-report.mjs';
+import {
+  assertEvolveProvenanceDigestIntegrity,
+  extractEvolveProvenance,
+  inspectReleaseArchiveProvenance,
+  validateEvolveProvenance,
+  verifyCandidateDeliveryConvergence,
+} from './evolve-provenance.mjs';
+import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
+
+export { verifyCandidateDeliveryConvergence };
 
 const sha256Regex = /^[a-f0-9]{64}$/;
 const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
@@ -212,6 +221,26 @@ function buildPersistedReceipt(
     delete doc.foundryVersion;
     delete doc.foundry;
   }
+  if (activeState.active_candidate_digest) {
+    doc.active_candidate_digest = activeState.active_candidate_digest;
+  } else {
+    delete doc.active_candidate_digest;
+  }
+  if (activeState.active_proposal_id) {
+    doc.active_proposal_id = activeState.active_proposal_id;
+  } else {
+    delete doc.active_proposal_id;
+  }
+  if (activeState.active_eval_run_id) {
+    doc.active_eval_run_id = activeState.active_eval_run_id;
+  } else {
+    delete doc.active_eval_run_id;
+  }
+  if (activeState.evolve_provenance) {
+    doc.evolve_provenance = cloneJson(activeState.evolve_provenance);
+  } else {
+    delete doc.evolve_provenance;
+  }
   doc.lastVerifiedAt = lastVerifiedAt ?? null;
   doc.health = {
     status: healthStatus,
@@ -291,6 +320,25 @@ export function readLocalState(config) {
     overlayDigest: receipt.overlayDigest ?? null,
     overlayConfigDigest: receipt.overlayConfigDigest ?? null,
     components: receipt.components ?? null,
+    active_candidate_digest: receipt.active_candidate_digest
+      ?? receipt.installation?.active_candidate_digest
+      ?? receipt.evolve_provenance?.candidate_digest
+      ?? release.evolve_provenance?.candidate_digest
+      ?? null,
+    active_proposal_id: receipt.active_proposal_id
+      ?? receipt.installation?.active_proposal_id
+      ?? receipt.evolve_provenance?.proposal_id
+      ?? release.evolve_provenance?.proposal_id
+      ?? null,
+    active_eval_run_id: receipt.active_eval_run_id
+      ?? receipt.installation?.active_eval_run_id
+      ?? receipt.evolve_provenance?.eval_run_id
+      ?? release.evolve_provenance?.eval_run_id
+      ?? null,
+    evolve_provenance: receipt.evolve_provenance
+      ?? receipt.installation?.evolve_provenance
+      ?? release.evolve_provenance
+      ?? null,
     healthStatus,
     lastVerifiedAt,
     checks: receipt.health?.checks ?? {},
@@ -501,6 +549,27 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
           continue;
         }
       }
+      if (state.active_candidate_digest) {
+        const observedCandidate = parsed?.active_candidate_digest
+          ?? parsed?.activeCandidateDigest
+          ?? parsed?.evolve_provenance?.candidate_digest
+          ?? parsed?.candidate_digest
+          ?? parsed?.candidateDigest
+          ?? null;
+        if (
+          (observedCandidate !== null && observedCandidate !== state.active_candidate_digest) ||
+          (p.expectCandidateDigest && observedCandidate !== state.active_candidate_digest)
+        ) {
+          checks[name] = {
+            ok: false,
+            kind: 'http',
+            statusCode: res.status,
+            error: `candidate_digest_mismatch: expected ${state.active_candidate_digest}, got ${observedCandidate ?? 'null'}`,
+          };
+          failures.push(`${name}:candidate_digest_mismatch`);
+          continue;
+        }
+      }
       checks[name] = { ok: true, kind: 'http', statusCode: res.status };
     } catch (err) {
       checks[name] = { ok: false, kind: 'http', error: err.message };
@@ -528,6 +597,7 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
       verifiedAt: probeAt,
       verifiedDigest: state.archiveDigest ?? null,
       verifiedRelease: state.ontologyRelease ?? null,
+      ...(state.active_candidate_digest ? { verifiedCandidateDigest: state.active_candidate_digest } : {}),
     };
     return {
       ok: true,
@@ -588,6 +658,13 @@ function assertStepMatchesReleaseSignature(step, releaseSignature) {
   if (isPlainObject(releaseSignature.migration) && releaseSignature.migration.reversible === false && step.reversible === true) {
     throw new Error(
       'Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)',
+    );
+  }
+  const stepProv = extractEvolveProvenance(step);
+  const sigProv = validateEvolveProvenance(releaseSignature.evolve_provenance ?? null);
+  if (stepProv !== null && canonicalJson(stepProv) !== canonicalJson(sigProv)) {
+    throw new Error(
+      'Refusing rollout: directive evolve_provenance diverges from publisher signature evolve_provenance',
     );
   }
 }
@@ -665,10 +742,30 @@ async function pullAndVerifyArtifact({
 
   if (!artifactPath) {
     if (ociImage) {
+      const effectiveProv = extractEvolveProvenance(step) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
+      if (effectiveProv) {
+        assertEvolveProvenanceDigestIntegrity({
+          evolveProvenance: effectiveProv,
+          archiveDigest,
+          ociImage,
+        });
+      }
       return '';
     }
     throw new Error('Refusing rollout: Hub directive missing artifactPath and ociImage');
   }
+
+  const verifyDownloadedProvenance = async (filePath) => {
+    const effectiveProv = extractEvolveProvenance(step) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
+    if (!effectiveProv) return;
+    const archiveManifestAttestation = await inspectReleaseArchiveProvenance(filePath, null);
+    assertEvolveProvenanceDigestIntegrity({
+      evolveProvenance: effectiveProv,
+      archiveDigest,
+      ociImage: ociImage ?? null,
+      archiveManifestAttestation,
+    });
+  };
 
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
   if (step?.preferVerifiedCache && archiveCacheDir) {
@@ -678,6 +775,7 @@ async function pullAndVerifyArtifact({
       if (cachedSha === archiveDigest) {
         copyFileSync(cached, destPath);
         chmodSync(destPath, 0o600);
+        await verifyDownloadedProvenance(destPath);
         return destPath;
       }
     }
@@ -721,6 +819,12 @@ async function pullAndVerifyArtifact({
     rmSync(destPath, { force: true });
     throw new Error(`Downloaded archive SHA-256 mismatch: expected ${archiveDigest}, got ${downloadedSha}`);
   }
+  try {
+    await verifyDownloadedProvenance(destPath);
+  } catch (err) {
+    rmSync(destPath, { force: true });
+    throw err;
+  }
 
   if (archiveCacheDir) {
     mkdirSync(archiveCacheDir, { recursive: true, mode: 0o700 });
@@ -761,7 +865,7 @@ export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedAr
   return removed;
 }
 
-function buildAdapterEnv({ migrationMode, productName, productKind, ociImage, isRollback = false }) {
+function buildAdapterEnv({ migrationMode, productName, productKind, ociImage, evolveProvenance = null, isRollback = false }) {
   const childEnv = { ...process.env };
   childEnv.MDN_MIGRATION_MODE = migrationMode;
   if (productName !== undefined && productName !== null) {
@@ -774,6 +878,23 @@ function buildAdapterEnv({ migrationMode, productName, productKind, ociImage, is
     childEnv.MDN_OCI_IMAGE = ociImage;
   } else {
     delete childEnv.MDN_OCI_IMAGE;
+  }
+  if (evolveProvenance && typeof evolveProvenance === 'object') {
+    if (evolveProvenance.candidate_digest) childEnv.MDN_EVOLVE_CANDIDATE_DIGEST = evolveProvenance.candidate_digest;
+    else delete childEnv.MDN_EVOLVE_CANDIDATE_DIGEST;
+    if (evolveProvenance.proposal_id) childEnv.MDN_EVOLVE_PROPOSAL_ID = evolveProvenance.proposal_id;
+    else delete childEnv.MDN_EVOLVE_PROPOSAL_ID;
+    if (evolveProvenance.eval_run_id) childEnv.MDN_EVOLVE_EVAL_RUN_ID = evolveProvenance.eval_run_id;
+    else delete childEnv.MDN_EVOLVE_EVAL_RUN_ID;
+    if (evolveProvenance.delivery_mode) childEnv.MDN_EVOLVE_DELIVERY_MODE = evolveProvenance.delivery_mode;
+    else delete childEnv.MDN_EVOLVE_DELIVERY_MODE;
+    childEnv.MDN_EVOLVE_PROVENANCE_JSON = canonicalJson(evolveProvenance);
+  } else {
+    delete childEnv.MDN_EVOLVE_CANDIDATE_DIGEST;
+    delete childEnv.MDN_EVOLVE_PROPOSAL_ID;
+    delete childEnv.MDN_EVOLVE_EVAL_RUN_ID;
+    delete childEnv.MDN_EVOLVE_DELIVERY_MODE;
+    delete childEnv.MDN_EVOLVE_PROVENANCE_JSON;
   }
   if (isRollback) {
     childEnv.MDN_ROLLBACK = 'true';
@@ -902,6 +1023,10 @@ export async function reconcileOnce(config) {
     overlayDigest: state.overlayDigest ?? undefined,
     overlayConfigDigest: state.overlayConfigDigest ?? undefined,
     components: state.components ?? undefined,
+    active_candidate_digest: state.active_candidate_digest ?? null,
+    active_proposal_id: state.active_proposal_id ?? null,
+    active_eval_run_id: state.active_eval_run_id ?? null,
+    evolve_provenance: state.evolve_provenance ?? null,
     healthStatus: effectiveHealthStatus,
     checks: effectiveChecks,
     blockedReason: effectiveBlockedReason,
@@ -974,6 +1099,10 @@ export async function reconcileOnce(config) {
           overlayDigest: state.overlayDigest ?? undefined,
           overlayConfigDigest: state.overlayConfigDigest ?? undefined,
           components: state.components ?? undefined,
+          active_candidate_digest: state.active_candidate_digest ?? null,
+          active_proposal_id: state.active_proposal_id ?? null,
+          active_eval_run_id: state.active_eval_run_id ?? null,
+          evolve_provenance: state.evolve_provenance ?? null,
           healthStatus: 'unhealthy',
           checks: {
             ...effectiveChecks,
@@ -1039,6 +1168,10 @@ export async function reconcileOnce(config) {
         overlayDigest: state.overlayDigest ?? undefined,
         overlayConfigDigest: state.overlayConfigDigest ?? undefined,
         components: state.components ?? undefined,
+        active_candidate_digest: state.active_candidate_digest ?? null,
+        active_proposal_id: state.active_proposal_id ?? null,
+        active_eval_run_id: state.active_eval_run_id ?? null,
+        evolve_provenance: state.evolve_provenance ?? null,
         healthStatus: effectiveHealthStatus,
         checks: {
           ...effectiveChecks,
@@ -1092,6 +1225,7 @@ export async function reconcileOnce(config) {
       migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
       reversible: directive.reversible,
       preferVerifiedCache: isRollbackDirective,
+      evolve_provenance: directive.evolve_provenance ?? null,
       releaseSignature: directive.releaseSignature ?? null,
     }];
 
@@ -1120,6 +1254,10 @@ export async function reconcileOnce(config) {
       overlayDigest: state.overlayDigest ?? undefined,
       overlayConfigDigest: state.overlayConfigDigest ?? undefined,
       components: state.components ?? undefined,
+      active_candidate_digest: state.active_candidate_digest ?? null,
+      active_proposal_id: state.active_proposal_id ?? null,
+      active_eval_run_id: state.active_eval_run_id ?? null,
+      evolve_provenance: state.evolve_provenance ?? null,
       healthStatus: effectiveHealthStatus,
       checks: {
         ...effectiveChecks,
@@ -1142,16 +1280,22 @@ export async function reconcileOnce(config) {
     try {
       for (const step of steps) {
         const stepKind = step.kind ?? 'solution';
+        const rawStepProv = extractEvolveProvenance(step);
+        const sigProv = validateEvolveProvenance(step.releaseSignature?.evolve_provenance ?? null);
         const normalizedStep = {
           ...step,
           kind: stepKind,
           migrationMode: step.migrationMode ?? spokeDefaultMigrationMode(stepKind),
           ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
+          evolve_provenance: rawStepProv ?? sigProv ?? null,
         };
         const archivePath = await pullAndVerifyArtifact({
           baseUrl,
           installationId,
-          step: normalizedStep,
+          step: {
+            ...normalizedStep,
+            evolve_provenance: rawStepProv,
+          },
           archiveDigest: normalizedStep.archiveDigest,
           artifactPath: normalizedStep.artifactPath,
           ociImage: normalizedStep.ociImage,
@@ -1183,6 +1327,10 @@ export async function reconcileOnce(config) {
           overlayDigest: state.overlayDigest ?? undefined,
           overlayConfigDigest: state.overlayConfigDigest ?? undefined,
           components: state.components ?? undefined,
+          active_candidate_digest: state.active_candidate_digest ?? null,
+          active_proposal_id: state.active_proposal_id ?? null,
+          active_eval_run_id: state.active_eval_run_id ?? null,
+          evolve_provenance: state.evolve_provenance ?? null,
           healthStatus: effectiveHealthStatus,
           checks: {
             ...effectiveChecks,
@@ -1257,6 +1405,18 @@ export async function reconcileOnce(config) {
           projectionFingerprint: instObj?.projection ?? state.projectionFingerprint ?? null,
           overlayDigest: currentLiveOverlay?.digest ?? state.overlayDigest ?? null,
           overlayConfigDigest: currentLiveOverlay?.configDigest ?? state.overlayConfigDigest ?? null,
+          active_candidate_digest: currentLiveMain
+            ? (currentLiveMain.active_candidate_digest ?? null)
+            : (currentLiveOverlay?.active_candidate_digest ?? state.active_candidate_digest ?? null),
+          active_proposal_id: currentLiveMain
+            ? (currentLiveMain.active_proposal_id ?? null)
+            : (currentLiveOverlay?.active_proposal_id ?? state.active_proposal_id ?? null),
+          active_eval_run_id: currentLiveMain
+            ? (currentLiveMain.active_eval_run_id ?? null)
+            : (currentLiveOverlay?.active_eval_run_id ?? state.active_eval_run_id ?? null),
+          evolve_provenance: currentLiveMain
+            ? (currentLiveMain.evolve_provenance ?? null)
+            : (currentLiveOverlay?.evolve_provenance ?? state.evolve_provenance ?? null),
           components: activeComponentsObj,
         };
         writeJsonAtomic0600(
@@ -1307,6 +1467,22 @@ export async function reconcileOnce(config) {
 
         const sigMig = isPlainObject(step.releaseSignature?.migration) ? step.releaseSignature.migration : null;
         const stepReversible = (step.reversible === false || sigMig?.reversible === false) ? false : true;
+        const priorCompProv = isPlainObject(priorComponent?.evolve_provenance) ? cloneJson(priorComponent.evolve_provenance) : null;
+        const priorEvolveProvenance = priorCompProv
+          ?? (mutatesMain ? (state.evolve_provenance ? cloneJson(state.evolve_provenance) : null) : null);
+        const priorActiveCandidateDigest = (isPlainObject(priorComponent) && validSha256(priorComponent.active_candidate_digest))
+          ?? priorEvolveProvenance?.candidate_digest
+          ?? (mutatesMain ? (state.active_candidate_digest ?? null) : null);
+        const priorActiveProposalId = (isPlainObject(priorComponent) && typeof priorComponent.active_proposal_id === 'string'
+          ? priorComponent.active_proposal_id
+          : null)
+          ?? priorEvolveProvenance?.proposal_id
+          ?? (mutatesMain ? (state.active_proposal_id ?? null) : null);
+        const priorActiveEvalRunId = (isPlainObject(priorComponent) && typeof priorComponent.active_eval_run_id === 'string'
+          ? priorComponent.active_eval_run_id
+          : null)
+          ?? priorEvolveProvenance?.eval_run_id
+          ?? (mutatesMain ? (state.active_eval_run_id ?? null) : null);
 
         const stepRecord = {
           order: step.order,
@@ -1315,6 +1491,7 @@ export async function reconcileOnce(config) {
           toVersion: step.toVersion,
           archiveDigest: step.archiveDigest,
           ociImage: step.ociImage ?? null,
+          evolve_provenance: step.evolve_provenance ?? null,
           reversible: stepReversible,
           mutatesMain,
           mutatesOverlay,
@@ -1324,6 +1501,10 @@ export async function reconcileOnce(config) {
           priorOciImage,
           priorVersion,
           priorKind,
+          priorEvolveProvenance,
+          priorActiveCandidateDigest,
+          priorActiveProposalId,
+          priorActiveEvalRunId,
           applied: false,
           reverted: false,
           receipt: null,
@@ -1338,6 +1519,7 @@ export async function reconcileOnce(config) {
             productName: step.product,
             productKind: stepKind,
             ociImage: step.ociImage,
+            evolveProvenance: step.evolve_provenance ?? null,
             isRollback: isRollbackDirective,
           }),
           adapterTimeoutMs,
@@ -1346,14 +1528,46 @@ export async function reconcileOnce(config) {
         if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
+        const liveStepCandidateDigest = receipt?.installation?.active_candidate_digest
+          ?? receipt?.installation?.evolve_provenance?.candidate_digest
+          ?? null;
+        if (
+          step.evolve_provenance &&
+          liveStepCandidateDigest &&
+          liveStepCandidateDigest !== step.evolve_provenance.candidate_digest
+        ) {
+          throw new Error(
+            `Adapter live readback active_candidate_digest (${liveStepCandidateDigest}) does not match expected candidate_digest (${step.evolve_provenance.candidate_digest}) on step ${step.product}@${step.toVersion}`,
+          );
+        }
+        const resolvedStepProv = receipt?.installation?.evolve_provenance
+          ? validateEvolveProvenance(receipt.installation.evolve_provenance)
+          : (step.evolve_provenance ?? null);
+        const resolvedStepCandidateDigest = liveStepCandidateDigest
+          ?? resolvedStepProv?.candidate_digest
+          ?? null;
+        const resolvedStepProposalId = receipt?.installation?.active_proposal_id
+          ?? resolvedStepProv?.proposal_id
+          ?? null;
+        const resolvedStepEvalRunId = receipt?.installation?.active_eval_run_id
+          ?? resolvedStepProv?.eval_run_id
+          ?? null;
         stepRecord.applied = true;
         stepRecord.receipt = receipt;
+        stepRecord.resolvedActiveCandidateDigest = resolvedStepCandidateDigest;
+        stepRecord.resolvedActiveProposalId = resolvedStepProposalId;
+        stepRecord.resolvedActiveEvalRunId = resolvedStepEvalRunId;
+        stepRecord.resolvedEvolveProvenance = resolvedStepProv;
         const stepResolvedOci = step.ociImage ?? receipt?.installation?.ociImage ?? null;
         updatedComponents[step.product] = {
           version: step.toVersion,
           archiveDigest: step.archiveDigest,
           kind: stepKind,
           ...(stepResolvedOci ? { ociImage: stepResolvedOci } : {}),
+          ...(resolvedStepCandidateDigest ? { active_candidate_digest: resolvedStepCandidateDigest } : {}),
+          ...(resolvedStepProposalId ? { active_proposal_id: resolvedStepProposalId } : {}),
+          ...(resolvedStepEvalRunId ? { active_eval_run_id: resolvedStepEvalRunId } : {}),
+          ...(resolvedStepProv ? { evolve_provenance: resolvedStepProv } : {}),
         };
         mergeComponentsFromReceipt(updatedComponents, receipt);
         if (mutatesMain) {
@@ -1362,6 +1576,10 @@ export async function reconcileOnce(config) {
             version: step.toVersion,
             archiveDigest: step.archiveDigest,
             ociImage: stepResolvedOci ?? state.ociImage ?? null,
+            active_candidate_digest: resolvedStepCandidateDigest,
+            active_proposal_id: resolvedStepProposalId,
+            active_eval_run_id: resolvedStepEvalRunId,
+            evolve_provenance: resolvedStepProv,
             receipt,
           };
         }
@@ -1369,6 +1587,10 @@ export async function reconcileOnce(config) {
           liveOverlay = {
             digest: receipt?.installation?.overlayDigest ?? step.archiveDigest,
             configDigest: receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+            active_candidate_digest: resolvedStepCandidateDigest,
+            active_proposal_id: resolvedStepProposalId,
+            active_eval_run_id: resolvedStepEvalRunId,
+            evolve_provenance: resolvedStepProv,
             receipt,
           };
         }
@@ -1402,6 +1624,42 @@ export async function reconcileOnce(config) {
         ?? finalReceipt?.installation?.foundry?.version
         ?? state.foundryVersion
         ?? null;
+      const reportedActiveCandidateDigest = isHotSmallPackage
+        ? (liveOverlay?.active_candidate_digest
+          ?? finalReceipt?.installation?.active_candidate_digest
+          ?? directive.evolve_provenance?.candidate_digest
+          ?? state.active_candidate_digest
+          ?? null)
+        : (liveMain
+          ? (liveMain.active_candidate_digest ?? null)
+          : (finalReceipt?.installation?.active_candidate_digest ?? directive.evolve_provenance?.candidate_digest ?? null));
+      const reportedActiveProposalId = isHotSmallPackage
+        ? (liveOverlay?.active_proposal_id
+          ?? finalReceipt?.installation?.active_proposal_id
+          ?? directive.evolve_provenance?.proposal_id
+          ?? state.active_proposal_id
+          ?? null)
+        : (liveMain
+          ? (liveMain.active_proposal_id ?? null)
+          : (finalReceipt?.installation?.active_proposal_id ?? directive.evolve_provenance?.proposal_id ?? null));
+      const reportedActiveEvalRunId = isHotSmallPackage
+        ? (liveOverlay?.active_eval_run_id
+          ?? finalReceipt?.installation?.active_eval_run_id
+          ?? directive.evolve_provenance?.eval_run_id
+          ?? state.active_eval_run_id
+          ?? null)
+        : (liveMain
+          ? (liveMain.active_eval_run_id ?? null)
+          : (finalReceipt?.installation?.active_eval_run_id ?? directive.evolve_provenance?.eval_run_id ?? null));
+      const reportedEvolveProvenance = isHotSmallPackage
+        ? (liveOverlay?.evolve_provenance
+          ?? finalReceipt?.installation?.evolve_provenance
+          ?? directive.evolve_provenance
+          ?? state.evolve_provenance
+          ?? null)
+        : (liveMain
+          ? (liveMain.evolve_provenance ?? null)
+          : (finalReceipt?.installation?.evolve_provenance ?? directive.evolve_provenance ?? null));
 
       appliedState = {
         solution: directive.solution,
@@ -1413,6 +1671,10 @@ export async function reconcileOnce(config) {
         projectionFingerprint: postProjection,
         overlayDigest: reportedOverlayDigest,
         overlayConfigDigest: reportedOverlayConfigDigest,
+        active_candidate_digest: reportedActiveCandidateDigest,
+        active_proposal_id: reportedActiveProposalId,
+        active_eval_run_id: reportedActiveEvalRunId,
+        evolve_provenance: reportedEvolveProvenance,
         components: mergedComponents,
         installation: finalReceipt?.installation ?? {},
       };
@@ -1440,6 +1702,7 @@ export async function reconcileOnce(config) {
           ...state,
           archiveDigest: reportedArchiveDigest,
           ontologyRelease: postOntologyRelease,
+          active_candidate_digest: reportedActiveCandidateDigest,
           lastVerifiedAt: effectiveLastVerifiedAt ?? null,
         },
         () => postTime,
@@ -1479,6 +1742,10 @@ export async function reconcileOnce(config) {
         overlayDigest: appliedState.overlayDigest ?? undefined,
         overlayConfigDigest: appliedState.overlayConfigDigest ?? undefined,
         components: appliedState.components,
+        active_candidate_digest: appliedState.active_candidate_digest ?? null,
+        active_proposal_id: appliedState.active_proposal_id ?? null,
+        active_eval_run_id: appliedState.active_eval_run_id ?? null,
+        evolve_provenance: appliedState.evolve_provenance ?? null,
         healthStatus: 'healthy',
         checks: verifiedChecks,
         blockedReason: null,
@@ -1602,6 +1869,7 @@ export async function reconcileOnce(config) {
                 productName: step.product,
                 productKind: step.priorKind,
                 ociImage: step.priorOciImage ?? null,
+                evolveProvenance: step.priorEvolveProvenance ?? null,
                 isRollback: true,
               }),
               adapterTimeoutMs,
@@ -1610,6 +1878,21 @@ export async function reconcileOnce(config) {
             if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest) {
               throw new Error(`Rollback adapter receipt mismatch on step ${step.product}@${step.priorVersion ?? priorDigest}`);
             }
+            const rbCandidateDigest = rbReceipt?.installation?.active_candidate_digest
+              ?? rbReceipt?.installation?.evolve_provenance?.candidate_digest
+              ?? step.priorActiveCandidateDigest
+              ?? null;
+            const rbProposalId = rbReceipt?.installation?.active_proposal_id
+              ?? rbReceipt?.installation?.evolve_provenance?.proposal_id
+              ?? step.priorActiveProposalId
+              ?? null;
+            const rbEvalRunId = rbReceipt?.installation?.active_eval_run_id
+              ?? rbReceipt?.installation?.evolve_provenance?.eval_run_id
+              ?? step.priorActiveEvalRunId
+              ?? null;
+            const rbEvolveProv = rbReceipt?.installation?.evolve_provenance
+              ? validateEvolveProvenance(rbReceipt.installation.evolve_provenance)
+              : (step.priorEvolveProvenance ?? null);
             step.reverted = true;
             revertedStepsCount += 1;
             addUnique(revertedProducts, step.product);
@@ -1622,6 +1905,10 @@ export async function reconcileOnce(config) {
                 version: step.priorVersion ?? state.solutionVersion,
                 archiveDigest: priorDigest,
                 ociImage: step.priorOciImage ?? rbReceipt?.installation?.ociImage ?? state.ociImage ?? null,
+                active_candidate_digest: rbCandidateDigest,
+                active_proposal_id: rbProposalId,
+                active_eval_run_id: rbEvalRunId,
+                evolve_provenance: rbEvolveProv,
                 receipt: rbReceipt,
               };
             }
@@ -1631,6 +1918,10 @@ export async function reconcileOnce(config) {
               liveOverlayAfter = {
                 digest: rbReceipt?.installation?.overlayDigest ?? priorDigest ?? state.overlayDigest ?? null,
                 configDigest: rbReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+                active_candidate_digest: rbCandidateDigest,
+                active_proposal_id: rbProposalId,
+                active_eval_run_id: rbEvalRunId,
+                evolve_provenance: rbEvolveProv,
                 receipt: rbReceipt,
               };
             }
@@ -1794,6 +2085,42 @@ export async function reconcileOnce(config) {
         ?? lastRollbackReceipt?.installation?.foundry?.version
         ?? state.foundryVersion
         ?? null;
+      const activeCandidateDigest = mainStepReverted
+        ? (liveMainAfter?.active_candidate_digest ?? null)
+        : (mainRemainsUpgraded
+          ? (liveMainAfter?.active_candidate_digest ?? lastAppliedMainStep?.resolvedActiveCandidateDigest ?? null)
+          : (overlayStepReverted
+            ? (liveOverlayAfter?.active_candidate_digest ?? state.active_candidate_digest ?? null)
+            : (overlayRemainsUpgraded
+              ? (liveOverlayAfter?.active_candidate_digest ?? lastAppliedOverlayStep?.resolvedActiveCandidateDigest ?? state.active_candidate_digest ?? null)
+              : (state.active_candidate_digest ?? null))));
+      const activeProposalId = mainStepReverted
+        ? (liveMainAfter?.active_proposal_id ?? null)
+        : (mainRemainsUpgraded
+          ? (liveMainAfter?.active_proposal_id ?? lastAppliedMainStep?.resolvedActiveProposalId ?? null)
+          : (overlayStepReverted
+            ? (liveOverlayAfter?.active_proposal_id ?? state.active_proposal_id ?? null)
+            : (overlayRemainsUpgraded
+              ? (liveOverlayAfter?.active_proposal_id ?? lastAppliedOverlayStep?.resolvedActiveProposalId ?? state.active_proposal_id ?? null)
+              : (state.active_proposal_id ?? null))));
+      const activeEvalRunId = mainStepReverted
+        ? (liveMainAfter?.active_eval_run_id ?? null)
+        : (mainRemainsUpgraded
+          ? (liveMainAfter?.active_eval_run_id ?? lastAppliedMainStep?.resolvedActiveEvalRunId ?? null)
+          : (overlayStepReverted
+            ? (liveOverlayAfter?.active_eval_run_id ?? state.active_eval_run_id ?? null)
+            : (overlayRemainsUpgraded
+              ? (liveOverlayAfter?.active_eval_run_id ?? lastAppliedOverlayStep?.resolvedActiveEvalRunId ?? state.active_eval_run_id ?? null)
+              : (state.active_eval_run_id ?? null))));
+      const activeEvolveProvenance = mainStepReverted
+        ? (liveMainAfter?.evolve_provenance ?? null)
+        : (mainRemainsUpgraded
+          ? (liveMainAfter?.evolve_provenance ?? lastAppliedMainStep?.resolvedEvolveProvenance ?? null)
+          : (overlayStepReverted
+            ? (liveOverlayAfter?.evolve_provenance ?? state.evolve_provenance ?? null)
+            : (overlayRemainsUpgraded
+              ? (liveOverlayAfter?.evolve_provenance ?? lastAppliedOverlayStep?.resolvedEvolveProvenance ?? state.evolve_provenance ?? null)
+              : (state.evolve_provenance ?? null))));
 
       const activeAfterFailure = {
         solution: activeSolution,
@@ -1805,6 +2132,10 @@ export async function reconcileOnce(config) {
         projectionFingerprint: activeProjectionFingerprint,
         overlayDigest: activeOverlayDigest,
         overlayConfigDigest: activeOverlayConfigDigest,
+        active_candidate_digest: activeCandidateDigest,
+        active_proposal_id: activeProposalId,
+        active_eval_run_id: activeEvalRunId,
+        evolve_provenance: activeEvolveProvenance,
         components: activeComponents,
         installation: activeInstallation,
       };
@@ -1821,6 +2152,7 @@ export async function reconcileOnce(config) {
             ...state,
             archiveDigest: activeAfterFailure.archiveDigest,
             ontologyRelease: activeAfterFailure.ontologyRelease,
+            active_candidate_digest: activeAfterFailure.active_candidate_digest,
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
           },
           () => failTime,
@@ -1927,6 +2259,10 @@ export async function reconcileOnce(config) {
         overlayDigest: activeAfterFailure.overlayDigest ?? undefined,
         overlayConfigDigest: activeAfterFailure.overlayConfigDigest ?? undefined,
         components: activeAfterFailure.components ?? undefined,
+        active_candidate_digest: activeAfterFailure.active_candidate_digest ?? null,
+        active_proposal_id: activeAfterFailure.active_proposal_id ?? null,
+        active_eval_run_id: activeAfterFailure.active_eval_run_id ?? null,
+        evolve_provenance: activeAfterFailure.evolve_provenance ?? null,
         healthStatus: failStatus,
         checks: failChecks,
         blockedReason: failBlockedReason,

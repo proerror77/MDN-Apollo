@@ -10,8 +10,15 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSyn
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator } from './auth.mjs';
+import {
+  assertEvolveProvenanceDigestIntegrity,
+  inspectReleaseArchiveProvenance,
+  verifyCandidateDeliveryConvergence,
+} from './evolve-provenance.mjs';
 import { ADDON_PRODUCT_KINDS } from './fleet-store.mjs';
 import { FleetRegistry } from './fleet.mjs';
+
+export { verifyCandidateDeliveryConvergence };
 import { assertSafeWebhookUrl, dispatchEventWebhooks, renderPrometheusMetrics } from './observability.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
@@ -515,6 +522,7 @@ export function createApolloHubServer({
             solutionVersion: safeTarget.solutionVersion,
             archiveDigest: safeTarget.archiveDigest,
             ...(safeOciImage ? { ociImage: safeOciImage } : {}),
+            ...(safeTarget.evolve_provenance ? { evolve_provenance: safeTarget.evolve_provenance } : {}),
             artifactPath: safeHasArtifact ? `/spoke/v1/artifacts/${safeTarget.archiveDigest}` : null,
             migrationMode: safeTarget.migration?.mode ?? defaultMigrationMode(safeKind),
             reversible: safeTarget.migration ? Boolean(safeTarget.migration.reversible) : true,
@@ -562,6 +570,7 @@ export function createApolloHubServer({
               toVersion: ovRel.solutionVersion,
               archiveDigest: ovDigest,
               ...(ovOciImage ? { ociImage: ovOciImage } : {}),
+              ...(ovRel.evolve_provenance ? { evolve_provenance: ovRel.evolve_provenance } : {}),
               migrationMode: ovMigrationMode,
             }])
             : null;
@@ -583,6 +592,7 @@ export function createApolloHubServer({
             solutionVersion: entry.desired.solutionVersion,
             archiveDigest: ovDigest,
             ...(ovOciImage ? { ociImage: ovOciImage } : {}),
+            ...(ovRel?.evolve_provenance ? { evolve_provenance: ovRel.evolve_provenance } : {}),
             ...(ovPlanDigest ? { planDigest: ovPlanDigest } : {}),
             artifactPath: hasOvArtifact ? `/spoke/v1/artifacts/${ovDigest}` : null,
             migrationMode: ovMigrationMode,
@@ -635,6 +645,7 @@ export function createApolloHubServer({
             steps.push({
               ...s,
               ...(stepOciImage ? { ociImage: stepOciImage } : {}),
+              ...(stepRel?.evolve_provenance ? { evolve_provenance: stepRel.evolve_provenance } : {}),
               artifactPath: stepHasArtifact ? `/spoke/v1/artifacts/${s.archiveDigest}` : null,
               releaseSignature: stepRel?.signature ?? null,
             });
@@ -646,6 +657,7 @@ export function createApolloHubServer({
             solutionVersion: entry.desired.solutionVersion,
             archiveDigest: desiredDigest,
             ...(release.ociImage ? { ociImage: release.ociImage } : {}),
+            ...(release.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
             planDigest: solved.planDigest,
             requiresMaintenanceWindow: planGate.requiresMaintenanceWindow,
             steps,
@@ -673,6 +685,7 @@ export function createApolloHubServer({
         solutionVersion: entry.desired.solutionVersion,
         archiveDigest: desiredDigest,
         ...(relOciImage ? { ociImage: relOciImage } : {}),
+        ...(release?.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
         ...(singleStepPlanDigest ? { planDigest: singleStepPlanDigest } : {}),
         artifactPath: hasArtifact ? `/spoke/v1/artifacts/${desiredDigest}` : null,
         migrationMode: gate.migrationMode ?? defaultMigrationMode(relKind),
@@ -885,6 +898,18 @@ export function createApolloHubServer({
           actualDigest,
         });
       }
+      // If a release with evolve_provenance is already registered for this digest, verify
+      // the uploaded tarball's inner manifest does not contradict the registered provenance.
+      const existingRelease = await registry.getRelease(digest);
+      if (existingRelease?.evolve_provenance) {
+        const uploadedAtt = await inspectReleaseArchiveProvenance(tempPath, null);
+        assertEvolveProvenanceDigestIntegrity({
+          evolveProvenance: existingRelease.evolve_provenance,
+          archiveDigest: digest,
+          ociImage: existingRelease.ociImage ?? null,
+          archiveManifestAttestation: uploadedAtt,
+        });
+      }
       renameSync(tempPath, finalPath);
       renamed = true;
       const st = statSync(finalPath);
@@ -1063,6 +1088,22 @@ export function createApolloHubServer({
           return sendJson(res, 201, await registry.registerInstallation(body));
         }
 
+        const instSingle = /^\/api\/v1\/installations\/([^/]+)$/.exec(path);
+        if (method === 'GET' && instSingle) {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, await registry.statusOne(decodeURIComponent(instSingle[1])));
+        }
+        const instVerifyConv = /^\/api\/v1\/installations\/([^/]+)\/verify-convergence$/.exec(path);
+        if (method === 'POST' && instVerifyConv) {
+          if (!requirePerm(principal, 'read', res)) return;
+          const body = await readJsonBody(req);
+          const installationStatus = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
+          return sendJson(res, 200, verifyCandidateDeliveryConvergence({
+            ...body,
+            installationStatus,
+          }));
+        }
+
         const instPause = /^\/api\/v1\/installations\/([^/]+)\/pause$/.exec(path);
         if (method === 'POST' && instPause) {
           if (!requirePerm(principal, 'operate', res)) return;
@@ -1082,6 +1123,8 @@ export function createApolloHubServer({
             installationId: decodeURIComponent(instDesired[1]),
             desiredSolutionVersion: body.desiredSolutionVersion,
             desiredArchiveDigest: body.desiredArchiveDigest,
+            ...(body.expected_candidate_digest !== undefined ? { expected_candidate_digest: body.expected_candidate_digest } : {}),
+            ...(body.expectedCandidateDigest !== undefined ? { expectedCandidateDigest: body.expectedCandidateDigest } : {}),
           }));
         }
         const instWindow = /^\/api\/v1\/installations\/([^/]+)\/window$/.exec(path);
@@ -1138,14 +1181,37 @@ export function createApolloHubServer({
             solution: url.searchParams.get('solution') ?? undefined,
             kind: url.searchParams.get('kind') ?? undefined,
             channel: url.searchParams.get('channel') ?? undefined,
+            candidate_digest: url.searchParams.get('candidate_digest') ?? url.searchParams.get('candidateDigest') ?? undefined,
+            proposal_id: url.searchParams.get('proposal_id') ?? url.searchParams.get('proposalId') ?? undefined,
+            eval_run_id: url.searchParams.get('eval_run_id') ?? url.searchParams.get('evalRunId') ?? undefined,
           }));
         }
         if (method === 'POST' && path === '/api/v1/releases') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          const { publisherPublicKeys: _untrustedKeys, requireSignature: _untrustedReqSig, ...safeBody } = body ?? {};
+          const {
+            publisherPublicKeys: _untrustedKeys,
+            requireSignature: _untrustedReqSig,
+            archiveManifestAttestation: _untrustedAtt,
+            _verifiedArchiveManifestAttestation: _untrustedAtt2,
+            archivePath: _untrustedArchivePath,
+            ...safeBody
+          } = body ?? {};
+          const candidateArchiveDigest = safeBody.signatureEnvelope?.archiveDigest ?? safeBody.archiveDigest ?? null;
+          let verifiedArchiveManifestAttestation = null;
+          if (typeof candidateArchiveDigest === 'string' && sha256Regex.test(candidateArchiveDigest)) {
+            const stagedPath = resolveArtifactPath(candidateArchiveDigest);
+            if (stagedPath) {
+              const verified = await ensureVerifiedArtifact(stagedPath, candidateArchiveDigest);
+              if (!verified.ok) {
+                return sendJson(res, 500, { error: 'Staged artifact integrity failure' });
+              }
+              verifiedArchiveManifestAttestation = await inspectReleaseArchiveProvenance(stagedPath, null);
+            }
+          }
           return sendJson(res, 201, await registry.registerRelease({
             ...safeBody,
+            ...(verifiedArchiveManifestAttestation ? { _verifiedArchiveManifestAttestation: verifiedArchiveManifestAttestation } : {}),
             actor: principal.id,
           }));
         }

@@ -34,6 +34,7 @@ export function computePlanDigest(steps) {
             toVersion: s.toVersion,
             archiveDigest: s.archiveDigest,
             ...(s.ociImage ? { ociImage: s.ociImage } : {}),
+            ...(s.evolve_provenance ? { evolve_provenance: s.evolve_provenance } : {}),
             migrationMode: s.migrationMode ?? defaultMigrationMode(kind),
           };
         }),
@@ -495,6 +496,7 @@ export function solveUpgradePlan({
       toVersion: rel.solutionVersion,
       archiveDigest: rel.archiveDigest,
       ...(rel.ociImage ? { ociImage: rel.ociImage } : {}),
+      ...(rel.evolve_provenance ? { evolve_provenance: rel.evolve_provenance } : {}),
       channel: rel.channel,
       migrationMode: rel.migration?.mode ?? defaultMigrationMode(stepKind),
       reversible: rel.migration ? Boolean(rel.migration.reversible) : true,
@@ -511,6 +513,7 @@ export function solveUpgradePlan({
       archiveDigest: chosenRoot.archiveDigest,
       kind: chosenRoot.kind ?? 'solution',
       ...(chosenRoot.ociImage ? { ociImage: chosenRoot.ociImage } : {}),
+      ...(chosenRoot.evolve_provenance ? { evolve_provenance: chosenRoot.evolve_provenance } : {}),
     },
     channel,
     planDigest,

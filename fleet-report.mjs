@@ -4,6 +4,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { validateEvolveProvenance } from './evolve-provenance.mjs';
 
 export const FLEET_REPORT_FORMAT = 'mdn-fleet-report-v1';
 const idRegex = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
@@ -56,6 +57,10 @@ export function validateFleetReport(raw) {
     overlayDigest,
     overlayConfigDigest,
     components,
+    active_candidate_digest,
+    active_proposal_id,
+    active_eval_run_id,
+    evolve_provenance,
   } = raw.actual;
   if (typeof solution !== 'string' || !idRegex.test(solution)) throw new Error('Invalid actual.solution');
   if (typeof solutionVersion !== 'string' || !solutionVersion.trim() || solutionVersion.length > 128) {
@@ -84,6 +89,18 @@ export function validateFleetReport(raw) {
   }
   if (components !== undefined && components !== null && (typeof components !== 'object' || Array.isArray(components))) {
     throw new Error('Invalid actual.components');
+  }
+  if (active_candidate_digest !== null && active_candidate_digest !== undefined && (typeof active_candidate_digest !== 'string' || !sha256Regex.test(active_candidate_digest))) {
+    throw new Error('Invalid actual.active_candidate_digest');
+  }
+  if (active_proposal_id !== null && active_proposal_id !== undefined && (typeof active_proposal_id !== 'string' || !idRegex.test(active_proposal_id))) {
+    throw new Error('Invalid actual.active_proposal_id');
+  }
+  if (active_eval_run_id !== null && active_eval_run_id !== undefined && (typeof active_eval_run_id !== 'string' || !idRegex.test(active_eval_run_id))) {
+    throw new Error('Invalid actual.active_eval_run_id');
+  }
+  if (evolve_provenance !== undefined && evolve_provenance !== null) {
+    validateEvolveProvenance(evolve_provenance);
   }
   if (!raw.health || typeof raw.health !== 'object' || Array.isArray(raw.health)) {
     throw new Error('Missing health object');
@@ -144,6 +161,27 @@ export function buildFleetReport(options) {
   const lastVerifiedAt = options.lastVerifiedAt !== undefined
     ? options.lastVerifiedAt
     : (healthStatus === 'healthy' ? reportedAt : null);
+  const activeCandidateDigest = options.active_candidate_digest !== undefined
+    ? options.active_candidate_digest
+    : (options.activeCandidateDigest !== undefined
+      ? options.activeCandidateDigest
+      : (receipt.active_candidate_digest ?? receipt.evolve_provenance?.candidate_digest ?? release.evolve_provenance?.candidate_digest ?? null));
+  const activeProposalId = options.active_proposal_id !== undefined
+    ? options.active_proposal_id
+    : (options.activeProposalId !== undefined
+      ? options.activeProposalId
+      : (receipt.active_proposal_id ?? receipt.evolve_provenance?.proposal_id ?? release.evolve_provenance?.proposal_id ?? null));
+  const activeEvalRunId = options.active_eval_run_id !== undefined
+    ? options.active_eval_run_id
+    : (options.activeEvalRunId !== undefined
+      ? options.activeEvalRunId
+      : (receipt.active_eval_run_id ?? receipt.evolve_provenance?.eval_run_id ?? release.evolve_provenance?.eval_run_id ?? null));
+  const rawEvolveProv = options.evolve_provenance !== undefined
+    ? options.evolve_provenance
+    : (options.evolveProvenance !== undefined
+      ? options.evolveProvenance
+      : (receipt.evolve_provenance ?? release.evolve_provenance ?? null));
+  const evolveProvenance = rawEvolveProv ? validateEvolveProvenance(rawEvolveProv) : null;
   const report = {
     format: FLEET_REPORT_FORMAT,
     installationId: options.installationId ?? receipt.instance ?? receipt.installationId,
@@ -162,6 +200,10 @@ export function buildFleetReport(options) {
       ...(options.overlayDigest !== undefined ? { overlayDigest: options.overlayDigest } : {}),
       ...(options.overlayConfigDigest !== undefined ? { overlayConfigDigest: options.overlayConfigDigest } : {}),
       ...(options.components !== undefined ? { components: options.components } : {}),
+      ...(activeCandidateDigest ? { active_candidate_digest: activeCandidateDigest } : {}),
+      ...(activeProposalId ? { active_proposal_id: activeProposalId } : {}),
+      ...(activeEvalRunId ? { active_eval_run_id: activeEvalRunId } : {}),
+      ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
     },
     health: {
       status: healthStatus,
@@ -221,6 +263,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     ontologyRelease: flags['ontology-release'],
     projectionFingerprint: flags['projection-fingerprint'],
     pipelineDigests: flags['pipeline-digests'] ? JSON.parse(flags['pipeline-digests']) : undefined,
+    active_candidate_digest: flags['active-candidate-digest'],
+    active_proposal_id: flags['active-proposal-id'],
+    active_eval_run_id: flags['active-eval-run-id'],
     receiptFile: flags['receipt-file'],
     releaseFile: flags['release-file'],
     healthFile: flags['health-file'],

@@ -403,6 +403,10 @@ pub struct LocalState {
     pub overlay_digest: Option<String>,
     pub overlay_config_digest: Option<String>,
     pub components: Option<Value>,
+    pub active_candidate_digest: Option<String>,
+    pub active_proposal_id: Option<String>,
+    pub active_eval_run_id: Option<String>,
+    pub evolve_provenance: Option<Value>,
     pub health_status: String,
     #[serde(skip)]
     pub last_verified_at: VerifiedTimestamp,
@@ -536,6 +540,27 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         .get("components")
         .filter(|v| !v.is_null())
         .cloned();
+    let evolve_provenance = receipt
+        .get("evolve_provenance")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            installation_sub
+                .and_then(|inst| inst.get("evolve_provenance"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| release.get("evolve_provenance").filter(|v| v.is_object()))
+        .cloned();
+    let prov_obj = evolve_provenance.as_ref().and_then(Value::as_object);
+    let active_candidate_digest = get_opt_str(&receipt, "active_candidate_digest")
+        .or_else(|| installation_sub.and_then(|inst| get_opt_str(inst, "active_candidate_digest")))
+        .or_else(|| prov_obj.and_then(|p| get_opt_str(p, "candidate_digest")))
+        .filter(|s| is_sha256_hex(s));
+    let active_proposal_id = get_opt_str(&receipt, "active_proposal_id")
+        .or_else(|| installation_sub.and_then(|inst| get_opt_str(inst, "active_proposal_id")))
+        .or_else(|| prov_obj.and_then(|p| get_opt_str(p, "proposal_id")));
+    let active_eval_run_id = get_opt_str(&receipt, "active_eval_run_id")
+        .or_else(|| installation_sub.and_then(|inst| get_opt_str(inst, "active_eval_run_id")))
+        .or_else(|| prov_obj.and_then(|p| get_opt_str(p, "eval_run_id")));
     let checks = receipt_health_obj
         .and_then(|h| h.get("checks"))
         .filter(|v| v.is_object())
@@ -557,6 +582,10 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         overlay_digest,
         overlay_config_digest,
         components,
+        active_candidate_digest,
+        active_proposal_id,
+        active_eval_run_id,
+        evolve_provenance,
         health_status,
         last_verified_at,
         checks,

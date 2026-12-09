@@ -19,10 +19,11 @@ use crate::config::{
     prune_archive_cache, read_local_state, LocalState, SpokeRuntimeConfig, VerifiedTimestamp,
 };
 use crate::crypto::{
-    assert_step_matches_release_signature, build_fleet_report, default_migration_mode,
-    format_millis_utc, is_hot_small_package_kind, is_sha256_hex, is_valid_oci_image,
-    sign_artifact_headers, verify_release_attestation, FleetReportInput,
-    PublisherKeys, RolloutStepSpec,
+    assert_step_matches_release_signature, build_fleet_report, canonical_json,
+    default_migration_mode, extract_oci_image_digest, format_millis_utc,
+    is_hot_small_package_kind, is_sha256_hex, is_valid_oci_image, sign_artifact_headers,
+    validate_evolve_provenance, verify_release_attestation, FleetReportInput, PublisherKeys,
+    RolloutStepSpec,
 };
 use crate::probes::{is_transient_reqwest_error, run_configured_probes};
 
@@ -201,6 +202,171 @@ struct PullArtifactParams<'a> {
     archive_cache_dir: Option<&'a Path>,
 }
 
+fn verify_archive_evolve_provenance_integrity(
+    step: &RolloutStepSpec,
+    archive_path: Option<&Path>,
+) -> Result<(), String> {
+    let raw_prov = step
+        .evolve_provenance
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            step.release_signature
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("evolve_provenance"))
+                .filter(|v| !v.is_null())
+        });
+    let Some(prov_val) = raw_prov else {
+        return Ok(());
+    };
+    let norm_prov = validate_evolve_provenance(prov_val)?;
+    let prov_obj = norm_prov
+        .as_object()
+        .ok_or_else(|| "Invalid evolve_provenance".to_string())?;
+    let candidate_digest = prov_obj
+        .get("candidate_digest")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let delivery_mode = prov_obj
+        .get("delivery_mode")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let mut matched_manifest_digest = false;
+    if let Some(path) = archive_path {
+        if let Ok(list_out) = std::process::Command::new("tar")
+            .args(["-tzf"])
+            .arg(path)
+            .output()
+        {
+            if list_out.status.success() {
+                let entries: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let manifest_names = [
+                    "release.json",
+                    "solution-package.json",
+                    "ontology-package.json",
+                    "release-descriptor.json",
+                    "overlay.json",
+                    "function.json",
+                    "bundle.json",
+                    "manifest.json",
+                ];
+                let mut matched_entry: Option<String> = None;
+                for name in manifest_names {
+                    if let Some(hit) = entries.iter().find(|e| {
+                        !e.contains("..")
+                            && !e.starts_with('/')
+                            && !e.starts_with('-')
+                            && e.trim_start_matches("./")
+                                .trim_start_matches("package/")
+                                == name
+                    }) {
+                        matched_entry = Some(hit.clone());
+                        break;
+                    }
+                }
+                if let Some(entry_name) = matched_entry {
+                    if let Ok(tv_out) = std::process::Command::new("tar")
+                        .args(["-tvzf"])
+                        .arg(path)
+                        .arg(&entry_name)
+                        .output()
+                    {
+                        let lines: Vec<String> = String::from_utf8_lossy(&tv_out.stdout)
+                            .lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        if lines.len() != 1 || !lines[0].starts_with('-') {
+                            return Err(format!(
+                                "Refusing non-regular manifest entry '{entry_name}' inside release archive"
+                            ));
+                        }
+                    }
+                    if let Ok(content_out) = std::process::Command::new("tar")
+                        .args(["-xzOf"])
+                        .arg(path)
+                        .arg(&entry_name)
+                        .output()
+                    {
+                        if content_out.status.success() && content_out.stdout.len() <= 1024 * 1024 {
+                            if let Ok(manifest_val) =
+                                serde_json::from_slice::<Value>(&content_out.stdout)
+                            {
+                                if let Some(m_obj) = manifest_val.as_object() {
+                                    if let Some(m_prov) = m_obj
+                                        .get("evolve_provenance")
+                                        .or_else(|| m_obj.get("candidate_provenance"))
+                                        .filter(|v| !v.is_null())
+                                    {
+                                        let norm_m = validate_evolve_provenance(m_prov)?;
+                                        if canonical_json(&norm_m) != canonical_json(&norm_prov) {
+                                            return Err(
+                                                "Refusing rollout: archive manifest evolve_provenance contradicts signed evolve_provenance"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        matched_manifest_digest = true;
+                                    } else if let Some(m_cd) = m_obj
+                                        .get("candidate_digest")
+                                        .or_else(|| m_obj.get("attested_candidate_digest"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        if m_cd != candidate_digest {
+                                            return Err(format!(
+                                                "Refusing rollout: archive manifest candidate_digest ({m_cd}) contradicts signed evolve_provenance.candidate_digest ({candidate_digest})"
+                                            ));
+                                        }
+                                        matched_manifest_digest = true;
+                                    } else {
+                                        let def_d = m_obj.get("definitionDigest").and_then(Value::as_str);
+                                        let ont_d = m_obj
+                                            .get("ontology")
+                                            .and_then(Value::as_object)
+                                            .and_then(|o| o.get("digest"))
+                                            .and_then(Value::as_str);
+                                        let ov_d = m_obj.get("overlayDigest").and_then(Value::as_str);
+                                        let impl_d =
+                                            m_obj.get("implementationDigest").and_then(Value::as_str);
+                                        if [def_d, ont_d, ov_d, impl_d]
+                                            .into_iter()
+                                            .flatten()
+                                            .any(|d| d == candidate_digest)
+                                        {
+                                            matched_manifest_digest = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if delivery_mode == "artifact_backed" {
+        let matches_archive = candidate_digest == step.archive_digest;
+        let matches_oci = step
+            .oci_image
+            .as_deref()
+            .and_then(extract_oci_image_digest)
+            .is_some_and(|d| d == candidate_digest);
+        if !matches_archive && !matches_oci && !matched_manifest_digest {
+            return Err(format!(
+                "Refusing rollout: artifact_backed evolve_provenance.candidate_digest ({candidate_digest}) does not match archiveDigest ({}) or verified archive manifest",
+                step.archive_digest
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn pull_and_verify_artifact(
     params: PullArtifactParams<'_>,
 ) -> Result<Option<PathBuf>, String> {
@@ -253,6 +419,7 @@ async fn pull_and_verify_artifact(
 
     let Some(artifact_path) = artifact_rel else {
         if params.step.oci_image.is_some() {
+            verify_archive_evolve_provenance_integrity(params.step, None)?;
             return Ok(None);
         }
         return Err(
@@ -274,6 +441,7 @@ async fn pull_and_verify_artifact(
                     .await
                     .map_err(|e| format!("Failed copying verified cached archive: {e}"))?;
                 let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o600));
+                verify_archive_evolve_provenance_integrity(params.step, Some(&dest_path))?;
                 return Ok(Some(dest_path));
             }
         }
@@ -410,6 +578,10 @@ async fn pull_and_verify_artifact(
             params.step.archive_digest
         ));
     }
+    if let Err(err) = verify_archive_evolve_provenance_integrity(params.step, Some(&dest_path)) {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        return Err(err);
+    }
 
     if let Some(cache_dir) = params.archive_cache_dir {
         ensure_dir_secure(cache_dir, 0o700)?;
@@ -442,6 +614,7 @@ struct AdapterExecOptions<'a> {
     product_name: Option<&'a str>,
     product_kind: Option<&'a str>,
     oci_image: Option<&'a str>,
+    evolve_provenance: Option<&'a Value>,
     is_rollback: bool,
     timeout_ms: u64,
 }
@@ -470,6 +643,37 @@ async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String
         cmd.env("MDN_OCI_IMAGE", oci);
     } else {
         cmd.env_remove("MDN_OCI_IMAGE");
+    }
+    if let Some(prov_obj) = opts.evolve_provenance.and_then(Value::as_object) {
+        if let Some(cd) = prov_obj.get("candidate_digest").and_then(Value::as_str) {
+            cmd.env("MDN_EVOLVE_CANDIDATE_DIGEST", cd);
+        } else {
+            cmd.env_remove("MDN_EVOLVE_CANDIDATE_DIGEST");
+        }
+        if let Some(pid) = prov_obj.get("proposal_id").and_then(Value::as_str) {
+            cmd.env("MDN_EVOLVE_PROPOSAL_ID", pid);
+        } else {
+            cmd.env_remove("MDN_EVOLVE_PROPOSAL_ID");
+        }
+        if let Some(eid) = prov_obj.get("eval_run_id").and_then(Value::as_str) {
+            cmd.env("MDN_EVOLVE_EVAL_RUN_ID", eid);
+        } else {
+            cmd.env_remove("MDN_EVOLVE_EVAL_RUN_ID");
+        }
+        if let Some(dm) = prov_obj.get("delivery_mode").and_then(Value::as_str) {
+            cmd.env("MDN_EVOLVE_DELIVERY_MODE", dm);
+        } else {
+            cmd.env_remove("MDN_EVOLVE_DELIVERY_MODE");
+        }
+        if let Some(prov_val) = opts.evolve_provenance {
+            cmd.env("MDN_EVOLVE_PROVENANCE_JSON", canonical_json(prov_val));
+        }
+    } else {
+        cmd.env_remove("MDN_EVOLVE_CANDIDATE_DIGEST");
+        cmd.env_remove("MDN_EVOLVE_PROPOSAL_ID");
+        cmd.env_remove("MDN_EVOLVE_EVAL_RUN_ID");
+        cmd.env_remove("MDN_EVOLVE_DELIVERY_MODE");
+        cmd.env_remove("MDN_EVOLVE_PROVENANCE_JSON");
     }
     if opts.is_rollback {
         cmd.env("MDN_ROLLBACK", "true");
@@ -566,6 +770,14 @@ struct TouchedStep {
     prior_oci_image: Option<String>,
     prior_version: Option<String>,
     prior_kind: String,
+    prior_evolve_provenance: Option<Value>,
+    prior_active_candidate_digest: Option<String>,
+    prior_active_proposal_id: Option<String>,
+    prior_active_eval_run_id: Option<String>,
+    resolved_active_candidate_digest: Option<String>,
+    resolved_active_proposal_id: Option<String>,
+    resolved_active_eval_run_id: Option<String>,
+    resolved_evolve_provenance: Option<Value>,
     applied: bool,
     reverted: bool,
     receipt: Option<Value>,
@@ -577,6 +789,10 @@ struct LiveMainState {
     version: String,
     archive_digest: String,
     oci_image: Option<String>,
+    active_candidate_digest: Option<String>,
+    active_proposal_id: Option<String>,
+    active_eval_run_id: Option<String>,
+    evolve_provenance: Option<Value>,
     receipt: Value,
 }
 
@@ -584,6 +800,10 @@ struct LiveMainState {
 struct LiveOverlayState {
     digest: Option<String>,
     config_digest: Option<String>,
+    active_candidate_digest: Option<String>,
+    active_proposal_id: Option<String>,
+    active_eval_run_id: Option<String>,
+    evolve_provenance: Option<Value>,
 }
 
 fn collect_pinned_archive_digests(
@@ -777,6 +997,30 @@ fn build_persisted_receipt(
         doc.remove("foundryVersion");
         doc.remove("foundry");
     }
+    if let Some(ref cd) = active_state.active_candidate_digest {
+        doc.insert("active_candidate_digest".to_string(), Value::String(cd.clone()));
+    } else {
+        doc.remove("active_candidate_digest");
+    }
+    if let Some(ref pid) = active_state.active_proposal_id {
+        doc.insert("active_proposal_id".to_string(), Value::String(pid.clone()));
+    } else {
+        doc.remove("active_proposal_id");
+    }
+    if let Some(ref eid) = active_state.active_eval_run_id {
+        doc.insert("active_eval_run_id".to_string(), Value::String(eid.clone()));
+    } else {
+        doc.remove("active_eval_run_id");
+    }
+    if let Some(ref ep) = active_state.evolve_provenance {
+        if !ep.is_null() {
+            doc.insert("evolve_provenance".to_string(), ep.clone());
+        } else {
+            doc.remove("evolve_provenance");
+        }
+    } else {
+        doc.remove("evolve_provenance");
+    }
     doc.insert(
         "lastVerifiedAt".to_string(),
         last_verified_at
@@ -883,6 +1127,10 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                 });
+            let evolve_provenance = obj
+                .get("evolve_provenance")
+                .filter(|v| !v.is_null())
+                .cloned();
             out.push(RolloutStepSpec {
                 order,
                 product,
@@ -893,6 +1141,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
                 migration_mode,
                 reversible,
                 oci_image,
+                evolve_provenance,
                 release_signature,
             });
         }
@@ -949,6 +1198,11 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
                     .map(String::from)
             });
 
+        let evolve_provenance = directive
+            .get("evolve_provenance")
+            .filter(|v| !v.is_null())
+            .cloned();
+
         Ok(vec![RolloutStepSpec {
             order: 1,
             product,
@@ -959,6 +1213,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
             migration_mode,
             reversible,
             oci_image,
+            evolve_provenance,
             release_signature,
         }])
     }
@@ -1050,6 +1305,10 @@ pub async fn reconcile_once(
         overlay_digest: state.overlay_digest.clone(),
         overlay_config_digest: state.overlay_config_digest.clone(),
         components: state.components.clone(),
+        active_candidate_digest: state.active_candidate_digest.clone(),
+        active_proposal_id: state.active_proposal_id.clone(),
+        active_eval_run_id: state.active_eval_run_id.clone(),
+        evolve_provenance: state.evolve_provenance.clone(),
         health_status: effective_health_status.clone(),
         checks: effective_checks.clone(),
         blocked_reason: effective_blocked_reason.clone(),
@@ -1145,6 +1404,10 @@ pub async fn reconcile_once(
                     overlay_digest: state.overlay_digest.clone(),
                     overlay_config_digest: state.overlay_config_digest.clone(),
                     components: state.components.clone(),
+                    active_candidate_digest: state.active_candidate_digest.clone(),
+                    active_proposal_id: state.active_proposal_id.clone(),
+                    active_eval_run_id: state.active_eval_run_id.clone(),
+                    evolve_provenance: state.evolve_provenance.clone(),
                     health_status: "unhealthy".to_string(),
                     checks: q_checks_val,
                     blocked_reason: Some(quarantine_blocked),
@@ -1246,6 +1509,10 @@ pub async fn reconcile_once(
                 overlay_digest: state.overlay_digest.clone(),
                 overlay_config_digest: state.overlay_config_digest.clone(),
                 components: state.components.clone(),
+                active_candidate_digest: state.active_candidate_digest.clone(),
+                active_proposal_id: state.active_proposal_id.clone(),
+                active_eval_run_id: state.active_eval_run_id.clone(),
+                evolve_provenance: state.evolve_provenance.clone(),
                 health_status: effective_health_status.clone(),
                 checks: Value::Object(cb_checks),
                 blocked_reason: Some(cb_blocked),
@@ -1333,6 +1600,10 @@ pub async fn reconcile_once(
                         overlay_digest: ka_state.overlay_digest.clone(),
                         overlay_config_digest: ka_state.overlay_config_digest.clone(),
                         components: ka_state.components.clone(),
+                        active_candidate_digest: ka_state.active_candidate_digest.clone(),
+                        active_proposal_id: ka_state.active_proposal_id.clone(),
+                        active_eval_run_id: ka_state.active_eval_run_id.clone(),
+                        evolve_provenance: ka_state.evolve_provenance.clone(),
                         health_status: ka_health.clone(),
                         checks: ka_checks.clone(),
                         blocked_reason: ka_blocked.clone(),
@@ -1415,6 +1686,10 @@ pub async fn reconcile_once(
                     overlay_digest: state.overlay_digest.clone(),
                     overlay_config_digest: state.overlay_config_digest.clone(),
                     components: state.components.clone(),
+                    active_candidate_digest: state.active_candidate_digest.clone(),
+                    active_proposal_id: state.active_proposal_id.clone(),
+                    active_eval_run_id: state.active_eval_run_id.clone(),
+                    evolve_provenance: state.evolve_provenance.clone(),
                     health_status: effective_health_status.clone(),
                     checks: Value::Object(pull_checks),
                     blocked_reason: Some(pull_blocked),
@@ -1516,6 +1791,34 @@ pub async fn reconcile_once(
                 .and_then(|o| o.config_digest.clone())
                 .or_else(|| state.overlay_config_digest.clone()),
             components: active_comps,
+            active_candidate_digest: if let Some(m) = cur_live_main {
+                m.active_candidate_digest.clone()
+            } else {
+                cur_live_overlay
+                    .and_then(|o| o.active_candidate_digest.clone())
+                    .or_else(|| state.active_candidate_digest.clone())
+            },
+            active_proposal_id: if let Some(m) = cur_live_main {
+                m.active_proposal_id.clone()
+            } else {
+                cur_live_overlay
+                    .and_then(|o| o.active_proposal_id.clone())
+                    .or_else(|| state.active_proposal_id.clone())
+            },
+            active_eval_run_id: if let Some(m) = cur_live_main {
+                m.active_eval_run_id.clone()
+            } else {
+                cur_live_overlay
+                    .and_then(|o| o.active_eval_run_id.clone())
+                    .or_else(|| state.active_eval_run_id.clone())
+            },
+            evolve_provenance: if let Some(m) = cur_live_main {
+                m.evolve_provenance.clone()
+            } else {
+                cur_live_overlay
+                    .and_then(|o| o.evolve_provenance.clone())
+                    .or_else(|| state.evolve_provenance.clone())
+            },
             health_status: "unhealthy".to_string(),
             last_verified_at: match effective_last_verified_at.clone() {
                 Some(iso) => VerifiedTimestamp::Iso(iso),
@@ -1611,6 +1914,72 @@ pub async fn reconcile_once(
                 .and_then(|m| m.get("reversible"))
                 .and_then(Value::as_bool);
             let step_reversible = step.reversible != Some(false) && sig_reversible != Some(false);
+            let effective_step_prov: Option<Value> = step
+                .evolve_provenance
+                .clone()
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    step.release_signature
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|s| s.get("evolve_provenance"))
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                })
+                .map(|v| validate_evolve_provenance(&v))
+                .transpose()
+                .map_err(RolloutFailure::from)?;
+            let prior_evolve_provenance = prior_comp_obj
+                .and_then(|c| c.get("evolve_provenance"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| {
+                    if mutates_main {
+                        state.evolve_provenance.clone()
+                    } else {
+                        None
+                    }
+                });
+            let prior_prov_obj = prior_evolve_provenance.as_ref().and_then(Value::as_object);
+            let prior_active_candidate_digest = prior_comp_obj
+                .and_then(|c| valid_sha256_opt(c.get("active_candidate_digest").and_then(Value::as_str)))
+                .or_else(|| {
+                    prior_prov_obj
+                        .and_then(|p| valid_sha256_opt(p.get("candidate_digest").and_then(Value::as_str)))
+                })
+                .or_else(|| {
+                    if mutates_main {
+                        state.active_candidate_digest.clone()
+                    } else {
+                        None
+                    }
+                });
+            let prior_active_proposal_id = prior_comp_obj
+                .and_then(|c| c.get("active_proposal_id").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    prior_prov_obj
+                        .and_then(|p| p.get("proposal_id").and_then(Value::as_str).map(String::from))
+                })
+                .or_else(|| {
+                    if mutates_main {
+                        state.active_proposal_id.clone()
+                    } else {
+                        None
+                    }
+                });
+            let prior_active_eval_run_id = prior_comp_obj
+                .and_then(|c| c.get("active_eval_run_id").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    prior_prov_obj
+                        .and_then(|p| p.get("eval_run_id").and_then(Value::as_str).map(String::from))
+                })
+                .or_else(|| {
+                    if mutates_main {
+                        state.active_eval_run_id.clone()
+                    } else {
+                        None
+                    }
+                });
 
             touched_steps.push(TouchedStep {
                 order: step.order,
@@ -1627,6 +1996,14 @@ pub async fn reconcile_once(
                 prior_oci_image,
                 prior_version,
                 prior_kind,
+                prior_evolve_provenance,
+                prior_active_candidate_digest,
+                prior_active_proposal_id,
+                prior_active_eval_run_id,
+                resolved_active_candidate_digest: None,
+                resolved_active_proposal_id: None,
+                resolved_active_eval_run_id: None,
+                resolved_evolve_provenance: None,
                 applied: false,
                 reverted: false,
                 receipt: None,
@@ -1642,6 +2019,7 @@ pub async fn reconcile_once(
                 product_name: Some(&step.product),
                 product_kind: Some(&step.kind),
                 oci_image: step.oci_image.as_deref(),
+                evolve_provenance: effective_step_prov.as_ref(),
                 is_rollback: is_rollback_directive,
                 timeout_ms: config.adapter_timeout_ms,
             })
@@ -1659,11 +2037,70 @@ pub async fn reconcile_once(
                 )));
             }
 
+            let rec_inst_opt = receipt_installation_obj(Some(&receipt));
+            let live_step_cand = rec_inst_opt.as_ref().and_then(|inst| {
+                inst.get("active_candidate_digest")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        inst.get("evolve_provenance")
+                            .and_then(Value::as_object)
+                            .and_then(|p| p.get("candidate_digest"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(String::from)
+            });
+            if let Some(ref ep) = effective_step_prov {
+                let expected_cd = ep
+                    .as_object()
+                    .and_then(|o| o.get("candidate_digest"))
+                    .and_then(Value::as_str);
+                if let (Some(live_cd), Some(exp_cd)) = (live_step_cand.as_deref(), expected_cd) {
+                    if live_cd != exp_cd {
+                        return Err(RolloutFailure::from(format!(
+                            "Adapter live readback active_candidate_digest ({live_cd}) does not match expected candidate_digest ({exp_cd}) on step {}@{}",
+                            step.product, step.to_version
+                        )));
+                    }
+                }
+            }
+            let resolved_step_prov = rec_inst_opt
+                .as_ref()
+                .and_then(|inst| inst.get("evolve_provenance"))
+                .filter(|v| v.is_object())
+                .map(validate_evolve_provenance)
+                .transpose()
+                .map_err(RolloutFailure::from)?
+                .or(effective_step_prov);
+            let resolved_step_prov_obj = resolved_step_prov.as_ref().and_then(Value::as_object);
+            let resolved_step_cand = live_step_cand.or_else(|| {
+                resolved_step_prov_obj
+                    .and_then(|p| p.get("candidate_digest").and_then(Value::as_str).map(String::from))
+            });
+            let resolved_step_prop = rec_inst_opt
+                .as_ref()
+                .and_then(|inst| inst.get("active_proposal_id").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    resolved_step_prov_obj
+                        .and_then(|p| p.get("proposal_id").and_then(Value::as_str).map(String::from))
+                });
+            let resolved_step_eval = rec_inst_opt
+                .as_ref()
+                .and_then(|inst| inst.get("active_eval_run_id").and_then(Value::as_str).map(String::from))
+                .or_else(|| {
+                    resolved_step_prov_obj
+                        .and_then(|p| p.get("eval_run_id").and_then(Value::as_str).map(String::from))
+                });
+
             touched_steps[step_idx].applied = true;
             touched_steps[step_idx].receipt = Some(receipt.clone());
+            touched_steps[step_idx].resolved_active_candidate_digest = resolved_step_cand.clone();
+            touched_steps[step_idx].resolved_active_proposal_id = resolved_step_prop.clone();
+            touched_steps[step_idx].resolved_active_eval_run_id = resolved_step_eval.clone();
+            touched_steps[step_idx].resolved_evolve_provenance = resolved_step_prov.clone();
 
             let step_resolved_oci = step.oci_image.clone().or_else(|| {
-                receipt_installation_obj(Some(&receipt))
+                rec_inst_opt
+                    .as_ref()
                     .and_then(|inst| inst.get("ociImage").and_then(Value::as_str).map(String::from))
             });
             let mut comp_entry = json!({
@@ -1671,9 +2108,21 @@ pub async fn reconcile_once(
                 "archiveDigest": step.archive_digest,
                 "kind": step.kind,
             });
-            if let Some(ref oci) = step_resolved_oci {
-                if let Some(obj) = comp_entry.as_object_mut() {
+            if let Some(obj) = comp_entry.as_object_mut() {
+                if let Some(ref oci) = step_resolved_oci {
                     obj.insert("ociImage".to_string(), Value::String(oci.clone()));
+                }
+                if let Some(ref cd) = resolved_step_cand {
+                    obj.insert("active_candidate_digest".to_string(), Value::String(cd.clone()));
+                }
+                if let Some(ref pid) = resolved_step_prop {
+                    obj.insert("active_proposal_id".to_string(), Value::String(pid.clone()));
+                }
+                if let Some(ref eid) = resolved_step_eval {
+                    obj.insert("active_eval_run_id".to_string(), Value::String(eid.clone()));
+                }
+                if let Some(ref ep) = resolved_step_prov {
+                    obj.insert("evolve_provenance".to_string(), ep.clone());
                 }
             }
             updated_components.insert(step.product.clone(), comp_entry);
@@ -1684,17 +2133,20 @@ pub async fn reconcile_once(
                     version: step.to_version.clone(),
                     archive_digest: step.archive_digest.clone(),
                     oci_image: step_resolved_oci.clone().or_else(|| state.oci_image.clone()),
+                    active_candidate_digest: resolved_step_cand.clone(),
+                    active_proposal_id: resolved_step_prop.clone(),
+                    active_eval_run_id: resolved_step_eval.clone(),
+                    evolve_provenance: resolved_step_prov.clone(),
                     receipt: receipt.clone(),
                 });
             }
             if mutates_overlay {
-                let rec_inst = receipt_installation_obj(Some(&receipt));
                 live_overlay = Some(LiveOverlayState {
-                    digest: rec_inst
+                    digest: rec_inst_opt
                         .as_ref()
                         .and_then(|inst| inst.get("overlayDigest").and_then(Value::as_str).map(String::from))
                         .or_else(|| Some(step.archive_digest.clone())),
-                    config_digest: rec_inst
+                    config_digest: rec_inst_opt
                         .as_ref()
                         .and_then(|inst| {
                             inst.get("overlayConfigDigest")
@@ -1702,6 +2154,10 @@ pub async fn reconcile_once(
                                 .map(String::from)
                         })
                         .or_else(|| state.overlay_config_digest.clone()),
+                    active_candidate_digest: resolved_step_cand.clone(),
+                    active_proposal_id: resolved_step_prop.clone(),
+                    active_eval_run_id: resolved_step_eval.clone(),
+                    evolve_provenance: resolved_step_prov.clone(),
                 });
             }
             applied_receipts.push(json!({
@@ -1813,6 +2269,107 @@ pub async fn reconcile_once(
             })
             .or_else(|| state.foundry_version.clone());
 
+        let directive_prov_obj = directive_obj
+            .get("evolve_provenance")
+            .and_then(Value::as_object);
+        let reported_active_candidate_digest = if is_hot_small_package {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.active_candidate_digest.clone())
+                .or_else(|| {
+                    final_inst
+                        .get("active_candidate_digest")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .or_else(|| {
+                    directive_prov_obj
+                        .and_then(|p| p.get("candidate_digest").and_then(Value::as_str).map(String::from))
+                })
+                .or_else(|| state.active_candidate_digest.clone())
+        } else if let Some(ref lm) = live_main {
+            lm.active_candidate_digest.clone()
+        } else {
+            final_inst
+                .get("active_candidate_digest")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| {
+                    directive_prov_obj
+                        .and_then(|p| p.get("candidate_digest").and_then(Value::as_str).map(String::from))
+                })
+        };
+        let reported_active_proposal_id = if is_hot_small_package {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.active_proposal_id.clone())
+                .or_else(|| {
+                    final_inst
+                        .get("active_proposal_id")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .or_else(|| {
+                    directive_prov_obj
+                        .and_then(|p| p.get("proposal_id").and_then(Value::as_str).map(String::from))
+                })
+                .or_else(|| state.active_proposal_id.clone())
+        } else if let Some(ref lm) = live_main {
+            lm.active_proposal_id.clone()
+        } else {
+            final_inst
+                .get("active_proposal_id")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| {
+                    directive_prov_obj
+                        .and_then(|p| p.get("proposal_id").and_then(Value::as_str).map(String::from))
+                })
+        };
+        let reported_active_eval_run_id = if is_hot_small_package {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.active_eval_run_id.clone())
+                .or_else(|| {
+                    final_inst
+                        .get("active_eval_run_id")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .or_else(|| {
+                    directive_prov_obj
+                        .and_then(|p| p.get("eval_run_id").and_then(Value::as_str).map(String::from))
+                })
+                .or_else(|| state.active_eval_run_id.clone())
+        } else if let Some(ref lm) = live_main {
+            lm.active_eval_run_id.clone()
+        } else {
+            final_inst
+                .get("active_eval_run_id")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| {
+                    directive_prov_obj
+                        .and_then(|p| p.get("eval_run_id").and_then(Value::as_str).map(String::from))
+                })
+        };
+        let reported_evolve_provenance = if is_hot_small_package {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.evolve_provenance.clone())
+                .or_else(|| final_inst.get("evolve_provenance").filter(|v| v.is_object()).cloned())
+                .or_else(|| directive_obj.get("evolve_provenance").filter(|v| v.is_object()).cloned())
+                .or_else(|| state.evolve_provenance.clone())
+        } else if let Some(ref lm) = live_main {
+            lm.evolve_provenance.clone()
+        } else {
+            final_inst
+                .get("evolve_provenance")
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| directive_obj.get("evolve_provenance").filter(|v| v.is_object()).cloned())
+        };
+
         let next_state = LocalState {
             solution: directive_solution.clone(),
             solution_version: reported_solution_version,
@@ -1825,6 +2382,10 @@ pub async fn reconcile_once(
             overlay_digest: reported_overlay_digest,
             overlay_config_digest: reported_overlay_config_digest,
             components: Some(Value::Object(merged_components.clone())),
+            active_candidate_digest: reported_active_candidate_digest.clone(),
+            active_proposal_id: reported_active_proposal_id,
+            active_eval_run_id: reported_active_eval_run_id,
+            evolve_provenance: reported_evolve_provenance,
             health_status: "unknown".to_string(),
             last_verified_at: match effective_last_verified_at.clone() {
                 Some(iso) => VerifiedTimestamp::Iso(iso),
@@ -1858,6 +2419,7 @@ pub async fn reconcile_once(
         let post_probe_state = LocalState {
             archive_digest: Some(reported_archive_digest),
             ontology_release: post_ontology_release,
+            active_candidate_digest: reported_active_candidate_digest,
             last_verified_at: match effective_last_verified_at.clone() {
                 Some(iso) => VerifiedTimestamp::Iso(iso),
                 None => VerifiedTimestamp::ExplicitNone,
@@ -1946,6 +2508,10 @@ pub async fn reconcile_once(
                 overlay_digest: applied_state.overlay_digest.clone(),
                 overlay_config_digest: applied_state.overlay_config_digest.clone(),
                 components: applied_state.components.clone(),
+                active_candidate_digest: applied_state.active_candidate_digest.clone(),
+                active_proposal_id: applied_state.active_proposal_id.clone(),
+                active_eval_run_id: applied_state.active_eval_run_id.clone(),
+                evolve_provenance: applied_state.evolve_provenance.clone(),
                 health_status: "healthy".to_string(),
                 checks: verified_checks,
                 blocked_reason: None,
@@ -2136,6 +2702,7 @@ pub async fn reconcile_once(
                         product_name: Some(&step.product),
                         product_kind: Some(&step.prior_kind),
                         oci_image: step.prior_oci_image.as_deref(),
+                        evolve_provenance: step.prior_evolve_provenance.as_ref(),
                         is_rollback: true,
                         timeout_ms: config.adapter_timeout_ms,
                     })
@@ -2158,6 +2725,60 @@ pub async fn reconcile_once(
 
                     match rb_res {
                         Ok(rb_rec) => {
+                            let rb_inst_opt = receipt_installation_obj(Some(&rb_rec));
+                            let rb_prov = rb_inst_opt
+                                .as_ref()
+                                .and_then(|inst| inst.get("evolve_provenance"))
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .or_else(|| step.prior_evolve_provenance.clone());
+                            let rb_prov_obj = rb_prov.as_ref().and_then(Value::as_object);
+                            let rb_cand = rb_inst_opt
+                                .as_ref()
+                                .and_then(|inst| {
+                                    inst.get("active_candidate_digest")
+                                        .and_then(Value::as_str)
+                                        .map(String::from)
+                                })
+                                .or_else(|| {
+                                    rb_prov_obj.and_then(|p| {
+                                        p.get("candidate_digest")
+                                            .and_then(Value::as_str)
+                                            .map(String::from)
+                                    })
+                                })
+                                .or_else(|| step.prior_active_candidate_digest.clone());
+                            let rb_prop = rb_inst_opt
+                                .as_ref()
+                                .and_then(|inst| {
+                                    inst.get("active_proposal_id")
+                                        .and_then(Value::as_str)
+                                        .map(String::from)
+                                })
+                                .or_else(|| {
+                                    rb_prov_obj.and_then(|p| {
+                                        p.get("proposal_id")
+                                            .and_then(Value::as_str)
+                                            .map(String::from)
+                                    })
+                                })
+                                .or_else(|| step.prior_active_proposal_id.clone());
+                            let rb_eval = rb_inst_opt
+                                .as_ref()
+                                .and_then(|inst| {
+                                    inst.get("active_eval_run_id")
+                                        .and_then(Value::as_str)
+                                        .map(String::from)
+                                })
+                                .or_else(|| {
+                                    rb_prov_obj.and_then(|p| {
+                                        p.get("eval_run_id")
+                                            .and_then(Value::as_str)
+                                            .map(String::from)
+                                    })
+                                })
+                                .or_else(|| step.prior_active_eval_run_id.clone());
+
                             step.reverted = true;
                             reverted_steps_count += 1;
                             push_unique(&mut reverted_products, &step.product);
@@ -2168,7 +2789,7 @@ pub async fn reconcile_once(
                                     .prior_oci_image
                                     .clone()
                                     .or_else(|| {
-                                        receipt_installation_obj(Some(&rb_rec)).and_then(|inst| {
+                                        rb_inst_opt.as_ref().and_then(|inst| {
                                             inst.get("ociImage")
                                                 .and_then(Value::as_str)
                                                 .map(String::from)
@@ -2183,15 +2804,18 @@ pub async fn reconcile_once(
                                         .unwrap_or_else(|| state.solution_version.clone()),
                                     archive_digest: prior_digest_str.to_string(),
                                     oci_image: rb_oci,
+                                    active_candidate_digest: rb_cand.clone(),
+                                    active_proposal_id: rb_prop.clone(),
+                                    active_eval_run_id: rb_eval.clone(),
+                                    evolve_provenance: rb_prov.clone(),
                                     receipt: rb_rec.clone(),
                                 });
                             }
                             if step.mutates_overlay {
                                 overlay_step_reverted = true;
                                 overlay_rollback_receipt = Some(rb_rec.clone());
-                                let rb_inst = receipt_installation_obj(Some(&rb_rec));
                                 live_overlay_after = Some(LiveOverlayState {
-                                    digest: rb_inst
+                                    digest: rb_inst_opt
                                         .as_ref()
                                         .and_then(|inst| {
                                             inst.get("overlayDigest")
@@ -2199,7 +2823,7 @@ pub async fn reconcile_once(
                                                 .map(String::from)
                                         })
                                         .or_else(|| Some(prior_digest_str.to_string())),
-                                    config_digest: rb_inst
+                                    config_digest: rb_inst_opt
                                         .as_ref()
                                         .and_then(|inst| {
                                             inst.get("overlayConfigDigest")
@@ -2207,6 +2831,10 @@ pub async fn reconcile_once(
                                                 .map(String::from)
                                         })
                                         .or_else(|| state.overlay_config_digest.clone()),
+                                    active_candidate_digest: rb_cand.clone(),
+                                    active_proposal_id: rb_prop.clone(),
+                                    active_eval_run_id: rb_eval.clone(),
+                                    evolve_provenance: rb_prov.clone(),
                                 });
                             }
                             if step.had_prior_component {
@@ -2525,6 +3153,123 @@ pub async fn reconcile_once(
                 .or_else(|| receipt_foundry_version(last_rollback_receipt.as_ref()))
                 .or_else(|| state.foundry_version.clone());
 
+            let active_candidate_digest = if main_step_reverted {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.active_candidate_digest.clone())
+            } else if main_remains_upgraded {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.active_candidate_digest.clone())
+                    .or_else(|| {
+                        last_applied_main_step
+                            .and_then(|s| s.resolved_active_candidate_digest.clone())
+                    })
+            } else if overlay_step_reverted {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.active_candidate_digest.clone())
+                    .or_else(|| state.active_candidate_digest.clone())
+            } else if overlay_remains_upgraded {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.active_candidate_digest.clone())
+                    .or_else(|| {
+                        last_applied_overlay_step
+                            .and_then(|s| s.resolved_active_candidate_digest.clone())
+                    })
+                    .or_else(|| state.active_candidate_digest.clone())
+            } else {
+                state.active_candidate_digest.clone()
+            };
+            let active_proposal_id = if main_step_reverted {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.active_proposal_id.clone())
+            } else if main_remains_upgraded {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.active_proposal_id.clone())
+                    .or_else(|| {
+                        last_applied_main_step
+                            .and_then(|s| s.resolved_active_proposal_id.clone())
+                    })
+            } else if overlay_step_reverted {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.active_proposal_id.clone())
+                    .or_else(|| state.active_proposal_id.clone())
+            } else if overlay_remains_upgraded {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.active_proposal_id.clone())
+                    .or_else(|| {
+                        last_applied_overlay_step
+                            .and_then(|s| s.resolved_active_proposal_id.clone())
+                    })
+                    .or_else(|| state.active_proposal_id.clone())
+            } else {
+                state.active_proposal_id.clone()
+            };
+            let active_eval_run_id = if main_step_reverted {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.active_eval_run_id.clone())
+            } else if main_remains_upgraded {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.active_eval_run_id.clone())
+                    .or_else(|| {
+                        last_applied_main_step
+                            .and_then(|s| s.resolved_active_eval_run_id.clone())
+                    })
+            } else if overlay_step_reverted {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.active_eval_run_id.clone())
+                    .or_else(|| state.active_eval_run_id.clone())
+            } else if overlay_remains_upgraded {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.active_eval_run_id.clone())
+                    .or_else(|| {
+                        last_applied_overlay_step
+                            .and_then(|s| s.resolved_active_eval_run_id.clone())
+                    })
+                    .or_else(|| state.active_eval_run_id.clone())
+            } else {
+                state.active_eval_run_id.clone()
+            };
+            let active_evolve_provenance = if main_step_reverted {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.evolve_provenance.clone())
+            } else if main_remains_upgraded {
+                live_main_after
+                    .as_ref()
+                    .and_then(|m| m.evolve_provenance.clone())
+                    .or_else(|| {
+                        last_applied_main_step
+                            .and_then(|s| s.resolved_evolve_provenance.clone())
+                    })
+            } else if overlay_step_reverted {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.evolve_provenance.clone())
+                    .or_else(|| state.evolve_provenance.clone())
+            } else if overlay_remains_upgraded {
+                live_overlay_after
+                    .as_ref()
+                    .and_then(|o| o.evolve_provenance.clone())
+                    .or_else(|| {
+                        last_applied_overlay_step
+                            .and_then(|s| s.resolved_evolve_provenance.clone())
+                    })
+                    .or_else(|| state.evolve_provenance.clone())
+            } else {
+                state.evolve_provenance.clone()
+            };
+
             let fail_reported_at = clock.current_iso();
             let mut full_rollback = !is_rollback_directive
                 && config.rollback_on_failure
@@ -2545,6 +3290,7 @@ pub async fn reconcile_once(
                 let rb_probe_state = LocalState {
                     archive_digest: active_archive_digest.clone(),
                     ontology_release: active_ontology_release.clone(),
+                    active_candidate_digest: active_candidate_digest.clone(),
                     last_verified_at: match effective_last_verified_at.clone() {
                         Some(iso) => VerifiedTimestamp::Iso(iso),
                         None => VerifiedTimestamp::ExplicitNone,
@@ -2690,6 +3436,10 @@ pub async fn reconcile_once(
                 overlay_digest: active_overlay_digest,
                 overlay_config_digest: active_overlay_config_digest,
                 components: active_components,
+                active_candidate_digest,
+                active_proposal_id,
+                active_eval_run_id,
+                evolve_provenance: active_evolve_provenance,
                 health_status: fail_status.to_string(),
                 last_verified_at: match fail_verified_at.clone() {
                     Some(iso) => VerifiedTimestamp::Iso(iso),
@@ -2738,6 +3488,10 @@ pub async fn reconcile_once(
                 overlay_digest: active_state.overlay_digest,
                 overlay_config_digest: active_state.overlay_config_digest,
                 components: active_state.components,
+                active_candidate_digest: active_state.active_candidate_digest,
+                active_proposal_id: active_state.active_proposal_id,
+                active_eval_run_id: active_state.active_eval_run_id,
+                evolve_provenance: active_state.evolve_provenance,
                 health_status: fail_status.to_string(),
                 checks: fail_checks,
                 blocked_reason: Some(fail_blocked),

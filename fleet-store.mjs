@@ -1,12 +1,34 @@
 // Shared validation, compatibility, drift, release-registration, and incremental audit-chain helpers
 // used by both FleetRegistry (SQLite) and PgFleetRegistry (PostgreSQL 17).
 import { createHash } from 'node:crypto';
+import {
+  assertEvolveProvenanceDigestIntegrity,
+  assertExpectedCandidateDigestPrecondition,
+  extractEvolveProvenance,
+  extractExpectedCandidateDigest,
+  inspectReleaseArchiveProvenance,
+  inspectReleaseArchiveProvenanceSync,
+  resolveActiveEvolveReadback,
+  validateEvolveProvenance,
+  verifyCandidateDeliveryConvergence,
+} from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { validateOciImage, verifyReleaseAttestation } from './signing.mjs';
 import { PRODUCT_KINDS } from './solver.mjs';
 
-export { validateOciImage };
+export {
+  assertEvolveProvenanceDigestIntegrity,
+  assertExpectedCandidateDigestPrecondition,
+  extractEvolveProvenance,
+  extractExpectedCandidateDigest,
+  inspectReleaseArchiveProvenance,
+  inspectReleaseArchiveProvenanceSync,
+  resolveActiveEvolveReadback,
+  validateEvolveProvenance,
+  validateOciImage,
+  verifyCandidateDeliveryConvergence,
+};
 
 export const CHANNEL_ORDER = { dev: 0, rc: 1, release: 2 };
 export const CHANNELS = new Set(Object.keys(CHANNEL_ORDER));
@@ -202,11 +224,19 @@ export function evaluateCompatibility(entry, releaseMeta, plannedVersions = null
   return null;
 }
 
-export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey }) {
+export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey, archiveManifestAttestation = null }) {
   const signatureEnvelope = input.signatureEnvelope ?? null;
   if (mustSign && !signatureEnvelope) {
     throw new Error('Release registration requires a valid Ed25519 signature envelope');
   }
+
+  const hasExplicitInputProv =
+    Object.prototype.hasOwnProperty.call(input, 'evolve_provenance') ||
+    Object.prototype.hasOwnProperty.call(input, 'evolveProvenance') ||
+    Object.prototype.hasOwnProperty.call(input, 'candidate_provenance') ||
+    Object.prototype.hasOwnProperty.call(input, 'candidateProvenance');
+  const inputProv = extractEvolveProvenance(input);
+  const callerManifest = input.releaseManifest ?? input.manifest ?? null;
 
   if (signatureEnvelope) {
     if (!verifierKey) {
@@ -268,6 +298,13 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
         throw new Error('Release migration metadata does not match signed attestation migration');
       }
     }
+    const sigProv = validateEvolveProvenance(signatureEnvelope.evolve_provenance ?? null);
+    if (hasExplicitInputProv && canonicalJson(inputProv) !== canonicalJson(sigProv)) {
+      const err = new Error('Release evolve_provenance does not match signed attestation evolve_provenance');
+      err.statusCode = 409;
+      err.code = 'evolve_provenance_mismatch';
+      throw err;
+    }
 
     const hasSigChannel = signatureEnvelope.channel !== undefined && signatureEnvelope.channel !== null && signatureEnvelope.channel !== '';
     const sigChannel = hasSigChannel ? requireChannel(signatureEnvelope.channel) : null;
@@ -280,6 +317,14 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
       }
     }
 
+    assertEvolveProvenanceDigestIntegrity({
+      evolveProvenance: sigProv,
+      archiveDigest: sigDigest,
+      ociImage: sigOciImage,
+      archiveManifestAttestation,
+      callerManifest,
+    });
+
     return {
       archiveDigest: sigDigest,
       solution: sigSolution,
@@ -291,6 +336,7 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
       dependencies: Object.keys(sigDepsObj).length > 0 ? sigDepsObj : null,
       compatibility: sigCompat,
       migration: sigMig,
+      evolveProvenance: sigProv,
       signatureEnvelope,
     };
   }
@@ -311,6 +357,14 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
   const compatibility = validateCompatibility(input.compatibility);
   const migration = validateMigration(input.migration);
 
+  assertEvolveProvenanceDigestIntegrity({
+    evolveProvenance: inputProv,
+    archiveDigest,
+    ociImage,
+    archiveManifestAttestation,
+    callerManifest,
+  });
+
   return {
     archiveDigest,
     solution,
@@ -322,13 +376,14 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
     dependencies,
     compatibility,
     migration,
+    evolveProvenance: inputProv,
     signatureEnvelope: null,
   };
 }
 
 export function assertImmutableReleaseMetadata(existing, normalized) {
   if (!existing) return;
-  const { archiveDigest, solution, solutionVersion, kind, ociImage, foundryVersion, dependencies, compatibility, migration, signatureEnvelope } = normalized;
+  const { archiveDigest, solution, solutionVersion, kind, ociImage, foundryVersion, dependencies, compatibility, migration, evolveProvenance, signatureEnvelope } = normalized;
   if (existing.solution !== solution || existing.solution_version !== solutionVersion) {
     throw new Error(`Archive digest ${archiveDigest} is already registered for ${existing.solution}@${existing.solution_version}`);
   }
@@ -354,6 +409,13 @@ export function assertImmutableReleaseMetadata(existing, normalized) {
   const exMig = parseMaybeJson(existing.migration_json, null);
   if (canonicalJson(exMig) !== canonicalJson(migration ?? null)) {
     throw new Error(`Cannot mutate immutable release migration for ${archiveDigest}`);
+  }
+  const exProv = parseMaybeJson(existing.evolve_provenance_json, null) ?? exSig?.evolve_provenance ?? null;
+  if (canonicalJson(exProv ?? null) !== canonicalJson(evolveProvenance ?? null)) {
+    const err = new Error(`Cannot mutate immutable release evolve_provenance for ${archiveDigest}`);
+    err.statusCode = 409;
+    err.code = 'immutable_evolve_provenance';
+    throw err;
   }
   if (existing.signature_json && !signatureEnvelope) {
     throw new Error(`Cannot downgrade signed release ${archiveDigest} to unsigned`);

@@ -15,6 +15,8 @@ pub struct HttpProbeConfig {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub expect_ontology_release: bool,
+    #[serde(default)]
+    pub expect_candidate_digest: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,6 +105,7 @@ pub async fn run_configured_probes(
                 url: url.clone(),
                 timeout_ms: Some(5_000),
                 expect_ontology_release: false,
+                expect_candidate_digest: false,
             }],
             commands: Vec::new(),
         }
@@ -206,6 +209,42 @@ pub async fn run_configured_probes(
                     }
                 }
 
+                if let Some(ref expected_cand) = state.active_candidate_digest {
+                    let observed_cand = parsed
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|obj| {
+                            obj.get("active_candidate_digest")
+                                .and_then(Value::as_str)
+                                .or_else(|| obj.get("activeCandidateDigest").and_then(Value::as_str))
+                                .or_else(|| {
+                                    obj.get("evolve_provenance")
+                                        .and_then(Value::as_object)
+                                        .and_then(|p| p.get("candidate_digest"))
+                                        .and_then(Value::as_str)
+                                })
+                                .or_else(|| obj.get("candidate_digest").and_then(Value::as_str))
+                                .or_else(|| obj.get("candidateDigest").and_then(Value::as_str))
+                        });
+                    if (observed_cand.is_some() && observed_cand != Some(expected_cand.as_str()))
+                        || (p.expect_candidate_digest
+                            && observed_cand != Some(expected_cand.as_str()))
+                    {
+                        let obs_display = observed_cand.unwrap_or("null");
+                        checks.insert(
+                            name.clone(),
+                            json!({
+                                "ok": false,
+                                "kind": "http",
+                                "statusCode": status,
+                                "error": format!("candidate_digest_mismatch: expected {expected_cand}, got {obs_display}"),
+                            }),
+                        );
+                        failures.push(format!("{name}:candidate_digest_mismatch"));
+                        continue;
+                    }
+                }
+
                 checks.insert(
                     name,
                     json!({
@@ -294,14 +333,31 @@ pub async fn run_configured_probes(
     }
 
     if failures.is_empty() {
-        checks.insert(
-            "_binding".to_string(),
-            json!({
-                "verifiedAt": probe_at_iso,
-                "verifiedDigest": state.archive_digest,
-                "verifiedRelease": state.ontology_release,
-            }),
+        let mut binding = Map::new();
+        binding.insert("verifiedAt".to_string(), Value::String(probe_at_iso.to_string()));
+        binding.insert(
+            "verifiedDigest".to_string(),
+            state
+                .archive_digest
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
+        binding.insert(
+            "verifiedRelease".to_string(),
+            state
+                .ontology_release
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        if let Some(ref cand) = state.active_candidate_digest {
+            binding.insert(
+                "verifiedCandidateDigest".to_string(),
+                Value::String(cand.clone()),
+            );
+        }
+        checks.insert("_binding".to_string(), Value::Object(binding));
         return Some(ProbeRunResult {
             ok: true,
             health_status: "healthy".to_string(),
