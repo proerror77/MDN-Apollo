@@ -24,15 +24,102 @@ import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import {
+  extractFoundryEvolveProvenance,
+  extractFoundryHealthFields,
   extractTarGzSafe,
   foundryHttpJson,
   joinUrlPath,
   loadFoundryTargetConfig,
   parseFoundryOntologyPackage,
   pollFoundryHealth,
+  validateFoundryEvolveProvenance,
   validateSha256,
 } from '../foundry-descriptor.mjs';
 import { verifyFileSha256 } from '../launchd/launchd-helper.mjs';
+
+const SHA256_REGEX = /^[a-f0-9]{64}$/;
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function resolveEnvEvolveProvenance(env = process.env) {
+  if (!env || typeof env !== 'object') return null;
+  if (typeof env.MDN_EVOLVE_PROVENANCE_JSON === 'string' && env.MDN_EVOLVE_PROVENANCE_JSON.trim()) {
+    return validateFoundryEvolveProvenance(JSON.parse(env.MDN_EVOLVE_PROVENANCE_JSON));
+  }
+  if (env.MDN_EVOLVE_CANDIDATE_DIGEST) {
+    return validateFoundryEvolveProvenance({
+      candidate_digest: env.MDN_EVOLVE_CANDIDATE_DIGEST,
+      proposal_id: env.MDN_EVOLVE_PROPOSAL_ID,
+      eval_run_id: env.MDN_EVOLVE_EVAL_RUN_ID,
+      delivery_mode: env.MDN_EVOLVE_DELIVERY_MODE || 'artifact_backed',
+    });
+  }
+  return null;
+}
+
+function extractItemEvolveReadback(item) {
+  if (!isPlainObject(item)) return { active_candidate_digest: null, active_proposal_id: null, active_eval_run_id: null };
+  const prov = isPlainObject(item.evolve_provenance)
+    ? item.evolve_provenance
+    : (isPlainObject(item.evolveProvenance) ? item.evolveProvenance : null);
+  return {
+    active_candidate_digest:
+      item.active_candidate_digest ??
+      item.activeCandidateDigest ??
+      prov?.candidate_digest ??
+      prov?.candidateDigest ??
+      item.candidate_digest ??
+      item.candidateDigest ??
+      null,
+    active_proposal_id:
+      item.active_proposal_id ??
+      item.activeProposalId ??
+      prov?.proposal_id ??
+      prov?.proposalId ??
+      item.proposal_id ??
+      item.proposalId ??
+      null,
+    active_eval_run_id:
+      item.active_eval_run_id ??
+      item.activeEvalRunId ??
+      prov?.eval_run_id ??
+      prov?.evalRunId ??
+      item.eval_run_id ??
+      item.evalRunId ??
+      null,
+  };
+}
+
+function extractLiveEvolveReadback({ health, views = [], appliedComponents = [], pkg = null, productKind = 'solution' }) {
+  const fromHealth = {
+    active_candidate_digest: health?.activeCandidateDigest ?? null,
+    active_proposal_id: health?.activeProposalId ?? null,
+    active_eval_run_id: health?.activeEvalRunId ?? null,
+  };
+  let matchedItem = null;
+  if (productKind === 'overlay' || productKind === 'function') {
+    matchedItem = appliedComponents.find(c =>
+      isPlainObject(c) && (
+        (pkg?.componentId && (c.componentId === pkg.componentId || c.id === pkg.componentId || c.solution === pkg.componentId)) ||
+        c.kind === productKind
+      ),
+    ) ?? appliedComponents[0] ?? null;
+  } else {
+    matchedItem = views.find(v =>
+      isPlainObject(v) && (
+        (pkg?.solution && (v.solution === pkg.solution || v.solutionId === pkg.solution || v.name === pkg.solution))
+      ),
+    ) ?? views[0] ?? null;
+  }
+  const fromItem = extractItemEvolveReadback(matchedItem);
+  return {
+    active_candidate_digest: fromHealth.active_candidate_digest ?? fromItem.active_candidate_digest ?? null,
+    active_proposal_id: fromHealth.active_proposal_id ?? fromItem.active_proposal_id ?? null,
+    active_eval_run_id: fromHealth.active_eval_run_id ?? fromItem.active_eval_run_id ?? null,
+  };
+}
 
 function writeJsonAtomic(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -88,8 +175,38 @@ async function fetchControlPlaneViews(inst, config) {
   };
 }
 
-function matchesInstalledState({ pkg, digest, health, views, appliedComponents }) {
+function matchesInstalledState({
+  pkg,
+  digest,
+  health,
+  views,
+  appliedComponents,
+  evolveProvenance = null,
+  requireLiveCandidateDigest = false,
+}) {
   if (!health?.ok) return false;
+
+  if (evolveProvenance) {
+    const liveProv = extractLiveEvolveReadback({
+      health,
+      views,
+      appliedComponents,
+      pkg,
+      productKind: pkg.kind,
+    });
+    if (requireLiveCandidateDigest && liveProv.active_candidate_digest !== evolveProvenance.candidate_digest) {
+      return false;
+    }
+    if (liveProv.active_candidate_digest && liveProv.active_candidate_digest !== evolveProvenance.candidate_digest) {
+      return false;
+    }
+    if (liveProv.active_proposal_id && liveProv.active_proposal_id !== evolveProvenance.proposal_id) {
+      return false;
+    }
+    if (liveProv.active_eval_run_id && liveProv.active_eval_run_id !== evolveProvenance.eval_run_id) {
+      return false;
+    }
+  }
 
   if (pkg.kind === 'overlay' || pkg.kind === 'function') {
     const compMatch = appliedComponents.some(c => {
@@ -161,28 +278,53 @@ function selectTargetInstances(config, { targetInstance = null, env = process.en
   return withControlPlane;
 }
 
-async function applyToInstance(inst, pkg, digest, migrationMode, config) {
+async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveProvenance = null, { isRollback = false } = {}) {
   const authToken = inst.authToken ?? config.authToken;
   const authHeader = config.authHeader;
   const healthUrl = inst.healthUrl || joinUrlPath(inst.controlPlaneUrl, config.endpoints.health);
 
-  // 1. Preflight health check
-  const preHealth = await pollFoundryHealth(healthUrl, {
-    authToken,
-    authHeader,
-    timeoutMs: Math.min(config.healthTimeoutMs, 10_000),
-    pollIntervalMs: config.healthPollIntervalMs,
-  });
-  const preViews = await fetchControlPlaneViews(inst, config);
+  // 1. Preflight health check (during rollback, an unhealthy currently-active release MUST NOT block restoring the prior release)
+  let preHealth = null;
+  let preViews = null;
+  if (isRollback) {
+    try {
+      const quickRes = await foundryHttpJson(healthUrl, {
+        authToken,
+        authHeader,
+        timeoutMs: Math.min(config.healthTimeoutMs, 2_000),
+      });
+      if (quickRes.ok) {
+        const parsed = extractFoundryHealthFields(quickRes.json);
+        if (parsed.ok) {
+          preHealth = parsed;
+          preViews = await fetchControlPlaneViews(inst, config);
+        }
+      }
+    } catch {
+      // Best-effort preflight during rollback; post-rollback health check in step 4 remains fail-closed.
+    }
+  } else {
+    preHealth = await pollFoundryHealth(healthUrl, {
+      authToken,
+      authHeader,
+      timeoutMs: Math.min(config.healthTimeoutMs, 10_000),
+      pollIntervalMs: config.healthPollIntervalMs,
+    });
+    preViews = await fetchControlPlaneViews(inst, config);
+  }
 
   // 2. Idempotency check
   if (
+    preHealth &&
+    preViews &&
     matchesInstalledState({
       pkg,
       digest,
       health: preHealth,
       views: preViews.installedSolutionViews,
       appliedComponents: preViews.appliedComponents,
+      evolveProvenance,
+      requireLiveCandidateDigest: Boolean(evolveProvenance),
     })
   ) {
     return {
@@ -197,6 +339,14 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
 
   // 3. Execute Foundry HTTP control-plane operation
   const idempotencyHeaders = { 'idempotency-key': digest };
+  const provenancePayloadFields = evolveProvenance
+    ? {
+      evolve_provenance: evolveProvenance,
+      candidate_digest: evolveProvenance.candidate_digest,
+      proposal_id: evolveProvenance.proposal_id,
+      eval_run_id: evolveProvenance.eval_run_id,
+    }
+    : {};
   let applyResponse;
   if (pkg.operation === 'activate_candidate_bundle') {
     if (pkg.bundleId && pkg.raw?.skipGateEvaluation !== true) {
@@ -213,6 +363,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
           solution: pkg.solution,
           solutionVersion: pkg.solutionVersion,
           definitionDigest: pkg.definitionDigest,
+          ...provenancePayloadFields,
         },
       });
       if (!gateRes.ok && gateRes.status !== 404 && gateRes.status !== 405) {
@@ -237,6 +388,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
         definitionDigest: pkg.definitionDigest,
         ontologyRelease: pkg.ontologyRelease,
         migrationMode,
+        ...provenancePayloadFields,
         payload: pkg.payload,
       },
     });
@@ -257,6 +409,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
         overlayDigest: pkg.overlayDigest ?? (pkg.kind === 'overlay' ? digest : null),
         overlayConfigDigest: pkg.overlayConfigDigest,
         migrationMode,
+        ...provenancePayloadFields,
         payload: pkg.payload,
       },
     });
@@ -275,6 +428,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
         definitionDigest: pkg.definitionDigest,
         ontologyRelease: pkg.ontologyRelease,
         migrationMode,
+        ...provenancePayloadFields,
         payload: pkg.payload,
       },
     });
@@ -293,6 +447,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
         definitionDigest: pkg.definitionDigest,
         ontologyRelease: pkg.ontologyRelease,
         migrationMode,
+        ...provenancePayloadFields,
         payload: pkg.payload,
       },
     });
@@ -317,13 +472,14 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
     pollIntervalMs: config.healthPollIntervalMs,
     expectedDefinitionDigest: pkg.definitionDigest,
     expectedOntologyRelease: pkg.ontologyRelease,
+    expectedCandidateDigest: evolveProvenance?.candidate_digest ?? null,
   });
   const postViews = await fetchControlPlaneViews(inst, config);
 
   const hasLiveCheckData =
     postViews.viewsAvailable ||
     postViews.componentsAvailable ||
-    Boolean(pkg.definitionDigest || pkg.overlayDigest || pkg.ontologyRelease);
+    Boolean(pkg.definitionDigest || pkg.overlayDigest || pkg.ontologyRelease || evolveProvenance?.candidate_digest);
 
   if (
     hasLiveCheckData &&
@@ -333,6 +489,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
       health: postHealth,
       views: postViews.installedSolutionViews,
       appliedComponents: postViews.appliedComponents,
+      evolveProvenance,
     })
   ) {
     throw new Error(
@@ -352,6 +509,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config) {
 }
 
 function buildOntologyReceipt({
+  op = 'apply',
   target,
   digest,
   productKind,
@@ -359,11 +517,33 @@ function buildOntologyReceipt({
   migrationMode,
   instanceResults,
   previousState,
+  evolveProvenance = null,
 }) {
   const primary = Object.values(instanceResults)[0] ?? null;
   const liveHealth = primary?.health ?? null;
   const liveViews = primary?.installedSolutionViews ?? [];
   const liveApplied = primary?.appliedComponents ?? [];
+  const liveEvolve = extractLiveEvolveReadback({
+    health: liveHealth,
+    views: liveViews,
+    appliedComponents: liveApplied,
+    pkg,
+    productKind,
+  });
+  const isMainSolution = productKind === 'solution';
+  const prevMatchesDigest = Boolean(previousState && previousState.digest === digest);
+  const canInheritPrevProv = (!isMainSolution || (op === 'verify' && prevMatchesDigest));
+  const activeCandidateDigest = liveEvolve.active_candidate_digest
+    ?? evolveProvenance?.candidate_digest
+    ?? (canInheritPrevProv ? (previousState?.active_candidate_digest ?? null) : null);
+  const activeProposalId = liveEvolve.active_proposal_id
+    ?? evolveProvenance?.proposal_id
+    ?? (canInheritPrevProv ? (previousState?.active_proposal_id ?? null) : null);
+  const activeEvalRunId = liveEvolve.active_eval_run_id
+    ?? evolveProvenance?.eval_run_id
+    ?? (canInheritPrevProv ? (previousState?.active_eval_run_id ?? null) : null);
+  const effectiveEvolveProvenance = evolveProvenance
+    ?? (canInheritPrevProv ? (previousState?.evolve_provenance ?? null) : null);
 
   const matchedOverlayComp = liveApplied.find(c => c && (c.kind === 'overlay' || c.overlayDigest));
   const matchedFuncComp = liveApplied.find(c => c && (c.kind === 'function' || c.functionDigest));
@@ -418,12 +598,17 @@ function buildOntologyReceipt({
       ...(liveDefinitionDigest ? { definitionDigest: liveDefinitionDigest } : {}),
       ...(pkg.kind === 'overlay' && liveOverlayDigest ? { overlayDigest: liveOverlayDigest } : {}),
       ...(pkg.kind === 'overlay' && liveOverlayConfigDigest ? { overlayConfigDigest: liveOverlayConfigDigest } : {}),
+      ...(activeCandidateDigest ? { active_candidate_digest: activeCandidateDigest } : {}),
+      ...(activeProposalId ? { active_proposal_id: activeProposalId } : {}),
+      ...(activeEvalRunId ? { active_eval_run_id: activeEvalRunId } : {}),
+      ...(effectiveEvolveProvenance ? { evolve_provenance: effectiveEvolveProvenance } : {}),
     };
   }
   for (const c of liveApplied) {
     if (!c || typeof c !== 'object') continue;
     const key = c.componentId ?? c.solution ?? c.name ?? c.id;
     if (!key) continue;
+    const cEvolve = extractItemEvolveReadback(c);
     components[key] = {
       ...(components[key] ?? {}),
       kind: c.kind ?? components[key]?.kind ?? 'overlay',
@@ -431,10 +616,12 @@ function buildOntologyReceipt({
       ...(c.archiveDigest ?? c.digest ? { archiveDigest: c.archiveDigest ?? c.digest } : {}),
       ...(c.overlayDigest ? { overlayDigest: c.overlayDigest } : {}),
       ...(c.overlayConfigDigest ? { overlayConfigDigest: c.overlayConfigDigest } : {}),
+      ...(cEvolve.active_candidate_digest ? { active_candidate_digest: cEvolve.active_candidate_digest } : {}),
+      ...(cEvolve.active_proposal_id ? { active_proposal_id: cEvolve.active_proposal_id } : {}),
+      ...(cEvolve.active_eval_run_id ? { active_eval_run_id: cEvolve.active_eval_run_id } : {}),
     };
   }
 
-  const isMainSolution = productKind === 'solution';
   const installation = {
     ...(previousState && typeof previousState === 'object' ? previousState : {}),
     instance: target,
@@ -464,6 +651,10 @@ function buildOntologyReceipt({
     ...(liveOverlayDigest ? { overlayDigest: liveOverlayDigest } : {}),
     ...(liveOverlayConfigDigest ? { overlayConfigDigest: liveOverlayConfigDigest } : {}),
     ...(liveFunctionDigest ? { functionDigest: liveFunctionDigest } : {}),
+    active_candidate_digest: activeCandidateDigest,
+    active_proposal_id: activeProposalId,
+    active_eval_run_id: activeEvalRunId,
+    ...(effectiveEvolveProvenance ? { evolve_provenance: effectiveEvolveProvenance } : {}),
     migrationMode,
     installedSolutionViews: liveViews,
     appliedComponents: liveApplied,
@@ -475,6 +666,9 @@ function buildOntologyReceipt({
     },
     blockedReason: null,
   };
+  if (!effectiveEvolveProvenance) {
+    delete installation.evolve_provenance;
+  }
 
   return {
     target,
@@ -494,6 +688,8 @@ export async function runFoundryOntologyRollout({
   migrationMode = 'online',
   productKind = 'solution',
   configPath = null,
+  evolveProvenance = null,
+  isRollback = undefined,
   env = process.env,
 }) {
   if (op !== 'apply' && op !== 'verify') {
@@ -537,15 +733,51 @@ export async function runFoundryOntologyRollout({
       throw new Error('Foundry ontology apply requires an archive path or package directory');
     }
 
+    const optProv = evolveProvenance ? validateFoundryEvolveProvenance(evolveProvenance) : null;
+    const envProv = resolveEnvEvolveProvenance(env);
+    const pkgProv = pkg?.evolveProvenance ?? null;
+    const externalProv = optProv ?? envProv ?? null;
+    if (optProv && envProv && JSON.stringify(optProv) !== JSON.stringify(envProv)) {
+      throw new Error('Conflicting evolve_provenance between options and MDN_EVOLVE_* environment');
+    }
+    if (externalProv && pkgProv && JSON.stringify(externalProv) !== JSON.stringify(pkgProv)) {
+      throw new Error('Evolve provenance mismatch between directive/environment and verified Foundry ontology package');
+    }
+    const effectiveEvolveProvenance = externalProv ?? pkgProv ?? null;
+    if (op === 'apply' && effectiveEvolveProvenance?.delivery_mode === 'artifact_backed') {
+      const cd = effectiveEvolveProvenance.candidate_digest;
+      const matchedPkg =
+        cd === cleanDigest ||
+        cd === pkg?.candidateDigest ||
+        cd === pkg?.definitionDigest ||
+        cd === pkg?.overlayDigest;
+      if (!matchedPkg) {
+        throw new Error(
+          `Fail-closed digest integrity violation: artifact_backed evolve_provenance.candidate_digest (${cd}) does not match verified package archive (${cleanDigest}) or attested manifest digests`,
+        );
+      }
+    }
+
     const instances = selectTargetInstances(config, {
       targetInstance: pkg?.targetInstance ?? null,
       env,
     });
 
+    const effectiveIsRollback = isRollback === undefined
+      ? (env?.MDN_ROLLBACK === 'true' || env?.MDN_ROLLBACK === '1')
+      : Boolean(isRollback);
     const instanceResults = {};
     if (op === 'apply') {
       for (const inst of instances) {
-        instanceResults[inst.name] = await applyToInstance(inst, pkg, cleanDigest, migrationMode, config);
+        instanceResults[inst.name] = await applyToInstance(
+          inst,
+          pkg,
+          cleanDigest,
+          migrationMode,
+          config,
+          effectiveEvolveProvenance,
+          { isRollback: effectiveIsRollback },
+        );
       }
     } else {
       for (const inst of instances) {
@@ -559,25 +791,39 @@ export async function runFoundryOntologyRollout({
           pollIntervalMs: config.healthPollIntervalMs,
           expectedDefinitionDigest: pkg?.definitionDigest ?? null,
           expectedOntologyRelease: pkg?.ontologyRelease ?? null,
+          expectedCandidateDigest: effectiveEvolveProvenance?.candidate_digest ?? null,
         });
         const liveViews = await fetchControlPlaneViews(inst, config);
 
         // Verify requested digest is reflected in live views/components/health when verifying
         const knownComps = Object.values(previousState?.components ?? {});
+        const liveProv = extractLiveEvolveReadback({
+          health: liveHealth,
+          views: liveViews.installedSolutionViews,
+          appliedComponents: liveViews.appliedComponents,
+          pkg,
+          productKind: pkg?.kind ?? productKind,
+        });
+        const candidateMatches = !effectiveEvolveProvenance
+          || !liveProv.active_candidate_digest
+          || liveProv.active_candidate_digest === effectiveEvolveProvenance.candidate_digest;
         const matchedLive =
-          (pkg && matchesInstalledState({
-            pkg,
-            digest: cleanDigest,
-            health: liveHealth,
-            views: liveViews.installedSolutionViews,
-            appliedComponents: liveViews.appliedComponents,
-          })) ||
-          liveHealth.overlayDigest === cleanDigest ||
-          liveHealth.definitionDigest === cleanDigest ||
-          liveViews.installedSolutionViews.some(v => v && (v.archiveDigest === cleanDigest || v.digest === cleanDigest)) ||
-          liveViews.appliedComponents.some(c => c && (c.archiveDigest === cleanDigest || c.digest === cleanDigest || c.overlayDigest === cleanDigest || c.functionDigest === cleanDigest)) ||
-          (previousState?.digest === cleanDigest && liveHealth.ok) ||
-          (knownComps.some(c => c && c.archiveDigest === cleanDigest) && liveHealth.ok);
+          candidateMatches && (
+            (pkg && matchesInstalledState({
+              pkg,
+              digest: cleanDigest,
+              health: liveHealth,
+              views: liveViews.installedSolutionViews,
+              appliedComponents: liveViews.appliedComponents,
+              evolveProvenance: effectiveEvolveProvenance,
+            })) ||
+            liveHealth.overlayDigest === cleanDigest ||
+            liveHealth.definitionDigest === cleanDigest ||
+            liveViews.installedSolutionViews.some(v => v && (v.archiveDigest === cleanDigest || v.digest === cleanDigest)) ||
+            liveViews.appliedComponents.some(c => c && (c.archiveDigest === cleanDigest || c.digest === cleanDigest || c.overlayDigest === cleanDigest || c.functionDigest === cleanDigest)) ||
+            (previousState?.digest === cleanDigest && liveHealth.ok) ||
+            (knownComps.some(c => c && c.archiveDigest === cleanDigest) && liveHealth.ok)
+          );
 
         if (!matchedLive) {
           throw new Error(
@@ -595,6 +841,7 @@ export async function runFoundryOntologyRollout({
     }
 
     const receipt = buildOntologyReceipt({
+      op,
       target: effectiveTarget,
       digest: cleanDigest,
       productKind: pkg?.kind ?? productKind,
@@ -602,6 +849,7 @@ export async function runFoundryOntologyRollout({
       migrationMode,
       instanceResults,
       previousState,
+      evolveProvenance: effectiveEvolveProvenance,
     });
     mkdirSync(config.stateDir, { recursive: true });
     writeJsonAtomic(stateFile, receipt.installation);
@@ -611,6 +859,272 @@ export async function runFoundryOntologyRollout({
       rmSync(tempExtractDir, { recursive: true, force: true });
     }
   }
+}
+
+/**
+ * Verifies live candidate delivery convergence against either:
+ * 1. A supplied Hub installation status / Spoke report / Foundry rollout receipt object, OR
+ * 2. Live Foundry HTTP runtime readback (`/health` + `/ontology/services/installed_solution_views`
+ *    + `/ontology/services/applied_components`) across all configured target instances.
+ *
+ * Returns `{ matched: true, ... }` ONLY when live runtime readback proves the running, healthy
+ * release matches the exact evaluated & approved candidate (and `expectedReleaseVersion` if given).
+ */
+export async function verifyCandidateDeliveryConvergence({
+  expectedCandidateDigest = null,
+  expected_candidate_digest = null,
+  expectedReleaseVersion = null,
+  expected_release_version = null,
+  expectedProposalId = null,
+  expected_proposal_id = null,
+  expectedEvalRunId = null,
+  expected_eval_run_id = null,
+  expectedArchiveDigest = null,
+  expected_archive_digest = null,
+  installationStatus = null,
+  status = null,
+  receipt = null,
+  report = null,
+  target = null,
+  targetInstance = null,
+  configPath = null,
+  env = process.env,
+} = {}) {
+  const wantCandidateDigest = expectedCandidateDigest ?? expected_candidate_digest ?? null;
+  const wantReleaseVersion = expectedReleaseVersion ?? expected_release_version ?? null;
+  const wantProposalId = expectedProposalId ?? expected_proposal_id ?? null;
+  const wantEvalRunId = expectedEvalRunId ?? expected_eval_run_id ?? null;
+  const wantArchiveDigest = expectedArchiveDigest ?? expected_archive_digest ?? null;
+
+  const expected = {
+    candidate_digest: wantCandidateDigest,
+    release_version: wantReleaseVersion ?? null,
+    ...(wantProposalId ? { proposal_id: wantProposalId } : {}),
+    ...(wantEvalRunId ? { eval_run_id: wantEvalRunId } : {}),
+    ...(wantArchiveDigest ? { archive_digest: wantArchiveDigest } : {}),
+  };
+
+  if (typeof wantCandidateDigest !== 'string' || !SHA256_REGEX.test(wantCandidateDigest)) {
+    return {
+      matched: false,
+      reasons: ['invalid_expected_candidate_digest'],
+      expected,
+      observed: null,
+    };
+  }
+
+  const providedSource = installationStatus ?? status ?? report ?? receipt ?? null;
+  if (providedSource !== null) {
+    const reasons = [];
+    if (!isPlainObject(providedSource)) {
+      return { matched: false, reasons: ['missing_live_readback'], expected, observed: null };
+    }
+
+    let actual = null;
+    let healthStatus = 'unknown';
+    let blockedReason = null;
+    let lastVerifiedAt = null;
+    let drift = null;
+    let paused = false;
+    let isHubStatus = false;
+    let activeCandidateDigest = null;
+    let activeProposalId = null;
+    let activeEvalRunId = null;
+    let releaseVersion = null;
+    let ontologyRelease = null;
+    let archiveDigest = null;
+
+    if (isPlainObject(providedSource.installation)) {
+      const inst = providedSource.installation;
+      actual = inst;
+      activeCandidateDigest = inst.active_candidate_digest ?? inst.evolve_provenance?.candidate_digest ?? null;
+      activeProposalId = inst.active_proposal_id ?? inst.evolve_provenance?.proposal_id ?? null;
+      activeEvalRunId = inst.active_eval_run_id ?? inst.evolve_provenance?.eval_run_id ?? null;
+      releaseVersion = inst.solutionVersion ?? null;
+      ontologyRelease = inst.ontologyRelease ?? inst.release ?? null;
+      archiveDigest = inst.digest ?? providedSource.digest ?? null;
+      healthStatus = inst.health?.status ?? 'unknown';
+      lastVerifiedAt = inst.health?.lastVerifiedAt ?? inst.lastVerifiedAt ?? null;
+      blockedReason = inst.blockedReason ?? null;
+    } else if (Object.prototype.hasOwnProperty.call(providedSource, 'drift') || Object.prototype.hasOwnProperty.call(providedSource, 'desired')) {
+      isHubStatus = true;
+      actual = isPlainObject(providedSource.actual) ? providedSource.actual : null;
+      drift = providedSource.drift ?? null;
+      paused = Boolean(providedSource.paused);
+      healthStatus = providedSource.healthStatus ?? 'unknown';
+      lastVerifiedAt = providedSource.lastVerifiedAt ?? providedSource.lastSuccessfulProbeAt ?? null;
+      blockedReason = providedSource.blockedReason ?? null;
+      activeCandidateDigest = providedSource.active_candidate_digest ?? actual?.active_candidate_digest ?? actual?.evolve_provenance?.candidate_digest ?? null;
+      activeProposalId = providedSource.active_proposal_id ?? actual?.active_proposal_id ?? actual?.evolve_provenance?.proposal_id ?? null;
+      activeEvalRunId = providedSource.active_eval_run_id ?? actual?.active_eval_run_id ?? actual?.evolve_provenance?.eval_run_id ?? null;
+      releaseVersion = actual?.solutionVersion ?? null;
+      ontologyRelease = actual?.ontologyRelease ?? null;
+      archiveDigest = actual?.archiveDigest ?? null;
+    } else if (providedSource.format === 'mdn-fleet-report-v1' && isPlainObject(providedSource.actual)) {
+      actual = providedSource.actual;
+      healthStatus = providedSource.health?.status ?? 'unknown';
+      lastVerifiedAt = providedSource.health?.lastVerifiedAt ?? null;
+      blockedReason = providedSource.blockedReason ?? null;
+      activeCandidateDigest = actual.active_candidate_digest ?? actual.evolve_provenance?.candidate_digest ?? null;
+      activeProposalId = actual.active_proposal_id ?? actual.evolve_provenance?.proposal_id ?? null;
+      activeEvalRunId = actual.active_eval_run_id ?? actual.evolve_provenance?.eval_run_id ?? null;
+      releaseVersion = actual.solutionVersion ?? null;
+      ontologyRelease = actual.ontologyRelease ?? null;
+      archiveDigest = actual.archiveDigest ?? null;
+    } else {
+      actual = providedSource;
+      activeCandidateDigest = providedSource.active_candidate_digest ?? providedSource.evolve_provenance?.candidate_digest ?? null;
+      activeProposalId = providedSource.active_proposal_id ?? providedSource.evolve_provenance?.proposal_id ?? null;
+      activeEvalRunId = providedSource.active_eval_run_id ?? providedSource.evolve_provenance?.eval_run_id ?? null;
+      releaseVersion = providedSource.solutionVersion ?? null;
+      ontologyRelease = providedSource.ontologyRelease ?? providedSource.release ?? null;
+      archiveDigest = providedSource.digest ?? providedSource.archiveDigest ?? null;
+      healthStatus = providedSource.health?.status ?? providedSource.healthStatus ?? 'unknown';
+      lastVerifiedAt = providedSource.health?.lastVerifiedAt ?? providedSource.lastVerifiedAt ?? null;
+      blockedReason = providedSource.blockedReason ?? null;
+    }
+
+    if (!actual) reasons.push('no_live_report');
+    if (paused) reasons.push('installation_paused');
+    if (drift === 'recalled') reasons.push('release_recalled');
+    if (isHubStatus && drift && drift !== 'in_sync') reasons.push(`drift_not_in_sync:${drift}`);
+    if (healthStatus !== 'healthy') reasons.push(`health_not_healthy:${healthStatus}`);
+    if (blockedReason) reasons.push(`installation_blocked:${blockedReason}`);
+    if (!lastVerifiedAt) reasons.push('not_verified');
+    if (!activeCandidateDigest) reasons.push('missing_active_candidate_digest');
+    else if (activeCandidateDigest !== wantCandidateDigest) reasons.push('candidate_digest_mismatch');
+    if (wantReleaseVersion && releaseVersion !== String(wantReleaseVersion).trim() && ontologyRelease !== String(wantReleaseVersion).trim()) {
+      reasons.push('release_version_mismatch');
+    }
+    if (wantProposalId && activeProposalId !== String(wantProposalId).trim()) {
+      reasons.push('proposal_id_mismatch');
+    }
+    if (wantEvalRunId && activeEvalRunId !== String(wantEvalRunId).trim()) {
+      reasons.push('eval_run_id_mismatch');
+    }
+    if (wantArchiveDigest && archiveDigest !== String(wantArchiveDigest).trim()) {
+      reasons.push('archive_digest_mismatch');
+    }
+
+    return {
+      matched: reasons.length === 0,
+      reasons,
+      expected,
+      observed: {
+        active_candidate_digest: activeCandidateDigest,
+        active_proposal_id: activeProposalId,
+        active_eval_run_id: activeEvalRunId,
+        release_version: releaseVersion,
+        ontology_release: ontologyRelease,
+        archive_digest: archiveDigest,
+        health_status: healthStatus,
+        drift,
+        blocked_reason: blockedReason,
+        last_verified_at: lastVerifiedAt,
+      },
+    };
+  }
+
+  // Live Foundry HTTP runtime readback across all configured instances
+  const config = loadFoundryTargetConfig({ configPath, target, env });
+  const instances = selectTargetInstances(config, { targetInstance, env });
+  const reasons = [];
+  const instanceChecks = {};
+  let primaryObserved = null;
+
+  for (const inst of instances) {
+    const authToken = inst.authToken ?? config.authToken;
+    const authHeader = config.authHeader;
+    const healthUrl = inst.healthUrl || joinUrlPath(inst.controlPlaneUrl, config.endpoints.health);
+    const instReasons = [];
+
+    let healthFields = null;
+    try {
+      const res = await foundryHttpJson(healthUrl, {
+        method: 'GET',
+        authToken,
+        authHeader,
+        timeoutMs: Math.min(config.healthTimeoutMs, 10_000),
+      });
+      if (!res.ok) {
+        instReasons.push(`health_http_${res.status}`);
+      } else {
+        healthFields = extractFoundryHealthFields(res.json);
+        if (!healthFields.ok) {
+          instReasons.push(`health_not_healthy:${healthFields.status}`);
+        }
+      }
+    } catch (err) {
+      instReasons.push(`health_unreachable:${err.message}`);
+    }
+
+    const viewsData = await fetchControlPlaneViews(inst, config);
+    const liveEvolve = extractLiveEvolveReadback({
+      health: healthFields,
+      views: viewsData.installedSolutionViews,
+      appliedComponents: viewsData.appliedComponents,
+      pkg: null,
+      productKind: 'solution',
+    });
+    const firstView = viewsData.installedSolutionViews[0] ?? null;
+    const firstComp = viewsData.appliedComponents[0] ?? null;
+    const obsReleaseVersion = firstView?.solutionVersion ?? firstView?.version ?? firstComp?.version ?? null;
+    const obsOntologyRelease = healthFields?.ontologyRelease ?? firstView?.ontologyRelease ?? firstView?.release ?? null;
+    const obsArchiveDigest = firstView?.archiveDigest ?? firstView?.digest ?? firstComp?.archiveDigest ?? null;
+
+    if (!liveEvolve.active_candidate_digest) {
+      instReasons.push('missing_active_candidate_digest');
+    } else if (liveEvolve.active_candidate_digest !== wantCandidateDigest) {
+      instReasons.push('candidate_digest_mismatch');
+    }
+    if (wantReleaseVersion) {
+      const wantVer = String(wantReleaseVersion).trim();
+      const matchedVer =
+        obsReleaseVersion === wantVer ||
+        obsOntologyRelease === wantVer ||
+        viewsData.installedSolutionViews.some(v => v && (v.solutionVersion === wantVer || v.version === wantVer || v.ontologyRelease === wantVer)) ||
+        viewsData.appliedComponents.some(c => c && (c.version === wantVer || c.solutionVersion === wantVer));
+      if (!matchedVer) {
+        instReasons.push('release_version_mismatch');
+      }
+    }
+    if (wantProposalId && liveEvolve.active_proposal_id !== String(wantProposalId).trim()) {
+      instReasons.push('proposal_id_mismatch');
+    }
+    if (wantEvalRunId && liveEvolve.active_eval_run_id !== String(wantEvalRunId).trim()) {
+      instReasons.push('eval_run_id_mismatch');
+    }
+    if (wantArchiveDigest && obsArchiveDigest !== String(wantArchiveDigest).trim()) {
+      instReasons.push('archive_digest_mismatch');
+    }
+
+    const observed = {
+      active_candidate_digest: liveEvolve.active_candidate_digest,
+      active_proposal_id: liveEvolve.active_proposal_id,
+      active_eval_run_id: liveEvolve.active_eval_run_id,
+      release_version: obsReleaseVersion,
+      ontology_release: obsOntologyRelease,
+      archive_digest: obsArchiveDigest,
+      health_status: healthFields?.ok ? 'healthy' : (healthFields?.status ?? 'unhealthy'),
+    };
+    if (!primaryObserved) primaryObserved = observed;
+    instanceChecks[inst.name] = {
+      matched: instReasons.length === 0,
+      reasons: instReasons,
+      observed,
+    };
+    for (const r of instReasons) {
+      reasons.push(`${inst.name}:${r}`);
+    }
+  }
+
+  return {
+    matched: reasons.length === 0,
+    reasons,
+    expected,
+    observed: primaryObserved,
+    instances: instanceChecks,
+  };
 }
 
 async function runCli() {

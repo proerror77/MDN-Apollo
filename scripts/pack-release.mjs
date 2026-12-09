@@ -89,6 +89,7 @@ export function packRelease(options = {}) {
   const coreFiles = [
     'LICENSE',
     'deploy.mjs',
+    'evolve-provenance.mjs',
     'fleet-store.mjs',
     'fleet.mjs',
     'pg-fleet.mjs',

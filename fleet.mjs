@@ -9,17 +9,21 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
 import {
+  assertExpectedCandidateDigestPrecondition,
   assertImmutableReleaseMetadata,
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
   evaluateCompatibility,
+  extractExpectedCandidateDigest,
+  inspectReleaseArchiveProvenanceSync,
   normalizeReleaseRegistrationInput,
   optionalDigest,
   requireChannel,
   requireDigest,
   requireId,
   requireSpokeSignatureError,
+  resolveActiveEvolveReadback,
   resolveInstalledAgentsVersion,
   resolveInstalledFoundryVersion,
   verifyAuditRows,
@@ -94,6 +98,7 @@ function openFleetDb(dbPath) {
       migration_json TEXT,
       signature_json TEXT,
       oci_image TEXT,
+      evolve_provenance_json TEXT,
       registered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS fleet_releases_solution ON fleet_releases(solution, channel, registered_at DESC);
@@ -145,6 +150,7 @@ function openFleetDb(dbPath) {
       solution TEXT NOT NULL,
       solution_version TEXT NOT NULL,
       archive_digest TEXT NOT NULL,
+      expected_candidate_digest TEXT,
       channel TEXT,
       stage TEXT,
       batch_sizes_json TEXT NOT NULL,
@@ -298,6 +304,14 @@ function openFleetDb(dbPath) {
   }
   if (!relCols.has('oci_image')) {
     db.exec('ALTER TABLE fleet_releases ADD COLUMN oci_image TEXT');
+  }
+  if (!relCols.has('evolve_provenance_json')) {
+    db.exec('ALTER TABLE fleet_releases ADD COLUMN evolve_provenance_json TEXT');
+  }
+
+  const waveCols = new Set(db.prepare('PRAGMA table_info(fleet_waves)').all().map(col => col.name));
+  if (!waveCols.has('expected_candidate_digest')) {
+    db.exec('ALTER TABLE fleet_waves ADD COLUMN expected_candidate_digest TEXT');
   }
 
   const repCols = new Set(db.prepare('PRAGMA table_info(fleet_reports)').all().map(col => col.name));
@@ -631,6 +645,9 @@ export class FleetRegistry {
       : (this._getActiveRecall(row.archive_digest)?.reason ?? null);
     const signature = row.signature_json ? JSON.parse(row.signature_json) : null;
     const ociImage = row.oci_image ?? signature?.ociImage ?? null;
+    const evolveProvenance = row.evolve_provenance_json
+      ? JSON.parse(row.evolve_provenance_json)
+      : (signature?.evolve_provenance ?? null);
     return {
       archiveDigest: row.archive_digest,
       solution: row.solution,
@@ -642,6 +659,7 @@ export class FleetRegistry {
       dependencies: row.dependencies_json ? JSON.parse(row.dependencies_json) : {},
       compatibility: row.compatibility_json ? JSON.parse(row.compatibility_json) : null,
       migration: row.migration_json ? JSON.parse(row.migration_json) : null,
+      evolve_provenance: evolveProvenance,
       signature,
       signed: Boolean(signature?.signature?.value),
       registeredAt: row.registered_at,
@@ -670,7 +688,17 @@ export class FleetRegistry {
         : this.publisherPublicKeys;
     }
 
-    const normalized = normalizeReleaseRegistrationInput(input, { mustSign, verifierKey });
+    const expectedDigestForInspect = signatureEnvelope?.archiveDigest ?? input.archiveDigest ?? null;
+    const archiveManifestAttestation = input._verifiedArchiveManifestAttestation
+      ?? (input.archivePath && expectedDigestForInspect
+        ? inspectReleaseArchiveProvenanceSync(input.archivePath, expectedDigestForInspect)
+        : null);
+
+    const normalized = normalizeReleaseRegistrationInput(input, {
+      mustSign,
+      verifierKey,
+      archiveManifestAttestation,
+    });
     const {
       archiveDigest,
       solution,
@@ -682,6 +710,7 @@ export class FleetRegistry {
       dependencies,
       compatibility,
       migration,
+      evolveProvenance,
     } = normalized;
 
     return transaction(this.db, () => {
@@ -690,11 +719,12 @@ export class FleetRegistry {
       this.db.prepare(`
         INSERT INTO fleet_releases (
           archive_digest, solution, solution_version, kind, channel, foundry_version,
-          dependencies_json, compatibility_json, migration_json, signature_json, oci_image
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          dependencies_json, compatibility_json, migration_json, signature_json, oci_image, evolve_provenance_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(archive_digest) DO UPDATE SET
           signature_json = COALESCE(excluded.signature_json, fleet_releases.signature_json),
-          oci_image = COALESCE(excluded.oci_image, fleet_releases.oci_image)
+          oci_image = COALESCE(excluded.oci_image, fleet_releases.oci_image),
+          evolve_provenance_json = COALESCE(excluded.evolve_provenance_json, fleet_releases.evolve_provenance_json)
       `).run(
         archiveDigest,
         solution,
@@ -707,6 +737,7 @@ export class FleetRegistry {
         migration ? JSON.stringify(migration) : null,
         signatureEnvelope ? JSON.stringify(signatureEnvelope) : null,
         ociImage,
+        evolveProvenance ? JSON.stringify(evolveProvenance) : null,
       );
       const effectiveChannel = existing ? existing.channel : channel;
       this._emitEvent(
@@ -718,6 +749,7 @@ export class FleetRegistry {
           solutionVersion,
           kind,
           ...(ociImage ? { ociImage } : {}),
+          ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
           channel: effectiveChannel,
           foundryVersion,
           signed: Boolean(signatureEnvelope),
@@ -755,7 +787,14 @@ export class FleetRegistry {
     }
     if (clauses.length) sql += ' WHERE ' + clauses.join(' AND ');
     sql += ' ORDER BY rel.registered_at DESC, rel.archive_digest';
-    return this.db.prepare(sql).all(...params).map(row => this._formatRelease(row, row.active_recall_reason ?? null));
+    let results = this.db.prepare(sql).all(...params).map(row => this._formatRelease(row, row.active_recall_reason ?? null));
+    const candFilter = filter.candidate_digest ?? filter.candidateDigest ?? null;
+    const propFilter = filter.proposal_id ?? filter.proposalId ?? null;
+    const evalFilter = filter.eval_run_id ?? filter.evalRunId ?? null;
+    if (candFilter) results = results.filter(r => r.evolve_provenance?.candidate_digest === candFilter);
+    if (propFilter) results = results.filter(r => r.evolve_provenance?.proposal_id === propFilter);
+    if (evalFilter) results = results.filter(r => r.evolve_provenance?.eval_run_id === evalFilter);
+    return results;
   }
 
   recallRelease(input) {
@@ -1160,6 +1199,7 @@ export class FleetRegistry {
       throw new Error('Invalid desiredSolutionVersion');
     }
     const desiredArchiveDigest = optionalDigest(input.desiredArchiveDigest);
+    const expectedCandidateDigest = extractExpectedCandidateDigest(input);
     return transaction(this.db, () => {
       const existing = this.db.prepare('SELECT installation_id FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!existing) throw new Error(`Unknown installation: ${installationId}`);
@@ -1169,12 +1209,25 @@ export class FleetRegistry {
           throw new Error(`Cannot set desired digest ${desiredArchiveDigest}: release is recalled (${recall.reason})`);
         }
       }
+      if (expectedCandidateDigest) {
+        const rel = desiredArchiveDigest ? this.getRelease(desiredArchiveDigest) : null;
+        assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, rel, desiredArchiveDigest);
+      }
       this.db.prepare(`
         UPDATE fleet_installations
         SET desired_solution_version = ?, desired_archive_digest = ?, failed_target_digest = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId);
-      this._emitEvent(installationId, 'desired_updated', { desiredSolutionVersion: input.desiredSolutionVersion.trim(), desiredArchiveDigest }, input.actor ?? 'operator');
+      this._emitEvent(
+        installationId,
+        'desired_updated',
+        {
+          desiredSolutionVersion: input.desiredSolutionVersion.trim(),
+          desiredArchiveDigest,
+          ...(expectedCandidateDigest ? { expected_candidate_digest: expectedCandidateDigest } : {}),
+        },
+        input.actor ?? 'operator',
+      );
       return this.statusOne(installationId);
     });
   }
@@ -1326,6 +1379,9 @@ export class FleetRegistry {
         (prevActual?.archiveDigest ?? null) === (report.actual.archiveDigest ?? null) &&
         (prevActual?.overlayDigest ?? null) === (report.actual.overlayDigest ?? null) &&
         (prevActual?.overlayConfigDigest ?? null) === (report.actual.overlayConfigDigest ?? null) &&
+        (prevActual?.active_candidate_digest ?? null) === (report.actual.active_candidate_digest ?? null) &&
+        (prevActual?.active_proposal_id ?? null) === (report.actual.active_proposal_id ?? null) &&
+        (prevActual?.active_eval_run_id ?? null) === (report.actual.active_eval_run_id ?? null) &&
         !report.health.checks?._rolloutInProgress,
       );
       const lastAuditMs = inst.last_audit_event_at_ms !== null && inst.last_audit_event_at_ms !== undefined
@@ -1549,7 +1605,11 @@ export class FleetRegistry {
       throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
     }
 
+    const expectedCandidateDigest = extractExpectedCandidateDigest(options);
     const digest = options.archiveDigest ?? entry.desired.archiveDigest ?? null;
+    if (expectedCandidateDigest && !digest) {
+      assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, null, null);
+    }
     if (digest) {
       requireDigest(digest);
       const recall = this._getActiveRecall(digest);
@@ -1575,7 +1635,11 @@ export class FleetRegistry {
         foundryVersion: options.releaseManifest.foundry?.version ?? null,
         compatibility: options.releaseManifest.compatibility ?? null,
         migration: options.releaseManifest.migration ?? null,
+        evolve_provenance: options.releaseManifest.evolve_provenance ?? null,
       } : null);
+      if (expectedCandidateDigest) {
+        assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, digest);
+      }
       if (options.solution && options.solution !== entry.desired.solution) {
         throw new Error(`Promotion blocked: solution ${options.solution} does not match installation solution ${entry.desired.solution}`);
       }
@@ -1603,6 +1667,7 @@ export class FleetRegistry {
               toVersion: releaseMeta.solutionVersion,
               archiveDigest: digest,
               ...(releaseMeta.ociImage ? { ociImage: releaseMeta.ociImage } : {}),
+              ...(releaseMeta.evolve_provenance ? { evolve_provenance: releaseMeta.evolve_provenance } : {}),
               migrationMode,
             }])
             : null);
@@ -1774,11 +1839,15 @@ export class FleetRegistry {
   planWave(options) {
     const solution = requireId(options.solution, 'solution');
     const archiveDigest = requireDigest(options.archiveDigest);
+    const expectedCandidateDigest = extractExpectedCandidateDigest(options);
     const recall = this._getActiveRecall(archiveDigest);
     if (recall) {
       throw new Error(`Cannot plan wave for recalled archive ${archiveDigest} (${recall.reason})`);
     }
     const releaseMeta = this.getRelease(archiveDigest);
+    if (expectedCandidateDigest) {
+      assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, archiveDigest);
+    }
     const channelFilter = options.channel ? requireChannel(options.channel) : null;
     const stageFilter = options.stage ? requireId(options.stage, 'stage') : null;
     const canaryLimit = Number.isInteger(options.canaryLimit) && options.canaryLimit >= 0 ? options.canaryLimit : 1;
@@ -1911,6 +1980,7 @@ export class FleetRegistry {
       solution: row.solution,
       solutionVersion: row.solution_version,
       archiveDigest: row.archive_digest,
+      expected_candidate_digest: row.expected_candidate_digest ?? null,
       channel: row.channel,
       stage: row.stage,
       batchSizes: JSON.parse(row.batch_sizes_json),
@@ -1928,7 +1998,11 @@ export class FleetRegistry {
   createWave(options) {
     const solution = requireId(options.solution, 'solution');
     const archiveDigest = requireDigest(options.archiveDigest);
+    const expectedCandidateDigest = extractExpectedCandidateDigest(options);
     const rel = this.getRelease(archiveDigest);
+    if (expectedCandidateDigest) {
+      assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, rel, archiveDigest);
+    }
     const solutionVersion = options.solutionVersion ?? rel?.solutionVersion;
     if (!solutionVersion) throw new Error('createWave requires a registered release or explicit solutionVersion');
     const batchSizes = Array.isArray(options.batchSizes) && options.batchSizes.length
@@ -1940,6 +2014,7 @@ export class FleetRegistry {
     const plan = this.planWave({
       solution,
       archiveDigest,
+      expected_candidate_digest: expectedCandidateDigest,
       channel: options.channel,
       stage: options.stage,
       canaryLimit: batchSizes[0],
@@ -1954,9 +2029,9 @@ export class FleetRegistry {
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO fleet_waves (
-          id, solution, solution_version, archive_digest, channel, stage, batch_sizes_json, soak_seconds, auto_recall_on_canary_failure, current_batch, state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
-      `).run(id, solution, solutionVersion, archiveDigest, options.channel ?? null, options.stage ?? null, JSON.stringify(batchSizes), soakSeconds, autoRecall);
+          id, solution, solution_version, archive_digest, expected_candidate_digest, channel, stage, batch_sizes_json, soak_seconds, auto_recall_on_canary_failure, current_batch, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
+      `).run(id, solution, solutionVersion, archiveDigest, expectedCandidateDigest, options.channel ?? null, options.stage ?? null, JSON.stringify(batchSizes), soakSeconds, autoRecall);
 
       let cursor = 0;
       let batchIndex = 0;
@@ -1984,7 +2059,20 @@ export class FleetRegistry {
         batchIndex += 1;
       }
 
-      this._emitEvent('__wave__', 'wave_created', { id, solution, solutionVersion, archiveDigest, targetCount: ordered.length, batches: batchIndex }, 'operator');
+      this._emitEvent(
+        '__wave__',
+        'wave_created',
+        {
+          id,
+          solution,
+          solutionVersion,
+          archiveDigest,
+          ...(expectedCandidateDigest ? { expected_candidate_digest: expectedCandidateDigest } : {}),
+          targetCount: ordered.length,
+          batches: batchIndex,
+        },
+        'operator',
+      );
       return this.getWave(id);
     });
   }
@@ -2116,7 +2204,8 @@ export class FleetRegistry {
         const reachedTarget =
           status.actual?.archiveDigest === wave.archive_digest &&
           status.healthStatus === 'healthy' &&
-          Boolean(status.lastVerifiedAt);
+          Boolean(status.lastVerifiedAt) &&
+          (!wave.expected_candidate_digest || status.active_candidate_digest === wave.expected_candidate_digest);
         if (!reachedTarget) {
           if (t.healthy_since_ms) {
             this.db.prepare(`
@@ -2327,11 +2416,19 @@ export class FleetRegistry {
 
   // --- Status & Audit Views ---
 
-  _formatInstallationStatus(inst, latest, recalls, desiredOciImage = null) {
+  _formatInstallationStatus(inst, latest, recalls, desiredReleaseMeta = null, actualReleaseMeta = null) {
     const healthChecks = latest?.health_checks_json ? JSON.parse(latest.health_checks_json) : null;
     const continuousHealthySinceMs = inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
       ? Number(inst.continuous_healthy_since_ms)
       : null;
+    const actual = latest ? JSON.parse(latest.actual_json) : null;
+    const desiredOciImage = typeof desiredReleaseMeta === 'string'
+      ? desiredReleaseMeta
+      : (desiredReleaseMeta?.ociImage ?? null);
+    const desiredEvolveProvenance = typeof desiredReleaseMeta === 'object' && desiredReleaseMeta !== null
+      ? (desiredReleaseMeta.evolve_provenance ?? null)
+      : null;
+    const activeReadback = resolveActiveEvolveReadback(actual, actualReleaseMeta);
     return {
       installationId: inst.installation_id,
       customer: inst.customer,
@@ -2344,9 +2441,14 @@ export class FleetRegistry {
         ociImage: desiredOciImage ?? null,
         overlayDigest: inst.desired_overlay_digest ?? null,
         overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
+        evolve_provenance: desiredEvolveProvenance,
+        candidate_digest: desiredEvolveProvenance?.candidate_digest ?? null,
         recalled: Boolean(inst.desired_archive_digest && recalls.has(inst.desired_archive_digest)),
       },
-      actual: latest ? JSON.parse(latest.actual_json) : null,
+      actual,
+      active_candidate_digest: activeReadback.active_candidate_digest,
+      active_proposal_id: activeReadback.active_proposal_id,
+      active_eval_run_id: activeReadback.active_eval_run_id,
       healthStatus: latest ? latest.health_status : 'unknown',
       healthChecks,
       rollbackStatus: healthChecks?.rollback ?? null,
@@ -2373,17 +2475,41 @@ export class FleetRegistry {
     };
   }
 
+  _extractCompactReleaseMeta(row) {
+    if (!row) return null;
+    const sig = row.signature_json ? JSON.parse(row.signature_json) : null;
+    const evolveProv = row.evolve_provenance_json
+      ? JSON.parse(row.evolve_provenance_json)
+      : (sig?.evolve_provenance ?? null);
+    return {
+      ociImage: row.oci_image ?? sig?.ociImage ?? null,
+      evolve_provenance: evolveProv,
+    };
+  }
+
   statusOne(installationId) {
     const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(installationId);
     if (!inst) throw new Error(`Unknown installation: ${installationId}`);
     const latest = this.db.prepare(
       'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
     ).get(installationId);
-    const desiredRel = inst.desired_archive_digest
-      ? this.db.prepare('SELECT oci_image FROM fleet_releases WHERE archive_digest=?').get(inst.desired_archive_digest)
+    const desiredRelRow = inst.desired_archive_digest
+      ? this.db.prepare('SELECT oci_image, evolve_provenance_json, signature_json FROM fleet_releases WHERE archive_digest=?').get(inst.desired_archive_digest)
+      : null;
+    const actualDigest = latest ? (JSON.parse(latest.actual_json)?.archiveDigest ?? null) : null;
+    const actualRelRow = actualDigest
+      ? (actualDigest === inst.desired_archive_digest
+        ? desiredRelRow
+        : this.db.prepare('SELECT oci_image, evolve_provenance_json, signature_json FROM fleet_releases WHERE archive_digest=?').get(actualDigest))
       : null;
     const recalls = this._activeRecallsSet();
-    return this._formatInstallationStatus(inst, latest, recalls, desiredRel?.oci_image ?? null);
+    return this._formatInstallationStatus(
+      inst,
+      latest,
+      recalls,
+      this._extractCompactReleaseMeta(desiredRelRow),
+      this._extractCompactReleaseMeta(actualRelRow),
+    );
   }
 
   status(filter = {}) {
@@ -2404,19 +2530,22 @@ export class FleetRegistry {
     const latestStmt = this.db.prepare(
       'SELECT * FROM fleet_reports WHERE installation_id=? ORDER BY reported_at_ms DESC, rowid DESC LIMIT 1',
     );
-    const ociByDigest = new Map(
-      this.db.prepare('SELECT archive_digest, oci_image FROM fleet_releases WHERE oci_image IS NOT NULL')
+    const releaseMetaByDigest = new Map(
+      this.db.prepare('SELECT archive_digest, oci_image, evolve_provenance_json, signature_json FROM fleet_releases')
         .all()
-        .map(r => [r.archive_digest, r.oci_image]),
+        .map(r => [r.archive_digest, this._extractCompactReleaseMeta(r)]),
     );
-    return this.db.prepare(sql).all(...params).map(inst =>
-      this._formatInstallationStatus(
+    return this.db.prepare(sql).all(...params).map(inst => {
+      const latest = latestStmt.get(inst.installation_id);
+      const actualDigest = latest ? (JSON.parse(latest.actual_json)?.archiveDigest ?? null) : null;
+      return this._formatInstallationStatus(
         inst,
-        latestStmt.get(inst.installation_id),
+        latest,
         recalls,
-        inst.desired_archive_digest ? (ociByDigest.get(inst.desired_archive_digest) ?? null) : null,
-      ),
-    );
+        inst.desired_archive_digest ? (releaseMetaByDigest.get(inst.desired_archive_digest) ?? null) : null,
+        actualDigest ? (releaseMetaByDigest.get(actualDigest) ?? null) : null,
+      );
+    });
   }
 
   history(installationId) {
@@ -2494,6 +2623,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           installationId: flags['installation-id'],
           desiredSolutionVersion: flags['desired-version'],
           desiredArchiveDigest: flags['desired-digest'],
+          expected_candidate_digest: flags['expected-candidate-digest'],
         }), null, 2));
         break;
       case 'ingest-report': {
@@ -2526,6 +2656,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           archiveDigest: flags.digest,
           solution: flags.solution,
           releaseManifest,
+          expected_candidate_digest: flags['expected-candidate-digest'],
           now: flags.now,
           bypassWindow: Boolean(flags['bypass-window']),
         }), null, 2));
@@ -2534,8 +2665,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       case 'register-release': {
         const manifest = flags['release-manifest'] ? JSON.parse(readFileSync(flags['release-manifest'], 'utf8')) : null;
         const signatureEnvelope = flags['signature-file'] ? JSON.parse(readFileSync(flags['signature-file'], 'utf8')) : null;
+        const evolveProvenance = flags['evolve-provenance']
+          ? JSON.parse(flags['evolve-provenance'])
+          : (manifest?.evolve_provenance ?? signatureEnvelope?.evolve_provenance ?? undefined);
         console.log(JSON.stringify(registry.registerRelease({
           archiveDigest: flags.digest ?? signatureEnvelope?.archiveDigest,
+          archivePath: flags.archive,
           solution: flags.solution ?? manifest?.solutionId ?? manifest?.solution ?? signatureEnvelope?.solution,
           solutionVersion: flags.version ?? manifest?.solutionVersion ?? signatureEnvelope?.solutionVersion,
           kind: flags.kind ?? manifest?.kind,
@@ -2545,6 +2680,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           dependencies: flags.dependencies ? JSON.parse(flags.dependencies) : manifest?.dependencies,
           compatibility: flags.compatibility ? JSON.parse(flags.compatibility) : manifest?.compatibility,
           migration: flags.migration ? JSON.parse(flags.migration) : manifest?.migration,
+          ...(evolveProvenance !== undefined ? { evolve_provenance: evolveProvenance } : {}),
+          releaseManifest: manifest ?? undefined,
           signatureEnvelope,
         }), null, 2));
         break;
@@ -2627,6 +2764,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         console.log(JSON.stringify(registry.planWave({
           solution: flags.solution,
           archiveDigest: flags.digest,
+          expected_candidate_digest: flags['expected-candidate-digest'],
           channel: flags.channel,
           stage: flags.stage,
           canaryLimit: flags['canary-limit'] !== undefined ? Number(flags['canary-limit']) : 1,
@@ -2638,6 +2776,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           solution: flags.solution,
           solutionVersion: flags.version,
           archiveDigest: flags.digest,
+          expected_candidate_digest: flags['expected-candidate-digest'],
           channel: flags.channel,
           stage: flags.stage,
           batchSizes: flags['batch-sizes'] ? flags['batch-sizes'].split(',').map(Number) : undefined,
