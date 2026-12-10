@@ -821,7 +821,11 @@ export function parseReleaseDescriptor(releaseDir, { env = process.env } = {}) {
   };
 }
 
-function canonicalJsonString(value) {
+/**
+ * RFC 8785 (JCS) canonical JSON for JSON-parsed values (contract `mdn-jcs-v1`).
+ * Kept local so this adapter stays self-contained; `contracts/canonical-json/mdn-jcs-v1.json` pins it.
+ */
+export function canonicalJsonString(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(v => canonicalJsonString(v)).join(',')}]`;
   const keys = Object.keys(value).sort();

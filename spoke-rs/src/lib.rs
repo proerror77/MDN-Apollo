@@ -19,7 +19,8 @@ mod tests {
     use crate::config::{load_spoke_runtime_config, parse_flags, prune_archive_cache};
     use crate::crypto::{
         assert_step_matches_release_signature, build_fleet_report, canonical_json,
-        default_migration_mode, is_valid_oci_image, sign_artifact_headers, sign_ed25519_base64,
+        default_migration_mode, is_valid_oci_image, sha256_hex, sign_artifact_headers,
+        sign_ed25519_base64,
         validate_evolve_provenance, verify_ed25519_base64, verify_release_attestation,
         FleetReportInput, PublisherKeys, RolloutStepSpec, RELEASE_SIGNATURE_FORMAT,
     };
@@ -50,6 +51,30 @@ mod tests {
             canonical_json(&input),
             r#"{"a":{"b":null,"c":[3,"hello\n\"world\""],"d":true},"nums":[0,0,1,0.000001,1e-7,100000000000000000000,1e+21,123.45],"z":1}"#
         );
+    }
+
+    #[test]
+    fn canonical_json_matches_shared_mdn_jcs_v1_vectors() {
+        let document: serde_json::Value = serde_json::from_str(include_str!(
+            "../../contracts/canonical-json/mdn-jcs-v1.json"
+        ))
+        .expect("vector file parses");
+        assert_eq!(document["contract"], "mdn-jcs-v1");
+        let cases = document["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 20, "vector file lost cases: {}", cases.len());
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let input: serde_json::Value =
+                serde_json::from_str(case["input"].as_str().expect("case input"))
+                    .unwrap_or_else(|error| panic!("{name}: input does not parse: {error}"));
+            let canonical = canonical_json(&input);
+            assert_eq!(canonical, case["canonical"].as_str().expect("canonical"), "{name}");
+            assert_eq!(
+                sha256_hex(canonical.as_bytes()),
+                case["sha256"].as_str().expect("sha256"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

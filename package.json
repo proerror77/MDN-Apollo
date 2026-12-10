@@ -15,7 +15,7 @@
     "pg": "8.23.1"
   },
   "scripts": {
-    "test": "node --test tests/deploy.test.mjs tests/fleet.test.mjs tests/apollo-d2.test.mjs tests/apollo-governance-solver.test.mjs tests/apollo-hub-spoke-waves.test.mjs tests/apollo-v03-reconciler-multistep.test.mjs tests/apollo-v04-rbac-keyring-webhooks-audit.test.mjs tests/apollo-v05-postgres-hardening.test.mjs tests/apollo-v06-hot-packages.test.mjs tests/apollo-v07-audit-fixes.test.mjs tests/apollo-v08-*.test.mjs tests/apollo-v09-commercial-crypto.test.mjs tests/apollo-v10-evolve-provenance.test.mjs",
+    "test": "node --test tests/deploy.test.mjs tests/fleet.test.mjs tests/apollo-d2.test.mjs tests/apollo-governance-solver.test.mjs tests/apollo-hub-spoke-waves.test.mjs tests/apollo-v03-reconciler-multistep.test.mjs tests/apollo-v04-rbac-keyring-webhooks-audit.test.mjs tests/apollo-v05-postgres-hardening.test.mjs tests/apollo-v06-hot-packages.test.mjs tests/apollo-v07-audit-fixes.test.mjs tests/apollo-v08-*.test.mjs tests/apollo-v09-commercial-crypto.test.mjs tests/apollo-v10-evolve-provenance.test.mjs tests/apollo-v11-canonical-json-contract.test.mjs",
     "start:hub": "node hub.mjs",
     "migrate:pg": "node scripts/migrate-sqlite-to-pg.mjs",
     "pack:release": "node scripts/pack-release.mjs",
