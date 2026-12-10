@@ -11,7 +11,11 @@ const idRegex = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
 const sha256Regex = /^[a-f0-9]{64}$/;
 const healthStatuses = new Set(['healthy', 'degraded', 'unhealthy', 'unknown']);
 
-/** Deterministic canonical JSON serialization (sorted object keys recursively). */
+/**
+ * RFC 8785 (JCS) canonical JSON (contract `mdn-jcs-v1`): keys sorted by UTF-16 code units, numbers and
+ * strings as `JSON.stringify` writes them. `contracts/canonical-json/mdn-jcs-v1.json` holds the vectors shared
+ * byte-for-byte with MDN-Agents and MDN-Foundry; signatures and digests verified across repositories rely on it.
+ */
 export function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';

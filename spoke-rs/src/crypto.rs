@@ -222,7 +222,8 @@ pub fn ecmascript_number_to_string(num: &serde_json::Number) -> String {
     }
 }
 
-/// Deterministic canonical JSON serialization matching `fleet-report.mjs` (`canonicalJson`).
+/// RFC 8785 (JCS) canonical JSON (contract `mdn-jcs-v1`) matching `fleet-report.mjs` (`canonicalJson`);
+/// `contracts/canonical-json/mdn-jcs-v1.json` holds the vectors shared with MDN-Agents and MDN-Foundry.
 /// Object keys are sorted in UTF-16 code unit order (identical to JS `Array.prototype.sort()`).
 pub fn canonical_json(value: &Value) -> String {
     match value {
