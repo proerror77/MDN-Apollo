@@ -224,7 +224,9 @@ fn shortest_digits(magnitude: f64) -> Option<(String, i32)> {
     }
     // The exact decimal expansion of a double has at most 767 significant digits.
     let (exact, exact_exponent) = scientific_digits(&format!("{magnitude:.800e}"))?;
-    let (lower, rest) = exact.split_at(digits.len());
+    let (Some(lower), Some(rest)) = (exact.get(..digits.len()), exact.get(digits.len()..)) else {
+        return Some((digits, exponent));
+    };
     if exact_exponent != exponent || rest != "5" {
         return Some((digits, exponent));
     }
