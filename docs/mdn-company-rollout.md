@@ -61,8 +61,8 @@ The request supplies `protocol`, `target`, `digest`, and `identity` (`solutionId
 - `workshop` with `id`, `version`, `release`, `packageDigest`, `solutionConfigDigest` and `bundleDigest`.
 - `resident` and `replica` with `version`, `release`, `definitionDigest`, and `runtimeId`. With a shared upstream, these contain the same observation.
 - `omcp` with `endpoint`, `version`, and `release`.
-- `effective` with `installationId`, `version`, `release`, `bundleDigest`, `definitionDigest`, `runtimeId`, `packageDigest`, and `solutionConfigDigest`. Before the first alignment of a split baseline, its effective bundle and package digests are null.
-- `alignment` with the exact Foundry alignment receipt if one exists, or null.
+- `effective` with `installationId`, `version`, `release`, `bundleDigest`, `definitionDigest`, `runtimeId`, `packageDigest`, and `solutionConfigDigest`. Its configuration digest comes from the original Workshop installation and must match the independently read alignment bundle once aligned. Before the first alignment of a split baseline, its effective bundle and package digests are null.
+- `alignment` with the exact Foundry alignment receipt if one exists, or null. Its configuration digest identifies the verified proof package. Foundry uses this proof configuration for a rollback successor when alignment exists.
 
 The proof-enabled request also supplies `maintenance: { origin }` and `alignmentProof: { path, sha256, packageDigest, rollbackRuntimeId, implementationDigest }`. Preflight confirms the same maintenance origin and returns `storageMigrationApplied: true` inside `maintenance`.
 

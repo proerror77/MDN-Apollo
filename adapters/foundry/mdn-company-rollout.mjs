@@ -248,7 +248,7 @@ function effectiveBaseline(state, alignment) {
     definitionDigest: state.resident.definitionDigest,
     runtimeId: state.resident.runtimeId,
     packageDigest: alignment?.packageDigest ?? (isAligned(state) ? state.workshop.packageDigest : null),
-    solutionConfigDigest: alignment?.solutionConfigDigest ?? state.workshop.solutionConfigDigest,
+    solutionConfigDigest: state.workshop.solutionConfigDigest,
   };
 }
 
@@ -429,6 +429,7 @@ async function verifyRestored(config, api, input, receipt, resolved) {
   requireMatch(isDeepStrictEqual(receipt.alignment ?? null, alignment) &&
     original.state === 'superseded' && original.ontologyRelease === baseline.workshop.release &&
     original.bundleDigest === baseline.workshop.bundleDigest && original.packageDigest === baseline.workshop.packageDigest &&
+    original.solutionConfigDigest === baseline.workshop.solutionConfigDigest &&
     source.state === 'superseded' && !source.details?.rollback && source.details?.baseInstallationId === original.id &&
     (source.details.alignmentBundleDigest ?? null) === (alignment?.bundleDigest ?? null) &&
     source.solutionVersion === input.expected.version && source.packageDigest === input.expected.packageDigest &&
@@ -438,6 +439,8 @@ async function verifyRestored(config, api, input, receipt, resolved) {
 
   const effective = effectiveBaseline(baseline, alignment);
   const proof = input.alignmentProof;
+  // Foundry creates the rollback successor with the alignment proof configuration.
+  const rollbackConfigDigest = alignment?.solutionConfigDigest ?? effective.solutionConfigDigest;
   requireMatch(isDeepStrictEqual(recovery.request, {
     installationId: source.id,
     expectedRelease: source.ontologyRelease,
@@ -449,7 +452,7 @@ async function verifyRestored(config, api, input, receipt, resolved) {
     recovery.historicalRuntimeId === effective.runtimeId && recovery.sourceDefinitionDigest === input.expected.definitionDigest &&
     recovery.sourceRuntimeId === input.expected.runtimeId && recovery.sourcePackageDigest === input.expected.packageDigest &&
     state.workshop.version === effective.version && state.workshop.packageDigest === effective.packageDigest &&
-    state.workshop.solutionConfigDigest === effective.solutionConfigDigest &&
+    state.workshop.solutionConfigDigest === rollbackConfigDigest &&
     state.resident.definitionDigest === effective.definitionDigest && state.resident.runtimeId === proof.rollbackRuntimeId &&
     receipt.installationId === row.id && receipt.release === row.ontologyRelease && receipt.targetRelease === effective.release &&
     receipt.bundleDigest === row.bundleDigest && receipt.implementationDigest === proof.implementationDigest &&
@@ -526,6 +529,7 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
         const original = installationIdentity(await api.getInstallation(observed.row.id, config.maintenance), cfg);
         requireMatch(original.state === 'installed' && original.ontologyRelease === observed.row.ontologyRelease &&
           original.bundleDigest === observed.row.bundleDigest && original.overlayDigest === observed.row.overlayDigest &&
+          original.solutionConfigDigest === observed.row.solutionConfigDigest &&
           resolvedProof.overlayDigest === original.overlayDigest && resolvedProof.resolvedOntologyDigest === baseline.resident.definitionDigest &&
           resolvedProof.solutionVersion === baseline.resident.version, 'Signed alignment proof or overlay does not match the exact live baseline');
         validateSha256(original.bundleDigest, 'original Workshop bundle');

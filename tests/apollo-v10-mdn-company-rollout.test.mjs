@@ -122,14 +122,19 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
       const [row, parent, configDigest] = rows.find(([item]) => item.bundleDigest === body.bundleDigest);
       return {
         owner, ontology, bundleDigest: row.bundleDigest, baseBundleDigest: modern.wrongBundle ? sha('unrelated bundle') : parent,
-        ontologyRelease: row.ontologyRelease, manifest: { solutionConfigDigest: configDigest },
+        ontologyRelease: row.ontologyRelease, manifest: { solutionConfigDigest: modern.wrongOriginalConfig ? sha('forged Workshop config') : configDigest },
       };
     }
     assert.equal(service, 'evaluate_bundle_gate');
     return { passed: true, bundleDigest: body.bundleDigest };
   };
   const foundry = await listen(foundryHandler);
-  const maintenance = await listen(foundryHandler);
+  const maintenance = await listen((req, body) => {
+    const result = foundryHandler(req, body);
+    return modern?.wrongMaintenanceConfig && req.url.endsWith('/get_solution_installation')
+      ? { ...result, solutionConfigDigest: sha('forged original install config') }
+      : result;
+  });
 
   const gateway = await listen(req => {
     assert.equal(req.url, '/health?fresh=1');
@@ -152,11 +157,13 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
         assert.equal(input.maintenance.origin, maintenance);
         assert.equal(input.baseline.workshop.id, modern.historical.id);
         assert.equal(input.baseline.effective.release, prior.ontologyRelease);
+        assert.equal(input.baseline.effective.solutionConfigDigest, modern.historical.solutionConfigDigest);
+        assert.equal(input.baseline.alignment?.solutionConfigDigest, modern.alignment?.solutionConfigDigest);
         return { ...common, status: 'ready', maintenance: { origin: maintenance, storageMigrationApplied: !modern.noMaintenance } };
       }
       if (phase === 'apply') {
         active = upgrade;
-        modern.alignment = modern.validAlignment;
+        modern.alignment ??= modern.validAlignment;
         if (modern.fail) throw Error('synthetic runtime restart failure after activation');
         return { ...common, status: 'applied', alignment: modern.alignment, installationId: upgrade.id,
           bundleDigest: upgrade.bundleDigest };
@@ -332,7 +339,23 @@ if (data.status === 'blocked') process.exitCode = 2;
   modern.noMaintenance = true;
   await assert.rejects(apply(), /did not confirm the configured maintenance host and storage migration/);
   modern.noMaintenance = false;
+  modern.alignment = { ...alignment, solutionConfigDigest: historical.solutionConfigDigest };
+  const callsBeforeTampering = phases.length;
+  await assert.rejects(run('preflight', modernRelease), /does not bind the original installation and verified proof/);
   modern.alignment = alignment;
+  modern.wrongOriginalConfig = true;
+  await assert.rejects(apply(), /bundle differs from the expected installation lineage/);
+  modern.wrongOriginalConfig = false;
+  modern.wrongMaintenanceConfig = true;
+  await assert.rejects(apply(), /proof or overlay does not match the exact live baseline/);
+  modern.wrongMaintenanceConfig = false;
+  assert.equal(phases.length, callsBeforeTampering);
+  const resumed = await run('preflight', modernRelease);
+  assert.equal(resumed.status, 'ready');
+  assert.equal(resumed.baseline.alignment.solutionConfigDigest, alignment.solutionConfigDigest);
+  assert.equal(resumed.baseline.effective.solutionConfigDigest, historical.solutionConfigDigest);
+  assert.equal(resumed.baseline.effective.bundleDigest, alignment.bundleDigest);
+  assert.equal(active.id, historical.id);
   modern.wrongBundle = true;
   await assert.rejects(apply(), /bundle differs from the expected installation lineage/);
   modern.wrongBundle = false;
@@ -356,7 +379,10 @@ if (data.status === 'blocked') process.exitCode = 2;
   modern.forgedSource = false;
   active = historical;
   modern.fail = false;
+  const callsBeforeResume = phases.length;
   const aligned = await apply();
+  assert.deepEqual(phases.slice(callsBeforeResume), ['preflight', 'apply', 'verify']);
+  assert.deepEqual(modern.alignment, alignment);
   assert.equal(aligned.status, 'verified');
   assert.equal(aligned.installation.alignment.bundleDigest, alignment.bundleDigest);
   assert.deepEqual(await run('verify', modernRelease), aligned);
