@@ -865,12 +865,14 @@ export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedAr
   return removed;
 }
 
-function buildAdapterEnv({ migrationMode, productName, productKind, ociImage, evolveProvenance = null, isRollback = false }) {
+function buildAdapterEnv({ migrationMode, productName, productVersion, productKind, ociImage, evolveProvenance = null, isRollback = false }) {
   const childEnv = { ...process.env };
   childEnv.MDN_MIGRATION_MODE = migrationMode;
   if (productName !== undefined && productName !== null) {
     childEnv.MDN_PRODUCT_NAME = productName;
   }
+  if (productVersion) childEnv.MDN_PRODUCT_VERSION = productVersion;
+  else delete childEnv.MDN_PRODUCT_VERSION;
   if (productKind !== undefined && productKind !== null) {
     childEnv.MDN_PRODUCT_KIND = productKind;
   }
@@ -1517,6 +1519,7 @@ export async function reconcileOnce(config) {
           buildAdapterEnv({
             migrationMode: step.migrationMode ?? spokeDefaultMigrationMode(stepKind),
             productName: step.product,
+            productVersion: step.toVersion,
             productKind: stepKind,
             ociImage: step.ociImage,
             evolveProvenance: step.evolve_provenance ?? null,
@@ -1867,6 +1870,7 @@ export async function reconcileOnce(config) {
               buildAdapterEnv({
                 migrationMode: rbMigrationMode,
                 productName: step.product,
+                productVersion: step.priorVersion,
                 productKind: step.priorKind,
                 ociImage: step.priorOciImage ?? null,
                 evolveProvenance: step.priorEvolveProvenance ?? null,

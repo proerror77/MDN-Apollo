@@ -612,6 +612,7 @@ struct AdapterExecOptions<'a> {
     archive_path: Option<&'a Path>,
     migration_mode: &'a str,
     product_name: Option<&'a str>,
+    product_version: Option<&'a str>,
     product_kind: Option<&'a str>,
     oci_image: Option<&'a str>,
     evolve_provenance: Option<&'a Value>,
@@ -635,6 +636,11 @@ async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String
 
     if let Some(prod) = opts.product_name {
         cmd.env("MDN_PRODUCT_NAME", prod);
+    }
+    if let Some(version) = opts.product_version {
+        cmd.env("MDN_PRODUCT_VERSION", version);
+    } else {
+        cmd.env_remove("MDN_PRODUCT_VERSION");
     }
     if let Some(kind) = opts.product_kind {
         cmd.env("MDN_PRODUCT_KIND", kind);
@@ -2017,6 +2023,7 @@ pub async fn reconcile_once(
                 archive_path: archive_path.as_deref(),
                 migration_mode: &step.migration_mode,
                 product_name: Some(&step.product),
+                product_version: Some(&step.to_version),
                 product_kind: Some(&step.kind),
                 oci_image: step.oci_image.as_deref(),
                 evolve_provenance: effective_step_prov.as_ref(),
@@ -2700,6 +2707,7 @@ pub async fn reconcile_once(
                         archive_path: rb_archive_opt,
                         migration_mode: rb_migration_mode,
                         product_name: Some(&step.product),
+                        product_version: step.prior_version.as_deref(),
                         product_kind: Some(&step.prior_kind),
                         oci_image: step.prior_oci_image.as_deref(),
                         evolve_provenance: step.prior_evolve_provenance.as_ref(),

@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const protocol = 'mdn-company-rollout-v1';
+const product = 'mdn-company-workshop';
+const ontology = 'MDNCompany';
+const target = 'company-test';
+const owner = 'test-company';
+const customerId = 'test-customer';
+const adapter = fileURLToPath(new URL('../adapters/vm/mdn-rollout', import.meta.url));
+
+test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Workshop, resident and OMCP', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-mdn-company-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  function save(name, data, mode = 0o600) {
+    const path = join(dir, name);
+    writeFileSync(path, typeof data === 'string' ? data : JSON.stringify(data), { mode });
+    return path;
+  }
+  const installation = (version, baseInstallationId = undefined) => ({
+    id: randomUUID(), owner, customerId, ontology, solutionId: product, solutionVersion: version,
+    packageDigest: sha('package' + version), solutionConfigDigest: sha('config' + version),
+    ontologyRelease: sha('release' + version), bundleDigest: sha('bundle' + version),
+    state: 'installed', details: { baseInstallationId },
+  });
+  const prior = installation('0.8.1');
+  const upgrade = installation('0.8.3', prior.id);
+  const def = row => sha('definition' + row.solutionVersion);
+  const runtimeId = row => sha('runtime' + row.solutionVersion);
+  const implementationDigest = sha('synthetic implementation');
+  const phases = [];
+  let active = prior;
+  let split = false;
+  let wrongGateway = false;
+  let wrongImplementation = false;
+  let failApply = true;
+  async function listen(handler) {
+    const server = createServer(async (req, res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(await handler(req, body)));
+      } catch (error) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: String(error) }));
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return 'http://127.0.0.1:' + server.address().port;
+  }
+
+  const published = () => split ? upgrade : active;
+  const foundry = await listen((req, body) => {
+    const live = published();
+    if (req.url === '/health') {
+      return { status: 'ok', ontologyRelease: live.ontologyRelease, definitionDigest: def(live), implementationDigest: runtimeId(live) };
+    }
+    assert.equal(req.method, 'POST');
+    assert.equal(req.headers.authorization, 'Bearer test-foundry-token');
+    assert.equal(body._ontology, ontology);
+    const service = req.url.split('/').at(-1);
+    if (service === 'workbench_access') return { ontology, version: live.solutionVersion, release: live.ontologyRelease };
+    if (service === 'resolve_solution_for_customer') {
+      return {
+        solutionId: product, customerId, organizationId: null, resolvedDocument: { id: ontology },
+        solutionVersion: upgrade.solutionVersion, packageDigest: upgrade.packageDigest,
+        resolvedOntologyDigest: def(upgrade), solutionConfigDigest: upgrade.solutionConfigDigest,
+      };
+    }
+    if (service === 'list_solution_installations') return { items: [active] };
+    if (service === 'get_solution_installation') {
+      if (body.installationId === active.id) return active;
+      assert.equal(body.installationId, prior.id);
+      return { ...prior, state: 'superseded' };
+    }
+    if (service === 'installed_solution_views') {
+      return { items: [{ id: active.id, solution: product, version: active.solutionVersion, views: [{ id: 'test' }] }] };
+    }
+    assert.equal(service, 'evaluate_bundle_gate');
+    return { passed: true, bundleDigest: body.bundleDigest };
+  });
+
+  const gateway = await listen(req => {
+    assert.equal(req.url, '/health?fresh=1');
+    assert.equal(req.headers.authorization, 'Bearer test-omcp-token');
+    const live = published();
+    return { ok: true, service: 'mdn-mcp', ontologies: { company: {
+      ok: true, ontology, endpoint: foundry + '/mcp', version: wrongGateway ? '0.8.0' : live.solutionVersion,
+      releaseId: live.ontologyRelease, definitionDigest: def(live),
+    } } };
+  });
+  const controller = await listen((req, input) => {
+    const phase = req.url.slice(1);
+    phases.push(phase);
+    assert.equal(input.identity.installationId, prior.id);
+    assert.equal(input.expected.runtimeId, runtimeId(upgrade));
+    const common = { protocol, phase, digest: input.digest, target, identity: input.identity };
+    if (phase === 'preflight') return { ...common, status: 'ready' };
+    if (phase === 'restore') {
+      active = prior;
+      return { ...common, status: 'restored' };
+    }
+    const receipt = { ...common, installationId: upgrade.id, bundleDigest: upgrade.bundleDigest };
+    if (phase === 'apply') {
+      active = upgrade;
+      if (failApply) throw Error('simulated interrupted activation');
+      return { ...receipt, status: 'applied' };
+    }
+    assert.equal(phase, 'verify');
+    return { ...receipt, status: 'verified', implementationDigest: wrongImplementation ? sha('other') : implementationDigest };
+  });
+
+  const config = save('config.json', {
+    protocol, target, product, owner, customerId, foundryUrl: foundry, omcpUrl: gateway, workshopInstallationId: prior.id,
+    overlayPath: save('overlay.json', { format: 'mdn-solution-overlay-v1', customerId }),
+    foundryTokenFile: save('foundry-token', 'test-foundry-token'), omcpTokenFile: save('omcp-token', 'test-omcp-token'),
+    runtimeCommand: save('runtime', `#!${process.execPath}
+let body = '';
+for await (const chunk of process.stdin) body += chunk;
+const res = await fetch(${JSON.stringify(controller)} + '/' + process.argv[2], { method: 'POST', body });
+if (!res.ok) process.exit(1);
+console.log(await res.text());
+`, 0o700),
+  });
+  mkdirSync(join(dir, 'artifact'));
+  save('artifact/payload.json', {
+    format: 'mdn-solution-package-v1', solutionId: product, version: upgrade.solutionVersion, packageDigest: upgrade.packageDigest,
+    ontologyPackage: { ontology, version: upgrade.solutionVersion, digest: def(upgrade) },
+  });
+  save('artifact/implementation.mjs', 'synthetic implementation');
+  save('artifact/runtime.tgz', 'synthetic runtime');
+  save('artifact/release-descriptor.json', {
+    protocol, kind: 'solution', solution: product, operation: 'install_solution', solutionVersion: upgrade.solutionVersion,
+    packageDigest: upgrade.packageDigest, definitionDigest: def(upgrade), runtimeId: runtimeId(upgrade),
+    payloadFile: 'payload.json', implementation: { file: 'implementation.mjs', sha256: implementationDigest },
+    runtimeFile: 'runtime.tgz', runtimeSha256: sha('synthetic runtime'),
+  });
+  const archive = join(dir, 'release.tgz');
+  execFileSync('tar', ['-czf', archive, '-C', join(dir, 'artifact'), '.']);
+  const digest = sha(readFileSync(archive));
+  save('deployment-target', target);
+  const env = {
+    ...process.env, MDN_ETC_DIR: dir, MDN_BASE_DIR: join(dir, 'releases'), MDN_NODE_BIN: process.execPath,
+    MDN_COMPANY_ROLLOUT_CONFIG: config, MDN_PRODUCT_KIND: 'solution', MDN_PRODUCT_NAME: product,
+    MDN_PRODUCT_VERSION: upgrade.solutionVersion,
+  };
+  const run = async (operation, { id = target, sha256 = digest, version = env.MDN_PRODUCT_VERSION } = {}) => {
+    const { stdout } = await exec(adapter, [operation, id, sha256, archive], { env: { ...env, MDN_PRODUCT_VERSION: version } });
+    return JSON.parse(stdout);
+  };
+
+  await assert.rejects(run('preflight', { id: 'wrong-installation' }));
+  await assert.rejects(run('apply', { sha256: sha('wrong-digest') }), /archive digest mismatch/);
+  await assert.rejects(run('apply', { version: '0.8.4' }), /signed release version/);
+  wrongGateway = true;
+  await assert.rejects(run('apply'), /readbacks disagree/);
+  wrongGateway = false;
+  split = true;
+  assert.equal((await run('preflight')).status, 'blocked');
+  await assert.rejects(run('apply'), /differs from its existing Workshop installation/);
+  split = false;
+  assert.deepEqual(phases, []);
+  assert.equal((await run('preflight')).status, 'ready');
+  assert.equal(active.id, prior.id);
+  await assert.rejects(run('apply'), /prior state verified/);
+  assert.equal(active.id, prior.id);
+  failApply = false;
+  wrongImplementation = true;
+  await assert.rejects(run('apply'), /prior state verified: Forge implementation/);
+  assert.equal(active.id, prior.id);
+  wrongImplementation = false;
+  const accepted = await run('apply');
+  assert.equal(accepted.installation.workshop.id, upgrade.id);
+  assert.equal(accepted.installation.resident.runtimeId, runtimeId(upgrade));
+  assert.deepEqual(await run('verify'), accepted);
+  assert.deepEqual(await run('apply'), accepted);
+  assert.deepEqual(phases, [
+    'preflight', 'preflight', 'apply', 'restore',
+    'preflight', 'apply', 'verify', 'restore',
+    'preflight', 'apply', 'verify', 'verify', 'verify',
+  ]);
+});
