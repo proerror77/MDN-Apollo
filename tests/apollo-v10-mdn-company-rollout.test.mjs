@@ -413,37 +413,61 @@ test('signed Spokes preserve a reported Foundry recovery conflict and the Hub ho
     return { status: res.status, data: await res.json() };
   };
   const digests = {};
-  for (const version of ['0.8.1', '0.8.3']) {
+  for (const version of ['0.8.0', '0.8.1', '0.8.3', '0.20.1', '0.20.2']) {
+    const engine = version.startsWith('0.20.');
+    const dependencies = engine || version === '0.8.0' ? {} : { 'mdn-foundry': version === '0.8.1' ? '0.20.1' : '0.20.2' };
     const bytes = Buffer.from('isolated test archive ' + version);
     const digest = sha(bytes);
     digests[version] = digest;
     assert.equal((await call('/api/v1/artifacts/' + digest, 'PUT', bytes)).status, 201);
     const signatureEnvelope = signReleaseAttestation({
-      solution: product, solutionVersion: version, archiveDigest: digest, kind: 'solution', channel: 'release',
+      solution: engine ? 'mdn-foundry' : product, solutionVersion: version, archiveDigest: digest,
+      kind: engine ? 'engine' : 'solution', channel: 'release', dependencies,
       migration: { mode: 'maintenance', reversible: true },
     }, publisher.privateKey, 'test');
     assert.equal((await call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
   }
   const candidateRelease = sha('candidate publication retained after 409');
+  const recoveredRelease = sha('independently verified recovery successor');
   const held = [];
-  for (const flavor of ['node', 'rust']) {
+  for (const [flavor, scenario] of ['node', 'rust'].flatMap(flavor => [
+    [flavor, 'forward'], [flavor, 'rollback'], [flavor, 'required'], [flavor, 'recovered'],
+  ])) {
     const key = keyPair();
-    const installationId = target + '-' + flavor;
-    const receiptFile = join(dir, flavor + '.json');
-    const journal = join(dir, flavor + '.txt');
-    const adapterPath = join(dir, flavor + '-adapter');
+    const name = flavor + '-' + scenario;
+    const installationId = target + '-' + name;
+    const receiptFile = join(dir, name + '.json');
+    const journal = join(dir, name + '.txt');
+    const dataFile = join(dir, name + '-data');
+    const adapterPath = join(dir, name + '-adapter');
     writeFileSync(adapterPath, `#!${process.execPath}
 const [op,target,digest] = process.argv.slice(2);
-const { appendFileSync } = require('node:fs');
-appendFileSync(${JSON.stringify(journal)}, process.env.MDN_PRODUCT_VERSION+'\\n');
+const { appendFileSync, writeFileSync } = require('node:fs');
+const version = process.env.MDN_PRODUCT_VERSION;
+const isRollback = process.env.MDN_ROLLBACK === 'true';
+appendFileSync(${JSON.stringify(journal)}, (isRollback?'rollback ':'apply ')+version+'\\n');
 const upgraded=digest===${JSON.stringify(digests['0.8.3'])};
-console.log(JSON.stringify({protocol:${JSON.stringify(protocol)},target,digest,status:upgraded?'recovery_blocked':'verified',
-  reason:upgraded?'FOUNDRY_ROLLBACK_CONFLICT':undefined,
-  installation:{release:upgraded?${JSON.stringify(candidateRelease)}:${JSON.stringify(sha('previous publication'))}}}));
+const engine=process.env.MDN_PRODUCT_KIND==='engine';
+const guardDuringRollback=${scenario !== 'forward'};
+const requiresReview=${scenario === 'required'};
+const restored=guardDuringRollback && isRollback && ${scenario === 'recovered'};
+if (upgraded) writeFileSync(${JSON.stringify(dataFile)}, 'candidate-only data');
+const blocked=guardDuringRollback ? isRollback && !engine : upgraded;
+if (engine) console.log(JSON.stringify({target,digest,installation:{foundry:{version}}}));
+else console.log(JSON.stringify({protocol:${JSON.stringify(protocol)},target,digest,status:blocked?(restored?'recovered':requiresReview?'recovery_required':'recovery_blocked'):'verified',
+  reason:blocked?(restored?'PRIOR_STATE_VERIFIED':requiresReview?'FOUNDRY_ROLLBACK_CONFLICT_UNVERIFIED':'FOUNDRY_ROLLBACK_CONFLICT'):undefined,
+  installation:{release:restored?${JSON.stringify(recoveredRelease)}:blocked&&requiresReview?${JSON.stringify(sha('unverified release'))}:upgraded||blocked?${JSON.stringify(candidateRelease)}:${JSON.stringify(sha('previous publication'))},
+    workshop:{version:restored?'0.8.1':upgraded||blocked?'0.8.3':version}}}));
+`, { mode: 0o700 });
+    const probePath = join(dir, name + '-probe');
+    writeFileSync(probePath, `#!${process.execPath}
+const { existsSync } = require('node:fs');
+process.exit(existsSync(${JSON.stringify(dataFile)}) ? 1 : 0);
 `, { mode: 0o700 });
     const settings = {
+      ...(scenario !== 'forward' && { healthProbes: { commands: [{ name: 'live', command: probePath }] } }),
       hubUrl, installationId, customer: customerId, stage: 'dev', target: installationId, solution: product, adapter: adapterPath,
-      receiptFile, archiveCacheDir: join(dir, 'cache-' + flavor), privateKeyPem: key.privateKey,
+      receiptFile, archiveCacheDir: join(dir, 'cache-' + name), privateKeyPem: key.privateKey,
       publisherPublicKeys: { test: publisher.publicKey }, requirePublisherSignature: true, rollbackOnFailure: true,
     };
     const endpoint = '/api/v1/installations/' + installationId;
@@ -451,36 +475,58 @@ console.log(JSON.stringify({protocol:${JSON.stringify(protocol)},target,digest,s
       installationId, customer: customerId, stage: 'dev', channel: 'release', desiredSolution: product,
       desiredSolutionVersion: '0.8.1', desiredArchiveDigest: digests['0.8.1'], publicKeyPem: key.publicKey,
     })).status, 201);
-    const configFile = join(dir, flavor + '-config.json');
+    const configFile = join(dir, name + '-config.json');
     writeFileSync(configFile, JSON.stringify(settings), { mode: 0o600 });
     const rust = fileURLToPath(new URL('../spoke-rs/target/debug/apollo-spoke', import.meta.url));
     const reconcile = flavor === 'node' ? () => reconcileOnce(settings) :
       async () => JSON.parse((await exec(rust, ['--once', '--config=' + configFile])).stdout);
-    assert.equal((await reconcile()).action, 'applied');
+    assert.equal((await reconcile()).action, 'applied_plan');
     assert.equal((await call(endpoint + '/desired', 'PUT', {
       desiredSolutionVersion: '0.8.3', desiredArchiveDigest: digests['0.8.3'],
     })).status, 200);
     const failed = await reconcile();
     assert.equal(failed.action, 'blocked');
-    assert.equal(failed.rollback.status, 'recovery_blocked');
-    assert.equal(failed.postReport.actual.archiveDigest, digests['0.8.3']);
-    assert.equal(failed.postReport.actual.ontologyRelease, candidateRelease);
+    const recovered = scenario === 'recovered';
+    const expectedStatus = recovered ? 'recovered' : scenario === 'required' ? 'recovery_required' : 'recovery_blocked';
+    const expectedRelease = recovered ? recoveredRelease : candidateRelease;
+    assert.equal(failed.rollback.status, expectedStatus);
+    assert.equal(failed.postReport.actual.archiveDigest, recovered ? null : digests['0.8.3']);
+    assert.equal(failed.postReport.actual.solutionVersion, recovered ? '0.8.1' : '0.8.3');
+    assert.equal(failed.postReport.actual.ontologyRelease, expectedRelease);
     assert.equal(failed.postReport.health.lastVerifiedAt, null);
-    assert.ok(failed.postReport.blockedReason.includes('FOUNDRY_ROLLBACK_CONFLICT'));
+    assert.ok(failed.postReport.blockedReason.includes(recovered ? 'PRIOR_STATE_VERIFIED' : 'FOUNDRY_ROLLBACK_CONFLICT'));
     const status = (await call(endpoint)).data;
     assert.equal(status.paused, true);
     assert.equal(status.healthStatus, 'unhealthy');
-    await reconcile();
-    assert.equal(readFileSync(journal, 'utf8'), '0.8.1\n0.8.3\n');
-    held.push({ reconcile, journal });
+    const expected = 'apply 0.20.1\napply 0.8.1\napply 0.20.2\napply 0.8.3\n' +
+      (scenario !== 'forward' ? 'rollback 0.8.1\n' : '');
+    assert.equal(readFileSync(dataFile, 'utf8'), 'candidate-only data');
+    const persisted = JSON.parse(readFileSync(receiptFile, 'utf8'));
+    assert.match(persisted.blockedReason, /^foundry_recovery_hold:/);
+    assert.equal(persisted.release, expectedRelease);
+    if (scenario !== 'forward') {
+      assert.ok(failed.rollback.unrevertedProducts.includes('mdn-foundry'));
+      assert.equal(failed.rollback.steps[0].status, failed.rollback.status);
+    }
+    const node = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
+    const restart = async () => JSON.parse((await (flavor === 'node'
+      ? exec(process.execPath, [node, '--once', '--config=' + configFile])
+      : exec(rust, ['--once', '--config=' + configFile]))).stdout);
+    assert.equal((await restart()).action, 'blocked');
+    assert.equal(readFileSync(journal, 'utf8'), expected);
+    held.push({ restart, journal, expected, endpoint, receiptFile });
   }
   assert.equal((await call('/api/v1/recalls', 'POST', {
     archiveDigest: digests['0.8.3'], reason: 'synthetic recall during guarded recovery hold',
   })).status, 201);
-  for (const { reconcile, journal } of held) {
-    const result = await reconcile();
+  for (const { restart, journal, expected, endpoint, receiptFile } of held) {
+    const result = await restart();
     assert.equal(result.action, 'blocked');
     assert.match(result.reason, /foundry_recovery_hold/);
-    assert.equal(readFileSync(journal, 'utf8'), '0.8.1\n0.8.3\n');
+    const status = (await call(endpoint)).data;
+    assert.equal(status.paused, true);
+    assert.match(JSON.parse(readFileSync(receiptFile, 'utf8')).blockedReason, /^foundry_recovery_hold:/);
+    assert.match(result.report.blockedReason, /^foundry_recovery_hold:/);
+    assert.equal(readFileSync(journal, 'utf8'), expected);
   }
 });

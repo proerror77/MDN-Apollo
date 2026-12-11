@@ -124,6 +124,11 @@ function validSha256(value) {
   return typeof value === 'string' && sha256Regex.test(value) ? value : null;
 }
 
+function isFoundryRecoveryReceipt(receipt, kind) {
+  return kind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' &&
+    ['recovery_blocked', 'recovery_required', 'recovered'].includes(receipt.status);
+}
+
 function truncateChars(value, maxLen) {
   return Array.from(String(value ?? '')).slice(0, maxLen).join('');
 }
@@ -971,7 +976,8 @@ export async function reconcileOnce(config) {
 
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
-  const probeResult = await runConfiguredProbes(config, state, now);
+  const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
+  const probeResult = recoveryHold ? null : await runConfiguredProbes(config, state, now);
   const initialDate = now();
   let lastReportedMs = initialDate.getTime();
   const advanceClock = (candidateMs) => {
@@ -1049,6 +1055,7 @@ export async function reconcileOnce(config) {
   }
 
   const directive = hbBody.directive;
+  if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
   }
@@ -1533,7 +1540,7 @@ export async function reconcileOnce(config) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
         if (stepKind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' && receipt.status !== 'verified') {
-          if (!['recovery_blocked', 'recovery_required', 'recovered'].includes(receipt.status)) {
+          if (!isFoundryRecoveryReceipt(receipt, stepKind)) {
             throw new Error('MDNCompany adapter did not return a terminal rollout receipt');
           }
           foundryRecovery = receipt;
@@ -1789,6 +1796,7 @@ export async function reconcileOnce(config) {
       let overlayStepReverted = false;
       let overlayRollbackReceipt = null;
       let lastRollbackReceipt = null;
+      let foundryRecoveryStep = null;
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
 
@@ -1890,9 +1898,21 @@ export async function reconcileOnce(config) {
               adapterTimeoutMs,
             );
             const rbReceipt = JSON.parse(rbOut);
+            const recovery = isFoundryRecoveryReceipt(rbReceipt, step.priorKind);
             if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest ||
-                (rbReceipt.protocol === 'mdn-company-rollout-v1' && rbReceipt.status !== 'verified')) {
+                (rbReceipt.protocol === 'mdn-company-rollout-v1' && rbReceipt.status !== 'verified' && !recovery)) {
               throw new Error(`Rollback adapter receipt mismatch on step ${step.product}@${step.priorVersion ?? priorDigest}`);
+            }
+            if (recovery) {
+              foundryRecovery = rbReceipt;
+              foundryRecoveryStep = step;
+              for (const remaining of touchedSteps.slice(0, i + 1)) addUnique(unrevertedProducts, remaining.product);
+              rollbackSteps.push({
+                order: step.order, product: step.product, kind: step.kind, applied: step.applied,
+                mutatesMain: step.mutatesMain, priorArchiveDigest: priorDigest, targetArchiveDigest: step.archiveDigest,
+                status: rbReceipt.status,
+              });
+              break;
             }
             const rbCandidateDigest = rbReceipt?.installation?.active_candidate_digest
               ?? rbReceipt?.installation?.evolve_provenance?.candidate_digest
@@ -2040,7 +2060,12 @@ export async function reconcileOnce(config) {
         ?? (typeof activeMainComp?.ociImage === 'string' ? activeMainComp.ociImage : null)
         ?? state.ociImage
         ?? null;
-      const recoveredVersion = foundryRecovery?.status === 'recovered' && foundryRecovery.installation?.resident?.version;
+      const recoveryInstallation = validSha256(foundryRecovery?.installation?.release) &&
+        (foundryRecoveryStep
+          ? foundryRecoveryStep.mutatesMain && foundryRecovery.status !== 'recovery_required'
+          : foundryRecovery.status === 'recovered')
+        ? foundryRecovery.installation : null;
+      const recoveredVersion = recoveryInstallation?.resident?.version ?? recoveryInstallation?.workshop?.version;
       if (typeof recoveredVersion === 'string' && recoveredVersion !== activeSolutionVersion) {
         activeSolutionVersion = recoveredVersion;
         activeArchiveDigest = null;
@@ -2100,9 +2125,7 @@ export async function reconcileOnce(config) {
           : {};
       }
 
-      if (foundryRecovery?.status === 'recovered' && validSha256(foundryRecovery.installation?.release)) {
-        activeInstallation = foundryRecovery.installation;
-      }
+      if (recoveryInstallation) activeInstallation = recoveryInstallation;
       const activeOntologyRelease = activeInstallation?.release ?? state.ontologyRelease ?? null;
       const activeProjectionFingerprint = activeInstallation?.projection ?? state.projectionFingerprint ?? null;
       const activeFoundryVersion = activeComponents?.['mdn-foundry']?.version
@@ -2168,8 +2191,8 @@ export async function reconcileOnce(config) {
       };
 
       const failTime = advanceClock(now().getTime());
-      let fullRollback = Boolean(!isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
-      const partialRollback = Boolean(!isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
+      let fullRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
+      const partialRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
       let rollbackProbe = null;
       let rollbackProbeFailed = false;
       if (fullRollback) {
@@ -2212,7 +2235,7 @@ export async function reconcileOnce(config) {
       const failStatus = fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
       if (foundryRecovery) {
-        failBlockedReason = truncateChars(`foundry_recovery_hold: ${rolloutError.message}`, 480);
+        failBlockedReason = truncateChars(`foundry_recovery_hold: ${foundryRecovery.reason || rolloutError.message}`, 480);
       } else if (isRollbackDirective) {
         const isProbeErr = Boolean(rolloutError.probeChecks);
         failBlockedReason = isProbeErr
