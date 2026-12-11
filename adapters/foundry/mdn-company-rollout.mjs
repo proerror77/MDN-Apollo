@@ -207,18 +207,22 @@ function runForge(config, phase, input) {
     timeout: phase === 'apply' || phase === 'restore' ? 240_000 : 15_000,
     maxBuffer: 256 * 1024,
   });
-  requireMatch(!result.error && result.status === 0, `Forge runtime command failed during ${phase}`);
+  requireMatch(!result.error && [0, 2].includes(result.status), `Forge runtime command failed during ${phase}`);
   let receipt;
   try {
     receipt = JSON.parse(result.stdout);
   } catch {
     throw new Error(`Forge runtime command returned invalid JSON during ${phase}`);
   }
-  const status = { preflight: 'ready', apply: 'applied', restore: 'restored', verify: 'verified' };
   requireMatch(receipt?.protocol === protocol && receipt.phase === phase && receipt.target === input.target &&
-    receipt.digest === input.digest && receipt.status === status[phase] &&
-    isDeepStrictEqual(receipt.identity, input.identity),
+    receipt.digest === input.digest && isDeepStrictEqual(receipt.identity, input.identity),
   `Forge runtime receipt mismatch during ${phase}`);
+  if (result.status === 2 && receipt.status === 'blocked' && /^[A-Z_0-9]{1,80}$/.test(receipt.reason)) {
+    if (phase === 'preflight') return receipt;
+    throw new Error(`Forge runtime ${phase} blocked: ${receipt.reason}`);
+  }
+  const status = { preflight: 'ready', apply: 'applied', restore: 'restored', verify: 'verified' };
+  requireMatch(result.status === 0 && receipt.status === status[phase], `Forge runtime receipt mismatch during ${phase}`);
   return receipt;
 }
 
@@ -270,21 +274,22 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
 
     const baseline = await readBaseline(api, cfg);
     const input = { protocol, target, digest, identity, baseline, ...candidate, overlayPath, rollback: env.MDN_ROLLBACK === 'true' };
-    if (baseline.resident.release !== baseline.workshop.release) {
+    if (baseline.resident.release !== baseline.workshop.release || baseline.resident.version !== baseline.workshop.version) {
       const reason = 'Active Foundry release differs from its existing Workshop installation';
       if (op === 'preflight') return { protocol, target, digest, status: 'blocked', reason, baseline };
       throw new Error(reason);
     }
     if (op === 'preflight') {
-      runForge(config, 'preflight', input);
-      return { protocol, target, digest, status: 'ready', baseline };
+      const { status, reason } = runForge(config, 'preflight', input);
+      return { protocol, target, digest, status, reason, baseline };
     }
     const alreadyActive = matchesCandidate(baseline, candidate.expected, resolved);
     let state;
     if (op === 'verify' || alreadyActive) {
       state = await verifyCandidate(config, api, input, resolved);
     } else {
-      runForge(config, 'preflight', input);
+      const preflight = runForge(config, 'preflight', input);
+      requireMatch(preflight.status === 'ready', `Forge runtime preflight blocked: ${preflight.reason}`);
       try {
         const applied = runForge(config, 'apply', input);
         state = await verifyCandidate(config, api, input, resolved);

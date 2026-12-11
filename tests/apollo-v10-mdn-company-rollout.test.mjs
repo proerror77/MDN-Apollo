@@ -45,6 +45,7 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
   let wrongGateway = false;
   let wrongImplementation = false;
   let failApply = true;
+  let blocked = false;
   async function listen(handler) {
     const server = createServer(async (req, res) => {
       try {
@@ -110,7 +111,9 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
     assert.equal(input.identity.installationId, prior.id);
     assert.equal(input.expected.runtimeId, runtimeId(upgrade));
     const common = { protocol, phase, digest: input.digest, target, identity: input.identity };
-    if (phase === 'preflight') return { ...common, status: 'ready' };
+    if (phase === 'preflight') {
+      return blocked ? { ...common, status: 'blocked', reason: 'WRITER_UNAVAILABLE' } : { ...common, status: 'ready' };
+    }
     if (phase === 'restore') {
       active = prior;
       return { ...common, status: 'restored' };
@@ -134,7 +137,9 @@ let body = '';
 for await (const chunk of process.stdin) body += chunk;
 const res = await fetch(${JSON.stringify(controller)} + '/' + process.argv[2], { method: 'POST', body });
 if (!res.ok) process.exit(1);
-console.log(await res.text());
+const data = await res.json();
+console.log(JSON.stringify(data));
+if (data.status === 'blocked') process.exitCode = 2;
 `, 0o700),
   });
   mkdirSync(join(dir, 'artifact'));
@@ -175,6 +180,10 @@ console.log(await res.text());
   await assert.rejects(run('apply'), /differs from its existing Workshop installation/);
   split = false;
   assert.deepEqual(phases, []);
+  blocked = true;
+  assert.equal((await run('preflight')).reason, 'WRITER_UNAVAILABLE');
+  await assert.rejects(run('apply'), /preflight blocked: WRITER_UNAVAILABLE/);
+  blocked = false;
   assert.equal((await run('preflight')).status, 'ready');
   assert.equal(active.id, prior.id);
   await assert.rejects(run('apply'), /prior state verified/);
@@ -190,7 +199,7 @@ console.log(await res.text());
   assert.deepEqual(await run('verify'), accepted);
   assert.deepEqual(await run('apply'), accepted);
   assert.deepEqual(phases, [
-    'preflight', 'preflight', 'apply', 'restore',
+    'preflight', 'preflight', 'preflight', 'preflight', 'apply', 'restore',
     'preflight', 'apply', 'verify', 'restore',
     'preflight', 'apply', 'verify', 'verify', 'verify',
   ]);
