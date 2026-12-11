@@ -399,6 +399,7 @@ test('signed Spokes preserve a reported Foundry recovery conflict and the Hub ho
     assert.equal((await call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
   }
   const candidateRelease = sha('candidate publication retained after 409');
+  const held = [];
   for (const flavor of ['node', 'rust']) {
     const key = keyPair();
     const installationId = target + '-' + flavor;
@@ -444,6 +445,16 @@ console.log(JSON.stringify({protocol:${JSON.stringify(protocol)},target,digest,s
     assert.equal(status.paused, true);
     assert.equal(status.healthStatus, 'unhealthy');
     await reconcile();
+    assert.equal(readFileSync(journal, 'utf8'), '0.8.1\n0.8.3\n');
+    held.push({ reconcile, journal });
+  }
+  assert.equal((await call('/api/v1/recalls', 'POST', {
+    archiveDigest: digests['0.8.3'], reason: 'synthetic recall during guarded recovery hold',
+  })).status, 201);
+  for (const { reconcile, journal } of held) {
+    const result = await reconcile();
+    assert.equal(result.action, 'blocked');
+    assert.match(result.reason, /foundry_recovery_hold/);
     assert.equal(readFileSync(journal, 'utf8'), '0.8.1\n0.8.3\n');
   }
 });
