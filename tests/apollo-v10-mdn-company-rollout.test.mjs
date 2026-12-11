@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -9,6 +9,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createApolloHubServer } from '../hub.mjs';
+import { signReleaseAttestation } from '../signing.mjs';
+import { reconcileOnce } from '../spoke.mjs';
 
 const exec = promisify(execFile);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -46,6 +49,7 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
   let wrongImplementation = false;
   let failApply = true;
   let blocked = false;
+  let modern;
   async function listen(handler) {
     const server = createServer(async (req, res) => {
       try {
@@ -65,11 +69,11 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
     return 'http://127.0.0.1:' + server.address().port;
   }
 
-  const published = () => split ? upgrade : active;
-  const foundry = await listen((req, body) => {
+  const published = () => modern && active === modern.historical ? prior : (split ? upgrade : active);
+  const foundryHandler = (req, body) => {
     const live = published();
     if (req.url === '/health') {
-      return { status: 'ok', ontologyRelease: live.ontologyRelease, definitionDigest: def(live), implementationDigest: runtimeId(live) };
+      return { status: 'ok', ontologyRelease: live.ontologyRelease, definitionDigest: def(live), implementationDigest: live.runtimeId ?? runtimeId(live) };
     }
     assert.equal(req.method, 'POST');
     assert.equal(req.headers.authorization, 'Bearer test-foundry-token');
@@ -77,6 +81,14 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
     const service = req.url.split('/').at(-1);
     if (service === 'workbench_access') return { ontology, version: live.solutionVersion, release: live.ontologyRelease };
     if (service === 'resolve_solution_for_customer') {
+      if (modern && body.package?.packageDigest === modern.proof.packageDigest) {
+        return {
+          solutionId: product, customerId, organizationId: null, resolvedDocument: { id: ontology },
+          solutionVersion: prior.solutionVersion, packageDigest: modern.proof.packageDigest, resolvedOntologyDigest: def(prior),
+          overlayDigest: modern.wrongOverlay ? sha('wrong overlay') : modern.historical.overlayDigest, requiredPolicies: [],
+          solutionConfigDigest: modern.validAlignment.solutionConfigDigest,
+        };
+      }
       return {
         solutionId: product, customerId, organizationId: null, resolvedDocument: { id: ontology },
         solutionVersion: upgrade.solutionVersion, packageDigest: upgrade.packageDigest,
@@ -86,15 +98,38 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
     if (service === 'list_solution_installations') return { items: [active] };
     if (service === 'get_solution_installation') {
       if (body.installationId === active.id) return active;
+      if (modern) {
+        const row = [modern.historical, upgrade].find(item => item.id === body.installationId);
+        assert.ok(row);
+        return { ...row, state: 'superseded' };
+      }
       assert.equal(body.installationId, prior.id);
       return { ...prior, state: 'superseded' };
     }
     if (service === 'installed_solution_views') {
       return { items: [{ id: active.id, solution: product, version: active.solutionVersion, views: [{ id: 'test' }] }] };
     }
+    if (service === 'get_solution_installation_alignment') {
+      if (modern.missingMigration) throw Error('schema expansion missing');
+      return { alignment: body.installationId === modern.historical.id ? modern.alignment : null };
+    }
+    if (service === 'get_candidate_bundle') {
+      const rows = [
+        [modern.alignment, modern.historical.bundleDigest, modern.historical.solutionConfigDigest],
+        [upgrade, modern.alignment.bundleDigest, upgrade.solutionConfigDigest],
+        [modern.recovered, upgrade.bundleDigest, modern.recovered.solutionConfigDigest],
+      ];
+      const [row, parent, configDigest] = rows.find(([item]) => item.bundleDigest === body.bundleDigest);
+      return {
+        owner, ontology, bundleDigest: row.bundleDigest, baseBundleDigest: modern.wrongBundle ? sha('unrelated bundle') : parent,
+        ontologyRelease: row.ontologyRelease, manifest: { solutionConfigDigest: configDigest },
+      };
+    }
     assert.equal(service, 'evaluate_bundle_gate');
     return { passed: true, bundleDigest: body.bundleDigest };
-  });
+  };
+  const foundry = await listen(foundryHandler);
+  const maintenance = await listen(foundryHandler);
 
   const gateway = await listen(req => {
     assert.equal(req.url, '/health?fresh=1');
@@ -108,9 +143,40 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
   const controller = await listen((req, input) => {
     const phase = req.url.slice(1);
     phases.push(phase);
-    assert.equal(input.identity.installationId, prior.id);
+    assert.equal(input.identity.installationId, modern?.historical.id ?? prior.id);
     assert.equal(input.expected.runtimeId, runtimeId(upgrade));
     const common = { protocol, phase, digest: input.digest, target, identity: input.identity };
+    if (modern) {
+      if (phase === 'preflight') {
+        assert.equal(input.alignmentProof.packageDigest, modern.proof.packageDigest);
+        assert.equal(input.maintenance.origin, maintenance);
+        assert.equal(input.baseline.workshop.id, modern.historical.id);
+        assert.equal(input.baseline.effective.release, prior.ontologyRelease);
+        return { ...common, status: 'ready', maintenance: { origin: maintenance, storageMigrationApplied: !modern.noMaintenance } };
+      }
+      if (phase === 'apply') {
+        active = upgrade;
+        modern.alignment = modern.validAlignment;
+        if (modern.fail) throw Error('synthetic runtime restart failure after activation');
+        return { ...common, status: 'applied', alignment: modern.alignment, installationId: upgrade.id,
+          bundleDigest: upgrade.bundleDigest };
+      }
+      if (phase === 'verify') {
+        return { ...common, status: 'verified', installationId: upgrade.id, bundleDigest: upgrade.bundleDigest,
+          implementationDigest };
+      }
+      assert.equal(phase, 'restore');
+      if (modern.conflict) {
+        return { ...common, status: 'blocked', reason: 'FOUNDRY_ROLLBACK_CONFLICT', foundryStatus: 409,
+          source: { installationId: modern.forgedSource ? randomUUID() : upgrade.id,
+            release: upgrade.ontologyRelease, bundleDigest: upgrade.bundleDigest } };
+      }
+      active = modern.recovered;
+      return { ...common, status: 'restored', installationId: active.id, release: active.ontologyRelease,
+        targetRelease: prior.ontologyRelease, bundleDigest: active.bundleDigest, alignment: modern.alignment,
+        implementationDigest: modern.forgedImplementation ? sha('fake file') : modern.oldImplementation,
+        rollback: active.details.rollback };
+    }
     if (phase === 'preflight') {
       return blocked ? { ...common, status: 'blocked', reason: 'WRITER_UNAVAILABLE' } : { ...common, status: 'ready' };
     }
@@ -128,7 +194,7 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
     return { ...receipt, status: 'verified', implementationDigest: wrongImplementation ? sha('other') : implementationDigest };
   });
 
-  const config = save('config.json', {
+  const settings = {
     protocol, target, product, owner, customerId, foundryUrl: foundry, omcpUrl: gateway, workshopInstallationId: prior.id,
     overlayPath: save('overlay.json', { format: 'mdn-solution-overlay-v1', customerId }),
     foundryTokenFile: save('foundry-token', 'test-foundry-token'), omcpTokenFile: save('omcp-token', 'test-omcp-token'),
@@ -141,7 +207,8 @@ const data = await res.json();
 console.log(JSON.stringify(data));
 if (data.status === 'blocked') process.exitCode = 2;
 `, 0o700),
-  });
+  };
+  const config = save('config.json', settings);
   mkdirSync(join(dir, 'artifact'));
   save('artifact/payload.json', {
     format: 'mdn-solution-package-v1', solutionId: product, version: upgrade.solutionVersion, packageDigest: upgrade.packageDigest,
@@ -149,12 +216,13 @@ if (data.status === 'blocked') process.exitCode = 2;
   });
   save('artifact/implementation.mjs', 'synthetic implementation');
   save('artifact/runtime.tgz', 'synthetic runtime');
-  save('artifact/release-descriptor.json', {
+  const descriptor = {
     protocol, kind: 'solution', solution: product, operation: 'install_solution', solutionVersion: upgrade.solutionVersion,
     packageDigest: upgrade.packageDigest, definitionDigest: def(upgrade), runtimeId: runtimeId(upgrade),
     payloadFile: 'payload.json', implementation: { file: 'implementation.mjs', sha256: implementationDigest },
     runtimeFile: 'runtime.tgz', runtimeSha256: sha('synthetic runtime'),
-  });
+  };
+  save('artifact/release-descriptor.json', descriptor);
   const archive = join(dir, 'release.tgz');
   execFileSync('tar', ['-czf', archive, '-C', join(dir, 'artifact'), '.']);
   const digest = sha(readFileSync(archive));
@@ -203,4 +271,179 @@ if (data.status === 'blocked') process.exitCode = 2;
     'preflight', 'apply', 'verify', 'restore',
     'preflight', 'apply', 'verify', 'verify', 'verify',
   ]);
+
+  const historical = { ...installation('0.7.2'), overlayDigest: sha('original overlay') };
+  const recovered = { ...installation('0.8.1', upgrade.id), ontologyRelease: sha('new release of old definition'),
+    runtimeId: sha('old definitions under the upgraded engine'), bundleDigest: sha('recovery bundle'),
+    solutionConfigDigest: sha('definition-only proof config'), packageDigest: sha('prior definition-only proof') };
+  upgrade.details.baseInstallationId = historical.id;
+  const alignment = {
+    installationId: historical.id, owner, ontology, customerId, solutionId: product,
+    originalRelease: historical.ontologyRelease, originalBundleDigest: historical.bundleDigest,
+    ontologyRelease: prior.ontologyRelease, bundleDigest: sha('alignment bundle'),
+    definitionDigest: def(prior), runtimeId: runtimeId(prior), version: prior.solutionVersion,
+    packageDigest: recovered.packageDigest, solutionConfigDigest: recovered.solutionConfigDigest,
+  };
+  upgrade.details.alignmentBundleDigest = alignment.bundleDigest;
+  recovered.details.rollback = {
+    request: { installationId: upgrade.id, expectedRelease: upgrade.ontologyRelease,
+      expectedBundleDigest: upgrade.bundleDigest, targetRelease: prior.ontologyRelease, expectedRuntimeId: recovered.runtimeId },
+    targetInstallationId: historical.id, targetBundleDigest: alignment.bundleDigest, targetDefinitionDigest: def(prior),
+    targetPackageDigest: alignment.packageDigest, historicalRuntimeId: runtimeId(prior),
+    sourceDefinitionDigest: def(upgrade), sourceRuntimeId: runtimeId(upgrade), sourcePackageDigest: upgrade.packageDigest,
+  };
+  modern = {
+    historical, recovered, validAlignment: alignment, alignment: null,
+    proof: { file: 'proof.json', packageDigest: alignment.packageDigest, rollbackRuntimeId: recovered.runtimeId },
+    oldImplementation: sha('prior implementation'),
+  };
+  save('artifact/proof.json', {
+    format: 'mdn-solution-package-v1', solutionId: product, packageDigest: alignment.packageDigest,
+    version: prior.solutionVersion, ontologyPackage: { ontology, version: prior.solutionVersion, digest: def(prior) },
+    views: [], requiredPolicies: [], pipelineTemplates: [],
+  });
+  save('config.json', { ...settings, workshopInstallationId: historical.id, maintenanceUrl: maintenance });
+  const runtimeInput = save('artifact/runtime.tgz', {
+    format: 'mdn-company-runtime-files-v1', overlaySha256: sha(readFileSync(settings.overlayPath)), files: {},
+  });
+  const controlProof = { ...modern.proof, sha256: sha(readFileSync(join(dir, 'artifact/proof.json'))),
+    implementationSha256: modern.oldImplementation };
+  const repack = proof => {
+    save('artifact/release-descriptor.json', {
+      ...descriptor, alignmentProof: proof, runtimeSha256: sha(readFileSync(runtimeInput)),
+    });
+    execFileSync('tar', ['-czf', archive, '-C', join(dir, 'artifact'), '.']);
+    return sha(readFileSync(archive));
+  };
+  active = historical;
+  const badDigest = repack({ ...controlProof, sha256: sha('wrong proof file') });
+  await assert.rejects(run('apply', { sha256: badDigest }), /alignment proof digest mismatch/);
+  const modernRelease = { sha256: repack(controlProof) };
+  const apply = () => run('apply', modernRelease);
+  save('overlay.json', { format: 'mdn-solution-overlay-v1', customerId, parameters: { unapproved: 'change' } });
+  await assert.rejects(apply(), /overlay does not match the signed runtime input/);
+  save('overlay.json', { format: 'mdn-solution-overlay-v1', customerId });
+  modern.wrongOverlay = true;
+  await assert.rejects(apply(), /proof or overlay does not match/);
+  modern.wrongOverlay = false;
+  modern.missingMigration = true;
+  await assert.rejects(apply(), /get_solution_installation_alignment read failed/);
+  modern.missingMigration = false;
+  modern.noMaintenance = true;
+  await assert.rejects(apply(), /did not confirm the configured maintenance host and storage migration/);
+  modern.noMaintenance = false;
+  modern.alignment = alignment;
+  modern.wrongBundle = true;
+  await assert.rejects(apply(), /bundle differs from the expected installation lineage/);
+  modern.wrongBundle = false;
+  modern.alignment = null;
+  modern.fail = true;
+  assert.equal((await apply()).status, 'recovered');
+  assert.equal(active.id, recovered.id);
+  active = historical;
+  modern.forgedImplementation = true;
+  assert.equal((await apply()).status, 'recovery_required');
+  modern.forgedImplementation = false;
+  active = historical;
+  modern.conflict = true;
+  const hold = await apply();
+  assert.equal(hold.status, 'recovery_blocked');
+  assert.equal(hold.installation.release, upgrade.ontologyRelease);
+  assert.equal(active.id, upgrade.id);
+  active = historical;
+  modern.forgedSource = true;
+  assert.equal((await apply()).status, 'recovery_required');
+  modern.forgedSource = false;
+  active = historical;
+  modern.fail = false;
+  const aligned = await apply();
+  assert.equal(aligned.status, 'verified');
+  assert.equal(aligned.installation.alignment.bundleDigest, alignment.bundleDigest);
+  assert.deepEqual(await run('verify', modernRelease), aligned);
+});
+
+test('signed Spokes preserve a reported Foundry recovery conflict and the Hub holds the installation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-mdn-company-hold-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyPair = () => generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const publisher = keyPair();
+  const operator = 'synthetic-hold-test-operator';
+  const hub = createApolloHubServer({
+    dbPath: join(dir, 'hub.sqlite'), artifactDir: join(dir, 'artifacts'), requireSignature: true,
+    operatorToken: operator, publisherPublicKeys: { test: publisher.publicKey },
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  t.after(() => hub.close());
+  const hubUrl = 'http://127.0.0.1:' + port;
+  const call = async (path, method = 'GET', body = undefined) => {
+    const res = await fetch(hubUrl + path, {
+      method,
+      headers: { authorization: 'Bearer ' + operator, ...(body && !Buffer.isBuffer(body) && { 'content-type': 'application/json' }) },
+      body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+  const digests = {};
+  for (const version of ['0.8.1', '0.8.3']) {
+    const bytes = Buffer.from('isolated test archive ' + version);
+    const digest = sha(bytes);
+    digests[version] = digest;
+    assert.equal((await call('/api/v1/artifacts/' + digest, 'PUT', bytes)).status, 201);
+    const signatureEnvelope = signReleaseAttestation({
+      solution: product, solutionVersion: version, archiveDigest: digest, kind: 'solution', channel: 'release',
+      migration: { mode: 'maintenance', reversible: true },
+    }, publisher.privateKey, 'test');
+    assert.equal((await call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
+  }
+  const candidateRelease = sha('candidate publication retained after 409');
+  for (const flavor of ['node', 'rust']) {
+    const key = keyPair();
+    const installationId = target + '-' + flavor;
+    const receiptFile = join(dir, flavor + '.json');
+    const journal = join(dir, flavor + '.txt');
+    const adapterPath = join(dir, flavor + '-adapter');
+    writeFileSync(adapterPath, `#!${process.execPath}
+const [op,target,digest] = process.argv.slice(2);
+const { appendFileSync } = require('node:fs');
+appendFileSync(${JSON.stringify(journal)}, process.env.MDN_PRODUCT_VERSION+'\\n');
+const upgraded=digest===${JSON.stringify(digests['0.8.3'])};
+console.log(JSON.stringify({protocol:${JSON.stringify(protocol)},target,digest,status:upgraded?'recovery_blocked':'verified',
+  reason:upgraded?'FOUNDRY_ROLLBACK_CONFLICT':undefined,
+  installation:{release:upgraded?${JSON.stringify(candidateRelease)}:${JSON.stringify(sha('previous publication'))}}}));
+`, { mode: 0o700 });
+    const settings = {
+      hubUrl, installationId, customer: customerId, stage: 'dev', target: installationId, solution: product, adapter: adapterPath,
+      receiptFile, archiveCacheDir: join(dir, 'cache-' + flavor), privateKeyPem: key.privateKey,
+      publisherPublicKeys: { test: publisher.publicKey }, requirePublisherSignature: true, rollbackOnFailure: true,
+    };
+    const endpoint = '/api/v1/installations/' + installationId;
+    assert.equal((await call('/api/v1/installations', 'POST', {
+      installationId, customer: customerId, stage: 'dev', channel: 'release', desiredSolution: product,
+      desiredSolutionVersion: '0.8.1', desiredArchiveDigest: digests['0.8.1'], publicKeyPem: key.publicKey,
+    })).status, 201);
+    const configFile = join(dir, flavor + '-config.json');
+    writeFileSync(configFile, JSON.stringify(settings), { mode: 0o600 });
+    const rust = fileURLToPath(new URL('../spoke-rs/target/debug/apollo-spoke', import.meta.url));
+    const reconcile = flavor === 'node' ? () => reconcileOnce(settings) :
+      async () => JSON.parse((await exec(rust, ['--once', '--config=' + configFile])).stdout);
+    assert.equal((await reconcile()).action, 'applied');
+    assert.equal((await call(endpoint + '/desired', 'PUT', {
+      desiredSolutionVersion: '0.8.3', desiredArchiveDigest: digests['0.8.3'],
+    })).status, 200);
+    const failed = await reconcile();
+    assert.equal(failed.action, 'blocked');
+    assert.equal(failed.rollback.status, 'recovery_blocked');
+    assert.equal(failed.postReport.actual.archiveDigest, digests['0.8.3']);
+    assert.equal(failed.postReport.actual.ontologyRelease, candidateRelease);
+    assert.equal(failed.postReport.health.lastVerifiedAt, null);
+    assert.ok(failed.postReport.blockedReason.includes('FOUNDRY_ROLLBACK_CONFLICT'));
+    const status = (await call(endpoint)).data;
+    assert.equal(status.paused, true);
+    assert.equal(status.healthStatus, 'unhealthy');
+    await reconcile();
+    assert.equal(readFileSync(journal, 'utf8'), '0.8.1\n0.8.3\n');
+  }
 });

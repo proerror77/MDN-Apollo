@@ -1452,7 +1452,7 @@ export class FleetRegistry {
       }
 
       const blockedStr = report.blockedReason ?? '';
-      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked):/.test(blockedStr);
+      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
         inst.desired_archive_digest &&
         report.actual.archiveDigest !== inst.desired_archive_digest &&

@@ -1377,6 +1377,7 @@ export async function reconcileOnce(config) {
     let liveMain = null;
     let liveOverlay = null;
     let allStepsApplied = false;
+    let foundryRecovery = null;
     let appliedState = null;
     let postReport;
 
@@ -1531,6 +1532,15 @@ export async function reconcileOnce(config) {
         if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
+        if (stepKind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' && receipt.status !== 'verified') {
+          if (!['recovery_blocked', 'recovery_required', 'recovered'].includes(receipt.status)) {
+            throw new Error('MDNCompany adapter did not return a terminal rollout receipt');
+          }
+          foundryRecovery = receipt;
+          if (receipt.status !== 'recovery_blocked' || !validSha256(receipt.installation?.release)) {
+            throw new Error(receipt.reason || 'Foundry recovery requires operator action');
+          }
+        }
         const liveStepCandidateDigest = receipt?.installation?.active_candidate_digest
           ?? receipt?.installation?.evolve_provenance?.candidate_digest
           ?? null;
@@ -1603,6 +1613,7 @@ export async function reconcileOnce(config) {
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
         checkpointReceipt(updatedComponents, liveMain, liveOverlay, receipt, 'rollout_in_progress');
+        if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
       }
 
       const reportedArchiveDigest = isHotSmallPackage
@@ -1781,7 +1792,7 @@ export async function reconcileOnce(config) {
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
 
-      if (!isRollbackDirective && rollbackOnFailure && touchedSteps.length > 0) {
+      if (!foundryRecovery && !isRollbackDirective && rollbackOnFailure && touchedSteps.length > 0) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
           const priorDigest = step.priorArchiveDigest;
@@ -1879,7 +1890,8 @@ export async function reconcileOnce(config) {
               adapterTimeoutMs,
             );
             const rbReceipt = JSON.parse(rbOut);
-            if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest) {
+            if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest ||
+                (rbReceipt.protocol === 'mdn-company-rollout-v1' && rbReceipt.status !== 'verified')) {
               throw new Error(`Rollback adapter receipt mismatch on step ${step.product}@${step.priorVersion ?? priorDigest}`);
             }
             const rbCandidateDigest = rbReceipt?.installation?.active_candidate_digest
@@ -1983,7 +1995,7 @@ export async function reconcileOnce(config) {
             });
           }
         }
-      } else if (!rollbackOnFailure) {
+      } else if (foundryRecovery || !rollbackOnFailure) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           addUnique(unrevertedProducts, touchedSteps[i].product);
         }
@@ -2015,19 +2027,27 @@ export async function reconcileOnce(config) {
 
       const activeSolution = liveMainAfter?.solution
         ?? (mainRemainsUpgraded ? (directive.solution ?? state.solution) : state.solution);
-      const activeMainComp = isPlainObject(activeComponents?.[activeSolution])
+      let activeMainComp = isPlainObject(activeComponents?.[activeSolution])
         ? activeComponents[activeSolution]
         : null;
-      const activeSolutionVersion = liveMainAfter?.version
+      let activeSolutionVersion = liveMainAfter?.version
         ?? (typeof activeMainComp?.version === 'string' ? activeMainComp.version : null)
         ?? (mainRemainsUpgraded ? lastAppliedMainStep.toVersion : state.solutionVersion);
-      const activeArchiveDigest = liveMainAfter?.archiveDigest
+      let activeArchiveDigest = liveMainAfter?.archiveDigest
         ?? validSha256(activeMainComp?.archiveDigest ?? activeMainComp?.digest)
         ?? (mainRemainsUpgraded ? lastAppliedMainStep.archiveDigest : state.archiveDigest);
-      const activeOciImage = liveMainAfter?.ociImage
+      let activeOciImage = liveMainAfter?.ociImage
         ?? (typeof activeMainComp?.ociImage === 'string' ? activeMainComp.ociImage : null)
         ?? state.ociImage
         ?? null;
+      const recoveredVersion = foundryRecovery?.status === 'recovered' && foundryRecovery.installation?.resident?.version;
+      if (typeof recoveredVersion === 'string' && recoveredVersion !== activeSolutionVersion) {
+        activeSolutionVersion = recoveredVersion;
+        activeArchiveDigest = null;
+        activeOciImage = null;
+        if (activeComponents) delete activeComponents[activeSolution];
+        activeMainComp = null;
+      }
       // Guarantee top-level archiveDigest === components[solution].archiveDigest invariant.
       if (activeMainComp && validSha256(activeArchiveDigest)) {
         activeMainComp.archiveDigest = activeArchiveDigest;
@@ -2080,6 +2100,9 @@ export async function reconcileOnce(config) {
           : {};
       }
 
+      if (foundryRecovery?.status === 'recovered' && validSha256(foundryRecovery.installation?.release)) {
+        activeInstallation = foundryRecovery.installation;
+      }
       const activeOntologyRelease = activeInstallation?.release ?? state.ontologyRelease ?? null;
       const activeProjectionFingerprint = activeInstallation?.projection ?? state.projectionFingerprint ?? null;
       const activeFoundryVersion = activeComponents?.['mdn-foundry']?.version
@@ -2167,15 +2190,15 @@ export async function reconcileOnce(config) {
         }
       }
 
-      const rollbackStatus = isRollbackDirective
+      const rollbackStatus = foundryRecovery?.status ?? (isRollbackDirective
         ? 'failed'
         : (!rollbackOnFailure
           ? 'disabled'
           : (rollbackProbeFailed
             ? 'probe_failed'
-            : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed'))));
+            : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed')))));
       const rollbackSummary = {
-        enabled: Boolean(rollbackOnFailure && !isRollbackDirective),
+        enabled: Boolean(!foundryRecovery && rollbackOnFailure && !isRollbackDirective),
         status: rollbackStatus,
         fullRollback,
         partialRollback,
@@ -2188,7 +2211,9 @@ export async function reconcileOnce(config) {
 
       const failStatus = fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
-      if (isRollbackDirective) {
+      if (foundryRecovery) {
+        failBlockedReason = truncateChars(`foundry_recovery_hold: ${rolloutError.message}`, 480);
+      } else if (isRollbackDirective) {
         const isProbeErr = Boolean(rolloutError.probeChecks);
         failBlockedReason = isProbeErr
           ? truncateChars(`rollback_probe_failed: ${rolloutError.message}`, 480)
@@ -2220,9 +2245,9 @@ export async function reconcileOnce(config) {
       }
 
       // Never fabricate failVerifiedAt = failTime without passing post-rollback probes.
-      const failVerifiedAt = (fullRollback && rollbackProbe?.ok)
+      const failVerifiedAt = foundryRecovery ? null : ((fullRollback && rollbackProbe?.ok)
         ? rollbackProbe.lastVerifiedAt
-        : (effectiveLastVerifiedAt ?? null);
+        : (effectiveLastVerifiedAt ?? null));
       const failChecks = {
         ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
@@ -2232,7 +2257,7 @@ export async function reconcileOnce(config) {
         ? directive.archiveDigest
         : undefined;
 
-      if (config.receiptFile && (initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
+      if (config.receiptFile && (foundryRecovery || initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
         try {
           const baseReceipt = initialReceipt ?? {};
           writeJsonAtomic0600(
@@ -2280,6 +2305,9 @@ export async function reconcileOnce(config) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(postReport),
       }).catch(() => {});
+      if (foundryRecovery) {
+        return { action: 'blocked', reason: failBlockedReason, rollback: rollbackSummary, postReport };
+      }
       if (rollbackProbeFailed || isRollbackDirective) {
         return {
           action: 'rollback_failed',

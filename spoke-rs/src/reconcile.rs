@@ -1732,6 +1732,7 @@ pub async fn reconcile_once(
     let mut live_main: Option<LiveMainState> = None;
     let mut live_overlay: Option<LiveOverlayState> = None;
     let mut all_steps_applied = false;
+    let mut foundry_recovery: Option<Value> = None;
     let mut applied_state_snapshot: Option<LocalState> = None;
     let mut applied_installation_obj = Map::new();
 
@@ -2044,6 +2045,26 @@ pub async fn reconcile_once(
                 )));
             }
 
+            if step.kind == "solution"
+                && receipt["protocol"] == "mdn-company-rollout-v1"
+                && receipt["status"] != "verified"
+            {
+                if !matches!(
+                    receipt["status"].as_str(),
+                    Some("recovery_blocked" | "recovery_required" | "recovered")
+                ) {
+                    return Err(RolloutFailure::from(
+                        "MDNCompany adapter did not return a terminal rollout receipt".to_string(),
+                    ));
+                }
+                foundry_recovery = Some(receipt.clone());
+                if receipt["status"] != "recovery_blocked"
+                    || !receipt["installation"]["release"].as_str().is_some_and(is_sha256_hex)
+                {
+                    return Err(RolloutFailure::from(receipt["reason"].as_str()
+                        .unwrap_or("Foundry recovery requires operator action").to_string()));
+                }
+            }
             let rec_inst_opt = receipt_installation_obj(Some(&receipt));
             let live_step_cand = rec_inst_opt.as_ref().and_then(|inst| {
                 inst.get("active_candidate_digest")
@@ -2183,6 +2204,10 @@ pub async fn reconcile_once(
                 final_receipt.as_ref(),
                 "rollout_in_progress",
             );
+            if let Some(ref recovery) = foundry_recovery {
+                return Err(RolloutFailure::from(recovery["reason"].as_str()
+                    .unwrap_or("Foundry rejected automatic recovery").to_string()));
+            }
         }
 
         let final_inst = final_receipt
@@ -2585,7 +2610,9 @@ pub async fn reconcile_once(
             let mut live_main_after = live_main.clone();
             let mut live_overlay_after = live_overlay.clone();
 
-            if !is_rollback_directive && config.rollback_on_failure && !touched_steps.is_empty() {
+            if foundry_recovery.is_none() && !is_rollback_directive
+                && config.rollback_on_failure && !touched_steps.is_empty()
+            {
                 for step in touched_steps.iter_mut().rev() {
                     let prior_digest = step.prior_archive_digest.as_deref();
 
@@ -2720,6 +2747,7 @@ pub async fn reconcile_once(
                         let rb_digest = rb_rec.get("digest").and_then(Value::as_str);
                         if rb_target == Some(config.target.as_str())
                             && rb_digest == Some(prior_digest_str)
+                            && (rb_rec["protocol"] != "mdn-company-rollout-v1" || rb_rec["status"] == "verified")
                         {
                             Ok(rb_rec)
                         } else {
@@ -2925,7 +2953,7 @@ pub async fn reconcile_once(
                         }
                     }
                 }
-            } else if !config.rollback_on_failure {
+            } else if foundry_recovery.is_some() || !config.rollback_on_failure {
                 for step in touched_steps.iter().rev() {
                     push_unique(&mut unreverted_products, &step.product);
                 }
@@ -2967,7 +2995,7 @@ pub async fn reconcile_once(
                         state.solution.clone()
                     }
                 });
-            let active_solution_version = live_main_after
+            let mut active_solution_version = live_main_after
                 .as_ref()
                 .map(|m| m.version.clone())
                 .or_else(|| {
@@ -2987,7 +3015,7 @@ pub async fn reconcile_once(
                         state.solution_version.clone()
                     }
                 });
-            let active_archive_digest = live_main_after
+            let mut active_archive_digest = live_main_after
                 .as_ref()
                 .map(|m| Some(m.archive_digest.clone()))
                 .unwrap_or_else(|| {
@@ -3008,7 +3036,7 @@ pub async fn reconcile_once(
                             }
                         })
                 });
-            let active_oci_image = live_main_after
+            let mut active_oci_image = live_main_after
                 .as_ref()
                 .and_then(|m| m.oci_image.clone())
                 .or_else(|| {
@@ -3021,6 +3049,15 @@ pub async fn reconcile_once(
                 })
                 .or_else(|| state.oci_image.clone());
 
+            let recovered_version = foundry_recovery.as_ref()
+                .filter(|r| r["status"] == "recovered")
+                .and_then(|r| r["installation"]["resident"]["version"].as_str());
+            if let Some(version) = recovered_version.filter(|version| *version != active_solution_version) {
+                active_solution_version = version.to_owned();
+                active_archive_digest = None;
+                active_oci_image = None;
+                post_failure_components.remove(&active_solution);
+            }
             // Guarantee top-level archiveDigest === components[solution].archiveDigest invariant.
             if let Some(ref d) = active_archive_digest {
                 if is_sha256_hex(d) {
@@ -3101,7 +3138,11 @@ pub async fn reconcile_once(
                 && touched_steps
                     .last()
                     .is_some_and(|s| s.applied && !s.reverted);
-            let active_inst_obj = if let Some(ref lm) = live_main_after {
+            let active_inst_obj = if let Some(recovery) = foundry_recovery.as_ref()
+                .filter(|r| r["status"] == "recovered")
+            {
+                receipt_installation_obj(Some(recovery)).unwrap_or_default()
+            } else if let Some(ref lm) = live_main_after {
                 receipt_installation_obj(Some(&lm.receipt)).unwrap_or_default()
             } else if main_step_reverted {
                 receipt_installation_obj(main_rollback_receipt.as_ref()).unwrap_or_default()
@@ -3320,7 +3361,9 @@ pub async fn reconcile_once(
                 }
             }
 
-            let rollback_status = if is_rollback_directive {
+            let rollback_status = if let Some(status) = foundry_recovery.as_ref().and_then(|r| r["status"].as_str()) {
+                status
+            } else if is_rollback_directive {
                 "failed"
             } else if !config.rollback_on_failure {
                 "disabled"
@@ -3336,7 +3379,7 @@ pub async fn reconcile_once(
             let mut rb_summary_map = Map::new();
             rb_summary_map.insert(
                 "enabled".to_string(),
-                Value::Bool(config.rollback_on_failure && !is_rollback_directive),
+                Value::Bool(foundry_recovery.is_none() && config.rollback_on_failure && !is_rollback_directive),
             );
             rb_summary_map.insert("status".to_string(), Value::String(rollback_status.to_string()));
             rb_summary_map.insert("fullRollback".to_string(), Value::Bool(full_rollback));
@@ -3356,7 +3399,9 @@ pub async fn reconcile_once(
             let rollback_summary = Value::Object(rb_summary_map);
 
             let fail_status = if full_rollback { "degraded" } else { "unhealthy" };
-            let fail_blocked = if is_rollback_directive {
+            let fail_blocked = if foundry_recovery.is_some() {
+                truncate_chars(&format!("foundry_recovery_hold: {}", failure.message), 480)
+            } else if is_rollback_directive {
                 if failure.probe_checks.is_some() {
                     truncate_chars(&format!("rollback_probe_failed: {}", failure.message), 480)
                 } else {
@@ -3408,7 +3453,9 @@ pub async fn reconcile_once(
             };
 
             // Never fabricate fail_verified_at = fail_reported_at without passing post-rollback probes.
-            let fail_verified_at = if full_rollback && rollback_probe_ok == Some(true) {
+            let fail_verified_at = if foundry_recovery.is_some() {
+                None
+            } else if full_rollback && rollback_probe_ok == Some(true) {
                 rollback_probe_verified_at.or_else(|| effective_last_verified_at.clone())
             } else {
                 effective_last_verified_at.clone()
@@ -3462,7 +3509,8 @@ pub async fn reconcile_once(
             };
 
             if let Some(ref receipt_path) = config.receipt_file {
-                if initial_receipt.is_some()
+                if foundry_recovery.is_some()
+                    || initial_receipt.is_some()
                     || receipt_path.exists()
                     || has_applied_step
                     || reverted_steps_count > 0
@@ -3502,13 +3550,21 @@ pub async fn reconcile_once(
                 evolve_provenance: active_state.evolve_provenance,
                 health_status: fail_status.to_string(),
                 checks: fail_checks,
-                blocked_reason: Some(fail_blocked),
+                blocked_reason: Some(fail_blocked.clone()),
                 reported_at: fail_reported_at,
                 last_verified_at: fail_verified_at,
                 private_key_pem: config.private_key_pem.clone(),
                 key_id: config.key_id.clone(),
             }) {
                 let _ = spoke_post_json(client, &heartbeat_url, &post_report).await;
+                if foundry_recovery.is_some() {
+                    return Ok(json!({
+                        "action": "blocked",
+                        "reason": fail_blocked,
+                        "rollback": rollback_summary,
+                        "postReport": post_report,
+                    }));
+                }
                 if rollback_probe_failed || is_rollback_directive {
                     return Ok(json!({
                         "action": "rollback_failed",
