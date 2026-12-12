@@ -175,6 +175,14 @@ tar_extract_safe() {
 
 # Route native MDN-Foundry Engine (`kind: engine`) and Foundry Ontology/Solution/Overlay/Function
 # (`kind: solution|overlay|function`) targets to their first-class Foundry adapters when configured.
+# Dedicated installation config. Keep the generic Foundry and EIGOS dispatch independent.
+if [[ -n ${MDN_COMPANY_ROLLOUT_CONFIG:-} ]]; then
+  [[ $product_kind == solution && -n $archive_input && -n $foundry_ontology_adapter ]]
+  "$node_bin" "$(dirname "$foundry_ontology_adapter")/mdn-company-rollout.mjs" \
+    "$op" "$target" "$digest" "$archive_input" "$MDN_COMPANY_ROLLOUT_CONFIG"
+  exit
+fi
+
 foundry_config_path=${MDN_FOUNDRY_CONFIG:-}
 if [[ -z $foundry_config_path && -f "$etc_dir/foundry-target.json" ]]; then
   foundry_config_path="$etc_dir/foundry-target.json"

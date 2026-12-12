@@ -477,6 +477,10 @@ export function createApolloHubServer({
     const entry = await registry.statusOne(installationId);
     const desiredDigest = entry.desired.archiveDigest;
     const actualDigest = entry.actual?.archiveDigest ?? null;
+    // A guarded recovery hold also prevents a recall from applying a fallback archive.
+    const recoveryHold = [entry.pauseReason, entry.blockedReason]
+      .find(reason => /^(?:circuit_breaker: |auto_paused: )?foundry_recovery_hold:/.test(reason ?? ''));
+    if (entry.paused && recoveryHold) return { action: 'blocked', reason: recoveryHold, archiveDigest: actualDigest };
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return so compromised spokes always receive remediation.
