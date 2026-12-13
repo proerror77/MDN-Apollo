@@ -1,0 +1,133 @@
+{
+  "contract": "mdn-jcs-v1",
+  "algorithm": "RFC 8785 JSON Canonicalization Scheme (JCS)",
+  "description": "Shared conformance vectors for every cross-repository digest in MDN-Agents, MDN-Foundry and MDN-Apollo. Each input is JSON text: parse it with the native JSON parser, canonicalize the parsed value, and compare the UTF-8 canonical text and its lowercase SHA-256 hex. Keep this file byte-identical in all three repositories.",
+  "cases": [
+    {
+      "name": "object_key_order",
+      "input": "{\"b\":1,\"a\":2}",
+      "canonical": "{\"a\":2,\"b\":1}",
+      "sha256": "d3626ac30a87e6f7a6428233b3c68299976865fa5508e4267c5415c76af7a772"
+    },
+    {
+      "name": "nested_objects_and_arrays",
+      "input": "{\"z\":[3,{\"y\":1,\"x\":2}],\"a\":{\"c\":null,\"b\":true}}",
+      "canonical": "{\"a\":{\"b\":true,\"c\":null},\"z\":[3,{\"x\":2,\"y\":1}]}",
+      "sha256": "dae6154f9e97f41e994aba41394089034082dd7d271cfa638ca7253f0003f887"
+    },
+    {
+      "name": "integral_floats",
+      "input": "{\"threshold\":1.0,\"big\":1e3,\"neg\":-2.0}",
+      "canonical": "{\"big\":1000,\"neg\":-2,\"threshold\":1}",
+      "sha256": "756290b6118af92bfaa52ec545169fec9440861f39dadb46438810fe2574474f"
+    },
+    {
+      "name": "integer_above_2_pow_53",
+      "input": "{\"n\":9007199254740993}",
+      "canonical": "{\"n\":9007199254740992}",
+      "sha256": "66c87d9cb3014e05a11baa97df62282d89d425f22ee15816577c84534e2ef1bb"
+    },
+    {
+      "name": "safe_integer_bounds",
+      "input": "[-9007199254740991,9007199254740991,0,-1]",
+      "canonical": "[-9007199254740991,9007199254740991,0,-1]",
+      "sha256": "df155f076bc88a47455781076d69ec3128569bc98f41997869c1f7d1a802debf"
+    },
+    {
+      "name": "exponent_formatting",
+      "input": "[1e21,1e-7,1e-6,1.5e300,123456789012345680000]",
+      "canonical": "[1e+21,1e-7,0.000001,1.5e+300,123456789012345680000]",
+      "sha256": "b9e8b92fc18abbdef6d78f62f5d1d6c43909a45af2e7c2103eb709f5f450df19"
+    },
+    {
+      "name": "double_extremes",
+      "input": "[5e-324,1.7976931348623157e308]",
+      "canonical": "[5e-324,1.7976931348623157e+308]",
+      "sha256": "c2bd56866073c75a1755b1e0f532f3640fb3ab2ae07a7d1945ed423f2cec3973"
+    },
+    {
+      "name": "negative_zero",
+      "input": "[-0.0,0,-0]",
+      "canonical": "[0,0,0]",
+      "sha256": "2a08979e8002252124e861b2816490b04fe03b6b779f9287fb7c25652bbc4052"
+    },
+    {
+      "name": "non_integral_floats",
+      "input": "[0.1,0.30000000000000004,3.14159,-1.5,100.25]",
+      "canonical": "[0.1,0.30000000000000004,3.14159,-1.5,100.25]",
+      "sha256": "c8deef1ecaa893e53fa61d61274fa138b7dcc4df6206a6dea3af249462a14454"
+    },
+    {
+      "name": "shortest_digits_tie_round_half_even",
+      "input": "[1000000000000000.25,1000000000000000.75,-1000000000000000.25,100000000000000.125,100000000000000.375,17598050853826.0625]",
+      "canonical": "[1000000000000000.2,1000000000000000.8,-1000000000000000.2,100000000000000.12,100000000000000.38,17598050853826.062]",
+      "sha256": "6d9ca609b1917b4fe312b42f05a4e45e0df6f41687d4992fd4c7d1e95de33194"
+    },
+    {
+      "name": "integer_like_keys",
+      "input": "{\"10\":\"a\",\"9\":\"b\",\"a\":\"c\",\"1\":\"d\"}",
+      "canonical": "{\"1\":\"d\",\"10\":\"a\",\"9\":\"b\",\"a\":\"c\"}",
+      "sha256": "cbe7001153405332ea7eeaec6cf07339fb95875e9d4417983df45a261bf51a00"
+    },
+    {
+      "name": "utf16_key_order_non_bmp",
+      "input": "{\"\\ue000\":1,\"\\ud83d\\ude00\":2,\"z\":3}",
+      "canonical": "{\"z\":3,\"😀\":2,\"\":1}",
+      "sha256": "cd0e192e95f5e545c193788e80b08ab3d6fb48a5d20fed4af175061ec107847b"
+    },
+    {
+      "name": "ascii_case_and_punctuation_order",
+      "input": "{\"b\":1,\"B\":2,\"a\":3,\"A\":4,\"_\":5,\"1\":6}",
+      "canonical": "{\"1\":6,\"A\":4,\"B\":2,\"_\":5,\"a\":3,\"b\":1}",
+      "sha256": "5fa1c33adb89ebdd5fc955e8c395e209c66ca0c38170f1f03c59456e3e5d7f7a"
+    },
+    {
+      "name": "locale_collation_trap",
+      "input": "{\"links\":1,\"linkTypes\":2,\"object_id\":3,\"objectTypes\":4}",
+      "canonical": "{\"linkTypes\":2,\"links\":1,\"objectTypes\":4,\"object_id\":3}",
+      "sha256": "8a543a432589dfb4424447bcb5cfd086bc69ec949ea75fef124b0ede89fb8d85"
+    },
+    {
+      "name": "string_escaping",
+      "input": "{\"s\":\"line\\nbreak\\t\\\"q\\\" \\\\ \\u0001 \\u001f \\u007f \\u00e9 / \\u2028\"}",
+      "canonical": "{\"s\":\"line\\nbreak\\t\\\"q\\\" \\\\ \\u0001 \\u001f  é /  \"}",
+      "sha256": "1c18d051be1e51f65bb573feb28c32a4ca17dbece181f8e351ecb389ae03989b"
+    },
+    {
+      "name": "empty_containers",
+      "input": "{\"a\":{},\"b\":[],\"c\":\"\"}",
+      "canonical": "{\"a\":{},\"b\":[],\"c\":\"\"}",
+      "sha256": "e052004170cc85d084722ffe760c499548014bfdbdf5275548b688255770dfc2"
+    },
+    {
+      "name": "literals",
+      "input": "[true,false,null]",
+      "canonical": "[true,false,null]",
+      "sha256": "4d0f18de2133118249c26acc481838d4f6bb6bc1de882d99abbd19ae9397e8df"
+    },
+    {
+      "name": "top_level_string",
+      "input": "\"\\u20ac\\u2028\"",
+      "canonical": "\"€ \"",
+      "sha256": "6a96fd2ff9a6f3b19575a5793fa10e8aa7050bfdf6685686bc0fe58f7f504044"
+    },
+    {
+      "name": "array_order_preserved",
+      "input": "[{\"b\":1,\"a\":2},{\"d\":3,\"c\":4}]",
+      "canonical": "[{\"a\":2,\"b\":1},{\"c\":4,\"d\":3}]",
+      "sha256": "b7674d3bc235a66d417357c0c4e21e834e6d899b1535ccdd3c988e9ce73d2c3d"
+    },
+    {
+      "name": "deep_nesting",
+      "input": "{\"a\":{\"b\":{\"c\":{\"d\":[1,{\"f\":2,\"e\":1}]}}}}",
+      "canonical": "{\"a\":{\"b\":{\"c\":{\"d\":[1,{\"e\":1,\"f\":2}]}}}}",
+      "sha256": "a068ce733bb3f45779517c764c564c1ba7bf9749857f12439a1f20194c714492"
+    },
+    {
+      "name": "rfc8785_sample",
+      "input": "{\"numbers\":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001],\"string\":\"\\u20ac$\\u000F\\u000aA'\\u0042\\u0022\\u005c\\\\\\\"\\/\",\"literals\":[null,true,false]}",
+      "canonical": "{\"literals\":[null,true,false],\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27],\"string\":\"€$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}",
+      "sha256": "2d5e01a318d0f0879ab568c4be289c8b1f64ef8921a53c6277d5e069978baacb"
+    }
+  ]
+}
