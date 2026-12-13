@@ -105,6 +105,7 @@ export function packRelease(options = {}) {
     'hub.mjs',
     'reconciler.mjs',
     'spoke.mjs',
+    'prepared-recovery.mjs',
     'airgap.mjs',
     'eigos-rollout',
     'eigos-ssh',

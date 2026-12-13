@@ -14,6 +14,8 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
+  lstatSync,
+  realpathSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -37,6 +39,7 @@ import {
 } from './evolve-provenance.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
+import { preparedRecoveryHold, preparedRecoveryProduct, rolloutDiagnostics, validatePreparedRecovery } from './prepared-recovery.mjs';
 
 export { verifyCandidateDeliveryConvergence };
 
@@ -872,6 +875,7 @@ export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedAr
 
 function buildAdapterEnv({ migrationMode, productName, productVersion, productKind, ociImage, evolveProvenance = null, isRollback = false }) {
   const childEnv = { ...process.env };
+  delete childEnv.MDN_PREPARED_RECOVERY;
   childEnv.MDN_MIGRATION_MODE = migrationMode;
   if (productName !== undefined && productName !== null) {
     childEnv.MDN_PRODUCT_NAME = productName;
@@ -2275,6 +2279,7 @@ export async function reconcileOnce(config) {
         ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
         rollback: rollbackSummary,
+        ...(foundryRecovery && { foundryDiagnostics: rolloutDiagnostics(foundryRecovery) }),
       };
       const nextFailedTargetDigest = !isRollbackDirective && validSha256(directive.archiveDigest)
         ? directive.archiveDigest
@@ -2455,6 +2460,124 @@ export function startSpokeDaemon(runtimeCfg, {
   };
 }
 
+function privateRecoveryPath(path, directory = false) {
+  if (typeof path !== 'string' || !isAbsolute(path) || realpathSync(path) !== path) {
+    throw new Error('Prepared recovery requires canonical private paths');
+  }
+  const info = lstatSync(path);
+  if (!(directory ? info.isDirectory() : info.isFile()) || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+    throw new Error('Prepared recovery paths must be private and owned by the running account');
+  }
+  return path;
+}
+
+export async function recoverPreparedOnce(config, { requestFile, approvalTokenFile }) {
+  const request = validatePreparedRecovery(JSON.parse(readFileSync(privateRecoveryPath(requestFile), 'utf8')));
+  const { receiptFile, installationId, target, customer, stage, hubUrl, privateKeyPem, publisherPublicKeys } = config;
+  if (config.daemon || config.readState || !privateKeyPem || !config.requirePublisherSignature || !publisherPublicKeys ||
+      !isAbsolute(config.adapter ?? '') || request.installationId !== installationId || request.target !== target) {
+    throw new Error('Prepared recovery requires a matching signed one-shot Spoke installation');
+  }
+  const hub = new URL(hubUrl);
+  if (hub.username || hub.password || hub.search || hub.hash ||
+      (hub.protocol !== 'https:' && !(hub.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(hub.hostname)))) {
+    throw new Error('Prepared recovery approval requires HTTPS or loopback Hub');
+  }
+  privateRecoveryPath(receiptFile);
+  const parent = privateRecoveryPath(dirname(receiptFile), true);
+  const ledgerPath = join(parent, basename(receiptFile) + '.prepared-recovery.sqlite');
+  try { writeFileSync(ledgerPath, '', { flag: 'wx', mode: 0o600 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  privateRecoveryPath(ledgerPath);
+  const { DatabaseSync } = await import('node:sqlite');
+  const ledger = new DatabaseSync(ledgerPath);
+  const baseUrl = hub.href.replace(/\/$/, '');
+  try {
+    ledger.exec('BEGIN IMMEDIATE');
+    const heldBytes = readFileSync(receiptFile);
+    const heldReceipt = JSON.parse(heldBytes);
+    const old = readLocalState(config);
+    if (createHash('sha256').update(heldBytes).digest('hex') !== request.receiptSha256 ||
+        heldReceipt.blockedReason !== preparedRecoveryHold || heldReceipt.failedTargetDigest !== request.digest ||
+        old.solution !== preparedRecoveryProduct || old.ontologyRelease !== request.baselineRelease ||
+        old.archiveDigest === request.digest) {
+      throw new Error('Local receipt does not match the approved inactive prepared recovery');
+    }
+    const approvalToken = readFileSync(privateRecoveryPath(approvalTokenFile), 'utf8').trim();
+    const authorization = await fetch(`${baseUrl}/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-recovery`, {
+      method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', authorization: `Bearer ${approvalToken}` },
+      body: JSON.stringify(request), signal: AbortSignal.timeout(15_000),
+    });
+    if (authorization.status !== 201) {
+      await authorization.body?.cancel();
+      throw new Error(`Hub refused prepared recovery authorization (HTTP ${authorization.status})`);
+    }
+    const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer } = await authorization.json();
+    if (canonicalJson(approved) !== canonicalJson(request) || typeof actor !== 'string' || !actor ||
+        approvedStage !== stage || approvedCustomer !== customer ||
+        releaseSignature?.solution !== preparedRecoveryProduct || releaseSignature.kind !== 'solution' ||
+        releaseSignature.archiveDigest !== request.digest || releaseSignature.ociImage ||
+        releaseSignature.evolve_provenance || Object.keys(releaseSignature.dependencies ?? {}).length) {
+      throw new Error('Hub did not authorize the exact signed prepared recovery');
+    }
+    const audit = join(parent, basename(receiptFile) + '.prepared-recovery-' + request.requestId + '.json');
+    const started = { request, actor, startedAt: new Date().toISOString(),
+      originalDiagnostics: rolloutDiagnostics({ diagnostics: heldReceipt.health?.checks?.foundryDiagnostics }) };
+    writeFileSync(audit, JSON.stringify({ ...started, status: 'authorized' }), { flag: 'wx', mode: 0o600, flush: true });
+    const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-recovery-'));
+    try {
+      const archivePath = await pullAndVerifyArtifact({ baseUrl, installationId, archiveDigest: request.digest,
+        artifactPath: `/spoke/v1/artifacts/${request.digest}`, releaseSignature, privateKeyPem, publisherPublicKeys,
+        requirePublisherSignature: true, workDir, now: () => new Date() });
+      validatePreparedRecovery(request);
+      if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed before recovery');
+      const env = buildAdapterEnv({ migrationMode: releaseSignature.migration?.mode ?? 'maintenance',
+        productName: preparedRecoveryProduct, productVersion: releaseSignature.solutionVersion, productKind: 'solution' });
+      env.MDN_PREPARED_RECOVERY = JSON.stringify(request);
+      const result = JSON.parse(await runAdapterAsync(config.adapter, ['apply', target, request.digest, archivePath],
+        env, resolveAdapterTimeoutMs(config)));
+      const diagnostics = rolloutDiagnostics(result);
+      if (result.target !== target || result.digest !== request.digest || result.protocol !== 'mdn-company-rollout-v1' ||
+          result.status !== 'verified' || canonicalJson(result.recovery) !== canonicalJson(request.prepared) ||
+          result.installation?.release !== request.prepared.release || result.installation.resident?.version !== releaseSignature.solutionVersion ||
+          result.installation.workshop?.id !== request.prepared.installationId ||
+          result.installation.workshop?.bundleDigest !== request.prepared.bundleDigest) {
+        return finish({ action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED', diagnostics });
+      }
+      if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed during recovery');
+      const active = { ...old, solution: preparedRecoveryProduct, solutionVersion: releaseSignature.solutionVersion,
+        archiveDigest: request.digest, ontologyRelease: result.installation.release,
+        components: { ...old.components, [preparedRecoveryProduct]: {
+          kind: 'solution', version: releaseSignature.solutionVersion, archiveDigest: request.digest,
+        } } };
+      const blockedReason = 'foundry_recovery_hold: PREPARED_RECOVERY_VERIFIED';
+      const checks = { ...heldReceipt.health?.checks, preparedRecovery: { id: request.requestId, applied: true } };
+      writeJsonAtomic0600(receiptFile, buildPersistedReceipt(heldReceipt, result.installation, active, {
+        lastVerifiedAt: null, healthStatus: 'unhealthy', checks, blockedReason, failedTargetDigest: null,
+      }));
+      const report = buildFleetReport({ installationId, customer, stage, ...active,
+        healthStatus: 'unhealthy', checks, blockedReason, lastVerifiedAt: null, reportedAt: new Date().toISOString(),
+        privateKeyPem, keyId: config.keyId ?? 'spoke-default' });
+      const heartbeat = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => null);
+      return finish({ action: 'recovered_prepared', reason: blockedReason, heartbeatAccepted: heartbeat?.ok === true });
+    } catch {
+      return finish({ action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED' });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+
+    function finish(result) {
+      writeJsonAtomic0600(audit, { ...started, ...result, finishedAt: new Date().toISOString() });
+      return result;
+    }
+  } finally {
+    ledger.close();
+  }
+}
+
 function parseFlags(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
@@ -2560,7 +2683,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   process.umask(0o077);
   const flags = parseFlags(process.argv.slice(2));
   const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
-  if (runtimeCfg.daemon) {
+  if (flags['recover-prepared']) {
+    if (flags.once !== true || flags.daemon) throw new Error('Prepared recovery requires --once');
+    console.log(JSON.stringify(await recoverPreparedOnce(runtimeCfg, {
+      requestFile: flags['recover-prepared'], approvalTokenFile: flags['approval-token-file'],
+    }), null, 2));
+  } else if (runtimeCfg.daemon) {
     const runner = startSpokeDaemon(runtimeCfg);
     let shuttingDown = false;
     const shutdown = async () => {

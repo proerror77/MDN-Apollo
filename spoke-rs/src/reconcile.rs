@@ -681,6 +681,7 @@ async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String
         cmd.env_remove("MDN_EVOLVE_DELIVERY_MODE");
         cmd.env_remove("MDN_EVOLVE_PROVENANCE_JSON");
     }
+    cmd.env_remove("MDN_PREPARED_RECOVERY");
     if opts.is_rollback {
         cmd.env("MDN_ROLLBACK", "true");
     } else {
@@ -3508,6 +3509,30 @@ pub async fn reconcile_once(
                 fail_checks_map.insert("rollbackProbes".to_string(), rb_chk);
             }
             fail_checks_map.insert("rollback".to_string(), rollback_summary.clone());
+            if let Some(ref recovery) = foundry_recovery {
+                let mut diagnostics = Map::new();
+                for operation in ["apply", "restore"] {
+                    let entry = &recovery["diagnostics"][operation];
+                    let phase = entry["phase"].as_str().unwrap_or_default();
+                    let reason = entry["reason"].as_str().unwrap_or_default();
+                    let valid_phase = match operation {
+                        "apply" => matches!(phase, "apply" | "verify"),
+                        _ => phase == "restore",
+                    };
+                    if valid_phase && !reason.is_empty() && reason.len() <= 80
+                        && reason.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        let mut detail = json!({"phase": phase, "reason": reason});
+                        if matches!(entry["failedStage"].as_str(), Some("prepare_solution_upgrade" | "prepare_solution_rollback")) {
+                            detail["failedStage"] = entry["failedStage"].clone();
+                        }
+                        diagnostics.insert(operation.to_string(), detail);
+                    }
+                }
+                if !diagnostics.is_empty() {
+                    fail_checks_map.insert("foundryDiagnostics".to_string(), Value::Object(diagnostics));
+                }
+            }
             let fail_checks = Value::Object(fail_checks_map);
 
             let next_failed_target = if !is_rollback_directive && is_sha256_hex(&directive_archive_digest) {

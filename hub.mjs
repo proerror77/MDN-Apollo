@@ -24,6 +24,7 @@ import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
+import { assertHeldPreparedRecovery, preparedRecoveryProduct, validatePreparedRecovery } from './prepared-recovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HUB_VERSION = (() => {
@@ -1108,6 +1109,28 @@ export function createApolloHubServer({
           }));
         }
 
+        const preparedRecovery = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-recovery$/.exec(path);
+        if (method === 'POST' && preparedRecovery) {
+          if (!requirePerm(principal, 'approve', res)) return;
+          const request = validatePreparedRecovery(await readJsonBody(req));
+          if (request.installationId !== decodeURIComponent(preparedRecovery[1])) {
+            return sendJson(res, 409, { error: 'Prepared recovery target mismatch' });
+          }
+          const current = await registry.statusOne(request.installationId);
+          assertHeldPreparedRecovery(current, request);
+          const release = await registry.getRelease(request.digest);
+          const key = release?.signature?.signature?.keyId;
+          if (!key || release.recalled || release.kind !== 'solution' || release.solution !== preparedRecoveryProduct ||
+              release.solutionVersion !== current.desired.solutionVersion || release.channel !== current.channel ||
+              release.ociImage || release.evolve_provenance || Object.keys(release.dependencies ?? {}).length ||
+              !hasDeliverableArtifact(request.digest) || await registry._isPublisherKeyRevoked(key)) {
+            return sendJson(res, 409, { error: 'Prepared recovery release is not eligible' });
+          }
+          await registry.checkGate(request.installationId, { archiveDigest: request.digest, preparedRecovery: request, now: nowFn() });
+          await registry.recordPreparedRecovery(request, principal.id);
+          return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer,
+            releaseSignature: release.signature });
+        }
         const instPause = /^\/api\/v1\/installations\/([^/]+)\/pause$/.exec(path);
         if (method === 'POST' && instPause) {
           if (!requirePerm(principal, 'operate', res)) return;

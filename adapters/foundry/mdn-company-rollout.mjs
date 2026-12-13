@@ -311,12 +311,18 @@ function runForge(config, phase, input) {
     timeout: phase === 'apply' || phase === 'restore' ? 240_000 : 15_000,
     maxBuffer: 256 * 1024,
   });
-  requireMatch(!result.error && [0, 2].includes(result.status), `Forge runtime command failed during ${phase}`);
+  if (result.error || ![0, 2].includes(result.status)) {
+    throw Object.assign(new Error(`Forge runtime command failed during ${phase}`), {
+      machineReason: result.error?.code === 'ETIMEDOUT' ? 'FORGE_PROCESS_TIMEOUT' : 'FORGE_PROCESS_FAILED',
+    });
+  }
   let receipt;
   try {
     receipt = JSON.parse(result.stdout);
   } catch {
-    throw new Error(`Forge runtime command returned invalid JSON during ${phase}`);
+    throw Object.assign(new Error(`Forge runtime command returned invalid JSON during ${phase}`), {
+      machineReason: 'FORGE_RESPONSE_INVALID',
+    });
   }
   requireMatch(receipt?.protocol === protocol && receipt.phase === phase && receipt.target === input.target &&
     receipt.digest === input.digest && isDeepStrictEqual(receipt.identity, input.identity),
@@ -324,7 +330,10 @@ function runForge(config, phase, input) {
   if (result.status === 2 && receipt.status === 'blocked' && typeof receipt.reason === 'string' && /^[A-Z_0-9]{1,80}$/.test(receipt.reason)) {
     if (phase === 'preflight' ||
         (['apply', 'restore'].includes(phase) && receipt.reason === 'FOUNDRY_ROLLBACK_CONFLICT' && receipt.foundryStatus === 409)) return receipt;
-    throw new Error(`Forge runtime ${phase} blocked: ${receipt.reason}`);
+    throw Object.assign(new Error(`Forge runtime ${phase} blocked: ${receipt.reason}`), {
+      machineReason: receipt.reason,
+      ...(['prepare_solution_upgrade', 'prepare_solution_rollback'].includes(receipt.failedStage) && { failedStage: receipt.failedStage }),
+    });
   }
   const status = { preflight: 'ready', apply: 'applied', restore: 'restored', verify: 'verified' };
   requireMatch(result.status === 0 && receipt.status === status[phase], `Forge runtime receipt mismatch during ${phase}`);
@@ -485,6 +494,15 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
   requireMatch(env.MDN_PRODUCT_KIND === 'solution' && env.MDN_PRODUCT_NAME && env.MDN_PRODUCT_VERSION,
     'Pass the signed release product, kind and version from the Apollo Spoke');
   requireMatch(!env.MDN_EVOLVE_PROVENANCE_JSON, 'MDNCompany Workshop rollout requires a Solution release without Evolve provenance');
+  const recovery = env.MDN_PREPARED_RECOVERY ? JSON.parse(env.MDN_PREPARED_RECOVERY) : null;
+  if (recovery) {
+    requireMatch(op === 'apply' && env.MDN_ROLLBACK !== 'true' && recovery.target === target && recovery.digest === digest &&
+      Date.parse(recovery.expiresAt) > Date.now() && uuid.test(recovery.prepared?.installationId),
+    'Prepared recovery request does not match adapter invocation');
+    validateSha256(recovery.baselineRelease, 'approved baseline release');
+    validateSha256(recovery.prepared.release, 'approved prepared release');
+    validateSha256(recovery.prepared.bundleDigest, 'approved prepared bundle');
+  }
   const config = loadTarget(configPath, target, env);
   validateSha256(digest, 'Apollo archive');
   requireMatch(sha256(archivePath) === digest, 'Apollo signed archive digest mismatch');
@@ -546,8 +564,28 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
       ...candidate, resolvedProof, overlayPath, rollback: env.MDN_ROLLBACK === 'true',
       ...(candidate.alignmentProof && { maintenance: { origin: config.maintenance } }),
     };
+    if (recovery) {
+      requireMatch(config.maintenance && candidate.alignmentProof && baseline.resident.release === recovery.baselineRelease &&
+        !matchesCandidate(baseline, candidate.expected, resolved),
+      'Prepared recovery requires an unchanged old publication');
+      const { items } = await api.service('list_solution_installations', { solutionId, customerId: cfg.customerId }, config.maintenance);
+      const pending = items.filter(row => row.state === 'upgrade_prepared');
+      requireMatch(pending.length === 1, 'Prepared recovery requires exactly one prepared installation');
+      const row = installationIdentity(pending[0], cfg);
+      const { installationId, release, bundleDigest } = recovery.prepared;
+      requireMatch(row.id === installationId && row.ontologyRelease === release && row.bundleDigest === bundleDigest &&
+        row.details?.baseInstallationId === observed.row.id && !row.details?.rollback &&
+        (row.details?.alignmentBundleDigest ?? null) === (alignment?.bundleDigest ?? null) &&
+        row.solutionVersion === candidate.expected.version && row.packageDigest === candidate.expected.packageDigest &&
+        row.solutionConfigDigest === resolved.solutionConfigDigest,
+      'Prepared recovery receipt does not match the approved candidate');
+      input.recovery = recovery.prepared;
+    }
     const preflight = () => {
       const result = runForge(config, 'preflight', input);
+      if (recovery && result.status === 'ready') {
+        requireMatch(isDeepStrictEqual(result.recovery, input.recovery), 'Forge does not support the approved prepared recovery');
+      }
       if (result.status === 'ready' && candidate.alignmentProof) {
         requireMatch(result.maintenance?.origin === config.maintenance && result.maintenance.storageMigrationApplied === true,
           'Forge preflight did not confirm the configured maintenance host and storage migration');
@@ -565,32 +603,53 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
     } else {
       const prepared = preflight();
       requireMatch(prepared.status === 'ready', `Forge runtime preflight blocked: ${prepared.reason}`);
+      let phase = 'apply';
       try {
+        requireMatch(!recovery || Date.parse(recovery.expiresAt) > Date.now(), 'Prepared recovery authorization expired before apply');
         const applied = runForge(config, 'apply', input);
-        if (applied.status === 'blocked') return await preserveConflict(config, api, input, applied, resolved);
+        if (applied.status === 'blocked') {
+          return { ...await preserveConflict(config, api, input, applied, resolved),
+            diagnostics: { apply: { phase, reason: applied.reason }, restore: { phase: 'restore', reason: 'NOT_RUN' } } };
+        }
+        requireMatch(!recovery || isDeepStrictEqual(applied.recovery, input.recovery), 'Forge prepared recovery receipt mismatch');
+        phase = 'verify';
         state = await verifyCandidate(config, api, input, resolved);
+        requireMatch(!recovery || (state.workshop.id === input.recovery.installationId &&
+          state.workshop.release === input.recovery.release && state.workshop.bundleDigest === input.recovery.bundleDigest),
+        'Prepared recovery activated a different installation');
         requireMatch(applied.installationId === state.workshop.id && applied.bundleDigest === state.workshop.bundleDigest &&
           isDeepStrictEqual(applied.alignment ?? null, state.alignment ?? null),
         'Forge apply and live activation receipts differ');
       } catch (error) {
+        const diagnostics = { apply: { phase, reason: error.machineReason ?? 'ROLLOUT_CHECK_FAILED',
+          ...(error.failedStage && { failedStage: error.failedStage }) } };
+        if (recovery) {
+          return { ...outcome(input, 'recovery_required', 'FOUNDRY_RECOVERY_NOT_VERIFIED'),
+            diagnostics: { ...diagnostics, restore: { phase: 'restore', reason: 'NOT_AUTHORIZED' } } };
+        }
         let restored;
         try {
           const receipt = runForge(config, 'restore', input);
-          if (receipt.status === 'blocked') return await preserveConflict(config, api, input, receipt, resolved);
+          if (receipt.status === 'blocked') return { ...await preserveConflict(config, api, input, receipt, resolved),
+            diagnostics: { ...diagnostics, restore: { phase: 'restore', reason: receipt.reason } } };
           restored = await verifyRestored(config, api, { ...input, baseline }, receipt, resolved);
-        } catch {
-          if (candidate.alignmentProof) return outcome(input, 'recovery_required', 'FOUNDRY_RECOVERY_NOT_VERIFIED');
+        } catch (restoreError) {
+          if (candidate.alignmentProof) return { ...outcome(input, 'recovery_required', 'FOUNDRY_RECOVERY_NOT_VERIFIED'),
+            diagnostics: { ...diagnostics, restore: { phase: 'restore', reason: restoreError.machineReason ?? 'RESTORE_CHECK_FAILED',
+              ...(restoreError.failedStage && { failedStage: restoreError.failedStage }) } } };
           throw new Error('MDNCompany rollout failed and prior state could not be verified; Forge recovery required', { cause: error });
         }
         if (candidate.alignmentProof) {
-          return outcome(input, 'recovered', 'PRIOR_STATE_VERIFIED',
-            { release: restored.resident.release, ...stateReadback(restored) });
+          return { ...outcome(input, 'recovered', 'PRIOR_STATE_VERIFIED',
+            { release: restored.resident.release, ...stateReadback(restored) }),
+          diagnostics: { ...diagnostics, restore: { phase: 'restore', reason: 'PRIOR_STATE_VERIFIED' } } };
         }
         throw new Error(`MDNCompany rollout failed; prior state verified: ${error.message}`, { cause: error });
       }
     }
     return {
       protocol, target, digest, status: 'verified',
+      ...(recovery && { recovery: input.recovery }),
       installation: { release: state.resident.release, definitionDigest: state.resident.definitionDigest, ...stateReadback(state) },
     };
   } finally {

@@ -95,7 +95,7 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
         resolvedOntologyDigest: def(upgrade), solutionConfigDigest: upgrade.solutionConfigDigest,
       };
     }
-    if (service === 'list_solution_installations') return { items: [active] };
+    if (service === 'list_solution_installations') return { items: [active, ...(modern?.pending ?? [])] };
     if (service === 'get_solution_installation') {
       if (body.installationId === active.id) return active;
       if (modern) {
@@ -159,20 +159,26 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
         assert.equal(input.baseline.effective.release, prior.ontologyRelease);
         assert.equal(input.baseline.effective.solutionConfigDigest, modern.historical.solutionConfigDigest);
         assert.equal(input.baseline.alignment?.solutionConfigDigest, modern.alignment?.solutionConfigDigest);
-        return { ...common, status: 'ready', maintenance: { origin: maintenance, storageMigrationApplied: !modern.noMaintenance } };
+        return { ...common, status: 'ready', maintenance: { origin: maintenance, storageMigrationApplied: !modern.noMaintenance },
+          ...(modern.supportsRecovery && { recovery: input.recovery }) };
       }
       if (phase === 'apply') {
+        if (modern.prepareTransportError) {
+          return { ...common, status: 'blocked', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR',
+            failedStage: 'prepare_solution_upgrade' };
+        }
         active = upgrade;
         modern.alignment ??= modern.validAlignment;
         if (modern.fail) throw Error('synthetic runtime restart failure after activation');
         return { ...common, status: 'applied', alignment: modern.alignment, installationId: upgrade.id,
-          bundleDigest: upgrade.bundleDigest };
+          bundleDigest: upgrade.bundleDigest, ...(modern.supportsRecovery && { recovery: input.recovery }) };
       }
       if (phase === 'verify') {
         return { ...common, status: 'verified', installationId: upgrade.id, bundleDigest: upgrade.bundleDigest,
           implementationDigest };
       }
       assert.equal(phase, 'restore');
+      if (modern.prepareTransportError) return { ...common, status: 'blocked', reason: 'NO_APPLIED_CANDIDATE' };
       if (modern.conflict) {
         return { ...common, status: 'blocked', reason: 'FOUNDRY_ROLLBACK_CONFLICT', foundryStatus: 409,
           source: { installationId: modern.forgedSource ? randomUUID() : upgrade.id,
@@ -239,8 +245,8 @@ if (data.status === 'blocked') process.exitCode = 2;
     MDN_COMPANY_ROLLOUT_CONFIG: config, MDN_PRODUCT_KIND: 'solution', MDN_PRODUCT_NAME: product,
     MDN_PRODUCT_VERSION: upgrade.solutionVersion,
   };
-  const run = async (operation, { id = target, sha256 = digest, version = env.MDN_PRODUCT_VERSION } = {}) => {
-    const { stdout } = await exec(adapter, [operation, id, sha256, archive], { env: { ...env, MDN_PRODUCT_VERSION: version } });
+  const run = async (operation, { id = target, sha256 = digest, version = env.MDN_PRODUCT_VERSION, recovery } = {}) => {
+    const { stdout } = await exec(adapter, [operation, id, sha256, archive], { env: { ...env, MDN_PRODUCT_VERSION: version, ...(recovery && { MDN_PREPARED_RECOVERY: JSON.stringify(recovery) }) } });
     return JSON.parse(stdout);
   };
 
@@ -386,6 +392,37 @@ if (data.status === 'blocked') process.exitCode = 2;
   assert.equal(aligned.status, 'verified');
   assert.equal(aligned.installation.alignment.bundleDigest, alignment.bundleDigest);
   assert.deepEqual(await run('verify', modernRelease), aligned);
+
+  active = historical;
+  modern.prepareTransportError = true;
+  const interrupted = await apply();
+  assert.equal(interrupted.status, 'recovery_required');
+  assert.deepEqual(interrupted.diagnostics, {
+    apply: { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR', failedStage: 'prepare_solution_upgrade' },
+    restore: { phase: 'restore', reason: 'NO_APPLIED_CANDIDATE' },
+  });
+  modern.prepareTransportError = false;
+  modern.pending = [{ ...upgrade, state: 'upgrade_prepared' }];
+  const recovery = {
+    target, digest: modernRelease.sha256, baselineRelease: prior.ontologyRelease,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    prepared: { installationId: upgrade.id, release: upgrade.ontologyRelease, bundleDigest: upgrade.bundleDigest },
+  };
+  const authorized = () => run('apply', { ...modernRelease, recovery });
+  const beforeOldForge = phases.length;
+  await assert.rejects(authorized(), /Forge does not support the approved prepared recovery/);
+  assert.deepEqual(phases.slice(beforeOldForge), ['preflight']);
+  assert.equal(active.id, historical.id);
+  modern.supportsRecovery = true;
+  modern.pending.push({ ...modern.pending[0], id: randomUUID() });
+  await assert.rejects(authorized(), /exactly one prepared installation/);
+  modern.pending.pop();
+  const beforeRecovery = phases.length;
+  const recoveredPrepared = await authorized();
+  assert.equal(recoveredPrepared.status, 'verified');
+  assert.deepEqual(recoveredPrepared.recovery, recovery.prepared);
+  assert.deepEqual(phases.slice(beforeRecovery), ['preflight', 'apply', 'verify']);
+  await assert.rejects(authorized(), /unchanged old publication/);
 });
 
 test('signed Spokes preserve a reported Foundry recovery conflict and the Hub holds the installation', async t => {
@@ -456,6 +493,8 @@ const blocked=guardDuringRollback ? isRollback && !engine : upgraded;
 if (engine) console.log(JSON.stringify({target,digest,installation:{foundry:{version}}}));
 else console.log(JSON.stringify({protocol:${JSON.stringify(protocol)},target,digest,status:blocked?(restored?'recovered':requiresReview?'recovery_required':'recovery_blocked'):'verified',
   reason:blocked?(restored?'PRIOR_STATE_VERIFIED':requiresReview?'FOUNDRY_ROLLBACK_CONFLICT_UNVERIFIED':'FOUNDRY_ROLLBACK_CONFLICT'):undefined,
+  diagnostics:blocked ? {apply:{phase:'apply',reason:'FOUNDRY_PREPARE_TRANSPORT_ERROR',failedStage:'prepare_solution_upgrade',extra:'untrusted'},
+    restore:{phase:'restore',reason:'UNVERIFIED',failedStage:'untrusted'}} : undefined,
   installation:{release:restored?${JSON.stringify(recoveredRelease)}:blocked&&requiresReview?${JSON.stringify(sha('unverified release'))}:upgraded||blocked?${JSON.stringify(candidateRelease)}:${JSON.stringify(sha('previous publication'))},
     workshop:{version:restored?'0.8.1':upgraded||blocked?'0.8.3':version}}}));
 `, { mode: 0o700 });
@@ -504,6 +543,10 @@ process.exit(existsSync(${JSON.stringify(dataFile)}) ? 1 : 0);
     const persisted = JSON.parse(readFileSync(receiptFile, 'utf8'));
     assert.match(persisted.blockedReason, /^foundry_recovery_hold:/);
     assert.equal(persisted.release, expectedRelease);
+    assert.deepEqual(persisted.health.checks.foundryDiagnostics, {
+      apply: { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR', failedStage: 'prepare_solution_upgrade' },
+      restore: { phase: 'restore', reason: 'UNVERIFIED' },
+    });
     if (scenario !== 'forward') {
       assert.ok(failed.rollback.unrevertedProducts.includes('mdn-foundry'));
       assert.equal(failed.rollback.steps[0].status, failed.rollback.status);

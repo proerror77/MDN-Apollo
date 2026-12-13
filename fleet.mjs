@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { assertHeldPreparedRecovery, validatePreparedRecovery } from './prepared-recovery.mjs';
 // Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–v0.8).
 // Tracks desired vs actual versions, multi-product release catalog (including MDN-Agents & OCI images)
 // & Ed25519 signatures, recall blocklists, release channels, compatibility & dependency solving,
@@ -1524,6 +1525,18 @@ export class FleetRegistry {
     });
   }
 
+  recordPreparedRecovery(request, actor) {
+    return transaction(this.db, () => {
+      validatePreparedRecovery(request);
+      assertHeldPreparedRecovery(this.statusOne(request.installationId), request);
+      if (this.db.prepare("SELECT 1 FROM fleet_events WHERE installation_id=? AND kind='prepared_recovery_authorized' AND json_extract(detail,'$.requestId')=?")
+        .get(request.installationId, request.requestId)) {
+        throw Object.assign(new Error('Prepared recovery request was already authorized'), { statusCode: 409 });
+      }
+      this._emitEvent(request.installationId, 'prepared_recovery_authorized', request, actor);
+    });
+  }
+
   resume(installationId) {
     requireId(installationId, 'installationId');
     return transaction(this.db, () => {
@@ -1596,7 +1609,8 @@ export class FleetRegistry {
   checkGate(installationId, options = {}) {
     const now = options.now ?? new Date();
     const entry = this.statusOne(installationId);
-    if (entry.paused) {
+    if (options.preparedRecovery) assertHeldPreparedRecovery(entry, options.preparedRecovery);
+    else if (entry.paused) {
       throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
     }
     const activeFreezes = this.listFreezes();
