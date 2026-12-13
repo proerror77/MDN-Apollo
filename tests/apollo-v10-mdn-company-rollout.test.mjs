@@ -174,6 +174,7 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
           bundleDigest: upgrade.bundleDigest, ...(modern.supportsRecovery && { recovery: input.recovery }) };
       }
       if (phase === 'verify') {
+        assert.equal(input.recovery, undefined);
         return { ...common, status: 'verified', installationId: upgrade.id, bundleDigest: upgrade.bundleDigest,
           implementationDigest };
       }

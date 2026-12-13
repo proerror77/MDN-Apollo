@@ -307,7 +307,9 @@ function requireEffectiveAlignment(alignment, baseline) {
 function runForge(config, phase, input) {
   const { PATH, HOME, TMPDIR } = process.env;
   const result = spawnSync(config.runtimeCommand, [phase], {
-    input: JSON.stringify({ ...input, resolvedProof: undefined }), encoding: 'utf8', env: { PATH, HOME, TMPDIR },
+    input: JSON.stringify({ ...input, resolvedProof: undefined,
+      recovery: ['preflight', 'apply'].includes(phase) ? input.recovery : undefined }),
+    encoding: 'utf8', env: { PATH, HOME, TMPDIR },
     timeout: phase === 'apply' || phase === 'restore' ? 240_000 : 15_000,
     maxBuffer: 256 * 1024,
   });
