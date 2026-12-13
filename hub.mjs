@@ -9,7 +9,7 @@ import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from 
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ApolloAuthenticator } from './auth.mjs';
+import { ApolloAuthenticator, isNamedApprovalActor } from './auth.mjs';
 import {
   assertEvolveProvenanceDigestIntegrity,
   inspectReleaseArchiveProvenance,
@@ -24,7 +24,7 @@ import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
-import { findPreparedRequestId, preparedUnlockFence, preparedUnlockMarker, samePreparedUnlock,
+import { findPreparedConfirmationId, findPreparedRequestId, preparedUnlockFence, preparedUnlockMarker, samePreparedUnlock,
   validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -487,7 +487,7 @@ export function createApolloHubServer({
       const blocked = reason => ({ action: 'blocked', reason, archiveDigest: actualDigest });
       const named = await registry.findPreparedEvent(installationId, 'prepared_recovery_resume_authorized', pendingUnlock.id);
       const request = named?.detail?.request;
-      if (!request || named.detail.pauseReason !== entry.pauseReason || !entry.signatureVerified || !samePreparedUnlock(entry, request) ||
+      if (!request || !isNamedApprovalActor(named.actor) || named.detail.pauseReason !== entry.pauseReason || !entry.signatureVerified || !samePreparedUnlock(entry, request) ||
           !hasDeliverableArtifact(request.digest)) return blocked('prepared_unlock_awaiting_named_resume');
       if (entry.healthStatus !== 'healthy' || !entry.lastVerifiedAt) return blocked('prepared_unlock_awaiting_healthy_tick');
       try {
@@ -508,7 +508,7 @@ export function createApolloHubServer({
       // A restarted Spoke can finish its local receipt after the Hub already committed.
       const completed = await registry.findPreparedEvent(installationId, 'prepared_recovery_resumed', pendingUnlock.id);
       const request = completed?.detail;
-      if (!request || !entry.signatureVerified || entry.healthStatus !== 'healthy' || !entry.lastVerifiedAt || !samePreparedUnlock(entry, request) ||
+      if (!request || !isNamedApprovalActor(completed.actor) || !entry.signatureVerified || entry.healthStatus !== 'healthy' || !entry.lastVerifiedAt || !samePreparedUnlock(entry, request) ||
           !hasDeliverableArtifact(request.digest)) {
         return { action: 'blocked', reason: 'prepared_resume_state_changed', archiveDigest: actualDigest };
       }
@@ -844,6 +844,13 @@ export function createApolloHubServer({
     return true;
   }
 
+  function requireNamedPreparedApproval(principal, res) {
+    if (!requirePerm(principal, 'approve', res)) return false;
+    if (isNamedApprovalActor(principal.id)) return true;
+    sendJson(res, 403, { error: 'Prepared approval requires an authenticated named approver' });
+    return false;
+  }
+
   function serveUi(pathname, res) {
     const rel = pathname === '/' || pathname === '/console' || pathname === '/console/' ? 'index.html' : pathname.replace(/^\/console\//, '').replace(/^\//, '');
     if (rel.includes('..') || rel.includes('\0')) {
@@ -1150,7 +1157,7 @@ export function createApolloHubServer({
 
         const preparedRecovery = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-(recovery|forward)$/.exec(path);
         if (method === 'POST' && preparedRecovery) {
-          if (!requirePerm(principal, 'approve', res)) return;
+          if (!requireNamedPreparedApproval(principal, res)) return;
           const forward = preparedRecovery[2] === 'forward';
           const now = nowFn();
           const request = (forward ? validatePreparedForward : validatePreparedRecovery)(await readJsonBody(req), now.getTime());
@@ -1165,7 +1172,7 @@ export function createApolloHubServer({
         }
         const preparedUnlock = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-unlock$/.exec(path);
         if (method === 'POST' && preparedUnlock) {
-          if (!requirePerm(principal, 'approve', res)) return;
+          if (!requireNamedPreparedApproval(principal, res)) return;
           const now = nowFn();
           const request = validatePreparedUnlock(await readJsonBody(req), now.getTime());
           if (request.installationId !== decodeURIComponent(preparedUnlock[1]) || !hasDeliverableArtifact(request.digest)) {
@@ -1175,17 +1182,19 @@ export function createApolloHubServer({
           const current = await registry.statusOne(request.installationId);
           return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer });
         }
-        const preparedResume = /^\/api\/v1\/installations\/([^/]+)\/resume-prepared$/.exec(path);
+        const preparedResume = /^\/api\/v1\/installations\/([^/]+)\/(resume-prepared|reconfirm-prepared-resume)$/.exec(path);
         if (method === 'POST' && preparedResume) {
-          if (!requirePerm(principal, 'approve', res)) return;
+          if (!requireNamedPreparedApproval(principal, res)) return;
           const installationId = decodeURIComponent(preparedResume[1]);
-          const requestId = findPreparedRequestId(await readJsonBody(req));
+          const body = await readJsonBody(req);
+          const requestId = findPreparedRequestId(body);
+          const confirmationId = preparedResume[2] === 'reconfirm-prepared-resume' ? findPreparedConfirmationId(body) : null;
           const unlock = await registry.findPreparedEvent(installationId, 'prepared_recovery_unlock_authorized', requestId);
           if (!unlock || !hasDeliverableArtifact(unlock.detail.digest)) {
             return sendJson(res, 409, { error: 'Prepared resume has no deliverable authorized release' });
           }
-          await registry.recordPreparedResume(installationId, requestId, principal.id, nowFn());
-          return sendJson(res, 201, { requestId, actor: principal.id });
+          await registry.recordPreparedResume(installationId, requestId, principal.id, nowFn(), confirmationId);
+          return sendJson(res, 201, { requestId, actor: principal.id, ...(confirmationId && { confirmationId }) });
         }
         const instPause = /^\/api\/v1\/installations\/([^/]+)\/pause$/.exec(path);
         if (method === 'POST' && instPause) {

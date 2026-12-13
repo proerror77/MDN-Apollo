@@ -220,8 +220,15 @@ Submit `--once --unlock-prepared <private-request-file>` with the same token-fil
 recovered publication and the configured HTTP health probes. Use a new `requestId`, set `recoveryId` to the forward
 approval ID, set `receiptSha256` to the recovered held receipt hash, and bind `installationSha256` to the digest of
 the independently read installation. Keep the artifact, publisher envelope, scope, anchor and prepared receipt fixed.
-Then submit `POST /api/v1/installations/{installationId}/resume-prepared` with the unlock `requestId` using a
-principal with `approve` permission. This records the named resume against the pending receipt. Normal Node or Rust
-Spoke health polling resumes the installation only after a healthy signed report, current signature and release gate
+Run a normal Spoke poll to report the persisted guard and closed audit. Then submit
+`POST /api/v1/installations/{installationId}/resume-prepared` with the unlock `requestId` using a
+configured named principal with `approve` permission. The shared default credential is ineligible. This records the
+named resume against the pending receipt. Normal Node or Rust Spoke health polling resumes the installation only after a healthy signed report, current signature and release gate
 checks. Hub state and resume audit commit together, and a restarted Spoke can finish its local receipt if that response
 was interrupted. Use the named path for Foundry recovery holds.
+
+If the verified unlock is already protected locally and expired before its first resume, a named approver can submit
+`POST /api/v1/installations/{installationId}/reconfirm-prepared-resume` with the original unlock `requestId` and a
+new UUID `confirmationId`. The Hub audits the reconfirmation and the first resume authorization together. The
+original unlock and installation binding stay fixed. This endpoint authorizes the resume phase only. The Spoke
+requires a finalized recovery audit and its persisted unlock audit before completing the transition.

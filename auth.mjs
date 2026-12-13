@@ -12,6 +12,10 @@ const ROLE_PERMISSIONS = {
   admin: new Set(['read', 'operate', 'approve', 'recall', 'freeze', 'admin']),
 };
 
+export function isNamedApprovalActor(id) {
+  return typeof id === 'string' && Boolean(id.trim()) && id.trim() !== 'default-admin';
+}
+
 export function hashToken(token) {
   return createHash('sha256').update(String(token), 'utf8').digest('hex');
 }

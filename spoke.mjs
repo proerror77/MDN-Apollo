@@ -40,6 +40,7 @@ import {
   validateEvolveProvenance,
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
+import { isNamedApprovalActor } from './auth.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
 import { preparedRecoveryHold, preparedRecoveryProduct, preparedUnlockFence, preparedVerifiedHold, preparedUnlockMarker, recoveryFingerprint, rolloutDiagnostics, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
@@ -457,7 +458,12 @@ async function httpGetProbe(rawUrl, timeoutMs) {
   }
 }
 
-function execCommandAsync(command, args = [], { env = process.env, timeoutMs = 0 } = {}) {
+function spokeChildEnv() {
+  const { MDN_PREPARED_RECOVERY, MDN_PREPARED_FORWARD, ...env } = process.env;
+  return env;
+}
+
+function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     let timer = null;
@@ -883,8 +889,7 @@ export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedAr
 }
 
 function buildAdapterEnv({ migrationMode, productName, productVersion, productKind, ociImage, evolveProvenance = null, isRollback = false }) {
-  const childEnv = { ...process.env };
-  delete childEnv.MDN_PREPARED_RECOVERY;
+  const childEnv = spokeChildEnv();
   childEnv.MDN_MIGRATION_MODE = migrationMode;
   if (productName !== undefined && productName !== null) {
     childEnv.MDN_PRODUCT_NAME = productName;
@@ -2570,7 +2575,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
     if (heldReceipt.blockedReason === preparedVerifiedHold && heldReceipt.health?.checks?.preparedRecovery?.id === request.requestId) {
       const prior = readPreparedRequest(audit);
       const actor = await preparedHubJson(baseUrl, '/api/v1/whoami', headers);
-      if (!actor.permissions?.includes('approve') || actor.id !== prior.actor ||
+      if (!actor.permissions?.includes('approve') || !isNamedApprovalActor(actor.id) || actor.id !== prior.actor ||
           canonicalJson(prior.request) !== canonicalJson(request) ||
           !['verified_pending_receipt', 'recovered_prepared'].includes(prior.action) ||
           prior.marker?.signatureSha256 !== request.signatureSha256 ||
@@ -2595,7 +2600,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
     const authorize = async () => {
       const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer } =
         await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-${forward ? 'forward' : 'recovery'}`, headers, request);
-      if (canonicalJson(approved) !== canonicalJson(request) || typeof actor !== 'string' || !actor ||
+      if (canonicalJson(approved) !== canonicalJson(request) || !isNamedApprovalActor(actor) ||
           approvedStage !== stage || approvedCustomer !== customer ||
           releaseSignature?.solution !== preparedRecoveryProduct || releaseSignature.kind !== 'solution' ||
           releaseSignature.archiveDigest !== request.digest || recoveryFingerprint(releaseSignature) !== request.signatureSha256 || releaseSignature.ociImage ||
@@ -2695,6 +2700,11 @@ function preparedUnlockAuditPath(receiptFile, id) {
   return receiptFile + '.prepared-unlock-' + id + '.json';
 }
 
+function closedPreparedRecoveryAudit(audit, marker) {
+  return audit.action === 'recovered_prepared' && isNamedApprovalActor(audit.actor) &&
+    Number.isFinite(Date.parse(audit.finishedAt)) && Boolean(marker) && canonicalJson(audit.marker ?? null) === canonicalJson(marker);
+}
+
 export async function unlockPreparedOnce(config, { requestFile, approvalTokenFile }) {
   const request = validateHistoricalRequest(validatePreparedUnlock, readPreparedRequest(requestFile));
   const { receiptFile, installationId, customer, stage, target, privateKeyPem, publisherPublicKeys } = config;
@@ -2709,7 +2719,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         canonicalJson(preparedUnlockMarker(request))) {
       const prior = readPreparedRequest(audit);
       const actor = await preparedHubJson(baseUrl, '/api/v1/whoami', headers);
-      if (!actor.permissions?.includes('approve') || actor.id !== prior.actor || prior.hubUrl !== baseUrl ||
+      if (!actor.permissions?.includes('approve') || !isNamedApprovalActor(actor.id) || actor.id !== prior.actor || prior.hubUrl !== baseUrl ||
           canonicalJson(prior.request) !== canonicalJson(request)) throw new Error('Committed prepared unlock audit does not match');
       return { action: 'already_prepared_unlock_verified', hubResumeRequired: true };
     }
@@ -2724,19 +2734,20 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
     }
     const recovery = readPreparedRequest(marker.anchorInstallationId ?
       preparedForwardAuditPath(receiptFile, request.recoveryId) : preparedAuditPath(receiptFile, request.recoveryId));
-    if (!['verified_pending_receipt', 'recovered_prepared'].includes(recovery.action) ||
+    if (!closedPreparedRecoveryAudit(recovery, marker) ||
         recovery.request?.requestId !== request.recoveryId ||
         ['installationId', 'target', 'digest', 'baselineRelease', 'signatureSha256'].some(key => recovery.request[key] !== request[key]) ||
         canonicalJson(recovery.request.prepared) !== canonicalJson(request.prepared) ||
         recovery.request.anchorInstallationId !== marker.anchorInstallationId ||
         request.anchorInstallationId !== marker.anchorInstallationId ||
         (marker.anchorInstallationId && (recovery.request.customer !== customer || recovery.request.stage !== stage ||
-          request.customer !== customer || request.stage !== stage)) ||
-        canonicalJson(recovery.marker) !== canonicalJson(marker)) {
+          request.customer !== customer || request.stage !== stage))) {
       throw new Error('Original prepared recovery audit does not match');
     }
     const actor = await preparedHubJson(baseUrl, '/api/v1/whoami', headers);
-    if (!actor.permissions?.includes('approve')) throw new Error('Prepared unlock requires Hub approve permission');
+    if (!actor.permissions?.includes('approve') || !isNamedApprovalActor(actor.id)) {
+      throw new Error('Prepared unlock requires Hub approve permission from a named principal');
+    }
     const releases = await preparedHubJson(baseUrl, '/api/v1/releases?solution=' + preparedRecoveryProduct, headers);
     const release = releases.find(item => item.archiveDigest === request.digest);
     const signature = release?.signature;
@@ -2807,9 +2818,15 @@ async function pollPreparedUnlock(config, state, pending) {
       return blocked('prepared unlock marker is invalid');
     }
     const baseUrl = preparedHubUrl(hubUrl);
-    const { request: auditRequest, hubUrl: approvedHub } = readPreparedRequest(preparedUnlockAuditPath(receiptFile, pending.id));
-    const request = validateHistoricalRequest(validatePreparedUnlock, auditRequest);
-    if (baseUrl !== approvedHub || !requirePublisherSignature || !publisherPublicKeys || canonicalJson(preparedUnlockMarker(request)) !== canonicalJson(pending) ||
+    const audit = readPreparedRequest(preparedUnlockAuditPath(receiptFile, pending.id));
+    const request = validateHistoricalRequest(validatePreparedUnlock, audit.request);
+    const marker = receipt.health?.checks?.preparedRecovery;
+    const recovery = readPreparedRequest(request.anchorInstallationId ?
+      preparedForwardAuditPath(receiptFile, request.recoveryId) : preparedAuditPath(receiptFile, request.recoveryId));
+    if (!closedPreparedRecoveryAudit(recovery, marker) || !isNamedApprovalActor(audit.actor) ||
+        !Number.isFinite(Date.parse(audit.verifiedAt)) ||
+        createHash('sha256').update(Buffer.from(audit.heldReceiptBase64 ?? '', 'base64')).digest('hex') !== request.receiptSha256 ||
+        baseUrl !== audit.hubUrl || !requirePublisherSignature || !publisherPublicKeys || canonicalJson(preparedUnlockMarker(request)) !== canonicalJson(pending) ||
         request.target !== target || request.installationId !== installationId ||
         (request.anchorInstallationId && (request.anchorInstallationId !== receipt.health?.checks?.preparedRecovery?.anchorInstallationId ||
           request.customer !== customer || request.stage !== stage)) ||
@@ -2823,7 +2840,8 @@ async function pollPreparedUnlock(config, state, pending) {
     const heartbeat = async (fenced) => {
       const report = buildFleetReport({ ...state, installationId, customer, stage,
         healthStatus: probe?.ok ? 'healthy' : 'unhealthy',
-        checks: { ...receipt.health.checks, ...probe?.checks, preparedUnlock: pending },
+        checks: { ...receipt.health.checks, ...probe?.checks, preparedUnlock: pending,
+          preparedUnlockAuditClosed: pending.approvalSha256 },
         blockedReason: fenced ? preparedUnlockFence : null, lastVerifiedAt: probe?.lastVerifiedAt ?? null,
         reportedAt: new Date(reportedAt++).toISOString(), privateKeyPem, keyId });
       const response = await spokeFetch(baseUrl + '/spoke/v1/heartbeat', {

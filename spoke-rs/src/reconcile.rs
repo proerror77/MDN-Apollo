@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,12 @@ pub fn build_spoke_http_client() -> Result<reqwest::Client, reqwest::Error> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .build()
+}
+
+fn spoke_tar_command() -> std::process::Command {
+    let mut command = std::process::Command::new("tar");
+    command.env_remove("MDN_PREPARED_RECOVERY").env_remove("MDN_PREPARED_FORWARD");
+    command
 }
 
 async fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
@@ -237,7 +244,7 @@ fn verify_archive_evolve_provenance_integrity(
 
     let mut matched_manifest_digest = false;
     if let Some(path) = archive_path {
-        if let Ok(list_out) = std::process::Command::new("tar")
+        if let Ok(list_out) = spoke_tar_command()
             .args(["-tzf"])
             .arg(path)
             .output()
@@ -273,7 +280,7 @@ fn verify_archive_evolve_provenance_integrity(
                     }
                 }
                 if let Some(entry_name) = matched_entry {
-                    if let Ok(tv_out) = std::process::Command::new("tar")
+                    if let Ok(tv_out) = spoke_tar_command()
                         .args(["-tvzf"])
                         .arg(path)
                         .arg(&entry_name)
@@ -290,7 +297,7 @@ fn verify_archive_evolve_provenance_integrity(
                             ));
                         }
                     }
-                    if let Ok(content_out) = std::process::Command::new("tar")
+                    if let Ok(content_out) = spoke_tar_command()
                         .args(["-xzOf"])
                         .arg(path)
                         .arg(&entry_name)
@@ -683,7 +690,7 @@ async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String
         cmd.env_remove("MDN_EVOLVE_DELIVERY_MODE");
         cmd.env_remove("MDN_EVOLVE_PROVENANCE_JSON");
     }
-    cmd.env_remove("MDN_PREPARED_RECOVERY");
+    cmd.env_remove("MDN_PREPARED_RECOVERY").env_remove("MDN_PREPARED_FORWARD");
     if opts.is_rollback {
         cmd.env("MDN_ROLLBACK", "true");
     } else {
@@ -1278,11 +1285,12 @@ async fn poll_prepared_unlock(
     let mut receipt = Value::Object(read_existing_receipt_map(receipt_path));
     let pending = receipt["preparedUnlockPending"].clone();
     let blocked = |reason: &str| Ok(json!({"action": "blocked", "reason": reason}));
-    let Some(id) = pending["id"].as_str().filter(|id| {
+    let valid_id = |id: &str| {
         id.len() == 36 && id.bytes().enumerate().all(|(i, byte)| {
             if [8, 13, 18, 23].contains(&i) { byte == b'-' } else { byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() }
         })
-    }) else {
+    };
+    let Some(id) = pending["id"].as_str().filter(|id| valid_id(id)) else {
         return blocked("prepared unlock marker is invalid");
     };
     let Some(keys) = config.publisher_public_keys.as_ref().filter(|_| config.require_publisher_signature) else {
@@ -1312,6 +1320,29 @@ async fn poll_prepared_unlock(
         return blocked("prepared unlock approval Hub changed");
     }
     let request = &audit["request"];
+    let is_named = |actor: &Value| actor.as_str().map(str::trim).is_some_and(|id| !id.is_empty() && id != "default-admin");
+    let is_timestamp = |value: &Value| value.as_str().is_some_and(|time| DateTime::parse_from_rfc3339(time).is_ok());
+    let recovery_marker = &receipt["health"]["checks"]["preparedRecovery"];
+    let Some(recovery_id) = request["recoveryId"].as_str().filter(|id| valid_id(id)) else {
+        return blocked("prepared recovery identifier is invalid");
+    };
+    let operation = if request["anchorInstallationId"].is_null() { "recovery" } else { "forward" };
+    let recovery_path = receipt_path.with_file_name(format!(
+        "{}.prepared-{operation}-{recovery_id}.json", receipt_path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let recovery_meta = metadata(&recovery_path)?;
+    if !recovery_meta.is_file() || recovery_meta.mode() & 0o077 != 0 || recovery_meta.uid() != receipt_meta.uid() {
+        return blocked("prepared recovery audit must be private");
+    }
+    let recovery = Value::Object(read_existing_receipt_map(&recovery_path));
+    let hold_sha = STANDARD.decode(audit["heldReceiptBase64"].as_str().unwrap_or_default())
+        .ok().map(|bytes| hex::encode(Sha256::digest(bytes)));
+    if recovery["action"] != "recovered_prepared" || !is_named(&recovery["actor"]) ||
+        !is_timestamp(&recovery["finishedAt"]) || recovery["marker"] != *recovery_marker ||
+        !is_named(&audit["actor"]) || !is_timestamp(&audit["verifiedAt"]) ||
+        hold_sha.as_deref() != request["receiptSha256"].as_str() {
+        return blocked("prepared recovery or unlock audit is incomplete");
+    }
     let fingerprint = |value: &Value| hex::encode(Sha256::digest(canonical_json(value).as_bytes()));
     let marker = json!({
         "id": request["requestId"], "digest": request["digest"], "release": request["prepared"]["release"],
@@ -1340,6 +1371,7 @@ async fn poll_prepared_unlock(
         checks.extend(probe_checks.clone());
     }
     checks.insert("preparedUnlock".into(), pending.clone());
+    checks.insert("preparedUnlockAuditClosed".into(), pending["approvalSha256"].clone());
     let checks = Value::Object(checks);
     let heartbeat_url = format!("{hub_url}/spoke/v1/heartbeat");
     let heartbeat = async |fenced| {

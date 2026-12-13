@@ -26,12 +26,14 @@ const pair = () => generateKeyPairSync('ed25519', {
 
 const databaseUrl = process.env.APOLLO_TEST_DATABASE_URL;
 for (const backend of ['SQLite', 'PostgreSQL']) {
-  test(`named forward release requires its original hold, current signature and audited approvals (${backend})`, {
+  test(`named forward release reconfirms an expired guarded unlock with the original signature (${backend})`, {
     skip: backend === 'PostgreSQL' && !databaseUrl && 'APOLLO_TEST_DATABASE_URL not set',
-  }, t => testPreparedRecovery(t, backend));
+  }, t => testPreparedRecovery(t, backend, true));
 }
 
-async function testPreparedRecovery(t, backend) {
+test('fresh prepared unlock still supports the first named resume', t => testPreparedRecovery(t, 'SQLite', false));
+
+async function testPreparedRecovery(t, backend, reconfirm) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-recover-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const publisher = pair();
@@ -40,13 +42,17 @@ async function testPreparedRecovery(t, backend) {
   const admin = 'prepared-recovery-admin-synthetic';
   const operator = 'prepared-recovery-operator-synthetic';
   const approver = 'prepared-recovery-approver-synthetic';
+  const confirmer = 'prepared-resume-confirmer-synthetic';
+  let clockOffsetMs = 0;
   const pgSchema = 'apollo_prepared_' + randomUUID().replaceAll('-', '');
   const usePg = backend === 'PostgreSQL';
   const hubConfig = {
     ...(usePg ? { databaseUrl, pgSchema } : { dbPath: join(dir, 'hub.db') }),
     artifactDir: join(dir, 'artifacts'), requireSignature: true,
     operatorToken: admin, publisherPublicKeys: { publisher: publisher.publicKey, replacement: replacement.publicKey },
-    principals: [{ id: 'operations', role: 'operator', token: operator }, { id: 'reviewer', role: 'approver', token: approver }],
+    nowFn: () => new Date(Date.now() + clockOffsetMs),
+    principals: [{ id: 'operations', role: 'operator', token: operator }, { id: 'reviewer', role: 'approver', token: approver },
+      { id: 'confirmer', role: 'approver', token: confirmer }],
   };
   let hub = createApolloHubServer(hubConfig);
   const { port } = await hub.start(0, '127.0.0.1');
@@ -117,6 +123,10 @@ async function testPreparedRecovery(t, backend) {
   const configFile = join(dir, 'spoke.json');
   const failVerify = join(dir, 'fail-verify');
   const activation = join(dir, 'synthetic-active-publication');
+  const commandProbe = join(dir, 'command-probe');
+  writeFileSync(commandProbe, `#!${process.execPath}
+if (process.env.MDN_PREPARED_RECOVERY !== undefined || process.env.MDN_PREPARED_FORWARD !== undefined) process.exit(1);
+`, { mode: 0o700 });
   const preload = join(dir, 'interrupt.mjs');
   writeFileSync(preload, `import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -149,26 +159,33 @@ globalThis.fetch = async (url, options) => {
 };
 `);
   const config = {
-    healthUrl: 'http://127.0.0.1:' + healthServer.address().port + '/health',
+    healthProbes: {
+      http: [{ url: 'http://127.0.0.1:' + healthServer.address().port + '/health' }],
+      commands: [{ command: commandProbe }],
+    },
     hubUrl, installationId, target, stage, customer, solution, receiptFile, adapter, privateKeyPem: key.privateKey,
     publisherPublicKeys: { publisher: publisher.publicKey, replacement: replacement.publicKey }, requirePublisherSignature: true,
   };
   const saveRequest = (body = request) => writeFileSync(requestFile, JSON.stringify(body), { mode: 0o600 });
+  const probeEnvironment = { ...process.env, MDN_PREPARED_FORWARD: 'fixture-sentinel', MDN_PREPARED_RECOVERY: 'fixture-sentinel' };
   const command = (flag, selectedRequest, fault) => run(process.execPath, ['--import', preload, spoke, '--once',
     '--config', configFile, flag, selectedRequest, '--approval-token-file', approvalTokenFile], {
-    env: { ...process.env, ...(fault && { [fault]: '1' }) },
+    env: { ...probeEnvironment, ...(fault && { [fault]: '1' }) },
   });
   const recover = (selectedRequest = requestFile, fault) => command('--forward-prepared', selectedRequest, fault);
   const unlock = fault => command('--unlock-prepared', requestFile, fault);
   const tick = async fault => JSON.parse((await run(process.execPath, ['--import', preload, spoke, '--once', '--config', configFile], {
-    env: { ...process.env, ...(fault && { [fault]: '1' }) },
+    env: { ...probeEnvironment, ...(fault && { [fault]: '1' }) },
   })).stdout);
   const rustTick = existsSync(rustSpoke) && (async () =>
-    JSON.parse((await run(rustSpoke, ['--once', '--config', configFile])).stdout));
+    JSON.parse((await run(rustSpoke, ['--once', '--config', configFile], { env: probeEnvironment })).stdout));
   writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
   writeFileSync(adapter, `#!${process.execPath}
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
 const [, , op, target, digest, archive] = process.argv;
+if (op === 'verify' && (process.env.MDN_PREPARED_RECOVERY !== undefined ||
+    process.env.MDN_PREPARED_FORWARD !== undefined)) process.exit(1);
+if (op === 'apply' && process.env.MDN_PREPARED_RECOVERY !== undefined) process.exit(1);
 const recovery = process.env.MDN_PREPARED_FORWARD ? JSON.parse(process.env.MDN_PREPARED_FORWARD) : null;
 if (op === 'apply' && recovery?.anchorInstallationId !== ${JSON.stringify(anchorInstallationId)}) process.exit(1);
 appendFileSync(${JSON.stringify(calls)}, op + '\\n');
@@ -183,6 +200,8 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   installation:{anchorInstallationId:${JSON.stringify(anchorInstallationId)},release:prepared.release,resident:{version:'0.8.3'},workshop:{id:prepared.installationId,bundleDigest:prepared.bundleDigest}}}));
 `, { mode: 0o700 });
 
+  assert.equal((await call(approval, 'POST', request)).status, 403);
+  assert.equal((await call(legacyApproval, 'POST', request)).status, 403);
   saveRequest();
   writeFileSync(approvalTokenFile, operator, { mode: 0o600 });
   await assert.rejects(recover(), /HTTP 403/);
@@ -293,11 +312,20 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
     installationSha256: localMarker.installationSha256, receiptSha256: sha(recoveredBytes),
     expiresAt: new Date(Date.now() + 60_000).toISOString() };
   const unlockEndpoint = endpoint + '/authorize-prepared-unlock';
+  assert.equal((await call(unlockEndpoint, 'POST', unlockRequest)).status, 403);
   assert.equal((await call(unlockEndpoint, 'POST', { ...unlockRequest, baselineRelease: sha('wrong anchor') }, approver)).status, 409);
   saveRequest(unlockRequest);
   writeFileSync(approvalTokenFile, operator);
   await assert.rejects(unlock(), /requires Hub approve/);
   writeFileSync(approvalTokenFile, approver);
+  const recoveryAuditPath = receiptFile + '.prepared-forward-' + chosen.requestId + '.json';
+  writeFileSync(recoveryAuditPath, JSON.stringify({ ...audit, action: 'verified_pending_receipt' }));
+  assert.equal((await call(endpoint + '/reconfirm-prepared-resume', 'POST', {
+    requestId: unlockRequest.requestId, confirmationId: randomUUID(),
+  }, confirmer)).status, 409);
+  await assert.rejects(unlock(), /Original prepared recovery audit does not match/);
+  assert.deepEqual(readFileSync(receiptFile), recoveredBytes);
+  writeFileSync(recoveryAuditPath, JSON.stringify(audit));
   writeFileSync(failVerify, '');
   await assert.rejects(unlock(), /Independent recovery readback/);
   rmSync(failVerify);
@@ -307,6 +335,12 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   healthy = true;
   await assert.rejects(unlock('INTERRUPT_UNLOCK'), /isolated response lost/);
   assert.deepEqual(readFileSync(receiptFile), recoveredBytes);
+  clockOffsetMs = Date.parse(unlockRequest.expiresAt) - Date.now() + 1_000;
+  assert.equal((await call(endpoint + '/reconfirm-prepared-resume', 'POST', {
+    requestId: unlockRequest.requestId, confirmationId: randomUUID(),
+  }, confirmer)).status, 409);
+  assert.equal((await call(endpoint)).data.paused, true);
+  clockOffsetMs = 0;
   const unlocked = JSON.parse((await unlock()).stdout);
   assert.deepEqual(unlocked, { action: 'prepared_unlock_verified', hubResumeRequired: true });
   assert.equal(JSON.parse(readFileSync(receiptFile)).blockedReason, 'foundry_recovery_hold: PREPARED_UNLOCK_AWAITING_TICK');
@@ -316,15 +350,30 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   const resume = endpoint + '/resume-prepared';
   const resumeBody = { requestId: unlockRequest.requestId };
   assert.equal((await call(endpoint + '/resume', 'POST')).status, 409);
+  const renew = endpoint + '/reconfirm-prepared-resume';
+  const renewalBody = { ...resumeBody, confirmationId: randomUUID() };
+  assert.equal((await call(resume, 'POST', resumeBody)).status, 403);
+  assert.equal((await call(renew, 'POST', renewalBody)).status, 403);
   assert.equal((await call(resume, 'POST', resumeBody, operator)).status, 403);
+  assert.equal((await call(renew, 'POST', renewalBody, confirmer)).status, 409);
+  if (reconfirm) {
+    clockOffsetMs = Date.parse(unlockRequest.expiresAt) - Date.now() + 1_000;
+    assert.equal((await call(resume, 'POST', resumeBody, approver)).status, 409);
+    assert.equal((await tick()).action, 'blocked');
+    assert.equal((await call(endpoint)).data.paused, true);
+  }
   assert.equal((await call(resume, 'POST', { requestId: randomUUID() }, approver)).status, 409);
 
   // An archive with the same digest but a replacement envelope cannot unlock or release the hold.
   assert.equal((await call('/api/v1/releases', 'POST', { signatureEnvelope: replacementEnvelope })).status, 201);
-  assert.equal((await call(resume, 'POST', resumeBody, approver)).status, 409);
+  const resumePath = reconfirm ? renew : resume;
+  const resumeRequest = reconfirm ? renewalBody : resumeBody;
+  const resumeToken = reconfirm ? confirmer : approver;
+  assert.equal((await call(resumePath, 'POST', resumeRequest, resumeToken)).status, 409);
   assert.equal((await call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
-  assert.equal((await call(resume, 'POST', resumeBody, approver)).status, 201);
-  assert.equal((await call(resume, 'POST', resumeBody, approver)).status, 201);
+  assert.equal((await call(resumePath, 'POST', resumeRequest, resumeToken)).status, 201);
+  assert.equal((await call(resumePath, 'POST', resumeRequest, resumeToken)).status, 201);
+  assert.equal((await call(renew, 'POST', { ...renewalBody, confirmationId: randomUUID() }, confirmer)).status, 409);
   assert.equal((await call(endpoint)).data.paused, true);
 
   assert.equal((await call('/api/v1/recalls', 'POST', { archiveDigest: digest, reason: 'recall after named resume' }, approver)).status, 201);
@@ -347,13 +396,27 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   assert.equal(healthyTick.action, 'noop');
   assert.equal(healthyTick.reason, 'in_sync');
   assert.equal(healthyTick.report.health.status, 'healthy');
+  assert.equal(healthyTick.report.health.checks.preparedUnlockAuditClosed,
+    healthyTick.report.health.checks.preparedUnlock.approvalSha256);
   assert.equal(JSON.parse(readFileSync(receiptFile)).preparedUnlockPending, undefined);
-  assert.equal((await restartedTick()).action, 'noop');
+  const regular = await restartedTick();
+  assert.equal(regular.action, 'noop');
+  assert.equal(regular.report.health.checks.command_0.ok, true);
   const finalEvents = (await call('/api/v1/events?installationId=' + installationId)).data;
   for (const kind of ['prepared_recovery_unlock_authorized', 'prepared_recovery_resume_authorized', 'prepared_recovery_resumed']) {
     const matching = finalEvents.filter(event => event.kind === kind);
     assert.equal(matching.length, 1);
-    assert.equal(matching[0].actor, 'reviewer');
+    assert.equal(matching[0].actor, kind === 'prepared_recovery_unlock_authorized' || !reconfirm ? 'reviewer' : 'confirmer');
+  }
+  const confirmations = finalEvents.filter(event => event.kind === 'prepared_recovery_resume_reconfirmed');
+  assert.equal(confirmations.length, reconfirm ? 1 : 0);
+  if (reconfirm) {
+    const confirmation = confirmations[0];
+    const originalUnlock = finalEvents.find(event => event.kind === 'prepared_recovery_unlock_authorized');
+    assert.equal(confirmation.actor, 'confirmer');
+    assert.equal(confirmation.detail.requestId, renewalBody.confirmationId);
+    assert.equal(confirmation.detail.unlockRequestId, unlockRequest.requestId);
+    assert.equal(confirmation.detail.unlockSha256, recoveryFingerprint(originalUnlock.detail));
   }
   assert.equal((await call('/api/v1/audit/verify')).data.valid, true);
   assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['apply', ...(usePg ? ['verify'] : []), 'verify', 'verify', 'verify', 'verify']);

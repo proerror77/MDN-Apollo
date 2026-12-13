@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isNamedApprovalActor } from './auth.mjs';
 import { verifyReleaseAttestation } from './signing.mjs';
 import { canonicalJson } from './fleet-report.mjs';
 
@@ -126,9 +127,13 @@ export function assertPreparedResume(status, request) {
 }
 
 export function samePreparedUnlock(status, request, marker = status.healthChecks?.preparedUnlock) {
-  return Boolean(request?.target) && (!request.anchorInstallationId ||
-    (request.customer === status.customer && request.stage === status.stage &&
-      status.healthChecks?.preparedRecovery?.anchorInstallationId === request.anchorInstallationId)) &&
+  const recovery = status.healthChecks?.preparedRecovery;
+  return Boolean(request?.target) && status.installationId === request.installationId &&
+    recovery?.id === request.recoveryId && recovery.applied === true &&
+    recovery.installationSha256 === request.installationSha256 && recovery.signatureSha256 === request.signatureSha256 &&
+    (!request.anchorInstallationId || (request.customer === status.customer && request.stage === status.stage &&
+      recovery.anchorInstallationId === request.anchorInstallationId)) &&
+    marker?.approvalSha256 === status.healthChecks?.preparedUnlockAuditClosed &&
     canonicalJson(marker ?? null) === canonicalJson(preparedUnlockMarker(request)) &&
     status.actual?.archiveDigest === request.digest && status.actual?.ontologyRelease === request.prepared.release &&
     status.actual?.solution === preparedRecoveryProduct && status.desired?.solution === preparedRecoveryProduct &&
@@ -149,6 +154,54 @@ export function findPreparedRequestId(input) {
     throw Object.assign(new Error('Invalid prepared resume request ID'), { statusCode: 400 });
   }
   return input.requestId;
+}
+
+export function findPreparedConfirmationId(input) {
+  const requestId = findPreparedRequestId(input);
+  const confirmationId = input.confirmationId;
+  if (typeof confirmationId !== 'string' || !uuid.test(confirmationId) || confirmationId === requestId) {
+    throw Object.assign(new Error('Invalid prepared resume confirmation ID'), { statusCode: 400 });
+  }
+  return confirmationId;
+}
+
+export function requireNamedPreparedActor(actor) {
+  if (!isNamedApprovalActor(actor)) {
+    throw Object.assign(new Error('Prepared approval requires an authenticated named approver'), { statusCode: 403 });
+  }
+}
+
+export function preparedResumeRequest(unlock) {
+  if (!unlock || !isNamedApprovalActor(unlock.actor)) {
+    throw Object.assign(new Error('Unknown or unnamed prepared unlock authorization'), { statusCode: 409 });
+  }
+  const expires = Date.parse(unlock.detail.expiresAt);
+  return validatePreparedUnlock(unlock.detail, expires - 1);
+}
+
+export function preparedResumeAuthorization(status, unlock, request, existing, actor, confirmationId, now) {
+  requireNamedPreparedActor(actor);
+  const { requestId } = request;
+  const pauseReason = status.pauseReason;
+  const knownHold = [preparedRecoveryHold, preparedVerifiedHold, preparedUnlockFence].some(reason =>
+    pauseReason === reason || pauseReason === 'auto_paused: ' + reason || pauseReason === 'circuit_breaker: ' + reason);
+  if (!knownHold || (unlock.detail.holdPauseReason !== undefined && unlock.detail.holdPauseReason !== pauseReason)) {
+    throw Object.assign(new Error('The prepared resume pause changed'), { statusCode: 409 });
+  }
+  if (existing) {
+    if (existing.actor === actor && existing.detail.pauseReason === pauseReason &&
+        (existing.detail.confirmationId ?? null) === confirmationId &&
+        recoveryFingerprint(existing.detail.request) === recoveryFingerprint(request)) return null;
+    throw Object.assign(new Error('A different prepared resume authorization already exists'), { statusCode: 409 });
+  }
+  const expired = Date.parse(request.expiresAt) <= now.getTime();
+  if (expired !== Boolean(confirmationId) || confirmationId === request.recoveryId) {
+    throw Object.assign(new Error(expired ? 'Expired unlock requires named resume reconfirmation'
+      : 'Prepared resume reconfirmation requires an expired unlock'), { statusCode: 409 });
+  }
+  return { requestId, request, pauseReason, ...(confirmationId && {
+    confirmationId, unlockActor: unlock.actor, unlockSha256: recoveryFingerprint(unlock.detail),
+  }) };
 }
 
 const nativePrepareStages = new Set(['prepare_solution_upgrade', 'prepare_solution_rollback']);

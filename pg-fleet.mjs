@@ -1,5 +1,7 @@
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
-  recoveryFingerprint, samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+  preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
+  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+import { isNamedApprovalActor } from './auth.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
 // multi-Hub active-standby deployments with atomic leader leases, batched read queries,
@@ -1535,6 +1537,7 @@ export class PgFleetRegistry {
   }
 
   async recordPreparedRecovery(request, actor, { forward = false, now = new Date() } = {}) {
+    requireNamedPreparedActor(actor);
     await this._withTx(async (client, events) => {
       await this._lockPreparedInstallation(request.installationId, client);
       await this._lockAuditChain(client);
@@ -1555,6 +1558,7 @@ export class PgFleetRegistry {
   }
 
   async recordPreparedUnlock(request, actor, now = new Date()) {
+    requireNamedPreparedActor(actor);
     await this._withTx(async (client, events) => {
       const { installationId, recoveryId, requestId } = request;
       await this._lockPreparedInstallation(installationId, client);
@@ -1562,35 +1566,40 @@ export class PgFleetRegistry {
       validatePreparedUnlock(request, now.getTime());
       const prior = await this.findPreparedEvent(installationId, 'prepared_recovery_authorized', recoveryId, client)
         ?? await this.findPreparedEvent(installationId, 'prepared_forward_authorized', recoveryId, client);
-      await this.checkGate(installationId, { archiveDigest: request.digest, preparedUnlock: request, priorRecovery: prior?.detail, now }, client);
+      await this.checkGate(installationId, { archiveDigest: request.digest, preparedUnlock: request, priorRecovery: isNamedApprovalActor(prior?.actor) ? prior.detail : null, now }, client);
+      const holdPauseReason = (await this.statusOne(installationId, client)).pauseReason;
       const kind = 'prepared_recovery_unlock_authorized';
       const existing = await this.findPreparedEvent(installationId, kind, requestId, client);
       if (existing) {
-        if (existing.actor === actor && recoveryFingerprint(existing.detail) === recoveryFingerprint(request)) return;
+        if (existing.actor === actor && (existing.detail.holdPauseReason ?? holdPauseReason) === holdPauseReason &&
+            recoveryFingerprint(preparedResumeRequest(existing)) === recoveryFingerprint(request)) return;
         throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
       }
-      await this._emitEvent(client, events, installationId, kind, request, actor);
+      await this._emitEvent(client, events, installationId, kind, { ...request, holdPauseReason }, actor);
     });
   }
 
-  async recordPreparedResume(installationId, requestId, actor, now = new Date()) {
+  async recordPreparedResume(installationId, requestId, actor, now = new Date(), confirmationId = null) {
+    requireNamedPreparedActor(actor);
     await this._withTx(async (client, events) => {
       await this._lockPreparedInstallation(installationId, client);
       await this._lockAuditChain(client);
       const unlock = await this.findPreparedEvent(installationId, 'prepared_recovery_unlock_authorized', requestId, client);
-      if (!unlock) throw Object.assign(new Error('Unknown prepared unlock authorization'), { statusCode: 409 });
-      const { detail: request } = unlock;
+      const request = preparedResumeRequest(unlock);
       const status = await this.statusOne(installationId, client);
       const kind = 'prepared_recovery_resume_authorized';
       const existing = await this.findPreparedEvent(installationId, kind, requestId, client);
       await this.checkGate(installationId, { archiveDigest: request.digest, preparedResume: request, now }, client);
-      if (existing) {
-        if (existing.actor === actor && existing.detail.pauseReason === status.pauseReason &&
-            recoveryFingerprint(existing.detail.request) === recoveryFingerprint(request)) return;
-        throw Object.assign(new Error('Named resume approval already belongs to another actor'), { statusCode: 409 });
+      const detail = preparedResumeAuthorization(status, unlock, request, existing, actor, confirmationId, now);
+      if (!detail) return;
+      if (confirmationId) {
+        if (await this.findPreparedEvent(installationId, 'prepared_recovery_resume_reconfirmed', confirmationId, client)) {
+          throw Object.assign(new Error('Prepared resume confirmation ID already used'), { statusCode: 409 });
+        }
+        await this._emitEvent(client, events, installationId, 'prepared_recovery_resume_reconfirmed',
+          { ...detail, requestId: confirmationId, unlockRequestId: requestId }, actor);
       }
-      validatePreparedUnlock(request, now.getTime());
-      await this._emitEvent(client, events, installationId, kind, { requestId, request, pauseReason: status.pauseReason }, actor);
+      await this._emitEvent(client, events, installationId, kind, detail, actor);
     });
   }
 
@@ -1601,8 +1610,15 @@ export class PgFleetRegistry {
       const status = await this.statusOne(installationId, client);
       const named = await this.findPreparedEvent(installationId, 'prepared_recovery_resume_authorized', request.requestId, client);
       if (!status.paused || !status.signatureVerified || status.healthStatus !== 'healthy' || !status.lastVerifiedAt || status.blockedReason ||
-          !named || named.detail.pauseReason !== status.pauseReason ||
+          !isNamedApprovalActor(named?.actor) || named.detail.pauseReason !== status.pauseReason ||
           recoveryFingerprint(named.detail.request) !== recoveryFingerprint(request) || !samePreparedUnlock(status, request)) return false;
+      const { confirmationId } = named.detail;
+      if (confirmationId) {
+        const confirmation = await this.findPreparedEvent(installationId, 'prepared_recovery_resume_reconfirmed', confirmationId, client);
+        const { requestId, ...scope } = named.detail;
+        if (confirmation?.actor !== named.actor || recoveryFingerprint(confirmation.detail) !==
+            recoveryFingerprint({ ...scope, requestId: confirmationId, unlockRequestId: requestId })) return false;
+      }
       await this.checkGate(installationId, { archiveDigest: request.digest, preparedCompletion: request, now }, client);
       await client.query(`UPDATE ${this._t('fleet_installations')} SET paused=FALSE, pause_reason=NULL, failed_target_digest=NULL,
         updated_at=NOW() WHERE installation_id=$1`, [installationId]);
