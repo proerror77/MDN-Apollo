@@ -199,13 +199,20 @@ Closes the cryptographic identity chain from `Evaluated Candidate Content (candi
 
 ### MDNCompany prepared forward release
 
-Use the Node Spoke one-shot command `--once --forward-prepared <private-request-file> --approval-token-file <private-token-file>`
+Use the Node (`spoke.mjs`) or Rust (`apollo-spoke`) Spoke one-shot command `--once --forward-prepared <private-request-file> --approval-token-file <private-token-file>`
 for a held pre-activation rollout. The request names the approval (`approvalName`) and binds `requestId`,
 `installationId`, `target`, `customer`, `stage`, `anchorInstallationId`, `receiptSha256`, `baselineRelease`,
-`digest`, `signatureSha256`, `expiresAt` and the original `prepared` receipt. The prepared receipt has
+`digest`, `signatureSha256`, `expiresAt`, optional `firstOnboarding: true` (ONLY when both Hub and Spoke are in the
+first-onboarding paused state `0.0.0` / `archiveDigest: null` / `ontologyRelease: null`, never on ordinary
+`--recover-prepared` or one-sided null states), and the original `prepared` receipt. The prepared receipt has
 `installationId`, `release` and `bundleDigest`. `signatureSha256` hashes the canonical JSON of the complete
 publisher envelope. Keep the archive digest and envelope fixed. A historical hold that lacks the envelope fingerprint
-can enter this explicit approval path. When the hold has a fingerprint, the approval must match it.
+can enter this explicit approval path. When the hold has a fingerprint, the approval must match it. If preflight or
+apply is rejected (for example `STALE_CASE_EVIDENCE`, `RECOVERY_EVALUATION_GUARD_MISMATCH`, `SOLUTION_EVALUATION_STALE`,
+or `RUNTIME_QUEUE_NOT_EMPTY`), both Spokes preserve the sanitized rejection (`phase`, `reason`, allowlisted `failedStage`,
+and HTTP `foundryStatus`) in the local recovery audit and post it to `POST /api/v1/installations/{installationId}/record-prepared-rejection`
+(emitting `prepared_forward_rejected` / `prepared_recovery_rejected` in the Hub hash chain) while keeping Hub and Spoke
+paused and leaving the held receipt untouched byte-for-byte.
 
 The Hub records the approving identity and scope in `prepared_forward_authorized`. It checks the current trusted
 Ed25519 envelope and the existing release gates, including recall, revocation, compatibility, freeze, maintenance window

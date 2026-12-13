@@ -25,7 +25,7 @@ import { ApolloReconciler } from './reconciler.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
 import { findPreparedConfirmationId, findPreparedRequestId, preparedUnlockFence, preparedUnlockMarker, samePreparedUnlock,
-  validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+  validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HUB_VERSION = (() => {
@@ -1168,7 +1168,15 @@ export function createApolloHubServer({
           const current = await registry.statusOne(request.installationId);
           const release = await registry.getRelease(request.digest);
           return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer,
-            releaseSignature: release?.signature });
+            releaseSignature: release?.signature, ...(forward && { firstOnboarding: request.firstOnboarding === true }) });
+        }
+        const preparedRejection = /^\/api\/v1\/installations\/([^/]+)\/record-prepared-rejection$/.exec(path);
+        if (method === 'POST' && preparedRejection) {
+          if (!requireNamedPreparedApproval(principal, res)) return;
+          const installationId = decodeURIComponent(preparedRejection[1]);
+          const payload = validatePreparedRejection(await readJsonBody(req));
+          const { kind } = await registry.recordPreparedRejection(installationId, payload, principal.id);
+          return sendJson(res, 201, { recorded: true, kind, requestId: payload.requestId, rejection: payload.rejection });
         }
         const preparedUnlock = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-unlock$/.exec(path);
         if (method === 'POST' && preparedUnlock) {

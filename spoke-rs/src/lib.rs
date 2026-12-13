@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod crypto;
+pub mod prepared;
 pub mod probes;
 pub mod reconcile;
 
@@ -315,5 +316,151 @@ mod tests {
         assert_eq!(report["actual"]["active_candidate_digest"], digest);
         assert_eq!(report["actual"]["active_proposal_id"], "prop-91-uuid");
         assert_eq!(report["actual"]["active_eval_run_id"], "eval-91-pass");
+    }
+
+    #[test]
+    fn prepared_first_onboarding_validation_and_rejection_sanitization() {
+        use crate::config::{LocalState, VerifiedTimestamp};
+        use crate::prepared::{
+            extract_prepared_rejection, extract_prepared_rejection_from_error,
+            is_first_onboarding_held_receipt, rollout_diagnostics, validate_prepared_forward,
+            validate_prepared_recovery, validate_prepared_unlock, PREPARED_RECOVERY_PRODUCT,
+        };
+
+        let now = 1_800_000_000_000_i64;
+        let exp = "2027-01-15T08:01:00.000Z";
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+        let sha_e = "e".repeat(64);
+        let sha_f = "f".repeat(64);
+        let req_id = "11111111-1111-4111-8111-111111111111";
+        let prep_id = "22222222-2222-4222-8222-222222222222";
+        let anchor_id = "33333333-3333-4333-8333-333333333333";
+        let unlock_id = "44444444-4444-4444-8444-444444444444";
+
+        let base_req = json!({
+            "requestId": req_id,
+            "approvalName": "First onboarding forward",
+            "customer": "mdn",
+            "stage": "production",
+            "anchorInstallationId": anchor_id,
+            "installationId": "mdn-company-local",
+            "target": "mdn-company-local",
+            "digest": sha_a,
+            "receiptSha256": sha_b,
+            "baselineRelease": sha_c,
+            "firstOnboarding": true,
+            "prepared": {
+                "installationId": prep_id,
+                "release": sha_d,
+                "bundleDigest": sha_e,
+            },
+            "signatureSha256": sha_f,
+            "expiresAt": exp,
+        });
+        let ok_fwd = validate_prepared_forward(&base_req, now).expect("valid forward with firstOnboarding");
+        assert_eq!(ok_fwd["firstOnboarding"], json!(true));
+
+        // Ordinary recovery rejects firstOnboarding
+        assert!(validate_prepared_recovery(&base_req, now, false).is_err());
+
+        // baselineRelease: null rejected
+        let mut null_base = base_req.clone();
+        null_base["baselineRelease"] = serde_json::Value::Null;
+        assert!(validate_prepared_forward(&null_base, now).is_err());
+
+        // Non-boolean firstOnboarding rejected
+        let mut bad_fo = base_req.clone();
+        bad_fo["firstOnboarding"] = json!("yes");
+        assert!(validate_prepared_forward(&bad_fo, now).is_err());
+
+        // Unlock binds firstOnboarding only for forward scope
+        let mut unlock_req = base_req.clone();
+        unlock_req["recoveryId"] = json!(req_id);
+        unlock_req["requestId"] = json!(unlock_id);
+        unlock_req["installationSha256"] = json!(sha_a);
+        let ok_unlock = validate_prepared_unlock(&unlock_req, now).expect("valid forward unlock");
+        assert_eq!(ok_unlock["firstOnboarding"], json!(true));
+
+        let mut non_fwd_unlock = unlock_req.clone();
+        non_fwd_unlock.as_object_mut().unwrap().remove("anchorInstallationId");
+        assert!(validate_prepared_unlock(&non_fwd_unlock, now).is_err());
+
+        // First-onboarding local receipt strictness
+        let fo_state = LocalState {
+            solution: PREPARED_RECOVERY_PRODUCT.into(),
+            solution_version: "0.0.0".into(),
+            archive_digest: None,
+            oci_image: None,
+            foundry_version: None,
+            ontology_release: None,
+            projection_fingerprint: None,
+            pipeline_digests: serde_json::Map::new(),
+            overlay_digest: None,
+            overlay_config_digest: None,
+            components: None,
+            active_candidate_digest: None,
+            active_proposal_id: None,
+            active_eval_run_id: None,
+            evolve_provenance: None,
+            health_status: "unhealthy".into(),
+            last_verified_at: VerifiedTimestamp::ExplicitNone,
+            checks: json!({}),
+            blocked_reason: Some("foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED".into()),
+            failed_target_digest: Some(sha_a.clone()),
+        };
+        let fo_receipt = json!({
+            "solution": PREPARED_RECOVERY_PRODUCT,
+            "solutionVersion": "0.0.0",
+            "digest": null,
+            "blockedReason": "foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED",
+        });
+        assert!(is_first_onboarding_held_receipt(&fo_receipt, &fo_state));
+
+        let mut bad_receipt = fo_receipt.clone();
+        bad_receipt["release"] = json!(sha_c);
+        assert!(!is_first_onboarding_held_receipt(&bad_receipt, &fo_state));
+
+        let mut non_fo_state = fo_state.clone();
+        non_fo_state.archive_digest = Some(sha_a.clone());
+        assert!(!is_first_onboarding_held_receipt(&fo_receipt, &non_fo_state));
+
+        // Sanitized rejection extraction strips untrusted PII and keeps allowlisted fields
+        let raw_result = json!({
+            "status": "recovery_required",
+            "diagnostics": {
+                "preflight": {
+                    "phase": "preflight",
+                    "reason": "STALE_CASE_EVIDENCE",
+                    "failedStage": "release_evaluation",
+                    "foundryStatus": 409,
+                    "secret": "bearer-do-not-leak",
+                },
+                "restore": { "phase": "restore", "reason": "NOT_RUN", "failedStage": "untrusted" }
+            }
+        });
+        let diag = rollout_diagnostics(&raw_result);
+        assert_eq!(diag["preflight"], json!({
+            "phase": "preflight",
+            "reason": "STALE_CASE_EVIDENCE",
+            "failedStage": "release_evaluation",
+            "foundryStatus": 409,
+        }));
+        assert_eq!(diag["restore"], json!({ "phase": "restore", "reason": "NOT_RUN" }));
+        assert_eq!(extract_prepared_rejection(&raw_result, &diag, "apply"), diag["preflight"]);
+
+        let (err_rej, _) = extract_prepared_rejection_from_error(
+            "Command failed (/secret/path): Forge runtime preflight blocked: RECOVERY_EVALUATION_GUARD_MISMATCH token=xyz",
+            "preflight",
+        );
+        assert_eq!(err_rej, json!({ "phase": "preflight", "reason": "RECOVERY_EVALUATION_GUARD_MISMATCH" }));
+
+        let (opaque_rej, _) = extract_prepared_rejection_from_error(
+            "unexpected stderr containing customer@example.com secret=abc",
+            "apply",
+        );
+        assert_eq!(opaque_rej, json!({ "phase": "apply", "reason": "PREPARED_RECOVERY_NOT_VERIFIED" }));
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
-  preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
-  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+  preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
+  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
 // Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–v0.8).
 // Tracks desired vs actual versions, multi-product release catalog (including MDN-Agents & OCI images)
@@ -1550,6 +1550,35 @@ export class FleetRegistry {
         throw Object.assign(new Error('Prepared request ID belongs to a different approval'), { statusCode: 409 });
       }
       this._emitEvent(request.installationId, kind, request, actor);
+    });
+  }
+
+  recordPreparedRejection(installationId, payload, actor) {
+    requireNamedPreparedActor(actor);
+    return transaction(this.db, () => {
+      const validated = validatePreparedRejection(payload);
+      const status = this.statusOne(installationId);
+      if (!status.paused || !status.signatureVerified || status.blockedReason !== preparedRecoveryHold) {
+        throw Object.assign(new Error('Installation is not in a held prepared recovery state'), { statusCode: 409 });
+      }
+      const authKind = validated.forward ? 'prepared_forward_authorized' : 'prepared_recovery_authorized';
+      const auth = this.findPreparedEvent(installationId, authKind, validated.requestId);
+      if (!auth || !isNamedApprovalActor(auth.actor) || auth.actor !== actor) {
+        throw Object.assign(new Error('Unknown or mismatched prepared recovery authorization'), { statusCode: 409 });
+      }
+      const kind = validated.forward ? 'prepared_forward_rejected' : 'prepared_recovery_rejected';
+      const detail = {
+        requestId: validated.requestId,
+        digest: auth.detail.digest,
+        baselineRelease: auth.detail.baselineRelease,
+        prepared: auth.detail.prepared,
+        ...(auth.detail.anchorInstallationId && { anchorInstallationId: auth.detail.anchorInstallationId }),
+        ...(auth.detail.firstOnboarding === true && { firstOnboarding: true }),
+        rejection: validated.rejection,
+        ...(Object.keys(validated.diagnostics).length > 0 && { diagnostics: validated.diagnostics }),
+      };
+      this._emitEvent(installationId, kind, detail, actor);
+      return { kind, detail };
     });
   }
 

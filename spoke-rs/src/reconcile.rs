@@ -87,12 +87,12 @@ impl MonotonicClock {
     }
 }
 
-struct TempWorkDir {
-    path: PathBuf,
+pub(crate) struct TempWorkDir {
+    pub(crate) path: PathBuf,
 }
 
 impl TempWorkDir {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
         let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
@@ -124,7 +124,7 @@ fn ensure_dir_secure(dir: &Path, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn write_json_atomic_0600(path: &Path, val: &Value) -> Result<(), String> {
+pub(crate) fn write_json_atomic_0600(path: &Path, val: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_dir_secure(parent, 0o755)?;
@@ -168,7 +168,7 @@ fn read_existing_receipt_map(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-async fn spoke_post_json(
+pub(crate) async fn spoke_post_json(
     client: &reqwest::Client,
     url: &str,
     body: &Value,
@@ -198,17 +198,17 @@ async fn spoke_post_json(
     }
 }
 
-struct PullArtifactParams<'a> {
-    client: &'a reqwest::Client,
-    base_url: &'a str,
-    installation_id: &'a str,
-    step: &'a RolloutStepSpec,
-    private_key_pem: &'a str,
-    publisher_public_keys: Option<&'a PublisherKeys>,
-    require_publisher_signature: bool,
-    prefer_verified_cache: bool,
-    work_dir: &'a Path,
-    archive_cache_dir: Option<&'a Path>,
+pub(crate) struct PullArtifactParams<'a> {
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) base_url: &'a str,
+    pub(crate) installation_id: &'a str,
+    pub(crate) step: &'a RolloutStepSpec,
+    pub(crate) private_key_pem: &'a str,
+    pub(crate) publisher_public_keys: Option<&'a PublisherKeys>,
+    pub(crate) require_publisher_signature: bool,
+    pub(crate) prefer_verified_cache: bool,
+    pub(crate) work_dir: &'a Path,
+    pub(crate) archive_cache_dir: Option<&'a Path>,
 }
 
 fn verify_archive_evolve_provenance_integrity(
@@ -376,7 +376,7 @@ fn verify_archive_evolve_provenance_integrity(
     Ok(())
 }
 
-async fn pull_and_verify_artifact(
+pub(crate) async fn pull_and_verify_artifact(
     params: PullArtifactParams<'_>,
 ) -> Result<Option<PathBuf>, String> {
     if !is_sha256_hex(&params.step.archive_digest) {
@@ -939,7 +939,7 @@ fn receipt_foundry_version(receipt: Option<&Value>) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_persisted_receipt(
+pub(crate) fn build_persisted_receipt(
     prev_receipt: &Map<String, Value>,
     installation: &Map<String, Value>,
     active_state: &LocalState,
@@ -1240,7 +1240,7 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
     }
 }
 
-fn build_state_heartbeat(
+pub(crate) fn build_state_heartbeat(
     config: &SpokeRuntimeConfig,
     state: &LocalState,
     reported_at: String,
@@ -1348,11 +1348,18 @@ async fn poll_prepared_unlock(
         "id": request["requestId"], "digest": request["digest"], "release": request["prepared"]["release"],
         "signatureSha256": request["signatureSha256"], "approvalSha256": fingerprint(request),
     });
+    let is_forward_req = !request["anchorInstallationId"].is_null();
+    let req_fo = request["firstOnboarding"].as_bool().unwrap_or(false);
+    let marker_fo = recovery_marker["firstOnboarding"].as_bool().unwrap_or(false);
+    let rec_fo = recovery["request"]["firstOnboarding"].as_bool().unwrap_or(false);
     if receipt["blockedReason"] != PREPARED_UNLOCK_FENCE || marker != pending ||
         request["installationId"] != config.installation_id || request["target"] != config.target ||
-        (!request["anchorInstallationId"].is_null() &&
+        (is_forward_req &&
             (request["anchorInstallationId"] != receipt["health"]["checks"]["preparedRecovery"]["anchorInstallationId"] ||
+                req_fo != marker_fo || rec_fo != req_fo ||
                 request["customer"] != config.customer || request["stage"] != config.stage)) ||
+        (!is_forward_req &&
+            (recovery_marker.get("firstOnboarding").is_some() || request.get("firstOnboarding").is_some())) ||
         pending["digest"].as_str() != state.archive_digest.as_deref() ||
         pending["release"].as_str() != state.ontology_release.as_deref() ||
         !pending["signatureSha256"].as_str().is_some_and(is_sha256_hex) ||
@@ -3689,25 +3696,7 @@ pub async fn reconcile_once(
             }
             fail_checks_map.insert("rollback".to_string(), rollback_summary.clone());
             if let Some(ref recovery) = foundry_recovery {
-                let mut diagnostics = Map::new();
-                for operation in ["apply", "restore"] {
-                    let entry = &recovery["diagnostics"][operation];
-                    let phase = entry["phase"].as_str().unwrap_or_default();
-                    let reason = entry["reason"].as_str().unwrap_or_default();
-                    let valid_phase = match operation {
-                        "apply" => matches!(phase, "apply" | "verify"),
-                        _ => phase == "restore",
-                    };
-                    if valid_phase && !reason.is_empty() && reason.len() <= 80
-                        && reason.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                    {
-                        let mut detail = json!({"phase": phase, "reason": reason});
-                        if matches!(entry["failedStage"].as_str(), Some("prepare_solution_upgrade" | "prepare_solution_rollback")) {
-                            detail["failedStage"] = entry["failedStage"].clone();
-                        }
-                        diagnostics.insert(operation.to_string(), detail);
-                    }
-                }
+                let diagnostics = crate::prepared::rollout_diagnostics(recovery);
                 if !diagnostics.is_empty() {
                     fail_checks_map.insert("foundryDiagnostics".to_string(), Value::Object(diagnostics));
                 }

@@ -1,6 +1,6 @@
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
-  preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
-  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+  preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
+  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
@@ -1554,6 +1554,37 @@ export class PgFleetRegistry {
         throw Object.assign(new Error('Prepared request ID belongs to a different approval'), { statusCode: 409 });
       }
       await this._emitEvent(client, events, request.installationId, kind, request, actor);
+    });
+  }
+
+  async recordPreparedRejection(installationId, payload, actor) {
+    requireNamedPreparedActor(actor);
+    return this._withTx(async (client, events) => {
+      await this._lockPreparedInstallation(installationId, client);
+      await this._lockAuditChain(client);
+      const validated = validatePreparedRejection(payload);
+      const status = await this.statusOne(installationId, client);
+      if (!status.paused || !status.signatureVerified || status.blockedReason !== preparedRecoveryHold) {
+        throw Object.assign(new Error('Installation is not in a held prepared recovery state'), { statusCode: 409 });
+      }
+      const authKind = validated.forward ? 'prepared_forward_authorized' : 'prepared_recovery_authorized';
+      const auth = await this.findPreparedEvent(installationId, authKind, validated.requestId, client);
+      if (!auth || !isNamedApprovalActor(auth.actor) || auth.actor !== actor) {
+        throw Object.assign(new Error('Unknown or mismatched prepared recovery authorization'), { statusCode: 409 });
+      }
+      const kind = validated.forward ? 'prepared_forward_rejected' : 'prepared_recovery_rejected';
+      const detail = {
+        requestId: validated.requestId,
+        digest: auth.detail.digest,
+        baselineRelease: auth.detail.baselineRelease,
+        prepared: auth.detail.prepared,
+        ...(auth.detail.anchorInstallationId && { anchorInstallationId: auth.detail.anchorInstallationId }),
+        ...(auth.detail.firstOnboarding === true && { firstOnboarding: true }),
+        rejection: validated.rejection,
+        ...(Object.keys(validated.diagnostics).length > 0 && { diagnostics: validated.diagnostics }),
+      };
+      await this._emitEvent(client, events, installationId, kind, detail, actor);
+      return { kind, detail };
     });
   }
 
