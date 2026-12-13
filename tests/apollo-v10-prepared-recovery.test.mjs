@@ -284,6 +284,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   const healthyTick = await tick();
   if (usePg) {
     assert.equal(healthyTick.action, 'blocked');
+    assert.equal((await call(endpoint)).data.paused, true);
     assert.equal(JSON.parse(readFileSync(receiptFile)).blockedReason, 'foundry_recovery_hold: PREPARED_UNLOCK_TICK_CONFLICT');
     assert.equal((await call('/api/v1/recalls/' + digest, 'DELETE', undefined, approver)).status, 200);
     assert.equal((await tick()).action, 'blocked');

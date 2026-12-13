@@ -1072,7 +1072,7 @@ export async function reconcileOnce(config) {
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (unlockTransition) {
     const pending = unlockTransition;
-    if (directive?.action === 'blocked') {
+    if (probeResult?.ok && directive?.action === 'blocked') {
       return { action: 'blocked', reason: directive.reason, report: initialReport, directive };
     }
     const tickVerified = probeResult?.ok && pending.digest === state.archiveDigest &&
@@ -1086,7 +1086,14 @@ export async function reconcileOnce(config) {
       const reason = 'foundry_recovery_hold: PREPARED_UNLOCK_TICK_CONFLICT';
       writeJsonAtomic0600(config.receiptFile, { ...receipt, blockedReason: reason,
         health: { ...receipt.health, status: 'unhealthy', lastVerifiedAt: null } }, true);
-      return { action: 'blocked', reason, report: initialReport, directive };
+      const conflictReport = buildFleetReport({ installationId, customer, stage, ...state,
+        healthStatus: 'unhealthy', checks: effectiveChecks, blockedReason: reason, lastVerifiedAt: null,
+        reportedAt: advanceClock(now().getTime()).toISOString(), privateKeyPem, keyId });
+      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(conflictReport),
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => null);
+      return { action: 'blocked', reason, report: conflictReport, directive };
     }
     delete receipt.preparedUnlockPending;
     writeJsonAtomic0600(config.receiptFile, { ...receipt, blockedReason: null, lastVerifiedAt: effectiveLastVerifiedAt,
