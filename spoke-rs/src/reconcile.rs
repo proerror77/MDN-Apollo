@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,8 @@ use crate::crypto::{
     RolloutStepSpec,
 };
 use crate::probes::{is_transient_reqwest_error, run_configured_probes};
+
+const PREPARED_UNLOCK_FENCE: &str = "foundry_recovery_hold: PREPARED_UNLOCK_AWAITING_TICK";
 
 static WORKDIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1231,6 +1233,169 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
     }
 }
 
+fn build_state_heartbeat(
+    config: &SpokeRuntimeConfig,
+    state: &LocalState,
+    reported_at: String,
+    health: (&str, Value, Option<String>, Option<String>),
+) -> Result<Value, String> {
+    let (health_status, checks, blocked_reason, last_verified_at) = health;
+    build_fleet_report(&FleetReportInput {
+        installation_id: config.installation_id.clone(),
+        customer: config.customer.clone(),
+        stage: config.stage.clone(),
+        solution: state.solution.clone(),
+        solution_version: state.solution_version.clone(),
+        archive_digest: state.archive_digest.clone(),
+        foundry_version: state.foundry_version.clone(),
+        ontology_release: state.ontology_release.clone(),
+        projection_fingerprint: state.projection_fingerprint.clone(),
+        pipeline_digests: state.pipeline_digests.clone(),
+        overlay_digest: state.overlay_digest.clone(),
+        overlay_config_digest: state.overlay_config_digest.clone(),
+        components: state.components.clone(),
+        active_candidate_digest: state.active_candidate_digest.clone(),
+        active_proposal_id: state.active_proposal_id.clone(),
+        active_eval_run_id: state.active_eval_run_id.clone(),
+        evolve_provenance: state.evolve_provenance.clone(),
+        health_status: health_status.into(),
+        checks,
+        blocked_reason,
+        reported_at,
+        last_verified_at,
+        private_key_pem: config.private_key_pem.clone(),
+        key_id: config.key_id.clone(),
+    })
+}
+
+async fn poll_prepared_unlock(
+    client: &reqwest::Client,
+    config: &SpokeRuntimeConfig,
+    state: &LocalState,
+    receipt_path: &Path,
+    clock: &MonotonicClock,
+) -> Result<Value, String> {
+    let mut receipt = Value::Object(read_existing_receipt_map(receipt_path));
+    let pending = receipt["preparedUnlockPending"].clone();
+    let blocked = |reason: &str| Ok(json!({"action": "blocked", "reason": reason}));
+    let Some(id) = pending["id"].as_str().filter(|id| {
+        id.len() == 36 && id.bytes().enumerate().all(|(i, byte)| {
+            if [8, 13, 18, 23].contains(&i) { byte == b'-' } else { byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() }
+        })
+    }) else {
+        return blocked("prepared unlock marker is invalid");
+    };
+    let Some(keys) = config.publisher_public_keys.as_ref().filter(|_| config.require_publisher_signature) else {
+        return blocked("prepared unlock requires publisher signature verification");
+    };
+    let audit = receipt_path.with_file_name(format!(
+        "{}.prepared-unlock-{id}.json", receipt_path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let metadata = |path: &Path| fs::symlink_metadata(path).map_err(|error| error.to_string());
+    let receipt_meta = metadata(receipt_path)?;
+    let audit_meta = metadata(&audit)?;
+    let parent = receipt_path.parent().ok_or("Prepared unlock receipt has no parent directory")?;
+    let parent_meta = metadata(parent)?;
+    if !receipt_meta.is_file() || !audit_meta.is_file() || !parent_meta.is_dir() ||
+        [receipt_meta.mode(), audit_meta.mode(), parent_meta.mode()].iter().any(|mode| mode & 0o077 != 0) ||
+        audit_meta.uid() != receipt_meta.uid() || parent_meta.uid() != receipt_meta.uid() ||
+        receipt_path.canonicalize().ok().as_deref() != Some(receipt_path) {
+        return blocked("prepared unlock paths must be canonical and private");
+    }
+    let hub = reqwest::Url::parse(&config.hub_url).map_err(|error| error.to_string())?;
+    let hub_url = hub.as_str().trim_end_matches('/');
+    let audit = Value::Object(read_existing_receipt_map(&audit));
+    if audit["hubUrl"] != hub_url || !hub.username().is_empty() || hub.password().is_some() ||
+        hub.query().is_some() || hub.fragment().is_some() ||
+        !(hub.scheme() == "https" || hub.scheme() == "http" &&
+            matches!(hub.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))) {
+        return blocked("prepared unlock approval Hub changed");
+    }
+    let request = &audit["request"];
+    let fingerprint = |value: &Value| hex::encode(Sha256::digest(canonical_json(value).as_bytes()));
+    let marker = json!({
+        "id": request["requestId"], "digest": request["digest"], "release": request["prepared"]["release"],
+        "signatureSha256": request["signatureSha256"], "approvalSha256": fingerprint(request),
+    });
+    if receipt["blockedReason"] != PREPARED_UNLOCK_FENCE || marker != pending ||
+        request["installationId"] != config.installation_id || request["target"] != config.target ||
+        (!request["anchorInstallationId"].is_null() &&
+            (request["anchorInstallationId"] != receipt["health"]["checks"]["preparedRecovery"]["anchorInstallationId"] ||
+                request["customer"] != config.customer || request["stage"] != config.stage)) ||
+        pending["digest"].as_str() != state.archive_digest.as_deref() ||
+        pending["release"].as_str() != state.ontology_release.as_deref() ||
+        !pending["signatureSha256"].as_str().is_some_and(is_sha256_hex) ||
+        receipt["health"]["checks"]["preparedRecovery"]["signatureSha256"] != pending["signatureSha256"] {
+        return blocked("prepared unlock audit or publisher trust changed");
+    }
+    let mut probe_config = config.clone();
+    if let Some(probes) = probe_config.health_probes.as_mut() {
+        probes.commands.clear();
+    }
+    let probe = run_configured_probes(client, &probe_config, state, &clock.current_iso()).await;
+    let healthy = probe.as_ref().is_some_and(|probe| probe.ok);
+    let verified_at = probe.as_ref().and_then(|probe| probe.last_verified_at.clone());
+    let mut checks = receipt["health"]["checks"].as_object().cloned().unwrap_or_default();
+    if let Some(probe_checks) = probe.as_ref().and_then(|result| result.checks.as_object()) {
+        checks.extend(probe_checks.clone());
+    }
+    checks.insert("preparedUnlock".into(), pending.clone());
+    let checks = Value::Object(checks);
+    let heartbeat_url = format!("{hub_url}/spoke/v1/heartbeat");
+    let heartbeat = async |fenced| {
+        let report = build_state_heartbeat(config, state, clock.current_iso(), (
+            if healthy { "healthy" } else { "unhealthy" },
+            checks.clone(), if fenced { Some(PREPARED_UNLOCK_FENCE.into()) } else { None }, verified_at.clone(),
+        ))?;
+        let (status, body) = spoke_post_json(client, &heartbeat_url, &report).await?;
+        if !(200..300).contains(&status) {
+            return Err(format!("Hub prepared unlock heartbeat failed (HTTP {status})"));
+        }
+        Ok::<_, String>((report, body["directive"].clone()))
+    };
+    let permitted = |directive: &Value, reason: &str| {
+        let signature = &directive["releaseSignature"];
+        directive["action"] == "noop" && directive["reason"] == reason &&
+            directive["archiveDigest"] == pending["digest"] && directive["preparedUnlock"] == pending &&
+            signature["archiveDigest"] == pending["digest"] && signature["solution"] == state.solution &&
+            signature["solutionVersion"] == state.solution_version && pending["signatureSha256"] == fingerprint(signature) &&
+            verify_release_attestation(signature, keys).is_ok()
+    };
+    let persist = |updated: &Value, prior: &Value| {
+        if Value::Object(read_existing_receipt_map(receipt_path)) != *prior {
+            return Err("Prepared unlock receipt changed".into());
+        }
+        write_json_atomic_0600(receipt_path, updated)?;
+        fs::File::open(parent).and_then(|dir| dir.sync_all()).map_err(|error| error.to_string())
+    };
+    let ready = receipt["preparedUnlockReady"] == true;
+    let (mut report, mut directive) = heartbeat(!ready || !healthy).await?;
+    if !healthy {
+        return blocked("prepared unlock health probe failed");
+    }
+    if !ready {
+        if !permitted(&directive, "prepared_resume_permitted") {
+            return blocked(directive["reason"].as_str().unwrap_or("prepared resume not authorized"));
+        }
+        let old = receipt.clone();
+        receipt["preparedUnlockReady"] = json!(true);
+        persist(&receipt, &old)?;
+        (report, directive) = heartbeat(false).await?;
+    }
+    if !permitted(&directive, "in_sync") {
+        return blocked(directive["reason"].as_str().unwrap_or("prepared resume not committed"));
+    }
+    let old = receipt.clone();
+    let object = receipt.as_object_mut().ok_or("Invalid prepared unlock receipt")?;
+    object.remove("preparedUnlockPending");
+    object.remove("preparedUnlockReady");
+    object.insert("blockedReason".into(), Value::Null);
+    object.insert("lastVerifiedAt".into(), json!(verified_at));
+    object.insert("health".into(), json!({"status": "healthy", "checks": checks, "lastVerifiedAt": verified_at}));
+    persist(&receipt, &old)?;
+    Ok(json!({"action": "noop", "reason": "in_sync", "report": report, "directive": directive}))
+}
+
 pub async fn reconcile_once(
     client: &reqwest::Client,
     config: &SpokeRuntimeConfig,
@@ -1241,6 +1406,11 @@ pub async fn reconcile_once(
     let initial_ms = Utc::now().timestamp_millis();
     let clock = MonotonicClock::new(initial_ms - 1);
     let heartbeat_at = clock.advance_at_least(initial_ms);
+
+    if state.blocked_reason.as_deref() == Some(PREPARED_UNLOCK_FENCE) {
+        let receipt = config.receipt_file.as_deref().ok_or("Missing prepared unlock receipt")?;
+        return poll_prepared_unlock(client, config, &state, receipt, &clock).await;
+    }
 
     let recovery_hold = state.blocked_reason.as_deref()
         .filter(|reason| reason.starts_with("foundry_recovery_hold:"));
@@ -1309,32 +1479,9 @@ pub async fn reconcile_once(
         )
     };
 
-    let initial_report = build_fleet_report(&FleetReportInput {
-        installation_id: config.installation_id.clone(),
-        customer: config.customer.clone(),
-        stage: config.stage.clone(),
-        solution: state.solution.clone(),
-        solution_version: state.solution_version.clone(),
-        archive_digest: state.archive_digest.clone(),
-        foundry_version: state.foundry_version.clone(),
-        ontology_release: state.ontology_release.clone(),
-        projection_fingerprint: state.projection_fingerprint.clone(),
-        pipeline_digests: state.pipeline_digests.clone(),
-        overlay_digest: state.overlay_digest.clone(),
-        overlay_config_digest: state.overlay_config_digest.clone(),
-        components: state.components.clone(),
-        active_candidate_digest: state.active_candidate_digest.clone(),
-        active_proposal_id: state.active_proposal_id.clone(),
-        active_eval_run_id: state.active_eval_run_id.clone(),
-        evolve_provenance: state.evolve_provenance.clone(),
-        health_status: effective_health_status.clone(),
-        checks: effective_checks.clone(),
-        blocked_reason: effective_blocked_reason.clone(),
-        reported_at: heartbeat_at.clone(),
-        last_verified_at: effective_last_verified_at.clone(),
-        private_key_pem: config.private_key_pem.clone(),
-        key_id: config.key_id.clone(),
-    })?;
+    let initial_report = build_state_heartbeat(config, &state, heartbeat_at, (
+        &effective_health_status, effective_checks.clone(), effective_blocked_reason.clone(), effective_last_verified_at.clone(),
+    ))?;
 
     let heartbeat_url = format!("{base_url}/spoke/v1/heartbeat");
     let (hb_status, hb_body) = spoke_post_json(client, &heartbeat_url, &initial_report).await?;

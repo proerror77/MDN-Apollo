@@ -496,7 +496,9 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
   requireMatch(env.MDN_PRODUCT_KIND === 'solution' && env.MDN_PRODUCT_NAME && env.MDN_PRODUCT_VERSION,
     'Pass the signed release product, kind and version from the Apollo Spoke');
   requireMatch(!env.MDN_EVOLVE_PROVENANCE_JSON, 'MDNCompany Workshop rollout requires a Solution release without Evolve provenance');
-  const recovery = env.MDN_PREPARED_RECOVERY ? JSON.parse(env.MDN_PREPARED_RECOVERY) : null;
+  requireMatch(!(env.MDN_PREPARED_RECOVERY && env.MDN_PREPARED_FORWARD), 'Conflicting prepared approval modes');
+  const forward = env.MDN_PREPARED_FORWARD ? JSON.parse(env.MDN_PREPARED_FORWARD) : null;
+  const recovery = forward ?? (env.MDN_PREPARED_RECOVERY ? JSON.parse(env.MDN_PREPARED_RECOVERY) : null);
   if (recovery) {
     requireMatch(op === 'apply' && env.MDN_ROLLBACK !== 'true' && recovery.target === target && recovery.digest === digest &&
       Date.parse(recovery.expiresAt) > Date.now() && uuid.test(recovery.prepared?.installationId),
@@ -506,6 +508,8 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
     validateSha256(recovery.prepared.bundleDigest, 'approved prepared bundle');
   }
   const config = loadTarget(configPath, target, env);
+  if (forward) requireMatch(uuid.test(forward.anchorInstallationId) && forward.anchorInstallationId === config.cfg.workshopInstallationId,
+    'Named forward approval does not match the Workshop installation anchor');
   validateSha256(digest, 'Apollo archive');
   requireMatch(sha256(archivePath) === digest, 'Apollo signed archive digest mismatch');
   const extracted = mkdtempSync(join(tmpdir(), 'mdn-company-rollout-'));

@@ -246,8 +246,8 @@ if (data.status === 'blocked') process.exitCode = 2;
     MDN_COMPANY_ROLLOUT_CONFIG: config, MDN_PRODUCT_KIND: 'solution', MDN_PRODUCT_NAME: product,
     MDN_PRODUCT_VERSION: upgrade.solutionVersion,
   };
-  const run = async (operation, { id = target, sha256 = digest, version = env.MDN_PRODUCT_VERSION, recovery } = {}) => {
-    const { stdout } = await exec(adapter, [operation, id, sha256, archive], { env: { ...env, MDN_PRODUCT_VERSION: version, ...(recovery && { MDN_PREPARED_RECOVERY: JSON.stringify(recovery) }) } });
+  const run = async (operation, { id = target, sha256 = digest, version = env.MDN_PRODUCT_VERSION, recovery, forward } = {}) => {
+    const { stdout } = await exec(adapter, [operation, id, sha256, archive], { env: { ...env, MDN_PRODUCT_VERSION: version, ...(recovery && { MDN_PREPARED_RECOVERY: JSON.stringify(recovery) }), ...(forward && { MDN_PREPARED_FORWARD: JSON.stringify(forward) }) } });
     return JSON.parse(stdout);
   };
 
@@ -409,7 +409,10 @@ if (data.status === 'blocked') process.exitCode = 2;
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
     prepared: { installationId: upgrade.id, release: upgrade.ontologyRelease, bundleDigest: upgrade.bundleDigest },
   };
-  const authorized = () => run('apply', { ...modernRelease, recovery });
+  const forward = { ...recovery, anchorInstallationId: historical.id };
+  await assert.rejects(run('apply', { ...modernRelease, forward: { ...forward, anchorInstallationId: randomUUID() } }),
+    /does not match the Workshop installation anchor/);
+  const authorized = () => run('apply', { ...modernRelease, forward });
   const beforeOldForge = phases.length;
   await assert.rejects(authorized(), /Forge does not support the approved prepared recovery/);
   assert.deepEqual(phases.slice(beforeOldForge), ['preflight']);
@@ -422,6 +425,7 @@ if (data.status === 'blocked') process.exitCode = 2;
   const recoveredPrepared = await authorized();
   assert.equal(recoveredPrepared.status, 'verified');
   assert.deepEqual(recoveredPrepared.recovery, recovery.prepared);
+  assert.equal(recoveredPrepared.installation.anchorInstallationId, historical.id);
   assert.deepEqual(phases.slice(beforeRecovery), ['preflight', 'apply', 'verify']);
   await assert.rejects(authorized(), /unchanged old publication/);
 });

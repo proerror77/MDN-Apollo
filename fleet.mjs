@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { assertHeldPreparedRecovery, assertPreparedUnlock, recoveryFingerprint, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
+  recoveryFingerprint, samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 // Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–v0.8).
 // Tracks desired vs actual versions, multi-product release catalog (including MDN-Agents & OCI images)
 // & Ed25519 signatures, recall blocklists, release channels, compatibility & dependency solving,
@@ -1525,36 +1526,85 @@ export class FleetRegistry {
     });
   }
 
-  recordPreparedRecovery(request, actor) {
+  findPreparedEvent(installationId, kind, id) {
+    const event = this.db.prepare("SELECT detail, actor FROM fleet_events WHERE installation_id=? AND kind=? AND json_extract(detail,'$.requestId')=?")
+      .get(installationId, kind, id);
+    return event && { ...event, detail: JSON.parse(event.detail) };
+  }
+
+  recordPreparedRecovery(request, actor, { forward = false, now = new Date() } = {}) {
     return transaction(this.db, () => {
-      validatePreparedRecovery(request);
-      assertHeldPreparedRecovery(this.statusOne(request.installationId), request);
-      if (this.db.prepare("SELECT 1 FROM fleet_events WHERE installation_id=? AND kind='prepared_recovery_authorized' AND json_extract(detail,'$.requestId')=?")
-        .get(request.installationId, request.requestId)) {
+      (forward ? validatePreparedForward : validatePreparedRecovery)(request, now.getTime());
+      this.checkGate(request.installationId, { archiveDigest: request.digest, preparedRecovery: request, forward, now });
+      const kind = forward ? 'prepared_forward_authorized' : 'prepared_recovery_authorized';
+      const existing = this.findPreparedEvent(request.installationId, kind, request.requestId);
+      if (existing) {
+        if (forward && existing.actor === actor && recoveryFingerprint(existing.detail) === recoveryFingerprint(request)) return;
         throw Object.assign(new Error('Prepared recovery request was already authorized'), { statusCode: 409 });
       }
-      this._emitEvent(request.installationId, 'prepared_recovery_authorized', request, actor);
+      const otherKind = forward ? 'prepared_recovery_authorized' : 'prepared_forward_authorized';
+      if (this.findPreparedEvent(request.installationId, otherKind, request.requestId)) {
+        throw Object.assign(new Error('Prepared request ID belongs to a different approval'), { statusCode: 409 });
+      }
+      this._emitEvent(request.installationId, kind, request, actor);
     });
   }
 
-  recordPreparedUnlock(request, actor) {
+  recordPreparedUnlock(request, actor, now = new Date()) {
     return transaction(this.db, () => {
-      validatePreparedUnlock(request);
-      const event = this.db.prepare("SELECT detail, actor FROM fleet_events WHERE installation_id=? AND kind=? AND json_extract(detail,'$.requestId')=?");
-      const prior = event.get(request.installationId, 'prepared_recovery_authorized', request.recoveryId);
-      assertPreparedUnlock(this.statusOne(request.installationId), request, prior && JSON.parse(prior.detail));
-      const existing = event.get(request.installationId, 'prepared_recovery_unlock_authorized', request.requestId);
+      validatePreparedUnlock(request, now.getTime());
+      const { installationId, recoveryId, requestId } = request;
+      const prior = this.findPreparedEvent(installationId, 'prepared_recovery_authorized', recoveryId)
+        ?? this.findPreparedEvent(installationId, 'prepared_forward_authorized', recoveryId);
+      this.checkGate(installationId, { archiveDigest: request.digest, preparedUnlock: request, priorRecovery: prior?.detail, now });
+      const kind = 'prepared_recovery_unlock_authorized';
+      const existing = this.findPreparedEvent(installationId, kind, requestId);
       if (existing) {
-        if (existing.actor === actor && recoveryFingerprint(JSON.parse(existing.detail)) === recoveryFingerprint(request)) return;
+        if (existing.actor === actor && recoveryFingerprint(existing.detail) === recoveryFingerprint(request)) return;
         throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
       }
-      this._emitEvent(request.installationId, 'prepared_recovery_unlock_authorized', request, actor);
+      this._emitEvent(installationId, kind, request, actor);
+    });
+  }
+
+  recordPreparedResume(installationId, requestId, actor, now = new Date()) {
+    return transaction(this.db, () => {
+      const unlock = this.findPreparedEvent(installationId, 'prepared_recovery_unlock_authorized', requestId);
+      if (!unlock) throw Object.assign(new Error('Unknown prepared unlock authorization'), { statusCode: 409 });
+      const { detail: request } = unlock;
+      const status = this.statusOne(installationId);
+      const kind = 'prepared_recovery_resume_authorized';
+      const existing = this.findPreparedEvent(installationId, kind, requestId);
+      this.checkGate(installationId, { archiveDigest: request.digest, preparedResume: request, now });
+      if (existing) {
+        if (existing.actor === actor && existing.detail.pauseReason === status.pauseReason &&
+            recoveryFingerprint(existing.detail.request) === recoveryFingerprint(request)) return;
+        throw Object.assign(new Error('Named resume approval already belongs to another actor'), { statusCode: 409 });
+      }
+      validatePreparedUnlock(request, now.getTime());
+      this._emitEvent(installationId, kind, { requestId, request, pauseReason: status.pauseReason }, actor);
+    });
+  }
+
+  completePreparedResume(installationId, request, now) {
+    return transaction(this.db, () => {
+      const status = this.statusOne(installationId);
+      const named = this.findPreparedEvent(installationId, 'prepared_recovery_resume_authorized', request.requestId);
+      if (!status.paused || !status.signatureVerified || status.healthStatus !== 'healthy' || !status.lastVerifiedAt || status.blockedReason ||
+          !named || named.detail.pauseReason !== status.pauseReason ||
+          recoveryFingerprint(named.detail.request) !== recoveryFingerprint(request) || !samePreparedUnlock(status, request)) return false;
+      this.checkGate(installationId, { archiveDigest: request.digest, preparedCompletion: request, now });
+      this.db.prepare("UPDATE fleet_installations SET paused=0, pause_reason=NULL, failed_target_digest=NULL, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?")
+        .run(installationId);
+      this._emitEvent(installationId, 'prepared_recovery_resumed', request, named.actor);
+      return true;
     });
   }
 
   resume(installationId) {
     requireId(installationId, 'installationId');
     return transaction(this.db, () => {
+      assertOrdinaryResume(this.statusOne(installationId));
       const res = this.db.prepare(`
         UPDATE fleet_installations SET paused=0, pause_reason=NULL, failed_target_digest=NULL, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
       `).run(installationId);
@@ -1624,8 +1674,14 @@ export class FleetRegistry {
   checkGate(installationId, options = {}) {
     const now = options.now ?? new Date();
     const entry = this.statusOne(installationId);
-    if (options.preparedRecovery) assertHeldPreparedRecovery(entry, options.preparedRecovery);
-    else if (entry.paused) {
+    const prepared = options.preparedRecovery ?? options.preparedUnlock ?? options.preparedResume ?? options.preparedCompletion;
+    if (options.preparedRecovery) assertHeldPreparedRecovery(entry, options.preparedRecovery, { forward: options.forward });
+    else if (options.preparedUnlock) assertPreparedUnlock(entry, options.preparedUnlock, options.priorRecovery);
+    else if (options.preparedResume) assertPreparedResume(entry, options.preparedResume);
+    else if (options.preparedCompletion && !samePreparedUnlock(entry, options.preparedCompletion)) {
+      throw Object.assign(new Error('Prepared completion scope changed'), { statusCode: 409 });
+    }
+    else if (!options.preparedCompletion && entry.paused) {
       throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
     }
     const activeFreezes = this.listFreezes();
@@ -1646,6 +1702,11 @@ export class FleetRegistry {
         throw new Error(`Promotion blocked: archive ${digest} is recalled (${recall.reason})`);
       }
       const catalogRelease = this.getRelease(digest);
+      if (prepared) {
+        const keys = this.getActivePublisherKeyring();
+        assertPreparedRelease(entry, catalogRelease, prepared, keys[catalogRelease?.signature?.signature?.keyId]
+          ? keys : this.publisherPublicKeys);
+      }
       if (this.requireSignature && (!catalogRelease || !catalogRelease.signed)) {
         throw new Error(`Promotion blocked: archive ${digest} lacks required publisher signature`);
       }
