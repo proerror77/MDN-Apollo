@@ -5,6 +5,7 @@ import { canonicalJson } from './fleet-report.mjs';
 const sha = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const preparedRecoveryProduct = 'mdn-company-workshop';
+export const preparedUnlockFence = 'foundry_recovery_hold: PREPARED_UNLOCK_AWAITING_TICK';
 export const preparedVerifiedHold = 'foundry_recovery_hold: PREPARED_RECOVERY_VERIFIED';
 export const preparedRecoveryHold = 'foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED';
 

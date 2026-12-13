@@ -273,6 +273,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   assert.deepEqual(readFileSync(receiptFile), recoveredBytes);
   const unlocked = JSON.parse((await unlock()).stdout);
   assert.deepEqual(unlocked, { action: 'prepared_unlock_verified', hubResumeRequired: true });
+  assert.equal(JSON.parse(readFileSync(receiptFile)).blockedReason, 'foundry_recovery_hold: PREPARED_UNLOCK_AWAITING_TICK');
   await assert.rejects(unlock(), /Local receipt does not match/);
   assert.equal((await tick()).action, 'blocked');
   assert.equal((await call(endpoint)).data.paused, true);

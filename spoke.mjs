@@ -42,7 +42,7 @@ import {
 } from './evolve-provenance.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
-import { preparedRecoveryHold, preparedRecoveryProduct, preparedVerifiedHold, recoveryFingerprint, rolloutDiagnostics, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+import { preparedRecoveryHold, preparedRecoveryProduct, preparedUnlockFence, preparedVerifiedHold, recoveryFingerprint, rolloutDiagnostics, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 export { verifyCandidateDeliveryConvergence };
 
@@ -988,7 +988,8 @@ export async function reconcileOnce(config) {
 
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
-  const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
+  const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
+  const recoveryHold = !unlockTransition && state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
   const probeResult = recoveryHold ? null : await runConfiguredProbes(config, state, now);
   const initialDate = now();
   let lastReportedMs = initialDate.getTime();
@@ -1007,9 +1008,9 @@ export async function reconcileOnce(config) {
     effectiveHealthStatus = probeResult.healthStatus;
     effectiveLastVerifiedAt = probeResult.lastVerifiedAt;
     effectiveChecks = { ...probeResult.checks,
-      ...(state.preparedUnlockPending && { preparedUnlock: state.preparedUnlockPending }) };
+      ...(unlockTransition && { preparedUnlock: unlockTransition }) };
     effectiveBlockedReason = probeResult.ok ? null : probeResult.blockedReason;
-    if (!state.preparedUnlockPending && config.receiptFile && existsSync(config.receiptFile)) {
+    if (!unlockTransition && config.receiptFile && existsSync(config.receiptFile)) {
       const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
       writeJsonAtomic0600(config.receiptFile, {
         ...prevReceipt,
@@ -1069,8 +1070,8 @@ export async function reconcileOnce(config) {
 
   const directive = hbBody.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
-  if (state.preparedUnlockPending) {
-    const pending = state.preparedUnlockPending;
+  if (unlockTransition) {
+    const pending = unlockTransition;
     if (directive?.action === 'blocked') {
       return { action: 'blocked', reason: directive.reason, report: initialReport, directive };
     }
@@ -1078,7 +1079,7 @@ export async function reconcileOnce(config) {
       pending.release === state.ontologyRelease && directive?.action === 'noop' &&
       directive.reason === 'in_sync' && directive.archiveDigest === pending.digest;
     const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-    if (canonicalJson(receipt.preparedUnlockPending) !== canonicalJson(pending) || receipt.blockedReason) {
+    if (canonicalJson(receipt.preparedUnlockPending) !== canonicalJson(pending) || receipt.blockedReason !== preparedUnlockFence) {
       return { action: 'blocked', reason: 'prepared unlock receipt changed', report: initialReport, directive };
     }
     if (!tickVerified) {
@@ -1088,7 +1089,7 @@ export async function reconcileOnce(config) {
       return { action: 'blocked', reason, report: initialReport, directive };
     }
     delete receipt.preparedUnlockPending;
-    writeJsonAtomic0600(config.receiptFile, { ...receipt, lastVerifiedAt: effectiveLastVerifiedAt,
+    writeJsonAtomic0600(config.receiptFile, { ...receipt, blockedReason: null, lastVerifiedAt: effectiveLastVerifiedAt,
       health: { status: 'healthy', checks: effectiveChecks, lastVerifiedAt: effectiveLastVerifiedAt } }, true);
     return { action: 'noop', reason: directive.reason, report: initialReport, directive };
   }
@@ -2723,7 +2724,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
       const audit = receiptFile + '.prepared-unlock-' + request.requestId + '.json';
       writeJsonAtomic0600(audit, { request, actor: actor.id, verifiedAt: health.lastVerifiedAt }, true);
       writeJsonAtomic0600(receiptFile, {
-        ...held, blockedReason: null, health: { status: 'healthy', lastVerifiedAt: health.lastVerifiedAt, checks: {
+        ...held, blockedReason: preparedUnlockFence, health: { status: 'unhealthy', lastVerifiedAt: health.lastVerifiedAt, checks: {
           ...held.health.checks, preparedUnlock: pending,
         } }, preparedUnlockPending: pending,
       }, true);

@@ -158,7 +158,8 @@ committed authorization but the response was lost, retry the exact same
 unexpired request with the same principal. The Hub rechecks the held state
 and returns the existing authorization.
 
-The command releases only the local verified hold. After it returns
+The command replaces the local verified hold with a guard that waits for a
+verified Node tick. After it returns
 `prepared_unlock_verified`, use the normal Hub resume operation with the
 `operate` principal and run the ordinary Spoke tick. Only a healthy signed
 `noop/in_sync` for the same digest completes the local transition. A
