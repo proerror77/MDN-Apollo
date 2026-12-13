@@ -1282,6 +1282,8 @@ async fn poll_prepared_unlock(
     receipt_path: &Path,
     clock: &MonotonicClock,
 ) -> Result<Value, String> {
+    let expected_uid = crate::prepared::current_account_uid()?;
+    let _lock = crate::prepared::lock_prepared_receipt(receipt_path, expected_uid)?;
     let mut receipt = Value::Object(read_existing_receipt_map(receipt_path));
     let pending = receipt["preparedUnlockPending"].clone();
     let blocked = |reason: &str| Ok(json!({"action": "blocked", "reason": reason}));

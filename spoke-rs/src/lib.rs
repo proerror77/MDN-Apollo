@@ -462,5 +462,22 @@ mod tests {
             "apply",
         );
         assert_eq!(opaque_rej, json!({ "phase": "apply", "reason": "PREPARED_RECOVERY_NOT_VERIFIED" }));
+
+        // Unified prepared-recovery lock uses <receipt>.prepared-recovery.sqlite and blocks re-entry
+        use std::os::unix::fs::PermissionsExt;
+        use crate::prepared::{current_account_uid, lock_prepared_receipt};
+        let lock_dir = tempdir().unwrap();
+        let canonical_dir = fs::canonicalize(lock_dir.path()).unwrap();
+        fs::set_permissions(&canonical_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt = canonical_dir.join("spoke-receipt.json");
+        fs::write(&receipt, "{}").unwrap();
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+        let uid = current_account_uid().unwrap();
+        let guard = lock_prepared_receipt(&receipt, uid).expect("initial lock succeeds");
+        assert!(canonical_dir.join("spoke-receipt.json.prepared-recovery.sqlite").exists());
+        assert!(lock_prepared_receipt(&receipt, uid).is_err());
+        drop(guard);
+        let guard2 = lock_prepared_receipt(&receipt, uid).expect("re-acquire after release succeeds");
+        drop(guard2);
     }
 }

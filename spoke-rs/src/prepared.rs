@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
+use rustix::fs::{fcntl_lock, FlockOperation};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -467,7 +470,7 @@ pub fn extract_prepared_rejection_from_error(
     )
 }
 
-fn current_account_uid() -> Result<u32, String> {
+pub(crate) fn current_account_uid() -> Result<u32, String> {
     let probe = TempWorkDir::create()?;
     let meta = fs::symlink_metadata(&probe.path).map_err(|e| e.to_string())?;
     Ok(meta.uid())
@@ -510,32 +513,89 @@ fn prepared_hub_url(hub_url: &str) -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-fn lock_prepared_receipt(receipt_path: &Path, expected_uid: u32) -> Result<File, String> {
+static ACTIVE_PREPARED_LOCKS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+fn active_prepared_locks() -> &'static Mutex<BTreeSet<PathBuf>> {
+    ACTIVE_PREPARED_LOCKS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+pub(crate) struct PreparedReceiptLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for PreparedReceiptLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = fcntl_lock(&file, FlockOperation::NonBlockingUnlock);
+            drop(file);
+        }
+        let mut active = active_prepared_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.path);
+    }
+}
+
+pub(crate) fn lock_prepared_receipt(
+    receipt_path: &Path,
+    expected_uid: u32,
+) -> Result<PreparedReceiptLock, String> {
     private_recovery_path(receipt_path, false, expected_uid)?;
     let parent = receipt_path
         .parent()
         .ok_or("Prepared recovery requires canonical private paths")?;
     private_recovery_path(parent, true, expected_uid)?;
     let lock_name = format!(
-        "{}.prepared-recovery.lock",
+        "{}.prepared-recovery.sqlite",
         receipt_path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
     );
     let lock_path = parent.join(lock_name);
-    let file = OpenOptions::new()
+    {
+        let mut active = active_prepared_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert(lock_path.clone()) {
+            return Err("Prepared recovery lock is busy".into());
+        }
+    }
+    let release_slot = |path: &Path| {
+        let mut active = active_prepared_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(path);
+    };
+    let file = match OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
         .open(&lock_path)
-        .map_err(|e| format!("Failed opening prepared recovery lock: {e}"))?;
-    private_recovery_path(&lock_path, false, expected_uid)?;
-    file.try_lock()
-        .map_err(|e| format!("Prepared recovery lock is busy: {e}"))?;
-    Ok(file)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            release_slot(&lock_path);
+            return Err(format!("Failed opening prepared recovery lock: {e}"));
+        }
+    };
+    if let Err(err) = private_recovery_path(&lock_path, false, expected_uid) {
+        drop(file);
+        release_slot(&lock_path);
+        return Err(err);
+    }
+    if let Err(e) = fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        drop(file);
+        release_slot(&lock_path);
+        return Err(format!("Prepared recovery lock is busy: {e}"));
+    }
+    Ok(PreparedReceiptLock {
+        path: lock_path,
+        file: Some(file),
+    })
 }
 
 fn write_json_atomic_0600_fsync(path: &Path, val: &Value) -> Result<(), String> {
@@ -723,7 +783,7 @@ fn open_prepared_command(
     request: &Value,
     approval_token_file: &Path,
     expected_uid: u32,
-) -> Result<(File, PathBuf, String, String, String), String> {
+) -> Result<(PreparedReceiptLock, PathBuf, String, String, String), String> {
     let adapter = config.adapter.as_deref().unwrap_or("");
     let receipt_path = config
         .receipt_file
@@ -1017,7 +1077,7 @@ pub async fn recover_prepared_once(
         archive_digest: digest.to_string(),
         artifact_path: Some(format!("/spoke/v1/artifacts/{digest}")),
         migration_mode: migration_mode.to_string(),
-        reversible: Some(true),
+        reversible: release_signature["migration"]["reversible"].as_bool(),
         oci_image: None,
         evolve_provenance: None,
         release_signature: Some(release_signature.clone()),
@@ -1439,7 +1499,7 @@ pub async fn unlock_prepared_once(
         archive_digest: digest.to_string(),
         artifact_path: Some(format!("/spoke/v1/artifacts/{digest}")),
         migration_mode: migration_mode.to_string(),
-        reversible: Some(true),
+        reversible: signature["migration"]["reversible"].as_bool(),
         oci_image: None,
         evolve_provenance: None,
         release_signature: Some(signature.clone()),

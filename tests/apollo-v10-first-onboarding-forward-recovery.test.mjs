@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -1139,3 +1140,380 @@ exec ${JSON.stringify(vmAdapter)} "$@"
     assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
   });
 }
+
+// 4. Finding 1 regression: signed irreversible release (migration.reversible: false)
+//    succeeds identically on Node & Rust --forward-prepared and --unlock-prepared (including cross-runtime unlock).
+for (const [recoverFlavor, unlockFlavor] of [['rust', 'rust'], ['node', 'rust'], ['rust', 'node']]) {
+  test(`signed irreversible release (migration.reversible: false) succeeds across --forward-prepared (${recoverFlavor}) and --unlock-prepared (${unlockFlavor})`, {
+    skip: !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found',
+  }, async t => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-irrev-${recoverFlavor}-${unlockFlavor}-`)));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const env = await createHubFixture(t, dir, 'SQLite');
+    const runRecover = spokeRunner(recoverFlavor);
+    const runUnlock = spokeRunner(unlockFlavor);
+
+    const bytes = Buffer.from(`irreversible signed archive ${recoverFlavor}-${unlockFlavor}`);
+    const digest = sha(bytes);
+    const baselineRelease = sha('irrev-baseline-0.8.1');
+    const candidateRelease = sha('irrev-candidate-0.8.3');
+    const installationId = `mdn-irrev-${recoverFlavor}-${unlockFlavor}`;
+    const customer = 'mdn-company';
+    const stage = 'production';
+    const anchorInstallationId = randomUUID();
+    const prepared = {
+      installationId: randomUUID(),
+      release: candidateRelease,
+      bundleDigest: sha(`irrev-bundle-${recoverFlavor}-${unlockFlavor}`),
+    };
+    const endpoint = `/api/v1/installations/${installationId}`;
+
+    assert.equal((await env.call('/api/v1/artifacts/' + digest, 'PUT', bytes)).status, 201);
+    const signatureEnvelope = signReleaseAttestation({
+      solution, solutionVersion: '0.8.3', archiveDigest: digest, channel: 'release', kind: 'solution',
+      migration: { mode: 'maintenance', reversible: false },
+    }, env.publisher.privateKey, 'publisher');
+    assert.equal((await env.call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
+    assert.equal((await env.call('/api/v1/installations', 'POST', {
+      installationId, customer, stage, channel: 'release', desiredSolution: solution,
+      desiredSolutionVersion: '0.8.3', desiredArchiveDigest: digest, publicKeyPem: env.key.publicKey,
+    })).status, 201);
+
+    const holdChecks = {
+      foundryDiagnostics: {
+        apply: { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR', failedStage: 'prepare_solution_upgrade' },
+        restore: { phase: 'restore', reason: 'NO_APPLIED_CANDIDATE' },
+      },
+    };
+    const receiptFile = join(dir, 'spoke-receipt.json');
+    writeFileSync(receiptFile, JSON.stringify({
+      solution, solutionVersion: '0.0.0', digest: null, lastVerifiedAt: null,
+      health: { status: 'unhealthy', lastVerifiedAt: null, checks: holdChecks },
+      blockedReason: preparedRecoveryHold, failedTargetDigest: digest,
+    }), { mode: 0o600 });
+    const heldBytes = readFileSync(receiptFile);
+    assert.equal((await env.call('/spoke/v1/heartbeat', 'POST', buildFleetReport({
+      installationId, stage, customer, solution,
+      solutionVersion: '0.0.0', archiveDigest: null, ontologyRelease: null,
+      healthStatus: 'unhealthy', checks: holdChecks, blockedReason: preparedRecoveryHold,
+      lastVerifiedAt: null, privateKeyPem: env.key.privateKey,
+    }))).status, 200);
+
+    const residentUrl = await startJsonServer(t, () => ({ status: 'ok', ontologyRelease: candidateRelease }));
+    const gatewayUrl = await startJsonServer(t, () => ({ ok: true, service: 'mdn-mcp', status: 'ok' }));
+    const callsFile = join(dir, 'adapter-calls.log');
+    const adapter = join(dir, 'adapter');
+    writeFileSync(adapter, `#!${process.execPath}
+const { appendFileSync } = require('node:fs');
+const [, , op, targetArg, digestArg] = process.argv;
+appendFileSync(${JSON.stringify(callsFile)}, op + '\\n');
+console.log(JSON.stringify({
+  protocol: 'mdn-company-rollout-v1',
+  target: targetArg,
+  digest: digestArg,
+  status: 'verified',
+  recovery: ${JSON.stringify(prepared)},
+  installation: {
+    anchorInstallationId: ${JSON.stringify(anchorInstallationId)},
+    release: ${JSON.stringify(candidateRelease)},
+    resident: { version: '0.8.3' },
+    workshop: { id: ${JSON.stringify(prepared.installationId)}, bundleDigest: ${JSON.stringify(prepared.bundleDigest)} },
+  },
+}));
+`, { mode: 0o700 });
+
+    const configFile = join(dir, 'spoke-config.json');
+    writeFileSync(configFile, JSON.stringify({
+      hubUrl: env.hubUrl, installationId, target: installationId, stage, customer, solution,
+      receiptFile, adapter, privateKeyPem: env.key.privateKey,
+      publisherPublicKeys: { publisher: env.publisher.publicKey }, requirePublisherSignature: true,
+      healthProbes: {
+        http: [
+          { name: 'mdn_company_resident', url: `${residentUrl}/health`, timeoutMs: 5000, expectOntologyRelease: true },
+          { name: 'mdn_mcp_gateway', url: `${gatewayUrl}/health`, timeoutMs: 5000 },
+        ],
+      },
+    }), { mode: 0o600 });
+
+    const tokenFile = join(dir, 'approver-token');
+    writeFileSync(tokenFile, env.approver, { mode: 0o600 });
+
+    const fwdReq = {
+      requestId: randomUUID(),
+      approvalName: `Irreversible forward ${recoverFlavor} ${unlockFlavor}`,
+      customer, stage, anchorInstallationId, installationId, target: installationId,
+      digest, receiptSha256: sha(heldBytes), baselineRelease, firstOnboarding: true,
+      prepared, signatureSha256: recoveryFingerprint(signatureEnvelope),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const fwdReqFile = join(dir, 'fwd-req.json');
+    writeFileSync(fwdReqFile, JSON.stringify(fwdReq), { mode: 0o600 });
+
+    const fwdOut = JSON.parse((await runRecover([
+      '--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile,
+    ])).stdout);
+    assert.equal(fwdOut.action, 'recovered_prepared');
+    assert.equal(fwdOut.reason, preparedVerifiedHold);
+
+    const verifiedBytes = readFileSync(receiptFile);
+    const verifiedReceipt = JSON.parse(verifiedBytes);
+    const unlockReq = {
+      ...fwdReq,
+      recoveryId: fwdReq.requestId,
+      requestId: randomUUID(),
+      receiptSha256: sha(verifiedBytes),
+      installationSha256: verifiedReceipt.health.checks.preparedRecovery.installationSha256,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const unlockReqFile = join(dir, 'unlock-req.json');
+    writeFileSync(unlockReqFile, JSON.stringify(unlockReq), { mode: 0o600 });
+
+    const unlockOut = JSON.parse((await runUnlock([
+      '--once', '--config', configFile, '--unlock-prepared', unlockReqFile, '--approval-token-file', tokenFile,
+    ])).stdout);
+    assert.deepEqual(unlockOut, { action: 'prepared_unlock_verified', hubResumeRequired: true });
+
+    // Poll fenced unlock -> named resume -> healthy in_sync
+    const fenced = JSON.parse((await runUnlock(['--once', '--config', configFile])).stdout);
+    assert.equal(fenced.action, 'blocked');
+    assert.equal((await env.call(endpoint + '/resume-prepared', 'POST', { requestId: unlockReq.requestId }, env.approver)).status, 201);
+    const resumed = JSON.parse((await runUnlock(['--once', '--config', configFile])).stdout);
+    assert.equal(resumed.action, 'noop');
+    assert.equal(resumed.reason, 'in_sync');
+    assert.equal((await env.call(endpoint)).data.paused, false);
+    assert.deepEqual(readFileSync(callsFile, 'utf8').trim().split('\n'), ['apply', 'verify']);
+    assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
+  });
+}
+
+// 5. Finding 2 regression: unified cross-runtime lock on <receipt>.prepared-recovery.sqlite
+//    (a) Node SQLite lock blocks Rust --forward-prepared & poll_prepared_unlock;
+//    (b) Rust fcntl lock blocks Node --forward-prepared & pollPreparedUnlock (and second Rust);
+//    (c) Releasing the lock allows clean completion on both runtimes.
+test('unified prepared-recovery lock prevents Node<->Rust concurrent overlap across forward, unlock, and poll_prepared_unlock', {
+  skip: !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found',
+}, async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-cross-lock-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = await createHubFixture(t, dir, 'SQLite');
+  const runNode = spokeRunner('node');
+  const runRust = spokeRunner('rust');
+
+  const bytes = Buffer.from('cross-runtime-lock-archive');
+  const digest = sha(bytes);
+  const baselineRelease = sha('lock-baseline-0.8.1');
+  const candidateRelease = sha('lock-candidate-0.8.3');
+  const installationId = 'mdn-cross-lock';
+  const customer = 'mdn-company';
+  const stage = 'production';
+  const anchorInstallationId = randomUUID();
+  const prepared = { installationId: randomUUID(), release: candidateRelease, bundleDigest: sha('lock-bundle') };
+  const endpoint = `/api/v1/installations/${installationId}`;
+
+  assert.equal((await env.call('/api/v1/artifacts/' + digest, 'PUT', bytes)).status, 201);
+  const signatureEnvelope = signReleaseAttestation({
+    solution, solutionVersion: '0.8.3', archiveDigest: digest, channel: 'release', kind: 'solution',
+    migration: { mode: 'maintenance', reversible: true },
+  }, env.publisher.privateKey, 'publisher');
+  assert.equal((await env.call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
+  assert.equal((await env.call('/api/v1/installations', 'POST', {
+    installationId, customer, stage, channel: 'release', desiredSolution: solution,
+    desiredSolutionVersion: '0.8.3', desiredArchiveDigest: digest, publicKeyPem: env.key.publicKey,
+  })).status, 201);
+
+  const holdChecks = {
+    foundryDiagnostics: { apply: { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR', failedStage: 'prepare_solution_upgrade' } },
+  };
+  const receiptFile = join(dir, 'spoke-receipt.json');
+  writeFileSync(receiptFile, JSON.stringify({
+    solution, solutionVersion: '0.0.0', digest: null, lastVerifiedAt: null,
+    health: { status: 'unhealthy', lastVerifiedAt: null, checks: holdChecks },
+    blockedReason: preparedRecoveryHold, failedTargetDigest: digest,
+  }), { mode: 0o600 });
+  const heldBytes = readFileSync(receiptFile);
+  assert.equal((await env.call('/spoke/v1/heartbeat', 'POST', buildFleetReport({
+    installationId, stage, customer, solution,
+    solutionVersion: '0.0.0', archiveDigest: null, ontologyRelease: null,
+    healthStatus: 'unhealthy', checks: holdChecks, blockedReason: preparedRecoveryHold,
+    lastVerifiedAt: null, privateKeyPem: env.key.privateKey,
+  }))).status, 200);
+
+  let holdHealthProbe = false;
+  let releaseHealthProbe = null;
+  let healthProbeEntered = null;
+  const residentUrl = await startJsonServer(t, async () => {
+    if (holdHealthProbe) {
+      healthProbeEntered?.();
+      await new Promise(resolve => { releaseHealthProbe = resolve; });
+    }
+    return { status: 'ok', ontologyRelease: candidateRelease };
+  });
+  const gatewayUrl = await startJsonServer(t, () => ({ ok: true, service: 'mdn-mcp', status: 'ok' }));
+
+  const startedFlag = join(dir, 'adapter-started');
+  const releaseFlag = join(dir, 'adapter-release');
+  const callsFile = join(dir, 'adapter-calls.log');
+  const adapter = join(dir, 'adapter');
+  writeFileSync(adapter, `#!${process.execPath}
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
+const [, , op, targetArg, digestArg] = process.argv;
+appendFileSync(${JSON.stringify(callsFile)}, op + '\\n');
+if (op === 'apply') {
+  writeFileSync(${JSON.stringify(startedFlag)}, '1');
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(${JSON.stringify(releaseFlag)}) && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
+console.log(JSON.stringify({
+  protocol: 'mdn-company-rollout-v1',
+  target: targetArg,
+  digest: digestArg,
+  status: 'verified',
+  recovery: ${JSON.stringify(prepared)},
+  installation: {
+    anchorInstallationId: ${JSON.stringify(anchorInstallationId)},
+    release: ${JSON.stringify(candidateRelease)},
+    resident: { version: '0.8.3' },
+    workshop: { id: ${JSON.stringify(prepared.installationId)}, bundleDigest: ${JSON.stringify(prepared.bundleDigest)} },
+  },
+}));
+`, { mode: 0o700 });
+
+  const configFile = join(dir, 'spoke-config.json');
+  writeFileSync(configFile, JSON.stringify({
+    hubUrl: env.hubUrl, installationId, target: installationId, stage, customer, solution,
+    receiptFile, adapter, privateKeyPem: env.key.privateKey,
+    publisherPublicKeys: { publisher: env.publisher.publicKey }, requirePublisherSignature: true,
+    healthProbes: {
+      http: [
+        { name: 'mdn_company_resident', url: `${residentUrl}/health`, timeoutMs: 5000, expectOntologyRelease: true },
+        { name: 'mdn_mcp_gateway', url: `${gatewayUrl}/health`, timeoutMs: 5000 },
+      ],
+    },
+  }), { mode: 0o600 });
+
+  const tokenFile = join(dir, 'approver-token');
+  writeFileSync(tokenFile, env.approver, { mode: 0o600 });
+  const fwdReq = {
+    requestId: randomUUID(),
+    approvalName: 'Cross runtime lock test',
+    customer, stage, anchorInstallationId, installationId, target: installationId,
+    digest, receiptSha256: sha(heldBytes), baselineRelease, firstOnboarding: true,
+    prepared, signatureSha256: recoveryFingerprint(signatureEnvelope),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const fwdReqFile = join(dir, 'fwd-req.json');
+  writeFileSync(fwdReqFile, JSON.stringify(fwdReq), { mode: 0o600 });
+  const ledgerPath = `${receiptFile}.prepared-recovery.sqlite`;
+
+  // (a) Node holding SQLite BEGIN IMMEDIATE on <receipt>.prepared-recovery.sqlite MUST block Rust --forward-prepared!
+  writeFileSync(ledgerPath, '', { mode: 0o600 });
+  const nodeLock = new DatabaseSync(ledgerPath);
+  nodeLock.exec('BEGIN IMMEDIATE');
+  const eventsBeforeNodeLock = (await env.call(`/api/v1/events?installationId=${installationId}`)).data.length;
+  try {
+    await assert.rejects(
+      runRust(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
+      /Prepared recovery lock is busy/,
+    );
+    assert.equal(existsSync(callsFile), false);
+    assert.equal((await env.call(`/api/v1/events?installationId=${installationId}`)).data.length, eventsBeforeNodeLock);
+    assert.deepEqual(readFileSync(receiptFile), heldBytes);
+  } finally {
+    nodeLock.exec('ROLLBACK');
+    nodeLock.close();
+  }
+
+  // (b) Rust holding fcntl lock during --forward-prepared MUST block concurrent Node & Rust --forward-prepared!
+  const rustChild = spawn(rustSpoke, [
+    '--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile,
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let rustStdout = '';
+  rustChild.stdout.on('data', chunk => { rustStdout += chunk.toString('utf8'); });
+  const rustExit = new Promise((resolve, reject) => {
+    rustChild.on('error', reject);
+    rustChild.on('close', code => resolve(code));
+  });
+  // Wait until Rust entered adapter apply (guaranteed holding .prepared-recovery.sqlite fcntl lock!)
+  const waitStart = Date.now();
+  while (!existsSync(startedFlag) && Date.now() - waitStart < 10_000) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(existsSync(startedFlag), true, 'Rust forward recovery should have entered adapter apply');
+
+  try {
+    await assert.rejects(
+      runNode(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
+      /database is locked/,
+    );
+    await assert.rejects(
+      runRust(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
+      /Prepared recovery lock is busy/,
+    );
+  } finally {
+    writeFileSync(releaseFlag, '1');
+  }
+  assert.equal(await rustExit, 0);
+  assert.equal(JSON.parse(rustStdout).action, 'recovered_prepared');
+  assert.deepEqual(readFileSync(callsFile, 'utf8').trim().split('\n'), ['apply']);
+
+  // Advance to PREPARED_UNLOCK_FENCE to test cross-runtime lock contention on poll_prepared_unlock / pollPreparedUnlock!
+  const verifiedBytes = readFileSync(receiptFile);
+  const verifiedReceipt = JSON.parse(verifiedBytes);
+  const unlockReq = {
+    ...fwdReq,
+    recoveryId: fwdReq.requestId,
+    requestId: randomUUID(),
+    receiptSha256: sha(verifiedBytes),
+    installationSha256: verifiedReceipt.health.checks.preparedRecovery.installationSha256,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const unlockReqFile = join(dir, 'unlock-req.json');
+  writeFileSync(unlockReqFile, JSON.stringify(unlockReq), { mode: 0o600 });
+  assert.deepEqual(JSON.parse((await runRust([
+    '--once', '--config', configFile, '--unlock-prepared', unlockReqFile, '--approval-token-file', tokenFile,
+  ])).stdout), { action: 'prepared_unlock_verified', hubResumeRequired: true });
+
+  // (a2) Node holding SQLite BEGIN IMMEDIATE MUST block Rust poll_prepared_unlock!
+  const nodePollLock = new DatabaseSync(ledgerPath);
+  nodePollLock.exec('BEGIN IMMEDIATE');
+  try {
+    await assert.rejects(
+      runRust(['--once', '--config', configFile]),
+      /Prepared recovery lock is busy/,
+    );
+  } finally {
+    nodePollLock.exec('ROLLBACK');
+    nodePollLock.close();
+  }
+
+  // (b2) Rust holding fcntl lock inside poll_prepared_unlock MUST block Node pollPreparedUnlock & second Rust poll!
+  holdHealthProbe = true;
+  const enteredPromise = new Promise(resolve => { healthProbeEntered = resolve; });
+  const rustPollChild = spawn(rustSpoke, ['--once', '--config', configFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let rustPollStdout = '';
+  rustPollChild.stdout.on('data', chunk => { rustPollStdout += chunk.toString('utf8'); });
+  const rustPollExit = new Promise((resolve, reject) => {
+    rustPollChild.on('error', reject);
+    rustPollChild.on('close', code => resolve(code));
+  });
+  await enteredPromise;
+  try {
+    await assert.rejects(runNode(['--once', '--config', configFile]), /database is locked/);
+    await assert.rejects(runRust(['--once', '--config', configFile]), /Prepared recovery lock is busy/);
+  } finally {
+    holdHealthProbe = false;
+    releaseHealthProbe?.();
+  }
+  assert.equal(await rustPollExit, 0);
+  assert.equal(JSON.parse(rustPollStdout).action, 'blocked');
+
+  // (c) After release, named resume + Node pollPreparedUnlock completes cleanly!
+  assert.equal((await env.call(endpoint + '/resume-prepared', 'POST', { requestId: unlockReq.requestId }, env.approver)).status, 201);
+  const completed = JSON.parse((await runNode(['--once', '--config', configFile])).stdout);
+  assert.equal(completed.action, 'noop');
+  assert.equal(completed.reason, 'in_sync');
+  assert.equal((await env.call(endpoint)).data.paused, false);
+  assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
+});
