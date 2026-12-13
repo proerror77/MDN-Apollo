@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import pg from 'pg';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { preparedRecoveryHold, preparedRecoveryProduct as solution } from '../prepared-recovery.mjs';
@@ -20,7 +21,14 @@ const pair = () => generateKeyPairSync('ed25519', {
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
 });
 
-test('one-shot prepared recovery requires a signed exact hold and separate audited Hub approval', async t => {
+const databaseUrl = process.env.APOLLO_TEST_DATABASE_URL;
+for (const backend of ['SQLite', 'PostgreSQL']) {
+  test(`one-shot prepared recovery requires an exact hold and audited Hub approval (${backend})`, {
+    skip: backend === 'PostgreSQL' && !databaseUrl && 'APOLLO_TEST_DATABASE_URL not set',
+  }, t => testPreparedRecovery(t, backend));
+}
+
+async function testPreparedRecovery(t, backend) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-recover-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const publisher = pair();
@@ -28,13 +36,23 @@ test('one-shot prepared recovery requires a signed exact hold and separate audit
   const admin = 'prepared-recovery-admin-synthetic';
   const operator = 'prepared-recovery-operator-synthetic';
   const approver = 'prepared-recovery-approver-synthetic';
+  const pgSchema = 'apollo_prepared_' + randomUUID().replaceAll('-', '');
+  const usePg = backend === 'PostgreSQL';
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.db'), artifactDir: join(dir, 'artifacts'), requireSignature: true,
+    ...(usePg ? { databaseUrl, pgSchema } : { dbPath: join(dir, 'hub.db') }),
+    artifactDir: join(dir, 'artifacts'), requireSignature: true,
     operatorToken: admin, publisherPublicKeys: { publisher: publisher.publicKey },
     principals: [{ id: 'operations', role: 'operator', token: operator }, { id: 'reviewer', role: 'approver', token: approver }],
   });
   const { port } = await hub.start(0, '127.0.0.1');
-  t.after(() => hub.close());
+  t.after(async () => {
+    await hub.close();
+    if (usePg) {
+      const pool = new pg.Pool({ connectionString: databaseUrl });
+      try { await pool.query(`DROP SCHEMA "${pgSchema}" CASCADE`); }
+      finally { await pool.end(); }
+    }
+  });
   const hubUrl = 'http://127.0.0.1:' + port;
   const call = async (path, method = 'GET', body, token = admin) => {
     const res = await fetch(hubUrl + path, { method, headers: {
@@ -172,4 +190,4 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   assert.equal(validAudits[0].detail.requestId, chosen.requestId);
   assert.deepEqual(validAudits[0].detail.prepared, prepared);
   assert.deepEqual(audit.originalDiagnostics, checks.foundryDiagnostics);
-});
+}
