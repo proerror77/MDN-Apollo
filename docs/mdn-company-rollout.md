@@ -119,12 +119,22 @@ node spoke.mjs --once --config "$SPOKE_CONFIG" --recover-prepared "$REQUEST_FILE
 ```
 
 For the separately approved forward release, use `--forward-prepared` instead
-of `--recover-prepared`. Include `approvalName`, `customer`, `stage` and
-`anchorInstallationId`. Bind `signatureSha256` to the current trusted
-publisher envelope and keep the original archive digest, Workshop anchor
-and native prepare. If the old hold already records a publisher envelope
-fingerprint, the request must also match it. The Hub audits the forward
-authorization independently.
+of `--recover-prepared` (supported by both Node `spoke.mjs` and Rust `apollo-spoke`).
+Include `approvalName`, `customer`, `stage` and `anchorInstallationId`. Bind
+`signatureSha256` to the current trusted publisher envelope and keep the original
+archive digest, Workshop anchor and native prepare. If the old hold already records
+a publisher envelope fingerprint, the request must also match it. For a first-time
+Apollo onboarding hold where neither Hub nor Spoke has any prior Apollo release
+(`solutionVersion: "0.0.0"`, `digest: null` / `archiveDigest: null`,
+`ontologyRelease: null`), explicitly set `"firstOnboarding": true` in the forward
+approval request while keeping `baselineRelease` as the 64-hex SHA-256 of the
+authoritative live Foundry resident release; both Hub and Spoke verify the exact
+first-onboarding state and reject one-sided or non-first-onboarding mismatches
+fail-closed with zero writes, while the adapter independently verifies the live
+resident release, anchor installation, storage identity, and unique prepared receipt.
+The Hub audits the forward authorization (and any sanitized preflight/apply rejection
+reason via `record-prepared-rejection`) independently while keeping the installation
+paused and preserving the original held receipt bytes.
 
 The Spoke pulls and verifies the signed artifact again. Forge must support the
 explicit recovery contract. Its read-only preflight must echo the exact

@@ -43,7 +43,7 @@ import {
 import { isNamedApprovalActor } from './auth.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
-import { preparedRecoveryHold, preparedRecoveryProduct, preparedUnlockFence, preparedVerifiedHold, preparedUnlockMarker, recoveryFingerprint, rolloutDiagnostics, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+import { extractPreparedRejection, extractPreparedRejectionFromError, isFirstOnboardingHeldReceipt, preparedRecoveryHold, preparedRecoveryProduct, preparedUnlockFence, preparedVerifiedHold, preparedUnlockMarker, recoveryFingerprint, rolloutDiagnostics, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 export { verifyCandidateDeliveryConvergence };
 
@@ -2541,6 +2541,15 @@ async function preparedHubJson(baseUrl, path, headers, body) {
   return response.json();
 }
 
+async function reportPreparedRejection(baseUrl, installationId, headers, payload) {
+  try {
+    await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/record-prepared-rejection`, headers, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readPreparedRequest(file) {
   return JSON.parse(readFileSync(privateRecoveryPath(file), 'utf8'));
 }
@@ -2587,21 +2596,27 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       return { action: 'already_recovered_prepared', reason: preparedVerifiedHold };
     }
     validate(request);
+    const firstOnboarding = forward && request.firstOnboarding === true;
+    const localBaselineMatches = firstOnboarding
+      ? isFirstOnboardingHeldReceipt(heldReceipt, old)
+      : old.ontologyRelease === request.baselineRelease;
     if (createHash('sha256').update(heldBytes).digest('hex') !== request.receiptSha256 ||
         heldReceipt.blockedReason !== preparedRecoveryHold || heldReceipt.failedTargetDigest !== request.digest ||
         ((!forward || heldReceipt.health?.checks?.interruptedPreparedSignature != null) &&
           heldReceipt.health?.checks?.interruptedPreparedSignature !== request.signatureSha256) ||
         (forward && heldReceipt.installation?.anchorInstallationId != null &&
           heldReceipt.installation.anchorInstallationId !== request.anchorInstallationId) ||
-        old.solution !== preparedRecoveryProduct || old.ontologyRelease !== request.baselineRelease ||
+        old.solution !== preparedRecoveryProduct || !localBaselineMatches ||
         old.archiveDigest === request.digest) {
       throw new Error('Local receipt does not match the approved inactive prepared recovery');
     }
     const authorize = async () => {
-      const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer } =
+      const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer,
+        firstOnboarding: approvedFirstOnboarding } =
         await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-${forward ? 'forward' : 'recovery'}`, headers, request);
       if (canonicalJson(approved) !== canonicalJson(request) || !isNamedApprovalActor(actor) ||
           approvedStage !== stage || approvedCustomer !== customer ||
+          Boolean(approvedFirstOnboarding) !== firstOnboarding ||
           releaseSignature?.solution !== preparedRecoveryProduct || releaseSignature.kind !== 'solution' ||
           releaseSignature.archiveDigest !== request.digest || recoveryFingerprint(releaseSignature) !== request.signatureSha256 || releaseSignature.ociImage ||
           releaseSignature.evolve_provenance || Object.keys(releaseSignature.dependencies ?? {}).length) {
@@ -2617,6 +2632,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
     }
     const started = { request, actor, startedAt: prior?.startedAt ?? new Date().toISOString(),
       originalDiagnostics: rolloutDiagnostics({ diagnostics: heldReceipt.health?.checks?.foundryDiagnostics }),
+      ...(firstOnboarding && { firstOnboarding: true }),
       ...(forward && { heldReceiptBase64: heldBytes.toString('base64') }) };
     if (!prior) writeJsonAtomic0600(audit, { ...started, status: 'authorized' }, true);
     const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-recovery-'));
@@ -2651,7 +2667,13 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
           result.installation.workshop?.bundleDigest !== request.prepared.bundleDigest ||
           (forward && result.installation.anchorInstallationId !== request.anchorInstallationId) ||
           (prior?.marker && recoveryFingerprint(result.installation) !== prior.marker.installationSha256)) {
-        return finish({ action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED', diagnostics });
+        const rejection = extractPreparedRejection(result, diagnostics, readbackOnly ? 'verify' : 'apply');
+        const hubRejectionRecorded = await reportPreparedRejection(baseUrl, installationId, headers, {
+          requestId: request.requestId, forward, rejection, diagnostics,
+        });
+        return finish({
+          action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED', rejection, diagnostics, hubRejectionRecorded,
+        });
       }
       if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed during recovery');
       const active = { ...old, solution: preparedRecoveryProduct, solutionVersion: releaseSignature.solutionVersion,
@@ -2662,6 +2684,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       const blockedReason = preparedVerifiedHold;
       const marker = { id: request.requestId, applied: true, signatureSha256: request.signatureSha256,
         ...(forward && { anchorInstallationId: request.anchorInstallationId }),
+        ...(firstOnboarding && { firstOnboarding: true }),
         installationSha256: recoveryFingerprint(result.installation) };
       const checks = { ...heldReceipt.health?.checks, preparedRecovery: marker };
       writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker }, true);
@@ -2679,7 +2702,14 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       return finish({ action: 'recovered_prepared', reason: blockedReason, heartbeatAccepted: heartbeat?.ok === true }, marker);
     } catch (error) {
       if (checkpointWritten) throw error;
-      return finish({ action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED' });
+      const { rejection, diagnostics } = extractPreparedRejectionFromError(error, applyStarted ? 'apply' : 'preflight');
+      const hubRejectionRecorded = await reportPreparedRejection(baseUrl, installationId, headers, {
+        requestId: request.requestId, forward, rejection, diagnostics,
+      });
+      return finish({
+        action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED', rejection,
+        ...(Object.keys(diagnostics).length > 0 && { diagnostics }), hubRejectionRecorded,
+      });
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
@@ -2740,6 +2770,8 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         canonicalJson(recovery.request.prepared) !== canonicalJson(request.prepared) ||
         recovery.request.anchorInstallationId !== marker.anchorInstallationId ||
         request.anchorInstallationId !== marker.anchorInstallationId ||
+        Boolean(recovery.request.firstOnboarding) !== Boolean(marker.firstOnboarding) ||
+        Boolean(request.firstOnboarding) !== Boolean(marker.firstOnboarding) ||
         (marker.anchorInstallationId && (recovery.request.customer !== customer || recovery.request.stage !== stage ||
           request.customer !== customer || request.stage !== stage))) {
       throw new Error('Original prepared recovery audit does not match');
@@ -2829,7 +2861,11 @@ async function pollPreparedUnlock(config, state, pending) {
         baseUrl !== audit.hubUrl || !requirePublisherSignature || !publisherPublicKeys || canonicalJson(preparedUnlockMarker(request)) !== canonicalJson(pending) ||
         request.target !== target || request.installationId !== installationId ||
         (request.anchorInstallationId && (request.anchorInstallationId !== receipt.health?.checks?.preparedRecovery?.anchorInstallationId ||
+          Boolean(request.firstOnboarding) !== Boolean(receipt.health?.checks?.preparedRecovery?.firstOnboarding) ||
+          Boolean(recovery.request?.firstOnboarding) !== Boolean(request.firstOnboarding) ||
           request.customer !== customer || request.stage !== stage)) ||
+        (!request.anchorInstallationId && (receipt.health?.checks?.preparedRecovery?.firstOnboarding !== undefined ||
+          request.firstOnboarding !== undefined)) ||
         pending.digest !== state.archiveDigest || pending.release !== state.ontologyRelease ||
         receipt.health?.checks?.preparedRecovery?.signatureSha256 !== pending.signatureSha256) {
       return blocked('prepared unlock audit or publisher trust changed');

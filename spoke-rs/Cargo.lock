@@ -21,6 +21,7 @@ dependencies = [
  "futures-util",
  "hex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

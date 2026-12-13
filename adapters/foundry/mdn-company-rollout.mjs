@@ -15,6 +15,18 @@ const ontologyId = 'MDNCompany';
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const jsonFile = path => JSON.parse(readFileSync(path, 'utf8'));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const diagnosticReason = /^[A-Z][A-Z0-9_]{0,79}$/;
+const preparedDiagnosticStages = new Set([
+  'preflight',
+  'prepare_solution_upgrade',
+  'prepare_solution_rollback',
+  'activate_solution_upgrade',
+  'activate_prepared_solution_recovery',
+  'evaluate_bundle_gate',
+  'release_evaluation',
+  'runtime_queue_guard',
+]);
+const isValidFoundryStatus = status => Number.isInteger(status) && status >= 400 && status <= 599;
 
 function requireMatch(condition, message) {
   if (!condition) throw new Error(message);
@@ -48,6 +60,7 @@ function loadTarget(configPath, target, env) {
   'MDNCompany rollout target or product mismatch');
   requireMatch(typeof cfg.owner === 'string' && cfg.owner && typeof cfg.customerId === 'string' &&
     cfg.customerId && uuid.test(cfg.workshopInstallationId) &&
+    (cfg.storageId === undefined || (typeof cfg.storageId === 'string' && uuid.test(cfg.storageId))) &&
     (!cfg.organizationId || cfg.owner === `org:${cfg.organizationId}`),
     'Configure the existing Workshop receipt ID and tenant identity');
   const foundry = origin(cfg.foundryUrl, 'Foundry');
@@ -134,6 +147,20 @@ function readbackApi(config) {
     { method: 'POST', authToken: upstream === maintenance ? maintenanceToken : foundryToken, body: { ...input, ...scoped } },
   );
   const getInstallation = (installationId, upstream) => service('get_solution_installation', { installationId }, upstream);
+  let observedStorageId = null;
+  const recordStorageId = (candidate, label) => {
+    if (candidate === undefined || candidate === null) return null;
+    requireMatch(typeof candidate === 'string' && uuid.test(candidate), `Invalid ${label} storage identity`);
+    if (cfg.storageId !== undefined) {
+      requireMatch(candidate === cfg.storageId, `${label} storage identity mismatch`);
+    }
+    if (observedStorageId !== null) {
+      requireMatch(candidate === observedStorageId, `${label} storage identity mismatch`);
+    } else {
+      observedStorageId = candidate;
+    }
+    return candidate;
+  };
   async function runtime(upstream) {
     const [health, access] = await Promise.all([
       request(`${upstream}/health`, 'runtime health'),
@@ -143,6 +170,11 @@ function readbackApi(config) {
       health.ontologyRelease === access.release &&
       (!health.extraSolutionsParity || health.extraSolutionsParity.ok === true),
     'MDNCompany runtime is unhealthy or serves another ontology');
+    const healthStorageId = recordStorageId(health.storageId, 'Foundry health');
+    const accessStorageId = recordStorageId(access.storageId, 'Foundry workbench');
+    if (cfg.storageId !== undefined) {
+      requireMatch((healthStorageId ?? accessStorageId) === cfg.storageId, 'Foundry storage identity mismatch');
+    }
     const runtimeId = health.ontologyRuntimeIds === undefined ? health.implementationDigest : health.ontologyRuntimeIds[ontologyId];
     return {
       version: access.version,
@@ -153,6 +185,8 @@ function readbackApi(config) {
   }
   return {
     service, getInstallation,
+    storageId: () => observedStorageId,
+    recordStorageId,
     async readRuntime() {
       const residentRead = runtime(foundry);
       const [resident, replicaState, gateway] = await Promise.all([
@@ -295,6 +329,10 @@ async function requireMaintenancePointer(config, api, live) {
   const access = await api.service('workbench_access', {}, config.maintenance);
   requireMatch(access.ontology === ontologyId && access.release === live.release && access.version === live.version,
     'Foundry maintenance host does not see the expected active publication');
+  const maintenanceStorageId = api.recordStorageId(access.storageId, 'Foundry maintenance');
+  if (config.cfg.storageId !== undefined) {
+    requireMatch(maintenanceStorageId === config.cfg.storageId, 'Foundry maintenance storage identity mismatch');
+  }
 }
 
 function requireEffectiveAlignment(alignment, baseline) {
@@ -329,12 +367,13 @@ function runForge(config, phase, input) {
   requireMatch(receipt?.protocol === protocol && receipt.phase === phase && receipt.target === input.target &&
     receipt.digest === input.digest && isDeepStrictEqual(receipt.identity, input.identity),
   `Forge runtime receipt mismatch during ${phase}`);
-  if (result.status === 2 && receipt.status === 'blocked' && typeof receipt.reason === 'string' && /^[A-Z_0-9]{1,80}$/.test(receipt.reason)) {
+  if (result.status === 2 && receipt.status === 'blocked' && typeof receipt.reason === 'string' && diagnosticReason.test(receipt.reason)) {
     if (phase === 'preflight' ||
         (['apply', 'restore'].includes(phase) && receipt.reason === 'FOUNDRY_ROLLBACK_CONFLICT' && receipt.foundryStatus === 409)) return receipt;
     throw Object.assign(new Error(`Forge runtime ${phase} blocked: ${receipt.reason}`), {
       machineReason: receipt.reason,
-      ...(['prepare_solution_upgrade', 'prepare_solution_rollback'].includes(receipt.failedStage) && { failedStage: receipt.failedStage }),
+      ...(preparedDiagnosticStages.has(receipt.failedStage) && { failedStage: receipt.failedStage }),
+      ...(isValidFoundryStatus(receipt.foundryStatus) && { foundryStatus: receipt.foundryStatus }),
     });
   }
   const status = { preflight: 'ready', apply: 'applied', restore: 'restored', verify: 'verified' };
@@ -595,6 +634,9 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
       if (result.status === 'ready' && candidate.alignmentProof) {
         requireMatch(result.maintenance?.origin === config.maintenance && result.maintenance.storageMigrationApplied === true,
           'Forge preflight did not confirm the configured maintenance host and storage migration');
+        if (result.maintenance?.storageId !== undefined) {
+          api.recordStorageId(result.maintenance.storageId, 'Forge maintenance');
+        }
       }
       return result;
     };
@@ -608,7 +650,26 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
       state = await verifyCandidate(config, api, input, resolved);
     } else {
       const prepared = preflight();
-      requireMatch(prepared.status === 'ready', `Forge runtime preflight blocked: ${prepared.reason}`);
+      if (prepared.status !== 'ready') {
+        if (recovery) {
+          const reason = typeof prepared.reason === 'string' && diagnosticReason.test(prepared.reason)
+            ? prepared.reason
+            : 'PREFLIGHT_BLOCKED';
+          return {
+            ...outcome(input, 'recovery_required', 'FOUNDRY_RECOVERY_NOT_VERIFIED'),
+            diagnostics: {
+              preflight: {
+                phase: 'preflight',
+                reason,
+                ...(preparedDiagnosticStages.has(prepared.failedStage) && { failedStage: prepared.failedStage }),
+                ...(isValidFoundryStatus(prepared.foundryStatus) && { foundryStatus: prepared.foundryStatus }),
+              },
+              restore: { phase: 'restore', reason: 'NOT_RUN' },
+            },
+          };
+        }
+        requireMatch(false, `Forge runtime preflight blocked: ${prepared.reason}`);
+      }
       let phase = 'apply';
       try {
         requireMatch(!recovery || Date.parse(recovery.expiresAt) > Date.now(), 'Prepared recovery authorization expired before apply');
@@ -628,7 +689,8 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
         'Forge apply and live activation receipts differ');
       } catch (error) {
         const diagnostics = { apply: { phase, reason: error.machineReason ?? 'ROLLOUT_CHECK_FAILED',
-          ...(error.failedStage && { failedStage: error.failedStage }) } };
+          ...(error.failedStage && { failedStage: error.failedStage }),
+          ...(error.foundryStatus && { foundryStatus: error.foundryStatus }) } };
         if (recovery) {
           return { ...outcome(input, 'recovery_required', 'FOUNDRY_RECOVERY_NOT_VERIFIED'),
             diagnostics: { ...diagnostics, restore: { phase: 'restore', reason: 'NOT_AUTHORIZED' } } };

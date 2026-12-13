@@ -11,10 +11,50 @@ export const preparedUnlockFence = 'foundry_recovery_hold: PREPARED_UNLOCK_AWAIT
 export const preparedVerifiedHold = 'foundry_recovery_hold: PREPARED_RECOVERY_VERIFIED';
 export const preparedRecoveryHold = 'foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED';
 
-export function validatePreparedRecovery(input, now = Date.now()) {
-  const { requestId, installationId, target, digest, receiptSha256, baselineRelease, prepared, expiresAt, signatureSha256 } = input ?? {};
+export const preparedDiagnosticStages = new Set([
+  'preflight',
+  'prepare_solution_upgrade',
+  'prepare_solution_rollback',
+  'activate_solution_upgrade',
+  'activate_prepared_solution_recovery',
+  'evaluate_bundle_gate',
+  'release_evaluation',
+  'runtime_queue_guard',
+]);
+const diagnosticReason = /^[A-Z][A-Z0-9_]{0,79}$/;
+const diagnosticPhases = new Set(['preflight', 'apply', 'verify', 'restore']);
+const isValidFoundryStatus = status => Number.isInteger(status) && status >= 400 && status <= 599;
+
+export function isFirstOnboardingHeldActual(actual) {
+  return Boolean(actual) && typeof actual === 'object' && !Array.isArray(actual) &&
+    actual.solution === preparedRecoveryProduct &&
+    actual.solutionVersion === '0.0.0' &&
+    (actual.archiveDigest ?? null) === null &&
+    (actual.ontologyRelease ?? null) === null &&
+    (actual.overlayDigest ?? null) === null &&
+    (actual.overlayConfigDigest ?? null) === null &&
+    (actual.ociImage ?? null) === null &&
+    (actual.components == null || (typeof actual.components === 'object' && !Array.isArray(actual.components) && Object.keys(actual.components).length === 0));
+}
+
+export function isFirstOnboardingHeldReceipt(receipt, localState) {
+  return Boolean(receipt) && typeof receipt === 'object' && !Array.isArray(receipt) &&
+    receipt.solutionVersion === '0.0.0' &&
+    (receipt.digest ?? null) === null &&
+    (receipt.archiveDigest ?? null) === null &&
+    (receipt.release ?? null) === null &&
+    (receipt.installation?.release ?? null) === null &&
+    (receipt.overlayDigest ?? null) === null &&
+    (receipt.overlayConfigDigest ?? null) === null &&
+    (receipt.ociImage ?? null) === null &&
+    isFirstOnboardingHeldActual(localState);
+}
+
+export function validatePreparedRecovery(input, now = Date.now(), { allowFirstOnboarding = false } = {}) {
+  const { requestId, installationId, target, digest, receiptSha256, baselineRelease, prepared, expiresAt, signatureSha256, firstOnboarding } = input ?? {};
   const expires = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
-  if (typeof requestId !== 'string' || !uuid.test(requestId) || typeof installationId !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(installationId)
+  if ((!allowFirstOnboarding && firstOnboarding !== undefined)
+      || typeof requestId !== 'string' || !uuid.test(requestId) || typeof installationId !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(installationId)
       || typeof target !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(target)
       || ![digest, receiptSha256, baselineRelease, signatureSha256, prepared?.release, prepared?.bundleDigest].every(x => typeof x === 'string' && sha.test(x))
       || typeof prepared?.installationId !== 'string' || !uuid.test(prepared.installationId) || prepared.release === baselineRelease || typeof expiresAt !== 'string'
@@ -26,17 +66,18 @@ export function validatePreparedRecovery(input, now = Date.now()) {
 }
 
 function validatePreparedScope(input, request) {
-  const { anchorInstallationId, customer, stage } = input;
+  const { anchorInstallationId, customer, stage, firstOnboarding } = input;
   if (typeof anchorInstallationId !== 'string' || !uuid.test(anchorInstallationId) ||
       anchorInstallationId === request.prepared.installationId ||
+      (firstOnboarding !== undefined && typeof firstOnboarding !== 'boolean') ||
       ![customer, stage].every(value => typeof value === 'string' && value.length > 0 && value.length <= 100)) {
     throw Object.assign(new Error('Invalid named prepared forward scope'), { statusCode: 400 });
   }
-  return { anchorInstallationId, customer, stage };
+  return { anchorInstallationId, customer, stage, ...(firstOnboarding === true && { firstOnboarding: true }) };
 }
 
 export function validatePreparedForward(input, now = Date.now()) {
-  const request = validatePreparedRecovery(input, now);
+  const request = validatePreparedRecovery(input, now, { allowFirstOnboarding: true });
   const scope = validatePreparedScope(input, request);
   const { approvalName } = input;
   if (typeof approvalName !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9 _.:-]{0,99}$/.test(approvalName)) {
@@ -46,8 +87,12 @@ export function validatePreparedForward(input, now = Date.now()) {
 }
 
 export function assertHeldPreparedRecovery(status, request, { forward = false } = {}) {
+  const firstOnboarding = forward && request.firstOnboarding === true;
+  const baselineMatches = firstOnboarding
+    ? isFirstOnboardingHeldActual(status.actual)
+    : status.actual?.ontologyRelease === request.baselineRelease;
   if (!status.paused || !status.signatureVerified || status.blockedReason !== preparedRecoveryHold
-      || status.actual?.ontologyRelease !== request.baselineRelease || status.actual?.archiveDigest === request.digest
+      || !baselineMatches || status.actual?.archiveDigest === request.digest
       || status.desired?.solution !== preparedRecoveryProduct || status.desired.archiveDigest !== request.digest
       || status.desired.recalled || (forward && (status.customer !== request.customer || status.stage !== request.stage)) ||
       (!forward || status.healthChecks?.interruptedPreparedSignature != null) &&
@@ -60,12 +105,13 @@ export const recoveryFingerprint = value => createHash('sha256').update(canonica
 
 export function validatePreparedUnlock(input, now = Date.now()) {
   const { recoveryId, installationSha256, ...base } = input ?? {};
-  const request = validatePreparedRecovery(base, now);
+  const hasScope = base.anchorInstallationId !== undefined;
+  const request = validatePreparedRecovery(base, now, { allowFirstOnboarding: hasScope });
   if (typeof recoveryId !== 'string' || !uuid.test(recoveryId) || recoveryId === request.requestId ||
       typeof installationSha256 !== 'string' || !sha.test(installationSha256)) {
     throw Object.assign(new Error('Invalid prepared unlock binding'), { statusCode: 400 });
   }
-  const scope = base.anchorInstallationId === undefined ? {} : validatePreparedScope(base, request);
+  const scope = hasScope ? validatePreparedScope(base, request) : {};
   return { ...request, ...scope, recoveryId, installationSha256 };
 }
 
@@ -74,8 +120,13 @@ export function assertPreparedUnlock(status, request, recovery) {
   const forwardScope = recovery?.anchorInstallationId !== undefined;
   if (forwardScope && (marker?.anchorInstallationId !== recovery.anchorInstallationId ||
       request.anchorInstallationId !== recovery.anchorInstallationId ||
+      Boolean(marker?.firstOnboarding) !== Boolean(recovery.firstOnboarding) ||
+      Boolean(request.firstOnboarding) !== Boolean(recovery.firstOnboarding) ||
       request.customer !== recovery.customer || request.stage !== recovery.stage ||
       recovery.customer !== status.customer || recovery.stage !== status.stage)) {
+    throw Object.assign(new Error('Prepared unlock forward scope changed'), { statusCode: 409 });
+  }
+  if (!forwardScope && (marker?.firstOnboarding !== undefined || request.firstOnboarding !== undefined)) {
     throw Object.assign(new Error('Prepared unlock forward scope changed'), { statusCode: 409 });
   }
   if (!status.paused || !status.signatureVerified || status.blockedReason !== preparedVerifiedHold ||
@@ -132,7 +183,8 @@ export function samePreparedUnlock(status, request, marker = status.healthChecks
     recovery?.id === request.recoveryId && recovery.applied === true &&
     recovery.installationSha256 === request.installationSha256 && recovery.signatureSha256 === request.signatureSha256 &&
     (!request.anchorInstallationId || (request.customer === status.customer && request.stage === status.stage &&
-      recovery.anchorInstallationId === request.anchorInstallationId)) &&
+      recovery.anchorInstallationId === request.anchorInstallationId &&
+      Boolean(recovery.firstOnboarding) === Boolean(request.firstOnboarding))) &&
     marker?.approvalSha256 === status.healthChecks?.preparedUnlockAuditClosed &&
     canonicalJson(marker ?? null) === canonicalJson(preparedUnlockMarker(request)) &&
     status.actual?.archiveDigest === request.digest && status.actual?.ontologyRelease === request.prepared.release &&
@@ -204,17 +256,81 @@ export function preparedResumeAuthorization(status, unlock, request, existing, a
   }) };
 }
 
-const nativePrepareStages = new Set(['prepare_solution_upgrade', 'prepare_solution_rollback']);
+function sanitizeDiagnosticEntry(entry, allowedPhases) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  if (typeof entry.reason !== 'string' || !diagnosticReason.test(entry.reason) || !allowedPhases.has(entry.phase)) {
+    return null;
+  }
+  return {
+    phase: entry.phase,
+    reason: entry.reason,
+    ...(preparedDiagnosticStages.has(entry.failedStage) && { failedStage: entry.failedStage }),
+    ...(isValidFoundryStatus(entry.foundryStatus) && { foundryStatus: entry.foundryStatus }),
+  };
+}
 
 export function rolloutDiagnostics(receipt) {
   const diagnostics = {};
-  for (const key of ['apply', 'restore']) {
-    const entry = receipt?.diagnostics?.[key];
-    if (typeof entry?.reason === 'string' && /^[A-Z_0-9]{1,80}$/.test(entry.reason)
-        && (key === 'apply' ? ['apply', 'verify'].includes(entry.phase) : entry.phase === 'restore')) {
-      diagnostics[key] = { phase: entry.phase, reason: entry.reason,
-        ...(nativePrepareStages.has(entry.failedStage) && { failedStage: entry.failedStage }) };
-    }
+  const phaseRules = {
+    preflight: new Set(['preflight']),
+    apply: new Set(['preflight', 'apply', 'verify']),
+    restore: new Set(['restore']),
+  };
+  for (const key of ['preflight', 'apply', 'restore']) {
+    const clean = sanitizeDiagnosticEntry(receipt?.diagnostics?.[key], phaseRules[key]);
+    if (clean) diagnostics[key] = clean;
   }
   return diagnostics;
+}
+
+export function extractPreparedRejection(result, diagnostics = rolloutDiagnostics(result), fallbackPhase = 'apply') {
+  const phase = diagnosticPhases.has(fallbackPhase) ? fallbackPhase : 'apply';
+  if (diagnostics?.preflight) return diagnostics.preflight;
+  if (diagnostics?.apply) return diagnostics.apply;
+  if (typeof result?.reason === 'string' && diagnosticReason.test(result.reason)) {
+    return {
+      phase: diagnosticPhases.has(result.phase) ? result.phase : phase,
+      reason: result.reason,
+      ...(preparedDiagnosticStages.has(result.failedStage) && { failedStage: result.failedStage }),
+      ...(isValidFoundryStatus(result.foundryStatus) && { foundryStatus: result.foundryStatus }),
+    };
+  }
+  return { phase, reason: 'PREPARED_RECOVERY_NOT_VERIFIED' };
+}
+
+export function extractPreparedRejectionFromError(error, fallbackPhase = 'apply') {
+  const phase = diagnosticPhases.has(fallbackPhase) ? fallbackPhase : 'apply';
+  const msg = typeof error?.message === 'string' ? error.message : '';
+  const blockedMatch = /\bForge runtime (preflight|apply|verify|restore) blocked: ([A-Z][A-Z0-9_]{0,79})\b/.exec(msg);
+  if (blockedMatch) {
+    const rejection = { phase: blockedMatch[1], reason: blockedMatch[2] };
+    return { rejection, diagnostics: { [blockedMatch[1] === 'preflight' ? 'preflight' : 'apply']: rejection } };
+  }
+  const jsonStart = msg.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(msg.slice(jsonStart));
+      const diagnostics = rolloutDiagnostics(parsed);
+      if (diagnostics.preflight || diagnostics.apply || (typeof parsed?.reason === 'string' && diagnosticReason.test(parsed.reason))) {
+        return { rejection: extractPreparedRejection(parsed, diagnostics, phase), diagnostics };
+      }
+    } catch {
+      // Ignore non-JSON stderr; never leak raw error strings.
+    }
+  }
+  return { rejection: { phase, reason: 'PREPARED_RECOVERY_NOT_VERIFIED' }, diagnostics: {} };
+}
+
+export function validatePreparedRejection(input) {
+  const { requestId, forward, rejection, diagnostics } = input ?? {};
+  const cleanRejection = sanitizeDiagnosticEntry(rejection, diagnosticPhases);
+  if (typeof requestId !== 'string' || !uuid.test(requestId) || typeof forward !== 'boolean' || !cleanRejection) {
+    throw Object.assign(new Error('Invalid prepared rejection audit payload'), { statusCode: 400 });
+  }
+  return {
+    requestId,
+    forward,
+    rejection: cleanRejection,
+    diagnostics: diagnostics === undefined ? {} : rolloutDiagnostics({ diagnostics }),
+  };
 }
