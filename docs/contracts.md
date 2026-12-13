@@ -196,3 +196,39 @@ Closes the cryptographic identity chain from `Evaluated Candidate Content (candi
 - **Live Runtime Readback & Convergence Verification**:
   - Spokes (`spoke.mjs`, `spoke-rs`), `adapters/foundry/mdn-ontology-rollout.mjs`, signed `mdn-fleet-report-v1` heartbeats, and Hub installation status (`GET /api/v1/installations`, `GET /api/v1/installations/:id`) persist and echo `active_candidate_digest`, `active_proposal_id`, and `active_eval_run_id` strictly from the actually running release (and cleanly restore prior release provenance on full rollback).
   - `verifyCandidateDeliveryConvergence({ expectedCandidateDigest, expectedReleaseVersion, ... })` (exported from `evolve-provenance.mjs`, `hub.mjs`, `spoke.mjs`, and `adapters/foundry/mdn-ontology-rollout.mjs`, plus `POST /api/v1/installations/:id/verify-convergence`) returns `{ matched: true, ... }` ONLY when live, healthy, unblocked runtime readback proves the running release matches the exact evaluated & approved candidate.
+
+### MDNCompany prepared forward release
+
+Use the Node Spoke one-shot command `--once --forward-prepared <private-request-file> --approval-token-file <private-token-file>`
+for a held pre-activation rollout. The request names the approval (`approvalName`) and binds `requestId`,
+`installationId`, `target`, `customer`, `stage`, `anchorInstallationId`, `receiptSha256`, `baselineRelease`,
+`digest`, `signatureSha256`, `expiresAt` and the original `prepared` receipt. The prepared receipt has
+`installationId`, `release` and `bundleDigest`. `signatureSha256` hashes the canonical JSON of the complete
+publisher envelope. Keep the archive digest and envelope fixed. A historical hold that lacks the envelope fingerprint
+can enter this explicit approval path. When the hold has a fingerprint, the approval must match it.
+
+The Hub records the approving identity and scope in `prepared_forward_authorized`. It checks the current trusted
+Ed25519 envelope and the existing release gates, including recall, revocation, compatibility, freeze, maintenance window
+and change approval. The Spoke independently verifies the archive and publisher signature. The adapter matches the
+approved anchor to the configured Workshop installation and passes the existing recovery receipt to Forge under its
+preflight and apply contract. Foundry activates that exact native prepared receipt through its guarded transaction.
+Apollo retains the original local hold receipt bytes in a private audit before apply. After an interrupted apply,
+the same approval can verify the exact active installation while the approval is fresh. It can repair the already
+committed audit after expiration. The Spoke maintains a separate held state after verifying activation.
+
+Submit `--once --unlock-prepared <private-request-file>` with the same token-file argument to verify the
+recovered publication and the configured HTTP health probes. Use a new `requestId`, set `recoveryId` to the forward
+approval ID, set `receiptSha256` to the recovered held receipt hash, and bind `installationSha256` to the digest of
+the independently read installation. Keep the artifact, publisher envelope, scope, anchor and prepared receipt fixed.
+Run a normal Spoke poll to report the persisted guard and closed audit. Then submit
+`POST /api/v1/installations/{installationId}/resume-prepared` with the unlock `requestId` using a
+configured named principal with `approve` permission. The shared default credential is ineligible. This records the
+named resume against the pending receipt. Normal Node or Rust Spoke health polling resumes the installation only after a healthy signed report, current signature and release gate
+checks. Hub state and resume audit commit together, and a restarted Spoke can finish its local receipt if that response
+was interrupted. Use the named path for Foundry recovery holds.
+
+If the verified unlock is already protected locally and expired before its first resume, a named approver can submit
+`POST /api/v1/installations/{installationId}/reconfirm-prepared-resume` with the original unlock `requestId` and a
+new UUID `confirmationId`. The Hub audits the reconfirmation and the first resume authorization together. The
+original unlock and installation binding stay fixed. This endpoint authorizes the resume phase only. The Spoke
+requires a finalized recovery audit and its persisted unlock audit before completing the transition.

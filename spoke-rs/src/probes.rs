@@ -272,7 +272,9 @@ pub async fn run_configured_probes(
         let name = c.name.clone().unwrap_or_else(|| format!("command_{i}"));
         let timeout_ms = c.timeout_ms.unwrap_or(5_000).max(100);
         let mut cmd = Command::new(&c.command);
-        cmd.args(&c.args)
+        cmd.env_remove("MDN_PREPARED_RECOVERY")
+            .env_remove("MDN_PREPARED_FORWARD")
+            .args(&c.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

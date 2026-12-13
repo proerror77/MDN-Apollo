@@ -77,6 +77,115 @@ Each response echoes `protocol`, `phase`, `target`, `digest`, and `identity` alo
 
 A blocked command may exit 2 with the echoed envelope, `status: blocked`, and an uppercase machine-readable `reason`. Forge owns serialized mutation, durable recovery, and idempotent replay keyed by installation and archive digest. If runtime repair fails after activation, Forge can stage and activate a lossless successor through `prepare_solution_rollback` and the normal Foundry gate. Apollo verifies the candidate and successor bundles, Foundry's native rollback lineage, the effective baseline, the prior implementation digest, and the live resident and OMCP versions and digests. The successor has its own installation, release and bundle IDs. Its runtime ID can differ from the historical runtime ID when the engine changed.
 
-If Foundry rejects guarded recovery with HTTP 409, Forge returns `reason: FOUNDRY_ROLLBACK_CONFLICT`, `foundryStatus: 409`, and `source: { installationId, release, bundleDigest }`. Apollo independently verifies the source installation, active publication and bundle. The Spoke reports the retained candidate and blocked health, and Hub pauses the installation. An unverifiable source produces a recovery hold without claiming the candidate converged. A terminal Foundry recovery receipt also stops an automatic rollback plan. The Spoke preserves its local hold across restarts and sends it to Hub before considering any directive. Recovery requires an operator to clear the local hold and resume the installation. A verified successor is also held for operator review.
+If Foundry rejects guarded recovery with HTTP 409, Forge returns `reason: FOUNDRY_ROLLBACK_CONFLICT`, `foundryStatus: 409`, and `source: { installationId, release, bundleDigest }`. Apollo independently verifies the source installation, active publication and bundle. The Spoke reports the retained candidate and blocked health, and Hub pauses the installation. An unverifiable source produces a recovery hold without claiming the candidate converged. A terminal Foundry recovery receipt also stops an automatic rollback plan. The Spoke preserves its local hold across restarts and sends it to Hub before considering any directive. The Spoke keeps a verified successor held for operator review. Use the named workflow below for completed prepared recovery holds.
 
-Apollo only returns an apply receipt after read-only Foundry resolution, the scoped active installation and visible installed Workshop views, the exact Foundry bundle gate, the Forge implementation evidence, and the resident and OMCP readbacks all agree. Resolve an installation hold before calling Hub resume. For a recovery conflict, preserve the active release and arrange a governed data migration or repair the candidate runtime before any new rollout. Retries for an already-active candidate repeat the verification without another mutation. For operator preflight or verify, invoke the dedicated VM adapter with the expected product, kind and version from the separately verified release and the digest and path of that archive. The supported signing entry point for apply is the Hub/Spoke pull flow.
+Apollo only returns an apply receipt after read-only Foundry resolution, the scoped active installation and visible installed Workshop views, the exact Foundry bundle gate, the Forge implementation evidence, and the resident and OMCP readbacks all agree. Keep the installation held while you verify recovery and obtain a named prepared resume. For a recovery conflict, preserve the active release and arrange a governed data migration or repair the candidate runtime before any new rollout. Retries for an already-active candidate repeat the verification without another mutation. For operator preflight or verify, invoke the dedicated VM adapter with the expected product, kind and version from the separately verified release and the digest and path of that archive. The supported signing entry point for apply is the Hub/Spoke pull flow.
+
+### Recover an existing prepare after loss of the response
+
+A normal Spoke tick and Hub resume honor the local Foundry recovery hold. The
+Node Spoke has a one-shot operator command for the exact
+`foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED` state. Use it only after
+independent readback establishes that the old publication, runtime and slot are
+intact and that Foundry has exactly one prepared installation for the still
+desired signed release. The explicit command keeps the deployment paused,
+including after successful activation and readback.
+
+Keep the normal Spoke config and signing keys. Create a private JSON request
+owned by the Spoke account in a path with no symlinks. Include these fields:
+
+- `requestId` is a fresh UUID. `installationId` and `target` match the Spoke configuration.
+- `digest` is the desired Apollo archive SHA-256. `signatureSha256` is the canonical SHA-256 of the
+  publisher signature envelope recorded by the held Spoke when the signed apply failed.
+  The Hub must have the same fingerprint in its signed heartbeat and current release catalog.
+  Older holds may use the separate named forward path described below. `receiptSha256` is the SHA-256
+  of the exact local held receipt file, including its original formatting.
+- `baselineRelease` is the old ontology publication independently read back
+  and reported by the held Spoke.
+- `prepared` contains the native `installationId`, `release`, and
+  `bundleDigest` of the existing prepared installation.
+- `expiresAt` is an ISO timestamp at most ten minutes ahead.
+
+Run the command as the Spoke account. The private token file must contain a
+configured named Hub principal's token with the `approve` permission. The shared
+`default-admin` credential is ineligible. The Hub records the
+actor and exact request and applies the existing release gates. Request, token,
+and receipt must be private files. The receipt directory must be an owned
+private directory so the Spoke can durably record and lock the attempt.
+
+```sh
+node spoke.mjs --once --config "$SPOKE_CONFIG" --recover-prepared "$REQUEST_FILE" \
+  --approval-token-file "$APPROVAL_TOKEN_FILE"
+```
+
+For the separately approved forward release, use `--forward-prepared` instead
+of `--recover-prepared`. Include `approvalName`, `customer`, `stage` and
+`anchorInstallationId`. Bind `signatureSha256` to the current trusted
+publisher envelope and keep the original archive digest, Workshop anchor
+and native prepare. If the old hold already records a publisher envelope
+fingerprint, the request must also match it. The Hub audits the forward
+authorization independently.
+
+The Spoke pulls and verifies the signed artifact again. Forge must support the
+explicit recovery contract. Its read-only preflight must echo the exact
+prepared receipt, and its apply must independently recheck the old state under
+its lock and reuse that existing prepare. Apollo verifies the resulting live
+publication and reports the verified hold to the Hub. An older Forge runner
+without this preflight echo is rejected before apply. A guarded conflict,
+previous activation, uncertain readback, or changed receipt keeps the hold in
+place. The recovery command returns `blocked` for an unverified outcome and
+retains the prior receipt. Local audit captures any available sanitized original
+apply and independent restore diagnostics, along with this attempt's outcome.
+If the process stops after persisting the verified hold, repeat the exact same
+request as the original approver. The command repairs its audit checkpoint
+without calling apply. Run the ordinary Spoke once to send the held heartbeat
+if the Hub did not receive it. The normal Node and Rust Spoke loops preserve
+recovery holds.
+
+### Verify and release a completed recovery hold
+
+Use a separate Node command after the local recovery audit is finalized and
+the Hub shows the signed verified recovery hold for the actual new release. Copy the original recovery's installation,
+target, digest, signature fingerprint, baseline release, and prepared triple
+into a new private request. For a named forward release, also copy the original
+customer, stage and Workshop anchor. Set `recoveryId` to the original request ID,
+`requestId` to a fresh UUID, `receiptSha256` to the exact **verified-hold**
+receipt SHA-256, `installationSha256` to the fingerprint in its
+`health.checks.preparedRecovery` marker, and `expiresAt` as above.
+
+```sh
+node spoke.mjs --once --config "$SPOKE_CONFIG" --unlock-prepared "$UNLOCK_REQUEST_FILE" \
+  --approval-token-file "$APPROVAL_TOKEN_FILE"
+```
+
+The existing named Hub `approve` principal authorizes this request. The
+command downloads and checks the original signed archive and calls the
+read-only adapter `verify`, which checks Workshop lineage, Foundry, the active
+gateway and the original installation anchor. Configure at least one
+read-only HTTP health probe in the regular Spoke configuration. The unlock
+checks those HTTP probes before requesting Hub authorization. If the Hub
+committed authorization but the response was lost, retry the exact same
+unexpired request with the same principal. The Hub rechecks the held state
+and returns the existing authorization.
+
+The command persists the verified unlock audit and sets a local guard. After
+`prepared_unlock_verified`, run a normal Node or Rust Spoke tick to report
+the guard and the closed-audit binding. Submit `POST /api/v1/installations/{installationId}/resume-prepared`
+with the unlock `requestId` using an authenticated named `approve` principal.
+
+If the unlock expired **before the first named resume**, submit
+`POST /api/v1/installations/{installationId}/reconfirm-prepared-resume` with the
+original unlock `requestId` and a fresh UUID `confirmationId`. The Hub
+requires the paused installation's signed guard, the original recovery and
+unlock bindings, the same current trusted envelope, and the existing release
+gates. The reconfirmation records the named actor and a fingerprint of the
+original unlock audit, and authorizes completion of that same resume. It
+does not grant apply or replace the original request. Repeat the same
+confirmation ID with the same named principal if its response is lost.
+
+Normal Node or Rust polling checks the durable local audits and verifies the
+Hub's response for the same release. A healthy signed poll lets the Hub
+commit the resume and completion audit together. The Spoke clears its local
+guard after reading back that completed authorization. The same polling
+continues after a restart and never invokes apply or rollback during the
+transition.

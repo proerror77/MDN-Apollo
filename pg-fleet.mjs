@@ -1,3 +1,7 @@
+import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
+  preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
+  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
+import { isNamedApprovalActor } from './auth.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
 // multi-Hub active-standby deployments with atomic leader leases, batched read queries,
@@ -320,9 +324,13 @@ export class PgFleetRegistry {
     }
   }
 
-  async _emitEvent(client, emittedEvents, installationId, kind, detailObj = {}, actor = 'system') {
-    // Advisory lock serializes concurrent Hub audit-chain appends so prev_hash never forks.
+  async _lockAuditChain(client) {
+    // Serialize audited changes so authorization checks and audit appends share an order.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`apollo_audit_chain:${this.schema}`]);
+  }
+
+  async _emitEvent(client, emittedEvents, installationId, kind, detailObj = {}, actor = 'system') {
+    await this._lockAuditChain(client);
     const prevRes = await client.query(
       `SELECT event_hash FROM ${this._t('fleet_events')} WHERE event_hash IS NOT NULL ORDER BY seq DESC LIMIT 1`,
     );
@@ -431,12 +439,12 @@ export class PgFleetRegistry {
     }));
   }
 
-  async getActivePublisherKeyring() {
+  async getActivePublisherKeyring(client = this.pool) {
     const keyring = {};
     if (this.publisherPublicKeys && typeof this.publisherPublicKeys === 'object') {
       Object.assign(keyring, this.publisherPublicKeys);
     }
-    const res = await this.pool.query(
+    const res = await client.query(
       `SELECT key_id, public_key_pem FROM ${this._t('fleet_publisher_keys')} WHERE status IN ('active', 'verify_only')`,
     );
     for (const r of res.rows) keyring[r.key_id] = r.public_key_pem;
@@ -751,10 +759,10 @@ export class PgFleetRegistry {
     return this.getRelease(archiveDigest);
   }
 
-  async getRelease(archiveDigest) {
+  async getRelease(archiveDigest, client = this.pool) {
     requireDigest(archiveDigest);
-    const res = await this.pool.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`, [archiveDigest]);
-    return this._formatRelease(res.rows[0]);
+    const res = await client.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`, [archiveDigest]);
+    return this._formatRelease(res.rows[0], client);
   }
 
   async listReleases(filter = {}) {
@@ -884,11 +892,11 @@ export class PgFleetRegistry {
     return { id: freezeId, active: false };
   }
 
-  async listFreezes({ includeInactive = false } = {}) {
+  async listFreezes({ includeInactive = false } = {}, client = this.pool) {
     const sql = includeInactive
       ? `SELECT * FROM ${this._t('fleet_freezes')} ORDER BY created_at DESC`
       : `SELECT * FROM ${this._t('fleet_freezes')} WHERE active=TRUE ORDER BY created_at DESC`;
-    const res = await this.pool.query(sql);
+    const res = await client.query(sql);
     return res.rows.map(row => ({
       id: row.id,
       scope: row.scope,
@@ -1518,9 +1526,112 @@ export class PgFleetRegistry {
     return this.statusOne(installationId);
   }
 
+  async findPreparedEvent(installationId, kind, id, client = this.pool) {
+    const event = (await client.query(`SELECT detail, actor FROM ${this._t('fleet_events')}
+      WHERE installation_id=$1 AND kind=$2 AND detail::jsonb->>'requestId'=$3`, [installationId, kind, id])).rows[0];
+    return event && { ...event, detail: parseMaybeJson(event.detail, null) };
+  }
+
+  async _lockPreparedInstallation(installationId, client) {
+    await client.query(`SELECT installation_id FROM ${this._t('fleet_installations')} WHERE installation_id=$1 FOR UPDATE`, [installationId]);
+  }
+
+  async recordPreparedRecovery(request, actor, { forward = false, now = new Date() } = {}) {
+    requireNamedPreparedActor(actor);
+    await this._withTx(async (client, events) => {
+      await this._lockPreparedInstallation(request.installationId, client);
+      await this._lockAuditChain(client);
+      (forward ? validatePreparedForward : validatePreparedRecovery)(request, now.getTime());
+      await this.checkGate(request.installationId, { archiveDigest: request.digest, preparedRecovery: request, forward, now }, client);
+      const kind = forward ? 'prepared_forward_authorized' : 'prepared_recovery_authorized';
+      const existing = await this.findPreparedEvent(request.installationId, kind, request.requestId, client);
+      if (existing) {
+        if (forward && existing.actor === actor && recoveryFingerprint(existing.detail) === recoveryFingerprint(request)) return;
+        throw Object.assign(new Error('Prepared recovery request was already authorized'), { statusCode: 409 });
+      }
+      const otherKind = forward ? 'prepared_recovery_authorized' : 'prepared_forward_authorized';
+      if (await this.findPreparedEvent(request.installationId, otherKind, request.requestId, client)) {
+        throw Object.assign(new Error('Prepared request ID belongs to a different approval'), { statusCode: 409 });
+      }
+      await this._emitEvent(client, events, request.installationId, kind, request, actor);
+    });
+  }
+
+  async recordPreparedUnlock(request, actor, now = new Date()) {
+    requireNamedPreparedActor(actor);
+    await this._withTx(async (client, events) => {
+      const { installationId, recoveryId, requestId } = request;
+      await this._lockPreparedInstallation(installationId, client);
+      await this._lockAuditChain(client);
+      validatePreparedUnlock(request, now.getTime());
+      const prior = await this.findPreparedEvent(installationId, 'prepared_recovery_authorized', recoveryId, client)
+        ?? await this.findPreparedEvent(installationId, 'prepared_forward_authorized', recoveryId, client);
+      await this.checkGate(installationId, { archiveDigest: request.digest, preparedUnlock: request, priorRecovery: isNamedApprovalActor(prior?.actor) ? prior.detail : null, now }, client);
+      const holdPauseReason = (await this.statusOne(installationId, client)).pauseReason;
+      const kind = 'prepared_recovery_unlock_authorized';
+      const existing = await this.findPreparedEvent(installationId, kind, requestId, client);
+      if (existing) {
+        if (existing.actor === actor && (existing.detail.holdPauseReason ?? holdPauseReason) === holdPauseReason &&
+            recoveryFingerprint(preparedResumeRequest(existing)) === recoveryFingerprint(request)) return;
+        throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
+      }
+      await this._emitEvent(client, events, installationId, kind, { ...request, holdPauseReason }, actor);
+    });
+  }
+
+  async recordPreparedResume(installationId, requestId, actor, now = new Date(), confirmationId = null) {
+    requireNamedPreparedActor(actor);
+    await this._withTx(async (client, events) => {
+      await this._lockPreparedInstallation(installationId, client);
+      await this._lockAuditChain(client);
+      const unlock = await this.findPreparedEvent(installationId, 'prepared_recovery_unlock_authorized', requestId, client);
+      const request = preparedResumeRequest(unlock);
+      const status = await this.statusOne(installationId, client);
+      const kind = 'prepared_recovery_resume_authorized';
+      const existing = await this.findPreparedEvent(installationId, kind, requestId, client);
+      await this.checkGate(installationId, { archiveDigest: request.digest, preparedResume: request, now }, client);
+      const detail = preparedResumeAuthorization(status, unlock, request, existing, actor, confirmationId, now);
+      if (!detail) return;
+      if (confirmationId) {
+        if (await this.findPreparedEvent(installationId, 'prepared_recovery_resume_reconfirmed', confirmationId, client)) {
+          throw Object.assign(new Error('Prepared resume confirmation ID already used'), { statusCode: 409 });
+        }
+        await this._emitEvent(client, events, installationId, 'prepared_recovery_resume_reconfirmed',
+          { ...detail, requestId: confirmationId, unlockRequestId: requestId }, actor);
+      }
+      await this._emitEvent(client, events, installationId, kind, detail, actor);
+    });
+  }
+
+  async completePreparedResume(installationId, request, now) {
+    return this._withTx(async (client, events) => {
+      await this._lockPreparedInstallation(installationId, client);
+      await this._lockAuditChain(client);
+      const status = await this.statusOne(installationId, client);
+      const named = await this.findPreparedEvent(installationId, 'prepared_recovery_resume_authorized', request.requestId, client);
+      if (!status.paused || !status.signatureVerified || status.healthStatus !== 'healthy' || !status.lastVerifiedAt || status.blockedReason ||
+          !isNamedApprovalActor(named?.actor) || named.detail.pauseReason !== status.pauseReason ||
+          recoveryFingerprint(named.detail.request) !== recoveryFingerprint(request) || !samePreparedUnlock(status, request)) return false;
+      const { confirmationId } = named.detail;
+      if (confirmationId) {
+        const confirmation = await this.findPreparedEvent(installationId, 'prepared_recovery_resume_reconfirmed', confirmationId, client);
+        const { requestId, ...scope } = named.detail;
+        if (confirmation?.actor !== named.actor || recoveryFingerprint(confirmation.detail) !==
+            recoveryFingerprint({ ...scope, requestId: confirmationId, unlockRequestId: requestId })) return false;
+      }
+      await this.checkGate(installationId, { archiveDigest: request.digest, preparedCompletion: request, now }, client);
+      await client.query(`UPDATE ${this._t('fleet_installations')} SET paused=FALSE, pause_reason=NULL, failed_target_digest=NULL,
+        updated_at=NOW() WHERE installation_id=$1`, [installationId]);
+      await this._emitEvent(client, events, installationId, 'prepared_recovery_resumed', request, named.actor);
+      return true;
+    });
+  }
+
   async resume(installationId, { actor = 'operator' } = {}) {
     requireId(installationId, 'installationId');
     await this._withTx(async (client, events) => {
+      await this._lockPreparedInstallation(installationId, client);
+      assertOrdinaryResume(await this.statusOne(installationId, client));
       const res = await client.query(
         `UPDATE ${this._t('fleet_installations')} SET paused=FALSE, pause_reason=NULL, failed_target_digest=NULL, updated_at=NOW() WHERE installation_id=$1`,
         [installationId],
@@ -1591,11 +1702,18 @@ export class PgFleetRegistry {
     return ordered;
   }
 
-  async checkGate(installationId, options = {}) {
+  async checkGate(installationId, options = {}, client = this.pool) {
     const now = options.now ?? new Date();
-    const entry = await this.statusOne(installationId);
-    if (entry.paused) throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
-    const activeFreezes = await this.listFreezes();
+    const entry = await this.statusOne(installationId, client);
+    const prepared = options.preparedRecovery ?? options.preparedUnlock ?? options.preparedResume ?? options.preparedCompletion;
+    if (options.preparedRecovery) assertHeldPreparedRecovery(entry, options.preparedRecovery, { forward: options.forward });
+    else if (options.preparedUnlock) assertPreparedUnlock(entry, options.preparedUnlock, options.priorRecovery);
+    else if (options.preparedResume) assertPreparedResume(entry, options.preparedResume);
+    else if (options.preparedCompletion && !samePreparedUnlock(entry, options.preparedCompletion)) {
+      throw Object.assign(new Error('Prepared completion scope changed'), { statusCode: 409 });
+    }
+    else if (!options.preparedCompletion && entry.paused) throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
+    const activeFreezes = await this.listFreezes({}, client);
     const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
     if (hitFreeze) throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
 
@@ -1606,14 +1724,19 @@ export class PgFleetRegistry {
     }
     if (digest) {
       requireDigest(digest);
-      const recall = await this._getActiveRecall(digest);
+      const recall = await this._getActiveRecall(digest, client);
       if (recall) throw new Error(`Promotion blocked: archive ${digest} is recalled (${recall.reason})`);
-      const catalogRelease = await this.getRelease(digest);
+      const catalogRelease = await this.getRelease(digest, client);
+      if (prepared) {
+        const keys = await this.getActivePublisherKeyring(client);
+        assertPreparedRelease(entry, catalogRelease, prepared, keys[catalogRelease?.signature?.signature?.keyId]
+          ? keys : this.publisherPublicKeys);
+      }
       if (this.requireSignature && (!catalogRelease || !catalogRelease.signed)) {
         throw new Error(`Promotion blocked: archive ${digest} lacks required publisher signature`);
       }
       if (catalogRelease?.signature?.signature?.keyId) {
-        const rev = await this._isPublisherKeyRevoked(catalogRelease.signature.signature.keyId);
+        const rev = await this._isPublisherKeyRevoked(catalogRelease.signature.signature.keyId, client);
         if (rev) {
           throw new Error(`Promotion blocked: archive ${digest} was signed by revoked publisher key ${catalogRelease.signature.signature.keyId} (${rev})`);
         }
@@ -1660,11 +1783,11 @@ export class PgFleetRegistry {
             }])
             : null);
         const crRes = effectivePlanDigest
-          ? await this.pool.query(
+          ? await client.query(
             `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND (archive_digest=$2 OR plan_digest=$3) AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
             [installationId, digest, effectivePlanDigest],
           )
-          : await this.pool.query(
+          : await client.query(
             `SELECT id FROM ${this._t('fleet_change_requests')} WHERE installation_id=$1 AND archive_digest=$2 AND state='approved' ORDER BY updated_at DESC LIMIT 1`,
             [installationId, digest],
           );

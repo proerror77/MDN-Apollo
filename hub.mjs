@@ -9,7 +9,7 @@ import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from 
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ApolloAuthenticator } from './auth.mjs';
+import { ApolloAuthenticator, isNamedApprovalActor } from './auth.mjs';
 import {
   assertEvolveProvenanceDigestIntegrity,
   inspectReleaseArchiveProvenance,
@@ -24,6 +24,8 @@ import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
+import { findPreparedConfirmationId, findPreparedRequestId, preparedUnlockFence, preparedUnlockMarker, samePreparedUnlock,
+  validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HUB_VERSION = (() => {
@@ -480,7 +482,45 @@ export function createApolloHubServer({
     // A guarded recovery hold also prevents a recall from applying a fallback archive.
     const recoveryHold = [entry.pauseReason, entry.blockedReason]
       .find(reason => /^(?:circuit_breaker: |auto_paused: )?foundry_recovery_hold:/.test(reason ?? ''));
-    if (entry.paused && recoveryHold) return { action: 'blocked', reason: recoveryHold, archiveDigest: actualDigest };
+    const pendingUnlock = entry.healthChecks?.preparedUnlock;
+    if (pendingUnlock && (entry.paused || recoveryHold === preparedUnlockFence)) {
+      const blocked = reason => ({ action: 'blocked', reason, archiveDigest: actualDigest });
+      const named = await registry.findPreparedEvent(installationId, 'prepared_recovery_resume_authorized', pendingUnlock.id);
+      const request = named?.detail?.request;
+      if (!request || !isNamedApprovalActor(named.actor) || named.detail.pauseReason !== entry.pauseReason || !entry.signatureVerified || !samePreparedUnlock(entry, request) ||
+          !hasDeliverableArtifact(request.digest)) return blocked('prepared_unlock_awaiting_named_resume');
+      if (entry.healthStatus !== 'healthy' || !entry.lastVerifiedAt) return blocked('prepared_unlock_awaiting_healthy_tick');
+      try {
+        if (entry.blockedReason === preparedUnlockFence) {
+          await registry.checkGate(installationId, { archiveDigest: request.digest, preparedResume: request, now });
+        } else if (entry.blockedReason || !await registry.completePreparedResume(installationId, request, now)) {
+          return blocked('prepared_resume_state_changed');
+        }
+        const release = await registry.getRelease(request.digest);
+        return { action: 'noop', reason: entry.blockedReason ? 'prepared_resume_permitted' : 'in_sync',
+          archiveDigest: request.digest, preparedUnlock: preparedUnlockMarker(request), releaseSignature: release?.signature };
+      } catch (error) {
+        return blocked(error.message);
+      }
+    }
+    if (recoveryHold) return { action: 'blocked', reason: recoveryHold, archiveDigest: actualDigest };
+    if (pendingUnlock) {
+      // A restarted Spoke can finish its local receipt after the Hub already committed.
+      const completed = await registry.findPreparedEvent(installationId, 'prepared_recovery_resumed', pendingUnlock.id);
+      const request = completed?.detail;
+      if (!request || !isNamedApprovalActor(completed.actor) || !entry.signatureVerified || entry.healthStatus !== 'healthy' || !entry.lastVerifiedAt || !samePreparedUnlock(entry, request) ||
+          !hasDeliverableArtifact(request.digest)) {
+        return { action: 'blocked', reason: 'prepared_resume_state_changed', archiveDigest: actualDigest };
+      }
+      try {
+        await registry.checkGate(installationId, { archiveDigest: request.digest, preparedCompletion: request, now });
+        const release = await registry.getRelease(request.digest);
+        return { action: 'noop', reason: 'in_sync', archiveDigest: request.digest,
+          preparedUnlock: preparedUnlockMarker(request), releaseSignature: release?.signature };
+      } catch (error) {
+        return { action: 'blocked', reason: error.message, archiveDigest: actualDigest };
+      }
+    }
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return so compromised spokes always receive remediation.
@@ -804,6 +844,13 @@ export function createApolloHubServer({
     return true;
   }
 
+  function requireNamedPreparedApproval(principal, res) {
+    if (!requirePerm(principal, 'approve', res)) return false;
+    if (isNamedApprovalActor(principal.id)) return true;
+    sendJson(res, 403, { error: 'Prepared approval requires an authenticated named approver' });
+    return false;
+  }
+
   function serveUi(pathname, res) {
     const rel = pathname === '/' || pathname === '/console' || pathname === '/console/' ? 'index.html' : pathname.replace(/^\/console\//, '').replace(/^\//, '');
     if (rel.includes('..') || rel.includes('\0')) {
@@ -1108,6 +1155,47 @@ export function createApolloHubServer({
           }));
         }
 
+        const preparedRecovery = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-(recovery|forward)$/.exec(path);
+        if (method === 'POST' && preparedRecovery) {
+          if (!requireNamedPreparedApproval(principal, res)) return;
+          const forward = preparedRecovery[2] === 'forward';
+          const now = nowFn();
+          const request = (forward ? validatePreparedForward : validatePreparedRecovery)(await readJsonBody(req), now.getTime());
+          if (request.installationId !== decodeURIComponent(preparedRecovery[1]) || !hasDeliverableArtifact(request.digest)) {
+            return sendJson(res, 409, { error: 'Prepared recovery target or artifact mismatch' });
+          }
+          await registry.recordPreparedRecovery(request, principal.id, { forward, now });
+          const current = await registry.statusOne(request.installationId);
+          const release = await registry.getRelease(request.digest);
+          return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer,
+            releaseSignature: release?.signature });
+        }
+        const preparedUnlock = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-unlock$/.exec(path);
+        if (method === 'POST' && preparedUnlock) {
+          if (!requireNamedPreparedApproval(principal, res)) return;
+          const now = nowFn();
+          const request = validatePreparedUnlock(await readJsonBody(req), now.getTime());
+          if (request.installationId !== decodeURIComponent(preparedUnlock[1]) || !hasDeliverableArtifact(request.digest)) {
+            return sendJson(res, 409, { error: 'Prepared unlock target or artifact mismatch' });
+          }
+          await registry.recordPreparedUnlock(request, principal.id, now);
+          const current = await registry.statusOne(request.installationId);
+          return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer });
+        }
+        const preparedResume = /^\/api\/v1\/installations\/([^/]+)\/(resume-prepared|reconfirm-prepared-resume)$/.exec(path);
+        if (method === 'POST' && preparedResume) {
+          if (!requireNamedPreparedApproval(principal, res)) return;
+          const installationId = decodeURIComponent(preparedResume[1]);
+          const body = await readJsonBody(req);
+          const requestId = findPreparedRequestId(body);
+          const confirmationId = preparedResume[2] === 'reconfirm-prepared-resume' ? findPreparedConfirmationId(body) : null;
+          const unlock = await registry.findPreparedEvent(installationId, 'prepared_recovery_unlock_authorized', requestId);
+          if (!unlock || !hasDeliverableArtifact(unlock.detail.digest)) {
+            return sendJson(res, 409, { error: 'Prepared resume has no deliverable authorized release' });
+          }
+          await registry.recordPreparedResume(installationId, requestId, principal.id, nowFn(), confirmationId);
+          return sendJson(res, 201, { requestId, actor: principal.id, ...(confirmationId && { confirmationId }) });
+        }
         const instPause = /^\/api\/v1\/installations\/([^/]+)\/pause$/.exec(path);
         if (method === 'POST' && instPause) {
           if (!requirePerm(principal, 'operate', res)) return;
