@@ -24,7 +24,7 @@ import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
-import { assertHeldPreparedRecovery, preparedRecoveryProduct, validatePreparedRecovery } from './prepared-recovery.mjs';
+import { assertHeldPreparedRecovery, preparedRecoveryProduct, recoveryFingerprint, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HUB_VERSION = (() => {
@@ -481,7 +481,9 @@ export function createApolloHubServer({
     // A guarded recovery hold also prevents a recall from applying a fallback archive.
     const recoveryHold = [entry.pauseReason, entry.blockedReason]
       .find(reason => /^(?:circuit_breaker: |auto_paused: )?foundry_recovery_hold:/.test(reason ?? ''));
-    if (entry.paused && recoveryHold) return { action: 'blocked', reason: recoveryHold, archiveDigest: actualDigest };
+    if (entry.paused && (recoveryHold || entry.healthChecks?.preparedUnlock)) {
+      return { action: 'blocked', reason: recoveryHold ?? 'prepared_unlock_awaiting_resume', archiveDigest: actualDigest };
+    }
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return so compromised spokes always receive remediation.
@@ -1123,6 +1125,7 @@ export function createApolloHubServer({
           if (!key || release.recalled || release.kind !== 'solution' || release.solution !== preparedRecoveryProduct ||
               release.solutionVersion !== current.desired.solutionVersion || release.channel !== current.channel ||
               release.ociImage || release.evolve_provenance || Object.keys(release.dependencies ?? {}).length ||
+              recoveryFingerprint(release.signature) !== request.signatureSha256 ||
               !hasDeliverableArtifact(request.digest) || await registry._isPublisherKeyRevoked(key)) {
             return sendJson(res, 409, { error: 'Prepared recovery release is not eligible' });
           }
@@ -1130,6 +1133,25 @@ export function createApolloHubServer({
           await registry.recordPreparedRecovery(request, principal.id);
           return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer,
             releaseSignature: release.signature });
+        }
+        const preparedUnlock = /^\/api\/v1\/installations\/([^/]+)\/authorize-prepared-unlock$/.exec(path);
+        if (method === 'POST' && preparedUnlock) {
+          if (!requirePerm(principal, 'approve', res)) return;
+          const request = validatePreparedUnlock(await readJsonBody(req));
+          if (request.installationId !== decodeURIComponent(preparedUnlock[1])) {
+            return sendJson(res, 409, { error: 'Prepared unlock target mismatch' });
+          }
+          const current = await registry.statusOne(request.installationId);
+          const release = await registry.getRelease(request.digest);
+          const key = release?.signature?.signature?.keyId;
+          if (!key || release.recalled || release.solution !== preparedRecoveryProduct || release.kind !== 'solution' ||
+              release.channel !== current.channel || release.solutionVersion !== current.desired.solutionVersion ||
+              recoveryFingerprint(release.signature) !== request.signatureSha256 || !hasDeliverableArtifact(request.digest) ||
+              await registry._isPublisherKeyRevoked(key)) {
+            return sendJson(res, 409, { error: 'Prepared unlock release is not eligible' });
+          }
+          await registry.recordPreparedUnlock(request, principal.id);
+          return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer });
         }
         const instPause = /^\/api\/v1\/installations\/([^/]+)\/pause$/.exec(path);
         if (method === 'POST' && instPause) {

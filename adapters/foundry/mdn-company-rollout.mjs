@@ -652,7 +652,8 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
     return {
       protocol, target, digest, status: 'verified',
       ...(recovery && { recovery: input.recovery }),
-      installation: { release: state.resident.release, definitionDigest: state.resident.definitionDigest, ...stateReadback(state) },
+      installation: { release: state.resident.release, definitionDigest: state.resident.definitionDigest,
+        anchorInstallationId: cfg.workshopInstallationId, ...stateReadback(state) },
     };
   } finally {
     rmSync(extracted, { recursive: true, force: true });

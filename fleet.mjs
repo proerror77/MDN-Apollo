@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { assertHeldPreparedRecovery, validatePreparedRecovery } from './prepared-recovery.mjs';
+import { assertHeldPreparedRecovery, assertPreparedUnlock, recoveryFingerprint, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 // Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–v0.8).
 // Tracks desired vs actual versions, multi-product release catalog (including MDN-Agents & OCI images)
 // & Ed25519 signatures, recall blocklists, release channels, compatibility & dependency solving,
@@ -1534,6 +1534,21 @@ export class FleetRegistry {
         throw Object.assign(new Error('Prepared recovery request was already authorized'), { statusCode: 409 });
       }
       this._emitEvent(request.installationId, 'prepared_recovery_authorized', request, actor);
+    });
+  }
+
+  recordPreparedUnlock(request, actor) {
+    return transaction(this.db, () => {
+      validatePreparedUnlock(request);
+      const event = this.db.prepare("SELECT detail, actor FROM fleet_events WHERE installation_id=? AND kind=? AND json_extract(detail,'$.requestId')=?");
+      const prior = event.get(request.installationId, 'prepared_recovery_authorized', request.recoveryId);
+      assertPreparedUnlock(this.statusOne(request.installationId), request, prior && JSON.parse(prior.detail));
+      const existing = event.get(request.installationId, 'prepared_recovery_unlock_authorized', request.requestId);
+      if (existing) {
+        if (existing.actor === actor && recoveryFingerprint(JSON.parse(existing.detail)) === recoveryFingerprint(request)) return;
+        throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
+      }
+      this._emitEvent(request.installationId, 'prepared_recovery_unlock_authorized', request, actor);
     });
   }
 

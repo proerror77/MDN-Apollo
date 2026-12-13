@@ -1,4 +1,4 @@
-import { assertHeldPreparedRecovery, validatePreparedRecovery } from './prepared-recovery.mjs';
+import { assertHeldPreparedRecovery, assertPreparedUnlock, recoveryFingerprint, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
 // multi-Hub active-standby deployments with atomic leader leases, batched read queries,
@@ -1531,6 +1531,24 @@ export class PgFleetRegistry {
         throw Object.assign(new Error('Prepared recovery request was already authorized'), { statusCode: 409 });
       }
       await this._emitEvent(client, events, request.installationId, 'prepared_recovery_authorized', request, actor);
+    });
+  }
+
+  async recordPreparedUnlock(request, actor) {
+    await this._withTx(async (client, events) => {
+      await client.query(`SELECT installation_id FROM ${this._t('fleet_installations')} WHERE installation_id=$1 FOR UPDATE`,
+        [request.installationId]);
+      validatePreparedUnlock(request);
+      const find = async (kind, id) => (await client.query(`SELECT detail, actor FROM ${this._t('fleet_events')}
+        WHERE installation_id=$1 AND kind=$2 AND detail::jsonb->>'requestId'=$3`, [request.installationId, kind, id])).rows[0];
+      const prior = await find('prepared_recovery_authorized', request.recoveryId);
+      assertPreparedUnlock(await this.statusOne(request.installationId, client), request, parseMaybeJson(prior?.detail, null));
+      const existing = await find('prepared_recovery_unlock_authorized', request.requestId);
+      if (existing) {
+        if (existing.actor === actor && recoveryFingerprint(parseMaybeJson(existing.detail, null)) === recoveryFingerprint(request)) return;
+        throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
+      }
+      await this._emitEvent(client, events, request.installationId, 'prepared_recovery_unlock_authorized', request, actor);
     });
   }
 

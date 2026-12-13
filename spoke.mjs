@@ -10,13 +10,16 @@ import { createHash, createPrivateKey, sign as cryptoSign } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   createWriteStream,
   existsSync,
+  fsyncSync,
   mkdirSync,
   lstatSync,
   realpathSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -39,7 +42,7 @@ import {
 } from './evolve-provenance.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
-import { preparedRecoveryHold, preparedRecoveryProduct, rolloutDiagnostics, validatePreparedRecovery } from './prepared-recovery.mjs';
+import { preparedRecoveryHold, preparedRecoveryProduct, preparedVerifiedHold, recoveryFingerprint, rolloutDiagnostics, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
 export { verifyCandidateDeliveryConvergence };
 
@@ -48,7 +51,7 @@ const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
 const DEFAULT_ADAPTER_TIMEOUT_MS = 300_000;
 let atomicTmpSeq = 0;
 
-function writeJsonAtomic0600(filePath, data) {
+function writeJsonAtomic0600(filePath, data, flush = false) {
   const parent = dirname(filePath);
   if (parent) {
     mkdirSync(parent, { recursive: true });
@@ -57,9 +60,13 @@ function writeJsonAtomic0600(filePath, data) {
     parent,
     `.tmp.${basename(filePath)}.${process.pid}.${Date.now()}.${++atomicTmpSeq}`,
   );
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600, flush });
   chmodSync(tmpPath, 0o600);
   renameSync(tmpPath, filePath);
+  if (flush) {
+    const fd = openSync(parent, 'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  }
 }
 
 function resolveAdapterTimeoutMs(config, env = process.env) {
@@ -317,6 +324,7 @@ export function readLocalState(config) {
     solution: config.solution ?? release.solutionId ?? release.solution ?? receipt.solution,
     solutionVersion: receipt.solutionVersion ?? release.solutionVersion ?? '0.0.0',
     archiveDigest: receipt.digest ?? receipt.archiveDigest ?? null,
+    preparedUnlockPending: receipt.preparedUnlockPending ?? null,
     ociImage: receipt.ociImage ?? receipt.installation?.ociImage ?? null,
     foundryVersion: receipt.components?.['mdn-foundry']?.version
       ?? receipt.foundryVersion
@@ -998,9 +1006,10 @@ export async function reconcileOnce(config) {
   if (probeResult) {
     effectiveHealthStatus = probeResult.healthStatus;
     effectiveLastVerifiedAt = probeResult.lastVerifiedAt;
-    effectiveChecks = probeResult.checks;
+    effectiveChecks = { ...probeResult.checks,
+      ...(state.preparedUnlockPending && { preparedUnlock: state.preparedUnlockPending }) };
     effectiveBlockedReason = probeResult.ok ? null : probeResult.blockedReason;
-    if (config.receiptFile && existsSync(config.receiptFile)) {
+    if (!state.preparedUnlockPending && config.receiptFile && existsSync(config.receiptFile)) {
       const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
       writeJsonAtomic0600(config.receiptFile, {
         ...prevReceipt,
@@ -1060,6 +1069,29 @@ export async function reconcileOnce(config) {
 
   const directive = hbBody.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
+  if (state.preparedUnlockPending) {
+    const pending = state.preparedUnlockPending;
+    if (directive?.action === 'blocked') {
+      return { action: 'blocked', reason: directive.reason, report: initialReport, directive };
+    }
+    const tickVerified = probeResult?.ok && pending.digest === state.archiveDigest &&
+      pending.release === state.ontologyRelease && directive?.action === 'noop' &&
+      directive.reason === 'in_sync' && directive.archiveDigest === pending.digest;
+    const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+    if (canonicalJson(receipt.preparedUnlockPending) !== canonicalJson(pending) || receipt.blockedReason) {
+      return { action: 'blocked', reason: 'prepared unlock receipt changed', report: initialReport, directive };
+    }
+    if (!tickVerified) {
+      const reason = 'foundry_recovery_hold: PREPARED_UNLOCK_TICK_CONFLICT';
+      writeJsonAtomic0600(config.receiptFile, { ...receipt, blockedReason: reason,
+        health: { ...receipt.health, status: 'unhealthy', lastVerifiedAt: null } }, true);
+      return { action: 'blocked', reason, report: initialReport, directive };
+    }
+    delete receipt.preparedUnlockPending;
+    writeJsonAtomic0600(config.receiptFile, { ...receipt, lastVerifiedAt: effectiveLastVerifiedAt,
+      health: { status: 'healthy', checks: effectiveChecks, lastVerifiedAt: effectiveLastVerifiedAt } }, true);
+    return { action: 'noop', reason: directive.reason, report: initialReport, directive };
+  }
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
   }
@@ -1389,6 +1421,7 @@ export async function reconcileOnce(config) {
     let liveOverlay = null;
     let allStepsApplied = false;
     let foundryRecovery = null;
+    let interruptedPreparedSignature;
     let appliedState = null;
     let postReport;
 
@@ -1548,6 +1581,10 @@ export async function reconcileOnce(config) {
             throw new Error('MDNCompany adapter did not return a terminal rollout receipt');
           }
           foundryRecovery = receipt;
+          if (!isRollbackDirective && receipt.reason === 'FOUNDRY_RECOVERY_NOT_VERIFIED' &&
+              step.archiveDigest === directive.archiveDigest && publisherPublicKeys && step.releaseSignature) {
+            interruptedPreparedSignature = recoveryFingerprint(step.releaseSignature);
+          }
           if (receipt.status !== 'recovery_blocked' || !validSha256(receipt.installation?.release)) {
             throw new Error(receipt.reason || 'Foundry recovery requires operator action');
           }
@@ -2280,6 +2317,7 @@ export async function reconcileOnce(config) {
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
         rollback: rollbackSummary,
         ...(foundryRecovery && { foundryDiagnostics: rolloutDiagnostics(foundryRecovery) }),
+        ...(interruptedPreparedSignature && failBlockedReason === preparedRecoveryHold && { interruptedPreparedSignature }),
       };
       const nextFailedTargetDigest = !isRollbackDirective && validSha256(directive.archiveDigest)
         ? directive.archiveDigest
@@ -2471,8 +2509,7 @@ function privateRecoveryPath(path, directory = false) {
   return path;
 }
 
-export async function recoverPreparedOnce(config, { requestFile, approvalTokenFile }) {
-  const request = validatePreparedRecovery(JSON.parse(readFileSync(privateRecoveryPath(requestFile), 'utf8')));
+async function openPreparedCommand(config, request, approvalTokenFile) {
   const { receiptFile, installationId, target, customer, stage, hubUrl, privateKeyPem, publisherPublicKeys } = config;
   if (config.daemon || config.readState || !privateKeyPem || !config.requirePublisherSignature || !publisherPublicKeys ||
       !isAbsolute(config.adapter ?? '') || request.installationId !== installationId || request.target !== target) {
@@ -2489,42 +2526,82 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
   try { writeFileSync(ledgerPath, '', { flag: 'wx', mode: 0o600 }); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   privateRecoveryPath(ledgerPath);
+  const approvalToken = readFileSync(privateRecoveryPath(approvalTokenFile), 'utf8').trim();
   const { DatabaseSync } = await import('node:sqlite');
   const ledger = new DatabaseSync(ledgerPath);
-  const baseUrl = hub.href.replace(/\/$/, '');
+  try { ledger.exec('BEGIN IMMEDIATE'); }
+  catch (error) { ledger.close(); throw error; }
+  return { ledger, baseUrl: hub.href.replace(/\/$/, ''), headers: {
+    'content-type': 'application/json', authorization: `Bearer ${approvalToken}`,
+  } };
+}
+
+async function preparedHubJson(baseUrl, path, headers, body) {
+  const response = await fetch(baseUrl + path, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000),
+    ...(body && { method: 'POST', body: JSON.stringify(body) }) });
+  const expected = body ? 201 : 200;
+  if (response.status !== expected) {
+    await response.body?.cancel();
+    throw new Error(`Hub refused prepared recovery authorization or readback (HTTP ${response.status})`);
+  }
+  return response.json();
+}
+
+function readPreparedRequest(file) {
+  return JSON.parse(readFileSync(privateRecoveryPath(file), 'utf8'));
+}
+
+function preparedAuditPath(receiptFile, requestId) {
+  return receiptFile + '.prepared-recovery-' + requestId + '.json';
+}
+
+export async function recoverPreparedOnce(config, { requestFile, approvalTokenFile }) {
+  const input = readPreparedRequest(requestFile);
+  // Expired requests can repair an already committed audit, never reenter apply.
+  const request = validatePreparedRecovery(input, Math.min(Date.now(), typeof input?.expiresAt === 'string' ? Date.parse(input.expiresAt) - 1 : NaN));
+  const { receiptFile, installationId, target, customer, stage, privateKeyPem, publisherPublicKeys } = config;
+  const { ledger, baseUrl, headers } = await openPreparedCommand(config, request, approvalTokenFile);
   try {
-    ledger.exec('BEGIN IMMEDIATE');
     const heldBytes = readFileSync(receiptFile);
     const heldReceipt = JSON.parse(heldBytes);
     const old = readLocalState(config);
+    const audit = preparedAuditPath(receiptFile, request.requestId);
+    if (heldReceipt.blockedReason === preparedVerifiedHold && heldReceipt.health?.checks?.preparedRecovery?.id === request.requestId) {
+      const prior = readPreparedRequest(audit);
+      const actor = await preparedHubJson(baseUrl, '/api/v1/whoami', headers);
+      if (!actor.permissions?.includes('approve') || actor.id !== prior.actor ||
+          canonicalJson(prior.request) !== canonicalJson(request) ||
+          !['verified_pending_receipt', 'recovered_prepared'].includes(prior.action) ||
+          prior.marker?.signatureSha256 !== request.signatureSha256 ||
+          canonicalJson(prior.marker) !== canonicalJson(heldReceipt.health.checks.preparedRecovery) ||
+          old.ontologyRelease !== request.prepared.release || old.archiveDigest !== request.digest) {
+        throw new Error('Committed prepared recovery audit does not match');
+      }
+      writeJsonAtomic0600(audit, { ...prior, action: 'recovered_prepared', finishedAt: prior.finishedAt ?? new Date().toISOString() }, true);
+      return { action: 'already_recovered_prepared', reason: preparedVerifiedHold };
+    }
+    validatePreparedRecovery(request);
     if (createHash('sha256').update(heldBytes).digest('hex') !== request.receiptSha256 ||
         heldReceipt.blockedReason !== preparedRecoveryHold || heldReceipt.failedTargetDigest !== request.digest ||
+        heldReceipt.health?.checks?.interruptedPreparedSignature !== request.signatureSha256 ||
         old.solution !== preparedRecoveryProduct || old.ontologyRelease !== request.baselineRelease ||
         old.archiveDigest === request.digest) {
       throw new Error('Local receipt does not match the approved inactive prepared recovery');
     }
-    const approvalToken = readFileSync(privateRecoveryPath(approvalTokenFile), 'utf8').trim();
-    const authorization = await fetch(`${baseUrl}/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-recovery`, {
-      method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', authorization: `Bearer ${approvalToken}` },
-      body: JSON.stringify(request), signal: AbortSignal.timeout(15_000),
-    });
-    if (authorization.status !== 201) {
-      await authorization.body?.cancel();
-      throw new Error(`Hub refused prepared recovery authorization (HTTP ${authorization.status})`);
-    }
-    const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer } = await authorization.json();
+    const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer } =
+      await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-recovery`, headers, request);
     if (canonicalJson(approved) !== canonicalJson(request) || typeof actor !== 'string' || !actor ||
         approvedStage !== stage || approvedCustomer !== customer ||
         releaseSignature?.solution !== preparedRecoveryProduct || releaseSignature.kind !== 'solution' ||
-        releaseSignature.archiveDigest !== request.digest || releaseSignature.ociImage ||
+        releaseSignature.archiveDigest !== request.digest || recoveryFingerprint(releaseSignature) !== request.signatureSha256 || releaseSignature.ociImage ||
         releaseSignature.evolve_provenance || Object.keys(releaseSignature.dependencies ?? {}).length) {
       throw new Error('Hub did not authorize the exact signed prepared recovery');
     }
-    const audit = join(parent, basename(receiptFile) + '.prepared-recovery-' + request.requestId + '.json');
     const started = { request, actor, startedAt: new Date().toISOString(),
       originalDiagnostics: rolloutDiagnostics({ diagnostics: heldReceipt.health?.checks?.foundryDiagnostics }) };
     writeFileSync(audit, JSON.stringify({ ...started, status: 'authorized' }), { flag: 'wx', mode: 0o600, flush: true });
     const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-recovery-'));
+    let checkpointWritten = false;
     try {
       const archivePath = await pullAndVerifyArtifact({ baseUrl, installationId, archiveDigest: request.digest,
         artifactPath: `/spoke/v1/artifacts/${request.digest}`, releaseSignature, privateKeyPem, publisherPublicKeys,
@@ -2550,11 +2627,15 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         components: { ...old.components, [preparedRecoveryProduct]: {
           kind: 'solution', version: releaseSignature.solutionVersion, archiveDigest: request.digest,
         } } };
-      const blockedReason = 'foundry_recovery_hold: PREPARED_RECOVERY_VERIFIED';
-      const checks = { ...heldReceipt.health?.checks, preparedRecovery: { id: request.requestId, applied: true } };
+      const blockedReason = preparedVerifiedHold;
+      const marker = { id: request.requestId, applied: true, signatureSha256: request.signatureSha256,
+        installationSha256: recoveryFingerprint(result.installation) };
+      const checks = { ...heldReceipt.health?.checks, preparedRecovery: marker };
+      writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker }, true);
+      checkpointWritten = true;
       writeJsonAtomic0600(receiptFile, buildPersistedReceipt(heldReceipt, result.installation, active, {
         lastVerifiedAt: null, healthStatus: 'unhealthy', checks, blockedReason, failedTargetDigest: null,
-      }));
+      }), true);
       const report = buildFleetReport({ installationId, customer, stage, ...active,
         healthStatus: 'unhealthy', checks, blockedReason, lastVerifiedAt: null, reportedAt: new Date().toISOString(),
         privateKeyPem, keyId: config.keyId ?? 'spoke-default' });
@@ -2562,16 +2643,93 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
         signal: AbortSignal.timeout(15_000),
       }).catch(() => null);
-      return finish({ action: 'recovered_prepared', reason: blockedReason, heartbeatAccepted: heartbeat?.ok === true });
-    } catch {
+      return finish({ action: 'recovered_prepared', reason: blockedReason, heartbeatAccepted: heartbeat?.ok === true }, marker);
+    } catch (error) {
+      if (checkpointWritten) throw error;
       return finish({ action: 'blocked', reason: 'PREPARED_RECOVERY_NOT_VERIFIED' });
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
 
-    function finish(result) {
-      writeJsonAtomic0600(audit, { ...started, ...result, finishedAt: new Date().toISOString() });
+    function finish(result, marker) {
+      writeJsonAtomic0600(audit, { ...started, ...result, ...(marker && { marker }), finishedAt: new Date().toISOString() }, true);
       return result;
+    }
+  } finally {
+    ledger.close();
+  }
+}
+
+export async function unlockPreparedOnce(config, { requestFile, approvalTokenFile }) {
+  const request = validatePreparedUnlock(readPreparedRequest(requestFile));
+  const { receiptFile, installationId, customer, stage, target, privateKeyPem, publisherPublicKeys } = config;
+  const { ledger, baseUrl, headers } = await openPreparedCommand(config, request, approvalTokenFile);
+  try {
+    const heldBytes = readFileSync(receiptFile);
+    const held = JSON.parse(heldBytes);
+    const state = readLocalState(config);
+    const marker = held.health?.checks?.preparedRecovery;
+    if (held.blockedReason !== preparedVerifiedHold ||
+        createHash('sha256').update(heldBytes).digest('hex') !== request.receiptSha256 ||
+        marker?.id !== request.recoveryId || marker.applied !== true ||
+        marker.signatureSha256 !== request.signatureSha256 || marker.installationSha256 !== request.installationSha256 ||
+        state.solution !== preparedRecoveryProduct || state.archiveDigest !== request.digest ||
+        state.ontologyRelease !== request.prepared.release) {
+      throw new Error('Local receipt does not match the verified held recovery');
+    }
+    const recovery = readPreparedRequest(preparedAuditPath(receiptFile, request.recoveryId));
+    if (!['verified_pending_receipt', 'recovered_prepared'].includes(recovery.action) ||
+        recovery.request?.requestId !== request.recoveryId ||
+        ['installationId', 'target', 'digest', 'baselineRelease', 'signatureSha256'].some(key => recovery.request[key] !== request[key]) ||
+        canonicalJson(recovery.request.prepared) !== canonicalJson(request.prepared) ||
+        canonicalJson(recovery.marker) !== canonicalJson(marker)) {
+      throw new Error('Original prepared recovery audit does not match');
+    }
+    const actor = await preparedHubJson(baseUrl, '/api/v1/whoami', headers);
+    if (!actor.permissions?.includes('approve')) throw new Error('Prepared unlock requires Hub approve permission');
+    const releases = await preparedHubJson(baseUrl, '/api/v1/releases?solution=' + preparedRecoveryProduct, headers);
+    const release = releases.find(item => item.archiveDigest === request.digest);
+    const signature = release?.signature;
+    if (!signature || release.recalled || recoveryFingerprint(signature) !== request.signatureSha256 ||
+        signature.solution !== preparedRecoveryProduct || signature.solutionVersion !== state.solutionVersion ||
+        signature.kind !== 'solution' || signature.archiveDigest !== request.digest) {
+      throw new Error('Original signed release is unavailable for prepared unlock');
+    }
+    const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-unlock-'));
+    try {
+      const archivePath = await pullAndVerifyArtifact({ baseUrl, installationId, archiveDigest: request.digest,
+        artifactPath: `/spoke/v1/artifacts/${request.digest}`, releaseSignature: signature, privateKeyPem,
+        publisherPublicKeys, requirePublisherSignature: true, workDir, now: () => new Date() });
+      const env = buildAdapterEnv({ migrationMode: signature.migration?.mode ?? 'maintenance',
+        productName: preparedRecoveryProduct, productVersion: signature.solutionVersion, productKind: 'solution' });
+      const verified = JSON.parse(await runAdapterAsync(config.adapter, ['verify', target, request.digest, archivePath],
+        env, resolveAdapterTimeoutMs(config)));
+      if (verified.protocol !== 'mdn-company-rollout-v1' || verified.status !== 'verified' ||
+          verified.target !== target || verified.digest !== request.digest || !verified.installation?.anchorInstallationId ||
+          recoveryFingerprint(verified.installation) !== request.installationSha256) {
+        throw new Error('Independent recovery readback does not match the held installation');
+      }
+      const http = (config.healthProbes ?? config.probes)?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
+      const health = await runConfiguredProbes({ healthProbes: { http } }, state);
+      if (!health?.ok) throw new Error('Prepared unlock requires passing configured read-only HTTP health probes');
+      validatePreparedUnlock(request);
+      const authorized = await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-unlock`, headers, request);
+      if (authorized.actor !== actor.id || authorized.stage !== stage || authorized.customer !== customer ||
+          canonicalJson(authorized.request) !== canonicalJson(request) || !readFileSync(receiptFile).equals(heldBytes)) {
+        throw new Error('Prepared unlock authorization or held receipt changed');
+      }
+      validatePreparedUnlock(request);
+      const pending = { id: request.requestId, digest: request.digest, release: request.prepared.release };
+      const audit = receiptFile + '.prepared-unlock-' + request.requestId + '.json';
+      writeJsonAtomic0600(audit, { request, actor: actor.id, verifiedAt: health.lastVerifiedAt }, true);
+      writeJsonAtomic0600(receiptFile, {
+        ...held, blockedReason: null, health: { status: 'healthy', lastVerifiedAt: health.lastVerifiedAt, checks: {
+          ...held.health.checks, preparedUnlock: pending,
+        } }, preparedUnlockPending: pending,
+      }, true);
+      return { action: 'prepared_unlock_verified', hubResumeRequired: true };
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
     }
   } finally {
     ledger.close();
@@ -2683,7 +2841,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   process.umask(0o077);
   const flags = parseFlags(process.argv.slice(2));
   const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
-  if (flags['recover-prepared']) {
+  if (flags['unlock-prepared']) {
+    if (flags.once !== true || flags.daemon || flags['recover-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
+    console.log(JSON.stringify(await unlockPreparedOnce(runtimeCfg, {
+      requestFile: flags['unlock-prepared'], approvalTokenFile: flags['approval-token-file'],
+    }), null, 2));
+  } else if (flags['recover-prepared']) {
     if (flags.once !== true || flags.daemon) throw new Error('Prepared recovery requires --once');
     console.log(JSON.stringify(await recoverPreparedOnce(runtimeCfg, {
       requestFile: flags['recover-prepared'], approvalTokenFile: flags['approval-token-file'],

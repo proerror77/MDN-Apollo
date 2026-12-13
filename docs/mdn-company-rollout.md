@@ -95,7 +95,10 @@ Keep the normal Spoke config and signing keys. Create a private JSON request
 owned by the Spoke account in a path with no symlinks. Include these fields:
 
 - `requestId` is a fresh UUID. `installationId` and `target` match the Spoke configuration.
-- `digest` is the desired Apollo archive SHA-256. `receiptSha256` is the SHA-256
+- `digest` is the desired Apollo archive SHA-256. `signatureSha256` is the canonical SHA-256 of the
+  publisher signature envelope recorded by the held Spoke when the signed apply failed.
+  The Hub must have the same fingerprint in its signed heartbeat and current release catalog.
+  Older holds without this evidence are ineligible. `receiptSha256` is the SHA-256
   of the exact local held receipt file, including its original formatting.
 - `baselineRelease` is the old ontology publication independently read back
   and reported by the held Spoke.
@@ -124,5 +127,40 @@ previous activation, uncertain readback, or changed receipt keeps the hold in
 place. The recovery command returns `blocked` for an unverified outcome and
 retains the prior receipt. Local audit captures any available sanitized original
 apply and independent restore diagnostics, along with this attempt's outcome.
-Reprove the original state before filing a fresh request after interruption.
-The normal Node and Rust Spoke loops continue to preserve recovery holds.
+If the process stops after persisting the verified hold, repeat the exact same
+request as the original approver. The command repairs its audit checkpoint
+without calling apply. Run the ordinary Spoke once to send the held heartbeat
+if the Hub did not receive it. The normal Node and Rust Spoke loops preserve
+recovery holds.
+
+### Verify and release a completed recovery hold
+
+Use a separate Node command after the Hub shows the signed verified recovery
+hold for the actual new release. Copy the original recovery's installation,
+target, digest, signature fingerprint, baseline release, and prepared triple
+into a new private request. Set `recoveryId` to the original request ID,
+`requestId` to a fresh UUID, `receiptSha256` to the exact **verified-hold**
+receipt SHA-256, `installationSha256` to the fingerprint in its
+`health.checks.preparedRecovery` marker, and `expiresAt` as above.
+
+```sh
+node spoke.mjs --once --config "$SPOKE_CONFIG" --unlock-prepared "$UNLOCK_REQUEST_FILE" \
+  --approval-token-file "$APPROVAL_TOKEN_FILE"
+```
+
+The existing named Hub `approve` principal authorizes this request. The
+command downloads and checks the original signed archive and calls the
+read-only adapter `verify`, which checks Workshop lineage, Foundry, the active
+gateway and the original installation anchor. Configure at least one
+read-only HTTP health probe in the regular Spoke configuration. The unlock
+checks those HTTP probes before requesting Hub authorization. If the Hub
+committed authorization but the response was lost, retry the exact same
+unexpired request with the same principal. The Hub rechecks the held state
+and returns the existing authorization.
+
+The command releases only the local verified hold. After it returns
+`prepared_unlock_verified`, use the normal Hub resume operation with the
+`operate` principal and run the ordinary Spoke tick. Only a healthy signed
+`noop/in_sync` for the same digest completes the local transition. A
+conflicting directive stops the transition before it can apply or roll back
+an archive.
