@@ -1161,14 +1161,17 @@ export function createApolloHubServer({
           const forward = preparedRecovery[2] === 'forward';
           const now = nowFn();
           const request = (forward ? validatePreparedForward : validatePreparedRecovery)(await readJsonBody(req), now.getTime());
-          if (request.installationId !== decodeURIComponent(preparedRecovery[1]) || !hasDeliverableArtifact(request.digest)) {
+          if (request.installationId !== decodeURIComponent(preparedRecovery[1]) || !hasDeliverableArtifact(request.digest) ||
+              (request.successor && !hasDeliverableArtifact(request.successor.previousDigest))) {
             return sendJson(res, 409, { error: 'Prepared recovery target or artifact mismatch' });
           }
           await registry.recordPreparedRecovery(request, principal.id, { forward, now });
           const current = await registry.statusOne(request.installationId);
           const release = await registry.getRelease(request.digest);
           return sendJson(res, 201, { request, actor: principal.id, stage: current.stage, customer: current.customer,
-            releaseSignature: release?.signature, ...(forward && { firstOnboarding: request.firstOnboarding === true }) });
+            releaseSignature: release?.signature,
+            ...(request.successor && { previousSignature: (await registry.getRelease(request.successor.previousDigest))?.signature }),
+            ...(forward && { firstOnboarding: request.firstOnboarding === true }) });
         }
         const preparedRejection = /^\/api\/v1\/installations\/([^/]+)\/record-prepared-rejection$/.exec(path);
         if (method === 'POST' && preparedRejection) {

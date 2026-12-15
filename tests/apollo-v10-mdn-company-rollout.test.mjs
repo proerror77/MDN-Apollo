@@ -126,7 +126,7 @@ test('MDNCompany VM adapter pins the signed inputs and verifies the scoped Works
       };
     }
     assert.equal(service, 'evaluate_bundle_gate');
-    return { passed: true, bundleDigest: body.bundleDigest };
+    return { passed: true, bundleDigest: body.bundleDigest, policies: modern?.policies };
   };
   const foundry = await listen(foundryHandler);
   const maintenance = await listen((req, body) => {
@@ -421,6 +421,33 @@ if (data.status === 'blocked') process.exitCode = 2;
   modern.pending.push({ ...modern.pending[0], id: randomUUID() });
   await assert.rejects(authorized(), /exactly one prepared installation/);
   modern.pending.pop();
+  const successor = {
+    previousVersion: '0.8.1', version: upgrade.solutionVersion, previousDigest: sha('old'),
+    previousSignatureSha256: sha('old signature'), evaluationPlanDigest: sha('successor plan'),
+    staticEvaluationId: randomUUID(), scenarioEvaluationId: randomUUID(),
+  };
+  const handoff = { ...modernRelease, forward: { ...forward, firstOnboarding:true, successor } };
+  await assert.rejects(run('preflight', handoff), /requires its own evaluated preparation/);
+  modern.pending[0].details = { ...modern.pending[0].details,
+    evaluationGuard: { evaluationPlanDigest: successor.evaluationPlanDigest } };
+  modern.policies = [
+    ['mdn-company-release-gate-v1', 'static_check', successor.staticEvaluationId],
+    ['mdn-company-scenario-eval-suite-v1', 'agent_eval', successor.scenarioEvaluationId],
+  ].map(([policy,evaluatorKind,id]) => ({ policy,status:'passed',evaluation:{
+    policy, evaluatorKind, id, passed:true, bundleDigest: upgrade.bundleDigest, owner, ontology,
+    summary:{planDigest:successor.evaluationPlanDigest}, checks:[{passed:true}],
+  } }));
+  const confirmed = await run('preflight', handoff);
+  assert.deepEqual(confirmed.successor, successor);
+  assert.deepEqual(confirmed.recovery, recovery.prepared);
+  for (const change of [{id:randomUUID()},{bundleDigest:sha('different bundle')},
+    {summary:{planDigest:sha('stale')}},{checks:[{passed:false}]},{owner:'other'}]) {
+    const receipt = modern.policies[1].evaluation;
+    modern.policies[1].evaluation = {...receipt,...change};
+    await assert.rejects(run('apply', handoff), /receipt does not match/);
+    modern.policies[1].evaluation = receipt;
+    assert.equal(active.id, historical.id);
+  }
   const beforeRecovery = phases.length;
   const recoveredPrepared = await authorized();
   assert.equal(recoveredPrepared.status, 'verified');

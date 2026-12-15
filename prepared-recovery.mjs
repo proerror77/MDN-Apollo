@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { compareSemver } from './semver.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
 import { verifyReleaseAttestation } from './signing.mjs';
 import { canonicalJson } from './fleet-report.mjs';
@@ -53,7 +54,7 @@ export function isFirstOnboardingHeldReceipt(receipt, localState) {
 export function validatePreparedRecovery(input, now = Date.now(), { allowFirstOnboarding = false } = {}) {
   const { requestId, installationId, target, digest, receiptSha256, baselineRelease, prepared, expiresAt, signatureSha256, firstOnboarding } = input ?? {};
   const expires = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
-  if ((!allowFirstOnboarding && firstOnboarding !== undefined)
+  if ((!allowFirstOnboarding && (firstOnboarding !== undefined || input?.successor !== undefined))
       || typeof requestId !== 'string' || !uuid.test(requestId) || typeof installationId !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(installationId)
       || typeof target !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(target)
       || ![digest, receiptSha256, baselineRelease, signatureSha256, prepared?.release, prepared?.bundleDigest].every(x => typeof x === 'string' && sha.test(x))
@@ -65,6 +66,37 @@ export function validatePreparedRecovery(input, now = Date.now(), { allowFirstOn
     prepared: { installationId: prepared.installationId, release: prepared.release, bundleDigest: prepared.bundleDigest }, expiresAt };
 }
 
+// Explicitly bound to the uninstalled first-onboarding case. No fallback to an
+// ordinary recovery when a successor field is malformed or unsupported.
+function successorScope(input, request) {
+  const s = input.successor;
+  if (s === undefined) return {};
+  const version = /^(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})$/;
+  if (input.firstOnboarding !== true || !s || typeof s !== 'object' || Array.isArray(s) ||
+      Object.keys(s).length !== 7 ||
+      ![s.previousDigest, s.previousSignatureSha256, s.evaluationPlanDigest].every(x => typeof x === 'string' && sha.test(x)) ||
+      ![s.staticEvaluationId, s.scenarioEvaluationId].every(x => typeof x === 'string' && uuid.test(x)) ||
+      ![s.previousVersion, s.version].every(x => typeof x === 'string' && version.test(x)) ||
+      compareSemver(s.version, s.previousVersion) <= 0 || s.staticEvaluationId === s.scenarioEvaluationId ||
+      s.previousDigest === request.digest || s.previousSignatureSha256 === request.signatureSha256) {
+    throw Object.assign(new Error('Invalid signed prepared successor scope'), { statusCode: 400 });
+  }
+  return { successor: { ...s } };
+}
+
+// During forward authorization and until the independent unlock, the actual
+// desired release must remain the failed one. Only compare the candidate's
+// version using this projection. Never persist it during forward authorization.
+export function successorTarget(entry, request) {
+  const s = request.successor;
+  if (!s) return entry;
+  if (entry.desired?.archiveDigest !== s.previousDigest || entry.failedTargetDigest !== s.previousDigest ||
+      entry.desired.solutionVersion !== s.previousVersion || entry.desired.recalled) {
+    throw Object.assign(new Error('Signed predecessor does not match the held target'), { statusCode: 409 });
+  }
+  return { ...entry, desired: { ...entry.desired, archiveDigest: request.digest, solutionVersion: s.version } };
+}
+
 function validatePreparedScope(input, request) {
   const { anchorInstallationId, customer, stage, firstOnboarding } = input;
   if (typeof anchorInstallationId !== 'string' || !uuid.test(anchorInstallationId) ||
@@ -73,7 +105,7 @@ function validatePreparedScope(input, request) {
       ![customer, stage].every(value => typeof value === 'string' && value.length > 0 && value.length <= 100)) {
     throw Object.assign(new Error('Invalid named prepared forward scope'), { statusCode: 400 });
   }
-  return { anchorInstallationId, customer, stage, ...(firstOnboarding === true && { firstOnboarding: true }) };
+  return { anchorInstallationId, customer, stage, ...successorScope(input, request), ...(firstOnboarding === true && { firstOnboarding: true }) };
 }
 
 export function validatePreparedForward(input, now = Date.now()) {
@@ -93,10 +125,10 @@ export function assertHeldPreparedRecovery(status, request, { forward = false } 
     : status.actual?.ontologyRelease === request.baselineRelease;
   if (!status.paused || !status.signatureVerified || status.blockedReason !== preparedRecoveryHold
       || !baselineMatches || status.actual?.archiveDigest === request.digest
-      || status.desired?.solution !== preparedRecoveryProduct || status.desired.archiveDigest !== request.digest
+      || status.desired?.solution !== preparedRecoveryProduct || status.desired.archiveDigest !== (request.successor?.previousDigest ?? request.digest)
       || status.desired.recalled || (forward && (status.customer !== request.customer || status.stage !== request.stage)) ||
       (!forward || status.healthChecks?.interruptedPreparedSignature != null) &&
-        status.healthChecks?.interruptedPreparedSignature !== request.signatureSha256) {
+        status.healthChecks?.interruptedPreparedSignature !== (request.successor?.previousSignatureSha256 ?? request.signatureSha256)) {
     throw Object.assign(new Error('Installation does not match the held prepared recovery request'), { statusCode: 409 });
   }
 }
@@ -107,7 +139,7 @@ export function validatePreparedUnlock(input, now = Date.now()) {
   const { recoveryId, installationSha256, ...base } = input ?? {};
   const hasScope = base.anchorInstallationId !== undefined;
   const request = validatePreparedRecovery(base, now, { allowFirstOnboarding: hasScope });
-  if (typeof recoveryId !== 'string' || !uuid.test(recoveryId) || recoveryId === request.requestId ||
+  if ((!hasScope && base.successor !== undefined) || typeof recoveryId !== 'string' || !uuid.test(recoveryId) || recoveryId === request.requestId ||
       typeof installationSha256 !== 'string' || !sha.test(installationSha256)) {
     throw Object.assign(new Error('Invalid prepared unlock binding'), { statusCode: 400 });
   }
@@ -118,6 +150,10 @@ export function validatePreparedUnlock(input, now = Date.now()) {
 export function assertPreparedUnlock(status, request, recovery) {
   const marker = status.healthChecks?.preparedRecovery;
   const forwardScope = recovery?.anchorInstallationId !== undefined;
+  if (canonicalJson(recovery?.successor ?? null) !== canonicalJson(request.successor ?? null) ||
+      (request.successor && marker?.successorSha256 !== recoveryFingerprint(request.successor))) {
+    throw Object.assign(new Error('Signed successor authorization changed'), { statusCode: 409 });
+  }
   if (forwardScope && (marker?.anchorInstallationId !== recovery.anchorInstallationId ||
       request.anchorInstallationId !== recovery.anchorInstallationId ||
       Boolean(marker?.firstOnboarding) !== Boolean(recovery.firstOnboarding) ||

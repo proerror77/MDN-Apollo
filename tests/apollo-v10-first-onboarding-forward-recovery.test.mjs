@@ -120,7 +120,7 @@ async function createHubFixture(t, dir, backend) {
 // 1. Happy path + Report 2 HTTP health probes + expired unlock reconfirmation + restart + healthy polling
 //    across BOTH Node Spoke & compiled Rust Spoke, and BOTH SQLite & PostgreSQL 17.
 for (const backend of ['SQLite', 'PostgreSQL']) {
-  for (const flavor of ['node', 'rust']) {
+  for (const flavor of ['node', 'rust', 'node-successor']) {
     test(`first-onboarding paused forward recovery + read-only HTTP health probes + reconfirm + restart (${flavor}, ${backend})`, {
       skip: (backend === 'PostgreSQL' && !databaseUrl && 'APOLLO_TEST_DATABASE_URL not set')
         || (flavor === 'rust' && !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found'),
@@ -132,6 +132,18 @@ for (const backend of ['SQLite', 'PostgreSQL']) {
 
       const bytes = Buffer.from(`first-onboarding signed archive ${flavor} ${backend}`);
       const digest = sha(bytes);
+      const useSuccessor = flavor === 'node-successor';
+      const version = useSuccessor ? '0.8.4' : '0.8.3';
+      const previousBytes = Buffer.from('original held archive');
+      const previousDigest = useSuccessor ? sha(previousBytes) : digest;
+      const previousSignature = signReleaseAttestation({
+        solution, solutionVersion: '0.8.3', archiveDigest: previousDigest, channel: 'release', kind: 'solution',
+        migration: { mode: 'maintenance', reversible: true },
+      }, env.publisher.privateKey, 'publisher');
+      if (useSuccessor) {
+        assert.equal((await env.call('/api/v1/artifacts/' + previousDigest, 'PUT', previousBytes)).status, 201);
+        assert.equal((await env.call('/api/v1/releases', 'POST', {signatureEnvelope:previousSignature})).status, 201);
+      }
       const baselineRelease = sha('live-resident-0.8.1-release');
       const candidateRelease = sha('unique-prepared-0.8.3-release');
       const installationId = `mdn-company-fo-${flavor}`;
@@ -148,13 +160,13 @@ for (const backend of ['SQLite', 'PostgreSQL']) {
 
       assert.equal((await env.call('/api/v1/artifacts/' + digest, 'PUT', bytes)).status, 201);
       const signatureEnvelope = signReleaseAttestation({
-        solution, solutionVersion: '0.8.3', archiveDigest: digest, channel: 'release', kind: 'solution',
+        solution, solutionVersion: version, archiveDigest: digest, channel: 'release', kind: 'solution',
         migration: { mode: 'maintenance', reversible: true },
       }, env.publisher.privateKey, 'publisher');
       assert.equal((await env.call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
       assert.equal((await env.call('/api/v1/installations', 'POST', {
         installationId, customer, stage, channel: 'release', desiredSolution: solution,
-        desiredSolutionVersion: '0.8.3', desiredArchiveDigest: digest, publicKeyPem: env.key.publicKey,
+        desiredSolutionVersion: '0.8.3', desiredArchiveDigest: previousDigest, publicKeyPem: env.key.publicKey,
       })).status, 201);
 
       // Realistic first-onboarding hold (NO prior release anywhere on Hub or Spoke!)
@@ -173,7 +185,7 @@ for (const backend of ['SQLite', 'PostgreSQL']) {
         lastVerifiedAt: null,
         health: { status: 'unhealthy', lastVerifiedAt: null, checks: holdChecks },
         blockedReason: preparedRecoveryHold,
-        failedTargetDigest: digest,
+        failedTargetDigest: previousDigest,
       }), { mode: 0o600 });
       const heldBytes = readFileSync(receiptFile);
 
@@ -236,12 +248,13 @@ console.log(JSON.stringify({
   protocol: 'mdn-company-rollout-v1',
   target: targetArg,
   digest: digestArg,
-  status: 'verified',
+  status: op === 'preflight' ? 'ready' : 'verified',
+  successor: fwd?.successor,
   recovery: prep,
   installation: {
     anchorInstallationId: ${JSON.stringify(anchorInstallationId)},
     release: prep.release,
-    resident: { version: '0.8.3' },
+    resident: { version: ${JSON.stringify(version)} },
     workshop: { id: prep.installationId, bundleDigest: prep.bundleDigest },
   },
 }));
@@ -283,6 +296,10 @@ console.log(JSON.stringify({
         receiptSha256: sha(heldBytes),
         baselineRelease,
         firstOnboarding: true,
+        ...(useSuccessor && { successor: {
+          previousDigest, previousVersion:'0.8.3', version, previousSignatureSha256:recoveryFingerprint(previousSignature),
+          evaluationPlanDigest:sha('new-plan'), staticEvaluationId:randomUUID(), scenarioEvaluationId:randomUUID(),
+        } }),
         prepared,
         signatureSha256: recoveryFingerprint(signatureEnvelope),
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -298,6 +315,16 @@ console.log(JSON.stringify({
         MDN_PREPARED_RECOVERY: 'leaked-parent-sentinel',
       };
 
+      if (useSuccessor) {
+        const path = endpoint + '/authorize-prepared-forward';
+        for (const patch of [{ previousSignatureSha256: sha('wrong') }, { previousDigest:sha('other') },
+          { version:'0.8.3' }, { version:'0.8.5' }, { scenarioEvaluationId:request.successor.staticEvaluationId }]) {
+          const rejected = await env.call(path, 'POST', { ...request, successor:{ ...request.successor, ...patch } }, env.approver);
+          assert.ok(rejected.status >= 400, JSON.stringify(rejected));
+        }
+        assert.equal((await env.call(endpoint)).data.desired.archiveDigest, previousDigest);
+        assert.deepEqual(readFileSync(receiptFile), heldBytes);
+      }
       // Execute first-onboarding --forward-prepared!
       const forwardOut = JSON.parse((await execSpoke([
         '--once', '--config', configFile, '--forward-prepared', requestFile, '--approval-token-file', tokenFile,
@@ -307,7 +334,7 @@ console.log(JSON.stringify({
       assert.equal(forwardOut.heartbeatAccepted, true);
 
       // Exactly ONE apply call!
-      assert.deepEqual(readFileSync(callsFile, 'utf8').trim().split('\n'), ['apply']);
+      assert.deepEqual(readFileSync(callsFile, 'utf8').trim().split('\n'), useSuccessor ? ['preflight','apply'] : ['apply']);
 
       // Original failed receipt preserved byte-for-byte in local forward audit!
       const auditPath = `${receiptFile}.prepared-forward-${request.requestId}.json`;
@@ -329,6 +356,8 @@ console.log(JSON.stringify({
       assert.equal(afterForwardStatus.paused, true);
       assert.equal(afterForwardStatus.actual.ontologyRelease, candidateRelease);
       assert.equal(afterForwardStatus.actual.archiveDigest, digest);
+      assert.equal(afterForwardStatus.desired.archiveDigest, previousDigest);
+      if (useSuccessor) assert.equal(afterForwardStatus.failedTargetDigest, previousDigest);
 
       const authEvents = (await env.call(`/api/v1/events?installationId=${installationId}`)).data
         .filter(e => e.kind === 'prepared_forward_authorized');
@@ -348,13 +377,18 @@ console.log(JSON.stringify({
       const unlockFile = join(dir, 'unlock-request.json');
 
       // Negative unlock: dropping firstOnboarding: true MUST be rejected fail-closed!
+      if (useSuccessor) {
+        const altered = { ...unlockRequest, successor: { ...request.successor, staticEvaluationId: randomUUID() } };
+        assert.equal((await env.call(endpoint+'/authorize-prepared-unlock','POST',altered,env.approver)).status,409);
+        assert.equal((await env.call(endpoint)).data.desired.archiveDigest,previousDigest);
+      }
       const droppedFoUnlock = { ...unlockRequest };
       delete droppedFoUnlock.firstOnboarding;
       writeFileSync(unlockFile, JSON.stringify(droppedFoUnlock), { mode: 0o600 });
       await assert.rejects(execSpoke([
         '--once', '--config', configFile, '--unlock-prepared', unlockFile, '--approval-token-file', tokenFile,
-      ], dirtyEnv), /Original prepared recovery audit does not match/);
-      assert.equal((await env.call(endpoint + '/authorize-prepared-unlock', 'POST', droppedFoUnlock, env.approver)).status, 409);
+      ], dirtyEnv), useSuccessor ? /Invalid signed prepared successor scope/ : /Original prepared recovery audit does not match/);
+      assert.equal((await env.call(endpoint + '/authorize-prepared-unlock', 'POST', droppedFoUnlock, env.approver)).status, useSuccessor ? 400 : 409);
 
       // Report 2 probe test 1: missing healthProbes.http (even with passing command probe) BLOCKS --unlock-prepared!
       writeFileSync(unlockFile, JSON.stringify(unlockRequest), { mode: 0o600 });
@@ -391,6 +425,7 @@ console.log(JSON.stringify({
       const unlockOut = JSON.parse((await execSpoke([
         '--once', '--config', configFile, '--unlock-prepared', unlockFile, '--approval-token-file', tokenFile,
       ], dirtyEnv)).stdout);
+      assert.equal((await env.call(endpoint)).data.desired.archiveDigest,digest);
       assert.deepEqual(unlockOut, { action: 'prepared_unlock_verified', hubResumeRequired: true });
       assert.equal(JSON.parse(readFileSync(receiptFile, 'utf8')).blockedReason, preparedUnlockFence);
 

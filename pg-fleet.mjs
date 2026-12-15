@@ -1,6 +1,6 @@
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
   preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
-  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
+  samePreparedUnlock, successorTarget, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
@@ -1606,6 +1606,15 @@ export class PgFleetRegistry {
             recoveryFingerprint(preparedResumeRequest(existing)) === recoveryFingerprint(request)) return;
         throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
       }
+      if (request.successor) {
+        const { previousVersion, previousDigest, version } = request.successor;
+        const changed = (await client.query(`UPDATE ${this._t('fleet_installations')}
+          SET desired_solution_version=$1, desired_archive_digest=$2, updated_at=NOW()
+          WHERE installation_id=$3 AND paused=TRUE AND desired_solution_version=$4
+            AND desired_archive_digest=$5 AND failed_target_digest=$5`,
+          [version, request.digest, installationId, previousVersion, previousDigest])).rowCount;
+        if (changed !== 1) throw Object.assign(new Error('Held predecessor changed before unlock'), { statusCode: 409 });
+      }
       await this._emitEvent(client, events, installationId, kind, { ...request, holdPauseReason }, actor);
     });
   }
@@ -1738,7 +1747,11 @@ export class PgFleetRegistry {
     const entry = await this.statusOne(installationId, client);
     const prepared = options.preparedRecovery ?? options.preparedUnlock ?? options.preparedResume ?? options.preparedCompletion;
     if (options.preparedRecovery) assertHeldPreparedRecovery(entry, options.preparedRecovery, { forward: options.forward });
-    else if (options.preparedUnlock) assertPreparedUnlock(entry, options.preparedUnlock, options.priorRecovery);
+    else if (options.preparedUnlock) {
+      const projected = prepared.successor && entry.desired.archiveDigest !== prepared.digest
+        ? successorTarget(entry, prepared) : entry;
+      assertPreparedUnlock(projected, options.preparedUnlock, options.priorRecovery);
+    }
     else if (options.preparedResume) assertPreparedResume(entry, options.preparedResume);
     else if (options.preparedCompletion && !samePreparedUnlock(entry, options.preparedCompletion)) {
       throw Object.assign(new Error('Prepared completion scope changed'), { statusCode: 409 });
@@ -1760,7 +1773,21 @@ export class PgFleetRegistry {
       const catalogRelease = await this.getRelease(digest, client);
       if (prepared) {
         const keys = await this.getActivePublisherKeyring(client);
-        assertPreparedRelease(entry, catalogRelease, prepared, keys[catalogRelease?.signature?.signature?.keyId]
+        const successor = prepared.successor;
+        if (successor) {
+          const previous = await this.getRelease(successor.previousDigest, client);
+          if (!previous || await this._getActiveRecall(successor.previousDigest, client) ||
+              (previous.signature?.signature?.keyId && await this._isPublisherKeyRevoked(previous.signature.signature.keyId, client))) {
+            throw new Error('Signed predecessor is missing, recalled or revoked');
+          }
+          assertPreparedRelease({ ...entry, desired: { ...entry.desired, solutionVersion: successor.previousVersion } },
+            previous, { digest: successor.previousDigest, signatureSha256: successor.previousSignatureSha256 },
+            keys[previous.signature?.signature?.keyId] ? keys : this.publisherPublicKeys);
+        }
+        const target = options.preparedRecovery ? successorTarget(entry, prepared) :
+          (options.preparedUnlock && successor && entry.desired.archiveDigest !== prepared.digest
+            ? successorTarget(entry, prepared) : entry);
+        assertPreparedRelease(target, catalogRelease, prepared, keys[catalogRelease?.signature?.signature?.keyId]
           ? keys : this.publisherPublicKeys);
       }
       if (this.requireSignature && (!catalogRelease || !catalogRelease.signed)) {

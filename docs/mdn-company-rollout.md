@@ -152,6 +152,49 @@ without calling apply. Run the ordinary Spoke once to send the held heartbeat
 if the Hub did not receive it. The normal Node and Rust Spoke loops preserve
 recovery holds.
 
+### Signed successor for an uninstalled, held first onboarding
+
+Use the Node Spoke and matching updated Hub and Foundry adapter. The original
+first-onboarding constraints still apply. Publish both signed Solution artifacts
+to the same trusted catalog and keep the failed version as the paused desired
+target. Never rewrite the original held receipt. Archive the previous preparation
+through its independently authorized maintenance workflow and prepare exactly
+one successor against the approved baseline. Run fresh static and scenario
+evaluations for that bundle before requesting forward approval.
+
+Use the existing named `--forward-prepared` command with `firstOnboarding: true`.
+The outer `digest`, `signatureSha256` and `prepared` refer to the new artifact.
+Include this additional object in both the forward request and the separate
+`--unlock-prepared` request, replacing the placeholders with actual evidence.
+
+```json
+{
+  "successor": {
+    "previousDigest": "<held archive SHA-256>",
+    "previousSignatureSha256": "<original canonical envelope SHA-256>",
+    "previousVersion": "0.8.3",
+    "version": "0.8.4",
+    "evaluationPlanDigest": "<successor evaluation plan SHA-256>",
+    "staticEvaluationId": "<new static_check UUID>",
+    "scenarioEvaluationId": "<new agent_eval UUID>"
+  }
+}
+```
+
+The version must increase. Both envelopes must pass publisher trust, recall,
+and identity checks. The Spoke downloads and verifies both archives. Its
+read-only adapter preflight must echo the exact preparation and successor
+scope after reading both passing gate receipts from the maintenance endpoint.
+Missing evidence or an older adapter blocks activation. A failure before apply
+can retry the same unexpired request. After apply starts, retries only verify
+the result. Preserve the local forward audit with the original receipt bytes.
+
+After successful activation the signed verified hold reports the new actual
+release while desired remains unchanged. The separate named unlock checks the
+recovery and health evidence again and atomically advances desired within the
+unlock authorization transaction. The installation remains paused through the
+usual fenced tick and named resume. Never substitute an ordinary resume.
+
 ### Verify and release a completed recovery hold
 
 Use a separate Node command after the local recovery audit is finalized and
