@@ -176,12 +176,12 @@ export async function startSlotRouter({
         waiters[slot].add(finish);
       });
     },
-    async close() {
+    async close({ graceful = false } = {}) {
       if (!server.listening) return;
       ready = false;
       const closed = once(server, 'close');
       server.close();
-      server.closeAllConnections();
+      if (!graceful) server.closeAllConnections();
       await closed;
     },
   };
