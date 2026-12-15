@@ -89,11 +89,12 @@ async function transfer(router, from, to, ops, timeoutMs) {
     return { fromDigest, toDigest };
   };
   let source, target;
-  const confirm = async () => {
+  // Keep this as the last I/O before each forward mutation and success.
+  // Probes, lease inspection and HTTP draining can outlive an approval.
+  const confirm = async expectedSlot => {
     const state = await gate();
     requireMatch(state.fromDigest === source && state.toDigest === target, 'Approved release changed');
-    await checkBackend(to, target);
-    checkRoute(from);
+    checkRoute(expectedSlot);
   };
   const recovery = cause => {
     held.add(router);
@@ -105,7 +106,8 @@ async function transfer(router, from, to, ops, timeoutMs) {
     ({ fromDigest: source, toDigest: target } = await gate());
     await checkBackend(from, source);
     await checkLive(from, source);
-    await confirm();
+    await checkBackend(to, target);
+    await confirm(from);
   } catch (cause) {
     throw error('CUTOVER_BLOCKED', 'Preflight failed before handoff', cause);
   }
@@ -146,18 +148,22 @@ async function transfer(router, from, to, ops, timeoutMs) {
 
   let drained;
   try {
-    await confirm();
+    await checkBackend(to, target);
     const idle = await workers();
     requireMatch(Array.isArray(idle) && idle.length === 0, 'Prior consumer still present');
+    await confirm(from);
     candidateStarted = await mutate('start', to, target);
     requireMatch(candidateStarted, 'Candidate start refused');
-    await confirm();
+    await checkBackend(to, target);
     requireMatch(oneWorker(await workers(), to, target), 'Candidate is not the sole consumer');
+    await confirm(from);
     await switchRoute(to, from);
     switched = true;
     await checkLive(to, target);
+    await confirm(to);
     drained = await drain(from);
     await checkLive(to, target);
+    await confirm(to);
   } catch (cause) {
     if (uncertain) throw recovery(cause);
     try {

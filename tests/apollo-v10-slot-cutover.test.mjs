@@ -149,6 +149,43 @@ test('rechecks immutable approval after leases drain and restores on a definitiv
   }
 });
 
+test('a hold raised by the last candidate worker check prevents route publication', async () => {
+  const { state, options, events, ops } = fixture();
+  const workers = ops.workers;
+  ops.workers = async () => {
+    const snapshot = await workers();
+    if (snapshot[0]?.slot === 'green') state.gate.hold = true;
+    return snapshot;
+  };
+  await assert.rejects(cutover(options), { code: 'CUTOVER_ROLLED_BACK' });
+  assert.deepEqual(events, ['stop blue', 'finished 2', 'start green', 'stop green', 'finished 0', 'start blue']);
+  assert.equal(state.active, 'blue');
+  assert.deepEqual(state.consumers, [worker('blue')]);
+});
+
+test('revocation during routed readback or drain restores the approved source before reporting', async () => {
+  for (const phase of ['readback', 'drain', 'final']) {
+    const { state, options, events, ops, router } = fixture();
+    const drain = router.drain;
+    router.drain = async (...args) => {
+      if (phase === 'drain') state.gate.hold = true;
+      return drain(...args);
+    };
+    ops.readback = async () => {
+      if (state.active === 'green') {
+        if (phase === 'readback') state.gate.authorized = false;
+        if (phase === 'final' && events.includes('drain blue')) state.gate.toDigest = 'c'.repeat(64);
+      }
+      return ready(state.active);
+    };
+    await assert.rejects(cutover(options), { code: 'CUTOVER_ROLLED_BACK' });
+    assert.equal(events.includes('drain blue'), phase !== 'readback');
+    assert.deepEqual(events.slice(-4), ['route blue', 'stop green', 'finished 0', 'start blue']);
+    assert.equal(state.active, 'blue');
+    assert.deepEqual(state.consumers, [worker('blue')]);
+  }
+});
+
 test('readback mismatch restores routing and drains candidate leases before restarting the old worker', async () => {
   const { state, options, events, ops } = fixture();
   ops.readback = async () => {
