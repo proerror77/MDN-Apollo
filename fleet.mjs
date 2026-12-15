@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
   preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
-  samePreparedUnlock, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
+  samePreparedUnlock, successorTarget, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
 // Hub Fleet Registry for multi-customer MDN Apollo control plane (D1–v0.8).
 // Tracks desired vs actual versions, multi-product release catalog (including MDN-Agents & OCI images)
@@ -1598,6 +1598,15 @@ export class FleetRegistry {
             recoveryFingerprint(preparedResumeRequest(existing)) === recoveryFingerprint(request)) return;
         throw Object.assign(new Error('Prepared unlock authorization changed'), { statusCode: 409 });
       }
+      if (request.successor) {
+        const { previousVersion, previousDigest, version } = request.successor;
+        const changed = this.db.prepare(`UPDATE fleet_installations
+          SET desired_solution_version=?, desired_archive_digest=?, updated_at=CURRENT_TIMESTAMP
+          WHERE installation_id=? AND paused=1 AND desired_solution_version=?
+            AND desired_archive_digest=? AND failed_target_digest=?`)
+          .run(version, request.digest, installationId, previousVersion, previousDigest, previousDigest).changes;
+        if (changed !== 1) throw Object.assign(new Error('Held predecessor changed before unlock'), { statusCode: 409 });
+      }
       this._emitEvent(installationId, kind, { ...request, holdPauseReason }, actor);
     });
   }
@@ -1721,7 +1730,11 @@ export class FleetRegistry {
     const entry = this.statusOne(installationId);
     const prepared = options.preparedRecovery ?? options.preparedUnlock ?? options.preparedResume ?? options.preparedCompletion;
     if (options.preparedRecovery) assertHeldPreparedRecovery(entry, options.preparedRecovery, { forward: options.forward });
-    else if (options.preparedUnlock) assertPreparedUnlock(entry, options.preparedUnlock, options.priorRecovery);
+    else if (options.preparedUnlock) {
+      const projected = prepared.successor && entry.desired.archiveDigest !== prepared.digest
+        ? successorTarget(entry, prepared) : entry;
+      assertPreparedUnlock(projected, options.preparedUnlock, options.priorRecovery);
+    }
     else if (options.preparedResume) assertPreparedResume(entry, options.preparedResume);
     else if (options.preparedCompletion && !samePreparedUnlock(entry, options.preparedCompletion)) {
       throw Object.assign(new Error('Prepared completion scope changed'), { statusCode: 409 });
@@ -1749,7 +1762,21 @@ export class FleetRegistry {
       const catalogRelease = this.getRelease(digest);
       if (prepared) {
         const keys = this.getActivePublisherKeyring();
-        assertPreparedRelease(entry, catalogRelease, prepared, keys[catalogRelease?.signature?.signature?.keyId]
+        const successor = prepared.successor;
+        if (successor) {
+          const previous = this.getRelease(successor.previousDigest);
+          if (!previous || this._getActiveRecall(successor.previousDigest) ||
+              (previous.signature?.signature?.keyId && this._isPublisherKeyRevoked(previous.signature.signature.keyId))) {
+            throw new Error('Signed predecessor is missing, recalled or revoked');
+          }
+          assertPreparedRelease({ ...entry, desired: { ...entry.desired, solutionVersion: successor.previousVersion } },
+            previous, { digest: successor.previousDigest, signatureSha256: successor.previousSignatureSha256 },
+            keys[previous.signature?.signature?.keyId] ? keys : this.publisherPublicKeys);
+        }
+        const target = options.preparedRecovery ? successorTarget(entry, prepared) :
+          (options.preparedUnlock && successor && entry.desired.archiveDigest !== prepared.digest
+            ? successorTarget(entry, prepared) : entry);
+        assertPreparedRelease(target, catalogRelease, prepared, keys[catalogRelease?.signature?.signature?.keyId]
           ? keys : this.publisherPublicKeys);
       }
       if (this.requireSignature && (!catalogRelease || !catalogRelease.signed)) {

@@ -2566,6 +2566,22 @@ function validateHistoricalRequest(validate, input) {
   return validate(input, Math.min(Date.now(), typeof input?.expiresAt === 'string' ? Date.parse(input.expiresAt) - 1 : NaN));
 }
 
+function requirePredecessorSignature(successor, signature) {
+  if (signature?.solution !== preparedRecoveryProduct || signature.kind !== 'solution' ||
+      signature.solutionVersion !== successor.previousVersion || signature.archiveDigest !== successor.previousDigest ||
+      recoveryFingerprint(signature) !== successor.previousSignatureSha256 || signature.ociImage ||
+      signature.evolve_provenance || Object.keys(signature.dependencies ?? {}).length) {
+    throw new Error('Original signed predecessor identity mismatch');
+  }
+}
+
+async function verifyPredecessorBytes(successor, signature, options) {
+  requirePredecessorSignature(successor, signature);
+  await pullAndVerifyArtifact({ ...options, archiveDigest: successor.previousDigest,
+    artifactPath: `/spoke/v1/artifacts/${successor.previousDigest}`, releaseSignature: signature,
+    requirePublisherSignature: true, now: () => new Date() });
+}
+
 export async function recoverPreparedOnce(config, { requestFile, approvalTokenFile, forward = false }) {
   const input = readPreparedRequest(requestFile);
   // Expired requests can repair an already committed audit, never reenter apply.
@@ -2601,9 +2617,9 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       ? isFirstOnboardingHeldReceipt(heldReceipt, old)
       : old.ontologyRelease === request.baselineRelease;
     if (createHash('sha256').update(heldBytes).digest('hex') !== request.receiptSha256 ||
-        heldReceipt.blockedReason !== preparedRecoveryHold || heldReceipt.failedTargetDigest !== request.digest ||
+        heldReceipt.blockedReason !== preparedRecoveryHold || heldReceipt.failedTargetDigest !== (request.successor?.previousDigest ?? request.digest) ||
         ((!forward || heldReceipt.health?.checks?.interruptedPreparedSignature != null) &&
-          heldReceipt.health?.checks?.interruptedPreparedSignature !== request.signatureSha256) ||
+          heldReceipt.health?.checks?.interruptedPreparedSignature !== (request.successor?.previousSignatureSha256 ?? request.signatureSha256)) ||
         (forward && heldReceipt.installation?.anchorInstallationId != null &&
           heldReceipt.installation.anchorInstallationId !== request.anchorInstallationId) ||
         old.solution !== preparedRecoveryProduct || !localBaselineMatches ||
@@ -2611,7 +2627,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       throw new Error('Local receipt does not match the approved inactive prepared recovery');
     }
     const authorize = async () => {
-      const { request: approved, actor, releaseSignature, stage: approvedStage, customer: approvedCustomer,
+      const { request: approved, actor, releaseSignature, previousSignature, stage: approvedStage, customer: approvedCustomer,
         firstOnboarding: approvedFirstOnboarding } =
         await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-${forward ? 'forward' : 'recovery'}`, headers, request);
       if (canonicalJson(approved) !== canonicalJson(request) || !isNamedApprovalActor(actor) ||
@@ -2622,9 +2638,13 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
           releaseSignature.evolve_provenance || Object.keys(releaseSignature.dependencies ?? {}).length) {
         throw new Error('Hub did not authorize the exact signed prepared recovery');
       }
-      return { actor, releaseSignature };
+      if (request.successor) {
+        requirePredecessorSignature(request.successor, previousSignature);
+        if (releaseSignature.solutionVersion !== request.successor.version) throw new Error('Wrong successor version');
+      }
+      return { actor, releaseSignature, previousSignature };
     };
-    const { actor, releaseSignature } = await authorize();
+    const { actor, releaseSignature, previousSignature } = await authorize();
     const prior = forward && existsSync(audit) ? readPreparedRequest(audit) : null;
     if (prior && (prior.actor !== actor || canonicalJson(prior.request) !== canonicalJson(request) ||
         prior.heldReceiptBase64 !== heldBytes.toString('base64'))) {
@@ -2643,6 +2663,9 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       const archivePath = await pullAndVerifyArtifact({ baseUrl, installationId, archiveDigest: request.digest,
         artifactPath: `/spoke/v1/artifacts/${request.digest}`, releaseSignature, privateKeyPem, publisherPublicKeys,
         requirePublisherSignature: true, workDir, now: () => new Date() });
+      if (request.successor) {
+        await verifyPredecessorBytes(request.successor, previousSignature, { baseUrl, installationId, privateKeyPem, publisherPublicKeys, workDir });
+      }
       validate(request);
       if (forward) await authorize();
       if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed before recovery');
@@ -2650,6 +2673,20 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         productName: preparedRecoveryProduct, productVersion: releaseSignature.solutionVersion, productKind: 'solution' });
       if (!readbackOnly) {
         if (forward) {
+          if (request.successor) {
+            // An older adapter cannot silently ignore the extra approval scope.
+            const proof = JSON.parse(await runAdapterAsync(config.adapter,
+              ['preflight', target, request.digest, archivePath],
+              { ...env, MDN_PREPARED_FORWARD: JSON.stringify(request) }, resolveAdapterTimeoutMs(config)));
+            if (proof?.protocol !== 'mdn-company-rollout-v1' || proof.target !== target || proof.digest !== request.digest ||
+                proof.status !== 'ready' || canonicalJson(proof.successor ?? null) !== canonicalJson(request.successor) ||
+                canonicalJson(proof.recovery ?? null) !== canonicalJson(request.prepared)) {
+              throw new Error('Prepared successor evaluation preflight did not match');
+            }
+            validate(request);
+            await authorize();
+            if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed after successor preflight');
+          }
           writeJsonAtomic0600(audit, { ...started, status: 'apply_started' }, true);
           applyStarted = true;
           env.MDN_PREPARED_FORWARD = JSON.stringify(request);
@@ -2683,6 +2720,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         } } };
       const blockedReason = preparedVerifiedHold;
       const marker = { id: request.requestId, applied: true, signatureSha256: request.signatureSha256,
+        ...(request.successor && { successorSha256: recoveryFingerprint(request.successor) }),
         ...(forward && { anchorInstallationId: request.anchorInstallationId }),
         ...(firstOnboarding && { firstOnboarding: true }),
         installationSha256: recoveryFingerprint(result.installation) };
@@ -2768,6 +2806,8 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         recovery.request?.requestId !== request.recoveryId ||
         ['installationId', 'target', 'digest', 'baselineRelease', 'signatureSha256'].some(key => recovery.request[key] !== request[key]) ||
         canonicalJson(recovery.request.prepared) !== canonicalJson(request.prepared) ||
+        canonicalJson(recovery.request.successor ?? null) !== canonicalJson(request.successor ?? null) ||
+        (request.successor && marker.successorSha256 !== recoveryFingerprint(request.successor)) ||
         recovery.request.anchorInstallationId !== marker.anchorInstallationId ||
         request.anchorInstallationId !== marker.anchorInstallationId ||
         Boolean(recovery.request.firstOnboarding) !== Boolean(marker.firstOnboarding) ||
@@ -2790,6 +2830,11 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
     }
     const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-unlock-'));
     try {
+      if (request.successor) {
+        const previous = releases.find(item => item.archiveDigest === request.successor.previousDigest);
+        if (!previous || previous.recalled) throw new Error('Original signed predecessor unavailable');
+        await verifyPredecessorBytes(request.successor, previous.signature, { baseUrl, installationId, privateKeyPem, publisherPublicKeys, workDir });
+      }
       const archivePath = await pullAndVerifyArtifact({ baseUrl, installationId, archiveDigest: request.digest,
         artifactPath: `/spoke/v1/artifacts/${request.digest}`, releaseSignature: signature, privateKeyPem,
         publisherPublicKeys, requirePublisherSignature: true, workDir, now: () => new Date() });

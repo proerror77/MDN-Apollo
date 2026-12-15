@@ -530,6 +530,24 @@ async function preserveConflict(config, api, input, receipt, resolved) {
   }
 }
 
+export function requireSuccessorGate(gate, row, successor) {
+  requireMatch(row.details?.evaluationGuard?.evaluationPlanDigest === successor.evaluationPlanDigest &&
+    gate.passed === true && gate.bundleDigest === row.bundleDigest && Array.isArray(gate.policies),
+  'Signed successor requires its own evaluated preparation');
+  for (const [policy, kind, id] of [
+    ['mdn-company-release-gate-v1', 'static_check', successor.staticEvaluationId],
+    ['mdn-company-scenario-eval-suite-v1', 'agent_eval', successor.scenarioEvaluationId],
+  ]) {
+    const matches = gate.policies.filter(p => p.policy === policy);
+    const e = matches[0]?.evaluation;
+    requireMatch(matches.length === 1 && matches[0].status === 'passed' && e?.passed === true &&
+      e.id === id && e.policy === policy && e.evaluatorKind === kind && e.bundleDigest === row.bundleDigest &&
+      e.owner === row.owner && e.ontology === ontologyId && e.summary?.planDigest === successor.evaluationPlanDigest &&
+      Array.isArray(e.checks) && e.checks.length > 0 && e.checks.every(check => check.passed === true),
+    'Signed successor evaluation receipt does not match');
+  }
+}
+
 export async function runMdnCompanyRollout({ op, target, digest, archivePath, configPath, env = process.env }) {
   requireMatch(['preflight', 'apply', 'verify'].includes(op), 'Invalid MDNCompany rollout operation');
   requireMatch(env.MDN_PRODUCT_KIND === 'solution' && env.MDN_PRODUCT_NAME && env.MDN_PRODUCT_VERSION,
@@ -539,7 +557,7 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
   const forward = env.MDN_PREPARED_FORWARD ? JSON.parse(env.MDN_PREPARED_FORWARD) : null;
   const recovery = forward ?? (env.MDN_PREPARED_RECOVERY ? JSON.parse(env.MDN_PREPARED_RECOVERY) : null);
   if (recovery) {
-    requireMatch(op === 'apply' && env.MDN_ROLLBACK !== 'true' && recovery.target === target && recovery.digest === digest &&
+    requireMatch((op === 'apply' || (op === 'preflight' && forward?.successor)) && env.MDN_ROLLBACK !== 'true' && recovery.target === target && recovery.digest === digest &&
       Date.parse(recovery.expiresAt) > Date.now() && uuid.test(recovery.prepared?.installationId),
     'Prepared recovery request does not match adapter invocation');
     validateSha256(recovery.baselineRelease, 'approved baseline release');
@@ -624,6 +642,14 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
         row.solutionVersion === candidate.expected.version && row.packageDigest === candidate.expected.packageDigest &&
         row.solutionConfigDigest === resolved.solutionConfigDigest,
       'Prepared recovery receipt does not match the approved candidate');
+      if (forward?.successor) {
+        requireMatch(forward.successor.version === candidate.expected.version && forward.firstOnboarding === true,
+          'Signed successor target mismatch');
+        await readLinkedBundle(api, cfg, config.maintenance, bundleDigest, release,
+          alignment?.bundleDigest ?? observed.row.bundleDigest, row.solutionConfigDigest);
+        const gate = await api.service('evaluate_bundle_gate', { bundleDigest }, config.maintenance);
+        requireSuccessorGate(gate, row, forward.successor);
+      }
       input.recovery = recovery.prepared;
     }
     const preflight = () => {
@@ -642,7 +668,8 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
     };
     if (op === 'preflight') {
       const { status, reason } = preflight();
-      return { protocol, target, digest, status, reason, baseline: input.baseline };
+      return { protocol, target, digest, status, reason, baseline: input.baseline,
+        ...(forward?.successor && status === 'ready' && { successor: forward.successor, recovery: input.recovery }) };
     }
     const alreadyActive = matchesCandidate(baseline, candidate.expected, resolved);
     let state;
