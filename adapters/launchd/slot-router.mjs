@@ -79,6 +79,14 @@ function proxy(req, res, port, timeoutMs, release) {
   const headers = endToEnd(req.headers);
   if (!req.url.startsWith('/') || !headers.host || headers.authorization !== req.headers.authorization)
     return fail(400);
+  if (headers['content-length'] !== req.headers['content-length']) return fail(400);
+  const coding = req.headers['transfer-encoding'];
+  if (coding !== undefined) {
+    if (coding.trim().toLowerCase() !== 'chunked' || headers['content-length'] !== undefined) return fail(400);
+    // Node decodes incoming chunks but won't default to chunked output for
+    // methods such as DELETE and OPTIONS. Frame the forwarded stream explicitly.
+    headers['transfer-encoding'] = 'chunked';
+  }
   try {
     upstream = request({
       hostname: '127.0.0.1', port, path: req.url, method: req.method, headers, agent: false,

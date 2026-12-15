@@ -171,3 +171,50 @@ test('a truncated stream terminates the response without substituting another sl
   assert.equal(await router.drain('blue', 1000), true);
   assert.deepEqual(calls, ['blue']);
 });
+
+for (const method of ['DELETE', 'OPTIONS']) {
+  test('chunked ' + method + ' forwards the complete request exactly once', { timeout: 8000 }, async t => {
+    const calls = [];
+    const { router } = await setup(t, (slot, req, res) => {
+      const record = { slot, method: req.method, body: '' };
+      calls.push(record);
+      req.on('data', chunk => { record.body += chunk; });
+      req.on('end', () => res.end(record.body));
+    });
+    const req = request(router.origin + '/actions', { method, headers: { 'transfer-encoding': 'chunked' } });
+    const response = once(req, 'response');
+    req.write('normal ');
+    req.end('action');
+    const [res] = await response;
+    const body = await text(res);
+    assert.deepEqual(calls, [{ slot: 'blue', method, body: 'normal action' }]);
+    assert.equal(res.statusCode, 200);
+    assert.equal(body, 'normal action');
+  });
+}
+
+test('unsupported transfer codings are refused before dispatch', { timeout: 8000 }, async t => {
+  const calls = [];
+  const { router } = await setup(t, (slot, req, res) => {
+    calls.push(slot);
+    res.end(slot);
+  });
+  const result = await call(router.origin, '/actions', {
+    method: 'POST', headers: { 'transfer-encoding': 'gzip, chunked' }, body: 'action',
+  });
+  assert.equal(result.status, 400);
+  assert.deepEqual(calls, []);
+});
+
+test('discarding the framing of a fixed-size body is refused before dispatch', { timeout: 8000 }, async t => {
+  const calls = [];
+  const { router } = await setup(t, (slot, req, res) => {
+    calls.push(slot);
+    res.end(slot);
+  });
+  const result = await call(router.origin, '/actions', {
+    method: 'DELETE', headers: { 'content-length': '6', connection: 'content-length' }, body: 'action',
+  });
+  assert.equal(result.status, 400);
+  assert.deepEqual(calls, []);
+});
