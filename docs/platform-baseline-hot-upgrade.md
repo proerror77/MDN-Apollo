@@ -1,0 +1,10 @@
+# Unified Platform Baseline Manifest & Hot-Upgrade Governance (`mdn-platform-baseline-v1`)
+
+MDN Apollo governs multi-layer MDN Platform upgrades across Apollo, shared MDN Foundry engines, Solutions (`MDNCompany`, `MondayV2`, `PersonalLife`), published Workflows, MDN Agents, and scheduled Evolve/sync jobs through a single content-addressed baseline contract.
+
+## Capabilities
+
+1. **Unified Version Manifest (`mdn-platform-baseline-v1`)** — Records Apollo, shared Foundry engine digest, every Solution's Ontology release / definition digest / implementation SHA-256 / `runtimeId`, MDN Agents release & Ontology dependency pins, published Workflow pins, and scheduled job release pins.
+2. **Automated Dependency & Drift Check (`POST /api/v1/platform/baselines/check`, `apollo-platform check`)** — Detects engine/solution `runtimeId` mismatches, stale workflow `publishedRelease` pins, Apollo desired/actual/health drift, Agents dependency drift, schedule pin drift, blocking failed/in-flight workflow runs, index errors, missing role grants, and missing loopback compute `allowLocalHttp` forwarding before cutover.
+3. **Unified Hot-Upgrade Planning & Fail-Closed Cutover (`POST /api/v1/platform/baselines/plan`, `executePlatformHotCutover`)** — Produces deterministic topologically ordered cutover phases (`P0`–`P6`) with a rollback checkpoint preserving prior binaries/engines, pending approvals, and in-flight tasks (`canceledTasksPolicy: "audit_only_no_replay"`). Automatically executes reverse rollback hooks if any post-switch verification fails.
+4. **Business-Level Acceptance (`mdn-platform-acceptance-v1`, `POST /api/v1/platform/baselines/:id/acceptance`)** — Rejects health-only acceptance. Requires verified workflow release alignment, real workflow execution before/after metrics, metered model consumption & cost ledger digest, preserved approvals/no-replay/rollback invariants, and independent live service readback.

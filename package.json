@@ -9,7 +9,8 @@
   },
   "bin": {
     "apollo-license": "bin/apollo-license.mjs",
-    "apollo-seal": "bin/apollo-seal.mjs"
+    "apollo-seal": "bin/apollo-seal.mjs",
+    "apollo-platform": "bin/apollo-platform.mjs"
   },
   "dependencies": {
     "pg": "8.23.1"

@@ -787,6 +787,7 @@ export function createApolloHubServer({
       publisherKeys,
       webhooks,
       events,
+      platformBaselines,
     ] = await Promise.all([
       registry.status(),
       registry.listReleases(),
@@ -798,6 +799,7 @@ export function createApolloHubServer({
       registry.listPublisherKeys(),
       registry.listWebhooks({ redactSecret: true }),
       registry.listEvents({ limit: 50 }),
+      registry.listPlatformBaselines({ limit: 20 }),
     ]);
     const auditChain = getCachedAuditChain();
     const summary = {
@@ -811,6 +813,7 @@ export function createApolloHubServer({
       activeFreezes: freezes.length,
       pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
       activeWaves: waves.filter(w => ['pending', 'rolling', 'soaking'].includes(w.state)).length,
+      platformBaselines: platformBaselines.length,
     };
     return {
       version: HUB_VERSION,
@@ -826,6 +829,7 @@ export function createApolloHubServer({
       channelRules,
       publisherKeys,
       webhooks,
+      platformBaselines,
       auditChain,
       events,
     };
@@ -1481,6 +1485,46 @@ export function createApolloHubServer({
             installationId: url.searchParams.get('installationId') ?? undefined,
             limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 100,
           }));
+        }
+
+        // --- Unified Platform Baseline Manifest, Dependency Check, Hot-Upgrade Plan & Business Acceptance ---
+        if (method === 'GET' && path === '/api/v1/platform/baselines') {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, await registry.listPlatformBaselines({
+            stage: url.searchParams.get('stage') ?? undefined,
+            limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : 50,
+          }));
+        }
+        if (method === 'POST' && path === '/api/v1/platform/baselines') {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 201, await registry.registerPlatformBaseline(body, { actor: principal.id }));
+        }
+        if (method === 'POST' && path === '/api/v1/platform/baselines/check') {
+          if (!requirePerm(principal, 'read', res)) return;
+          const body = await readJsonBody(req);
+          const baseline = body.baseline ?? body;
+          return sendJson(res, 200, await registry.checkPlatformBaseline(baseline, { runtimeContext: body.runtimeContext ?? {} }));
+        }
+        if (method === 'POST' && path === '/api/v1/platform/baselines/plan') {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, await registry.planPlatformUpgrade({
+            currentBaseline: body.currentBaseline ?? null,
+            targetBaseline: body.targetBaseline,
+            runtimeContext: body.runtimeContext ?? {},
+          }));
+        }
+        const baselineAcc = /^\/api\/v1\/platform\/baselines\/([^/]+)\/acceptance$/.exec(path);
+        if (method === 'POST' && baselineAcc) {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 201, await registry.recordPlatformAcceptance(decodeURIComponent(baselineAcc[1]), body, { actor: principal.id }));
+        }
+        const baselineGet = /^\/api\/v1\/platform\/baselines\/([^/]+)$/.exec(path);
+        if (method === 'GET' && baselineGet) {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, await registry.getPlatformBaseline(decodeURIComponent(baselineGet[1])));
         }
 
         return sendJson(res, 404, { error: `Unknown API route: ${method} ${path}` });
