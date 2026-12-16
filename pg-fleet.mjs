@@ -32,6 +32,12 @@ import {
 import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { computePlanDigest, defaultMigrationMode, solveUpgradePlan } from './solver.mjs';
+import {
+  checkPlatformBaseline,
+  planPlatformHotUpgrade,
+  validateBusinessAcceptance,
+  validatePlatformBaseline,
+} from './platform-baseline.mjs';
 
 const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 
@@ -276,6 +282,28 @@ export class PgFleetRegistry {
         prev_hash TEXT,
         event_hash TEXT,
         at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS "${s}".fleet_platform_baselines (
+        baseline_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'production',
+        channel TEXT NOT NULL DEFAULT 'release',
+        baseline_digest TEXT NOT NULL,
+        manifest_json JSONB NOT NULL,
+        status TEXT NOT NULL DEFAULT 'registered',
+        actor TEXT NOT NULL DEFAULT 'operator',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS "${s}".fleet_platform_acceptances (
+        id TEXT PRIMARY KEY,
+        baseline_id TEXT NOT NULL REFERENCES "${s}".fleet_platform_baselines(baseline_id) ON DELETE CASCADE,
+        baseline_digest TEXT NOT NULL,
+        acceptance_digest TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'production_isolated_acceptance',
+        acceptance_json JSONB NOT NULL,
+        actor TEXT NOT NULL DEFAULT 'operator',
+        recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS oci_image TEXT;
@@ -2769,5 +2797,198 @@ export class PgFleetRegistry {
       eventHash: r.event_hash ?? null,
       at: new Date(r.at).toISOString(),
     }));
+  }
+
+  // --- Unified Platform Baseline Manifests, Dependency Checks, Hot-Upgrade Plans & Business Acceptances ---
+
+  async registerPlatformBaseline(input, { actor = 'operator' } = {}) {
+    const normalized = validatePlatformBaseline(input);
+    await this._withTx(async (client, emitted) => {
+      const existing = (await client.query(
+        `SELECT baseline_digest, status FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1`,
+        [normalized.baselineId],
+      )).rows[0];
+      const nextStatus = existing?.baseline_digest === normalized.baselineDigest ? existing.status : 'registered';
+      await client.query(`
+        INSERT INTO ${this._t('fleet_platform_baselines')} (baseline_id, name, stage, channel, baseline_digest, manifest_json, status, actor)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+        ON CONFLICT (baseline_id) DO UPDATE SET
+          name = EXCLUDED.name,
+          stage = EXCLUDED.stage,
+          channel = EXCLUDED.channel,
+          baseline_digest = EXCLUDED.baseline_digest,
+          manifest_json = EXCLUDED.manifest_json,
+          status = EXCLUDED.status,
+          actor = EXCLUDED.actor,
+          updated_at = NOW()
+      `, [
+        normalized.baselineId,
+        normalized.name,
+        normalized.stage,
+        normalized.channel,
+        normalized.baselineDigest,
+        JSON.stringify(normalized),
+        nextStatus,
+        actor,
+      ]);
+      await this._emitEvent(client, emitted, '__platform__', 'platform_baseline_registered', {
+        baselineId: normalized.baselineId,
+        baselineDigest: normalized.baselineDigest,
+        stage: normalized.stage,
+        channel: normalized.channel,
+        foundryEngineDigest: normalized.foundry.engineDigest,
+        solutions: normalized.solutions.map(s => `${s.ontology}@${s.version}`),
+        agentsVersion: normalized.agents?.version ?? null,
+        workflowCount: normalized.workflows.length,
+      }, actor);
+    });
+    return this.getPlatformBaseline(normalized.baselineId);
+  }
+
+  async listPlatformBaselines({ stage = null, limit = 50 } = {}) {
+    const cap = Math.max(1, Math.min(200, Number(limit) || 50));
+    const res = stage
+      ? await this.pool.query(
+        `SELECT * FROM ${this._t('fleet_platform_baselines')} WHERE stage=$1 ORDER BY updated_at DESC, baseline_id DESC LIMIT $2`,
+        [stage, cap],
+      )
+      : await this.pool.query(
+        `SELECT * FROM ${this._t('fleet_platform_baselines')} ORDER BY updated_at DESC, baseline_id DESC LIMIT $1`,
+        [cap],
+      );
+    const out = [];
+    for (const row of res.rows) {
+      const accRes = await this.pool.query(
+        `SELECT id, acceptance_digest, scope, actor, recorded_at FROM ${this._t('fleet_platform_acceptances')} WHERE baseline_id=$1 ORDER BY recorded_at DESC LIMIT 1`,
+        [row.baseline_id],
+      );
+      const latestAcc = accRes.rows[0] ?? null;
+      out.push({
+        baselineId: row.baseline_id,
+        name: row.name,
+        stage: row.stage,
+        channel: row.channel,
+        baselineDigest: row.baseline_digest,
+        status: row.status,
+        actor: row.actor,
+        createdAt: new Date(row.created_at).toISOString(),
+        updatedAt: new Date(row.updated_at).toISOString(),
+        manifest: parseMaybeJson(row.manifest_json, null),
+        latestAcceptance: latestAcc ? {
+          id: latestAcc.id,
+          acceptanceDigest: latestAcc.acceptance_digest,
+          scope: latestAcc.scope,
+          actor: latestAcc.actor,
+          recordedAt: new Date(latestAcc.recorded_at).toISOString(),
+        } : null,
+      });
+    }
+    return out;
+  }
+
+  async getPlatformBaseline(baselineId) {
+    const res = await this.pool.query(
+      `SELECT * FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1`,
+      [baselineId],
+    );
+    const row = res.rows[0];
+    if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
+    const accRes = await this.pool.query(
+      `SELECT * FROM ${this._t('fleet_platform_acceptances')} WHERE baseline_id=$1 ORDER BY recorded_at DESC`,
+      [baselineId],
+    );
+    return {
+      baselineId: row.baseline_id,
+      name: row.name,
+      stage: row.stage,
+      channel: row.channel,
+      baselineDigest: row.baseline_digest,
+      status: row.status,
+      actor: row.actor,
+      createdAt: new Date(row.created_at).toISOString(),
+      updatedAt: new Date(row.updated_at).toISOString(),
+      manifest: parseMaybeJson(row.manifest_json, null),
+      acceptances: accRes.rows.map(a => ({
+        id: a.id,
+        baselineId: a.baseline_id,
+        baselineDigest: a.baseline_digest,
+        acceptanceDigest: a.acceptance_digest,
+        scope: a.scope,
+        actor: a.actor,
+        recordedAt: new Date(a.recorded_at).toISOString(),
+        acceptance: parseMaybeJson(a.acceptance_json, null),
+      })),
+    };
+  }
+
+  async _buildPlatformCheckContext(runtimeContext = {}) {
+    const [installations, releases, recalls] = await Promise.all([
+      runtimeContext.installations ? Promise.resolve(runtimeContext.installations) : this.status(),
+      runtimeContext.releases ? Promise.resolve(runtimeContext.releases) : this.listReleases(),
+      runtimeContext.recalls ? Promise.resolve(runtimeContext.recalls) : this.listRecalls().then(list => new Set(list.map(r => r.archiveDigest))),
+    ]);
+    return {
+      installations,
+      releases,
+      recalls,
+      queueHealth: runtimeContext.queueHealth ?? null,
+      runtimeCapabilities: runtimeContext.runtimeCapabilities ?? null,
+    };
+  }
+
+  async checkPlatformBaseline(baseline, { runtimeContext = {} } = {}) {
+    return checkPlatformBaseline(baseline, await this._buildPlatformCheckContext(runtimeContext));
+  }
+
+  async planPlatformUpgrade({ currentBaseline = null, targetBaseline, runtimeContext = {} }) {
+    return planPlatformHotUpgrade({
+      currentBaseline,
+      targetBaseline,
+      context: await this._buildPlatformCheckContext(runtimeContext),
+    });
+  }
+
+  async recordPlatformAcceptance(baselineId, input, { actor = 'operator' } = {}) {
+    const existing = await this.getPlatformBaseline(baselineId);
+    const validated = validateBusinessAcceptance(input, {
+      baselineId: existing.baselineId,
+      baselineDigest: existing.baselineDigest,
+    });
+    const id = randomUUID();
+    await this._withTx(async (client, emitted) => {
+      await client.query(`
+        INSERT INTO ${this._t('fleet_platform_acceptances')} (id, baseline_id, baseline_digest, acceptance_digest, scope, acceptance_json, actor)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+      `, [
+        id,
+        validated.baselineId,
+        validated.baselineDigest,
+        validated.acceptanceDigest,
+        validated.scope,
+        JSON.stringify(validated),
+        actor,
+      ]);
+      await client.query(
+        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', updated_at=NOW() WHERE baseline_id=$1`,
+        [baselineId],
+      );
+      await this._emitEvent(client, emitted, '__platform__', 'platform_acceptance_recorded', {
+        acceptanceId: id,
+        baselineId: validated.baselineId,
+        baselineDigest: validated.baselineDigest,
+        acceptanceDigest: validated.acceptanceDigest,
+        scope: validated.scope,
+        executedCount: validated.realExecution.executedCount,
+        passedCount: validated.realExecution.passedCount,
+        estimatedUsd: validated.consumptionAndCost.estimatedUsd,
+        ledgerDigest: validated.consumptionAndCost.ledgerDigest,
+      }, actor);
+    });
+    return {
+      id,
+      ...validated,
+      actor,
+      status: 'accepted',
+    };
   }
 }

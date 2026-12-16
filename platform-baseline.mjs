@@ -1,0 +1,805 @@
+// Unified MDN Platform Baseline Manifest, Dependency Checker, Hot-Upgrade Planner,
+// Automatic Rollback Coordinator, and Business-Level Acceptance Contract for MDN Apollo.
+// Zero runtime imports from MDN-Foundry, MDN-Agents, or Solution repositories.
+import { createHash } from 'node:crypto';
+import { canonicalJson } from './fleet-report.mjs';
+
+export const PLATFORM_BASELINE_FORMAT = 'mdn-platform-baseline-v1';
+export const PLATFORM_ACCEPTANCE_FORMAT = 'mdn-platform-acceptance-v1';
+
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const GIT_SHA_RE = /^[a-f0-9]{7,40}$/;
+const ID_RE = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+const STAGES = new Set(['dev', 'staging', 'production']);
+const CHANNELS = new Set(['dev', 'rc', 'release']);
+
+function sha256Hex(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function requireNonEmptyString(value, label) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function optionalSha256(value, label) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || !SHA256_RE.test(value.trim())) {
+    throw new Error(`${label} must be a 64-char lowercase hex SHA-256 digest`);
+  }
+  return value.trim();
+}
+
+function requireSha256(value, label) {
+  const out = optionalSha256(value, label);
+  if (!out) throw new Error(`${label} is required and must be a 64-char SHA-256 digest`);
+  return out;
+}
+
+function optionalGitSha(value, label) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || !GIT_SHA_RE.test(value.trim())) {
+    throw new Error(`${label} must be a 7-40 char lowercase hex git SHA`);
+  }
+  return value.trim();
+}
+
+/**
+ * Computes Foundry's canonical per-ontology runtimeId from the shared engine core digest
+ * and the solution's implementation.mjs SHA-256 digest (matches MDN-Foundry `computeOntologyRuntimeId`).
+ */
+export function computeOntologyRuntimeId(engineCoreDigest, implementationSha256 = null) {
+  const core = requireNonEmptyString(engineCoreDigest, 'engineCoreDigest');
+  const impl = implementationSha256 === null || implementationSha256 === undefined
+    ? null
+    : requireNonEmptyString(implementationSha256, 'implementationSha256');
+  return sha256Hex(JSON.stringify([core, impl]));
+}
+
+export function validatePlatformBaseline(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Platform baseline must be a JSON object');
+  }
+  const format = input.format ?? PLATFORM_BASELINE_FORMAT;
+  if (format !== PLATFORM_BASELINE_FORMAT) {
+    throw new Error(`Unsupported baseline format: ${format} (expected ${PLATFORM_BASELINE_FORMAT})`);
+  }
+  const baselineId = requireNonEmptyString(input.baselineId, 'baselineId');
+  if (!ID_RE.test(baselineId)) throw new Error(`Invalid baselineId: ${baselineId}`);
+  const stage = input.stage ?? 'production';
+  if (!STAGES.has(stage)) throw new Error(`Invalid stage: ${stage}`);
+  const channel = input.channel ?? 'release';
+  if (!CHANNELS.has(channel)) throw new Error(`Invalid channel: ${channel}`);
+
+  if (!input.apollo || typeof input.apollo !== 'object') {
+    throw new Error('baseline.apollo is required');
+  }
+  const apollo = {
+    version: requireNonEmptyString(input.apollo.version, 'apollo.version'),
+    commitSha: optionalGitSha(input.apollo.commitSha, 'apollo.commitSha'),
+    hubDigest: optionalSha256(input.apollo.hubDigest, 'apollo.hubDigest'),
+    spokeDigest: optionalSha256(input.apollo.spokeDigest, 'apollo.spokeDigest'),
+  };
+
+  if (!input.foundry || typeof input.foundry !== 'object') {
+    throw new Error('baseline.foundry is required');
+  }
+  const foundry = {
+    version: requireNonEmptyString(input.foundry.version, 'foundry.version'),
+    commitSha: optionalGitSha(input.foundry.commitSha, 'foundry.commitSha'),
+    engineDigest: requireSha256(input.foundry.engineDigest, 'foundry.engineDigest'),
+    engineName: input.foundry.engineName ? requireNonEmptyString(input.foundry.engineName, 'foundry.engineName') : null,
+  };
+
+  if (!Array.isArray(input.solutions) || input.solutions.length === 0) {
+    throw new Error('baseline.solutions must be a non-empty array');
+  }
+  const seenOntologies = new Set();
+  const solutions = input.solutions.map((s, idx) => {
+    if (!s || typeof s !== 'object') throw new Error(`solutions[${idx}] must be an object`);
+    const ontology = requireNonEmptyString(s.ontology, `solutions[${idx}].ontology`);
+    if (seenOntologies.has(ontology)) throw new Error(`Duplicate ontology in baseline.solutions: ${ontology}`);
+    seenOntologies.add(ontology);
+    return {
+      solutionId: requireNonEmptyString(s.solutionId, `solutions[${idx}].solutionId`),
+      ontology,
+      version: requireNonEmptyString(s.version, `solutions[${idx}].version`),
+      installationId: s.installationId ? requireNonEmptyString(s.installationId, `solutions[${idx}].installationId`) : null,
+      apolloInstallationId: s.apolloInstallationId ? requireNonEmptyString(s.apolloInstallationId, `solutions[${idx}].apolloInstallationId`) : null,
+      archiveDigest: optionalSha256(s.archiveDigest, `solutions[${idx}].archiveDigest`),
+      ontologyRelease: requireSha256(s.ontologyRelease, `solutions[${idx}].ontologyRelease`),
+      definitionDigest: requireSha256(s.definitionDigest, `solutions[${idx}].definitionDigest`),
+      implementationSha256: optionalSha256(s.implementationSha256, `solutions[${idx}].implementationSha256`),
+      runtimeId: requireSha256(s.runtimeId, `solutions[${idx}].runtimeId`),
+      alignmentBundleDigest: optionalSha256(s.alignmentBundleDigest, `solutions[${idx}].alignmentBundleDigest`),
+      missingRoleGrants: Array.isArray(s.missingRoleGrants) ? s.missingRoleGrants.map(String).sort() : [],
+      requiresLocalHttpCompute: Boolean(s.requiresLocalHttpCompute),
+    };
+  }).sort((a, b) => a.ontology.localeCompare(b.ontology));
+
+  let agents = null;
+  if (input.agents !== undefined && input.agents !== null) {
+    if (typeof input.agents !== 'object' || Array.isArray(input.agents)) {
+      throw new Error('baseline.agents must be an object or null');
+    }
+    agents = {
+      installationId: input.agents.installationId ? requireNonEmptyString(input.agents.installationId, 'agents.installationId') : 'mdn-agents-local',
+      solutionId: input.agents.solutionId ? requireNonEmptyString(input.agents.solutionId, 'agents.solutionId') : 'mdn-agents',
+      version: requireNonEmptyString(input.agents.version, 'agents.version'),
+      sourceGitSha: optionalGitSha(input.agents.sourceGitSha, 'agents.sourceGitSha'),
+      archiveDigest: requireSha256(input.agents.archiveDigest, 'agents.archiveDigest'),
+      migrationsApplied: Number.isInteger(input.agents.migrationsApplied) ? input.agents.migrationsApplied : null,
+      dependencyOntology: input.agents.dependencyOntology ? requireNonEmptyString(input.agents.dependencyOntology, 'agents.dependencyOntology') : null,
+      dependencyRelease: optionalSha256(input.agents.dependencyRelease, 'agents.dependencyRelease'),
+      dependencyRuntimeId: optionalSha256(input.agents.dependencyRuntimeId, 'agents.dependencyRuntimeId'),
+      dependencyDefinitionDigest: optionalSha256(input.agents.dependencyDefinitionDigest, 'agents.dependencyDefinitionDigest'),
+    };
+  }
+
+  const workflows = Array.isArray(input.workflows)
+    ? input.workflows.map((w, idx) => {
+        if (!w || typeof w !== 'object') throw new Error(`workflows[${idx}] must be an object`);
+        return {
+          ontology: requireNonEmptyString(w.ontology, `workflows[${idx}].ontology`),
+          workflowId: requireNonEmptyString(w.workflowId, `workflows[${idx}].workflowId`),
+          name: requireNonEmptyString(w.name, `workflows[${idx}].name`),
+          revision: Number.isInteger(w.revision) ? w.revision : 1,
+          publishedRevision: Number.isInteger(w.publishedRevision) ? w.publishedRevision : (Number.isInteger(w.revision) ? w.revision : 1),
+          publishedRelease: requireSha256(w.publishedRelease, `workflows[${idx}].publishedRelease`),
+          generation: w.generation !== undefined && w.generation !== null ? String(w.generation) : '0',
+        };
+      }).sort((a, b) => `${a.ontology}:${a.workflowId}`.localeCompare(`${b.ontology}:${b.workflowId}`))
+    : [];
+
+  const schedules = Array.isArray(input.schedules)
+    ? input.schedules.map((sc, idx) => {
+        if (!sc || typeof sc !== 'object') throw new Error(`schedules[${idx}] must be an object`);
+        return {
+          id: requireNonEmptyString(sc.id, `schedules[${idx}].id`),
+          ontology: requireNonEmptyString(sc.ontology, `schedules[${idx}].ontology`),
+          pinnedRelease: optionalSha256(sc.pinnedRelease, `schedules[${idx}].pinnedRelease`),
+          enabled: sc.enabled !== false,
+        };
+      }).sort((a, b) => a.id.localeCompare(b.id))
+    : [];
+
+  const normalized = {
+    format: PLATFORM_BASELINE_FORMAT,
+    baselineId,
+    name: input.name ? String(input.name).trim() : baselineId,
+    stage,
+    channel,
+    apollo,
+    foundry,
+    solutions,
+    agents,
+    workflows,
+    schedules,
+    notes: input.notes ? String(input.notes).trim() : null,
+  };
+
+  const baselineDigest = sha256Hex(canonicalJson(normalized));
+  return { ...normalized, baselineDigest };
+}
+
+/**
+ * Evaluates cross-layer platform dependencies, runtimeId compatibility, workflow pins,
+ * Apollo Hub drift, blocking queue invariants, role grants, and schedule pins.
+ */
+export function checkPlatformBaseline(rawBaseline, context = {}) {
+  const baseline = validatePlatformBaseline(rawBaseline);
+  const findings = [];
+  const add = (severity, code, component, message, expected = null, actual = null) => {
+    findings.push({ severity, code, component, message, expected, actual });
+  };
+
+  const solutionByOntology = new Map(baseline.solutions.map(s => [s.ontology, s]));
+  const installations = Array.isArray(context.installations) ? context.installations : [];
+  const installById = new Map(installations.map(i => [i.installationId ?? i.installation_id, i]));
+  const releases = Array.isArray(context.releases) ? context.releases : [];
+  const releaseByDigest = new Map(releases.map(r => [r.archiveDigest ?? r.archive_digest, r]));
+  const recalls = context.recalls instanceof Set
+    ? context.recalls
+    : new Set(Array.isArray(context.recalls) ? context.recalls : []);
+  const queueHealth = context.queueHealth ?? null;
+  const runtimeCapabilities = context.runtimeCapabilities ?? null;
+
+  // 1. Engine <-> Solution runtimeId binding check
+  for (const sol of baseline.solutions) {
+    if (sol.implementationSha256) {
+      const expectedRuntimeId = computeOntologyRuntimeId(baseline.foundry.engineDigest, sol.implementationSha256);
+      if (sol.runtimeId !== expectedRuntimeId) {
+        add(
+          'error',
+          'RUNTIME_ID_MISMATCH',
+          `solution:${sol.ontology}`,
+          `Solution ${sol.ontology}@${sol.version} runtimeId does not match Foundry engine ${baseline.foundry.engineDigest.slice(0, 12)}`,
+          expectedRuntimeId,
+          sol.runtimeId,
+        );
+      }
+    }
+    if (sol.missingRoleGrants.length > 0) {
+      add(
+        'error',
+        'MISSING_ROLE_GRANTS',
+        `solution:${sol.ontology}`,
+        `Solution ${sol.ontology}@${sol.version} has ${sol.missingRoleGrants.length} unapplied role grants`,
+        0,
+        sol.missingRoleGrants.length,
+      );
+    }
+    if (sol.archiveDigest) {
+      if (recalls.has(sol.archiveDigest)) {
+        add(
+          'error',
+          'RELEASE_RECALLED',
+          `solution:${sol.ontology}`,
+          `Archive digest ${sol.archiveDigest.slice(0, 12)} for ${sol.solutionId}@${sol.version} is recalled in Apollo`,
+          'not_recalled',
+          sol.archiveDigest,
+        );
+      } else if (releases.length > 0 && !releaseByDigest.has(sol.archiveDigest)) {
+        add(
+          'error',
+          'CATALOG_RELEASE_MISSING',
+          `solution:${sol.ontology}`,
+          `Archive digest ${sol.archiveDigest.slice(0, 12)} for ${sol.solutionId}@${sol.version} is not registered in Apollo catalog`,
+          'registered_in_apollo',
+          sol.archiveDigest,
+        );
+      }
+    }
+    if (sol.apolloInstallationId && installById.has(sol.apolloInstallationId)) {
+      const inst = installById.get(sol.apolloInstallationId);
+      const desiredVer = inst.desiredSolutionVersion ?? inst.desired_solution_version;
+      const desiredDig = inst.desiredArchiveDigest ?? inst.desired_archive_digest;
+      const actualVer = inst.actual?.solutionVersion ?? null;
+      const healthStatus = inst.health?.status ?? inst.healthStatus ?? null;
+      if (desiredVer !== sol.version) {
+        add(
+          'error',
+          'APOLLO_VERSION_DRIFT',
+          `apollo:${sol.apolloInstallationId}`,
+          `Apollo desired version (${desiredVer}) diverges from baseline ${sol.ontology} version (${sol.version})`,
+          sol.version,
+          desiredVer,
+        );
+      }
+      if (sol.archiveDigest && desiredDig && desiredDig !== sol.archiveDigest) {
+        add(
+          'error',
+          'APOLLO_DIGEST_DRIFT',
+          `apollo:${sol.apolloInstallationId}`,
+          `Apollo desired archive digest diverges from baseline ${sol.ontology} digest`,
+          sol.archiveDigest,
+          desiredDig,
+        );
+      }
+      if (actualVer && actualVer !== sol.version) {
+        add(
+          'error',
+          'APOLLO_ACTUAL_VERSION_DRIFT',
+          `apollo:${sol.apolloInstallationId}`,
+          `Apollo reported actual version (${actualVer}) diverges from live ${sol.ontology} version (${sol.version})`,
+          sol.version,
+          actualVer,
+        );
+      }
+      if (healthStatus && healthStatus !== 'healthy') {
+        add(
+          'error',
+          'APOLLO_INSTALLATION_UNHEALTHY',
+          `apollo:${sol.apolloInstallationId}`,
+          `Apollo installation ${sol.apolloInstallationId} reports non-healthy status (${healthStatus})`,
+          'healthy',
+          healthStatus,
+        );
+      }
+    }
+    if (sol.requiresLocalHttpCompute && runtimeCapabilities) {
+      if (runtimeCapabilities.workerAllowLocalHttp !== true || runtimeCapabilities.indexerAllowLocalHttp !== true) {
+        add(
+          'error',
+          'MISSING_LOCAL_HTTP_FORWARDING',
+          `runtime:${sol.ontology}`,
+          `Loopback compute endpoints require allowLocalHttp forwarding in both worker and indexer runtimes`,
+          { workerAllowLocalHttp: true, indexerAllowLocalHttp: true },
+          {
+            workerAllowLocalHttp: Boolean(runtimeCapabilities.workerAllowLocalHttp),
+            indexerAllowLocalHttp: Boolean(runtimeCapabilities.indexerAllowLocalHttp),
+          },
+        );
+      }
+    }
+  }
+
+  // 2. Published workflow release pin verification
+  for (const wf of baseline.workflows) {
+    const sol = solutionByOntology.get(wf.ontology);
+    if (!sol) {
+      add(
+        'error',
+        'WORKFLOW_UNKNOWN_ONTOLOGY',
+        `workflow:${wf.name}`,
+        `Published workflow ${wf.name} references ontology ${wf.ontology} missing from baseline`,
+        [...solutionByOntology.keys()],
+        wf.ontology,
+      );
+      continue;
+    }
+    if (wf.publishedRelease !== sol.ontologyRelease) {
+      add(
+        'error',
+        'WORKFLOW_RELEASE_DRIFT',
+        `workflow:${wf.ontology}/${wf.name}`,
+        `Workflow ${wf.name} (${wf.workflowId.slice(0, 8)}) is pinned to stale release ${wf.publishedRelease.slice(0, 12)} instead of active ${sol.ontologyRelease.slice(0, 12)}`,
+        sol.ontologyRelease,
+        wf.publishedRelease,
+      );
+    }
+  }
+
+  // 3. Agents <-> Ontology dependency alignment & Apollo parity
+  if (baseline.agents) {
+    const ag = baseline.agents;
+    if (recalls.has(ag.archiveDigest)) {
+      add('error', 'RELEASE_RECALLED', `agents:${ag.installationId}`, `MDN Agents archive ${ag.archiveDigest.slice(0, 12)} is recalled`, 'not_recalled', ag.archiveDigest);
+    } else if (releases.length > 0 && !releaseByDigest.has(ag.archiveDigest)) {
+      add('error', 'CATALOG_RELEASE_MISSING', `agents:${ag.installationId}`, `MDN Agents archive ${ag.archiveDigest.slice(0, 12)} is not registered in Apollo catalog`, 'registered_in_apollo', ag.archiveDigest);
+    }
+    if (ag.dependencyOntology) {
+      const depSol = solutionByOntology.get(ag.dependencyOntology);
+      if (!depSol) {
+        add('error', 'AGENTS_UNKNOWN_DEPENDENCY', `agents:${ag.installationId}`, `Agents depends on unknown ontology ${ag.dependencyOntology}`, [...solutionByOntology.keys()], ag.dependencyOntology);
+      } else {
+        if (ag.dependencyRelease && ag.dependencyRelease !== depSol.ontologyRelease) {
+          add(
+            'error',
+            'AGENTS_DEPENDENCY_RELEASE_DRIFT',
+            `agents:${ag.installationId}`,
+            `Agents dependency pin for ${depSol.ontology} (${ag.dependencyRelease.slice(0, 12)}) does not match active release (${depSol.ontologyRelease.slice(0, 12)})`,
+            depSol.ontologyRelease,
+            ag.dependencyRelease,
+          );
+        }
+        if (ag.dependencyRuntimeId && ag.dependencyRuntimeId !== depSol.runtimeId) {
+          add(
+            'error',
+            'AGENTS_DEPENDENCY_RUNTIME_DRIFT',
+            `agents:${ag.installationId}`,
+            `Agents dependency runtimeId for ${depSol.ontology} does not match active runtimeId`,
+            depSol.runtimeId,
+            ag.dependencyRuntimeId,
+          );
+        }
+      }
+    }
+    if (ag.installationId && installById.has(ag.installationId)) {
+      const inst = installById.get(ag.installationId);
+      const desiredDig = inst.desiredArchiveDigest ?? inst.desired_archive_digest;
+      if (desiredDig && desiredDig !== ag.archiveDigest) {
+        add('error', 'APOLLO_DIGEST_DRIFT', `apollo:${ag.installationId}`, `Apollo desired archive for ${ag.installationId} diverges from baseline`, ag.archiveDigest, desiredDig);
+      }
+    }
+  }
+
+  // 4. Scheduled jobs (e.g. Evolve discovery) release pin check
+  for (const sc of baseline.schedules) {
+    if (!sc.enabled) continue;
+    const sol = solutionByOntology.get(sc.ontology);
+    if (!sol) {
+      add('error', 'SCHEDULE_UNKNOWN_ONTOLOGY', `schedule:${sc.id}`, `Schedule ${sc.id} targets unknown ontology ${sc.ontology}`, [...solutionByOntology.keys()], sc.ontology);
+      continue;
+    }
+    if (sc.pinnedRelease && sc.pinnedRelease !== sol.ontologyRelease) {
+      add(
+        'error',
+        'SCHEDULE_PIN_DRIFT',
+        `schedule:${sc.id}`,
+        `Scheduled job ${sc.id} is pinned to stale release ${sc.pinnedRelease.slice(0, 12)} instead of active ${sol.ontologyRelease.slice(0, 12)}`,
+        sol.ontologyRelease,
+        sc.pinnedRelease,
+      );
+    }
+  }
+
+  // 5. Blocking queue / index health check
+  if (queueHealth) {
+    if (Number(queueHealth.otherBlockers ?? 0) > 0) {
+      add(
+        'error',
+        'BLOCKING_WORKFLOW_RUNS',
+        'foundry:queue',
+        `${queueHealth.otherBlockers} failed/in-flight blocking workflow run(s) must be resolved before cutover`,
+        0,
+        Number(queueHealth.otherBlockers),
+      );
+    }
+    if (Number(queueHealth.indexErrors ?? 0) > 0) {
+      add(
+        'error',
+        'INDEX_ERRORS',
+        'foundry:index',
+        `${queueHealth.indexErrors} pending or failed index transaction(s) must clear before cutover`,
+        0,
+        Number(queueHealth.indexErrors),
+      );
+    }
+  }
+
+  const blockingCount = findings.filter(f => f.severity === 'error').length;
+  const warningCount = findings.filter(f => f.severity === 'warning').length;
+
+  return {
+    ok: blockingCount === 0,
+    baselineId: baseline.baselineId,
+    baselineDigest: baseline.baselineDigest,
+    blockingCount,
+    warningCount,
+    summary: {
+      solutions: baseline.solutions.length,
+      workflows: baseline.workflows.length,
+      workflowsAligned: baseline.workflows.filter(w => solutionByOntology.get(w.ontology)?.ontologyRelease === w.publishedRelease).length,
+      schedules: baseline.schedules.length,
+      hasAgents: Boolean(baseline.agents),
+    },
+    findings,
+  };
+}
+
+/**
+ * Generates a topologically ordered, rollback-safe hot-upgrade plan from a current baseline
+ * to a target baseline, preserving old artifacts, approvals, and in-flight tasks.
+ */
+export function planPlatformHotUpgrade({ currentBaseline = null, targetBaseline, context = {} }) {
+  const target = validatePlatformBaseline(targetBaseline);
+  const current = currentBaseline ? validatePlatformBaseline(currentBaseline) : null;
+  const targetCheck = checkPlatformBaseline(target, context);
+  const currentCheck = current ? checkPlatformBaseline(current, context) : null;
+
+  const phases = [];
+  const pushPhase = (id, title, kind, actions, rollbackStrategy) => {
+    phases.push({
+      order: phases.length + 1,
+      id,
+      title,
+      kind,
+      actions,
+      rollbackStrategy,
+    });
+  };
+
+  pushPhase(
+    'P0_PREFLIGHT_AND_BACKUP',
+    'Capture backups, verify queue cleanliness, and freeze replay of canceled tasks',
+    'preflight',
+    [
+      'pg_dump_company_and_personal',
+      'pg_dump_agents',
+      'sqlite_backup_apollo_fleet',
+      'verify_zero_blocking_runs',
+      'preserve_pending_approvals_and_audit_canceled_runs',
+    ],
+    'Read-only backup & verification; abort without mutating live services if preflight fails',
+  );
+
+  if (!current || current.apollo.commitSha !== target.apollo.commitSha || current.apollo.version !== target.apollo.version) {
+    pushPhase(
+      'P1_APOLLO_CONTROL_PLANE',
+      `Upgrade Apollo Hub & Spoke to ${target.apollo.version}${target.apollo.commitSha ? '+' + target.apollo.commitSha.slice(0, 7) : ''}`,
+      'apollo',
+      ['shadow_verify_apollo_against_sqlite_backup', 'atomic_switch_hub_and_spoke_launchd', 'verify_hub_health_and_audit_chain'],
+      'Keep prior release directory on disk and atomically restore LaunchAgent plist + SQLite backup',
+    );
+  }
+
+  if (!current || current.foundry.engineDigest !== target.foundry.engineDigest) {
+    pushPhase(
+      'P2_FOUNDRY_SHARED_ENGINE',
+      `Hot-upgrade shared Foundry engine to ${target.foundry.version} (${target.foundry.engineDigest.slice(0, 12)})`,
+      'engine',
+      [
+        'isolated_pg_clone_rehearsal_and_12_gate_checks',
+        'online_upgrade_storage_schema',
+        'hold_ingress_drain_active_slot',
+        'prepare_evaluate_activate_all_shared_ontologies',
+        'switch_engine_dir_and_verify_strict_health_then_open_ingress',
+      ],
+      'Retain prior engine directory under ~/.mdn-engines, revert env & activate prior release if probe fails',
+    );
+  }
+
+  const currentSolByOnt = new Map((current?.solutions ?? []).map(s => [s.ontology, s]));
+  const changedSolutions = target.solutions.filter(sol => {
+    const prev = currentSolByOnt.get(sol.ontology);
+    return !prev || prev.version !== sol.version || prev.ontologyRelease !== sol.ontologyRelease || prev.runtimeId !== sol.runtimeId || prev.archiveDigest !== sol.archiveDigest;
+  });
+  if (changedSolutions.length > 0) {
+    pushPhase(
+      'P3_SOLUTIONS_AND_ALIGNMENTS',
+      `Align solutions (${changedSolutions.map(s => `${s.ontology}@${s.version}`).join(', ')}) across Foundry & Apollo`,
+      'solution',
+      changedSolutions.map(s => `align_and_activate:${s.ontology}@${s.version}:release=${s.ontologyRelease.slice(0, 12)}`),
+      'Preserve prior solution installation IDs, alignment receipts, and signed archives for guarded rollback',
+    );
+  }
+
+  if (target.workflows.length > 0) {
+    pushPhase(
+      'P4_WORKFLOW_REPIN',
+      `Atomically re-publish and verify ${target.workflows.length} published workflow(s) on active releases`,
+      'workflow',
+      ['serializable_tx_republish_published_workflows', 'verify_rule_definitions_and_zero_conflicts'],
+      'Serializable transaction rolls back all workflow publications on first conflict; prior publication generations remain immutable',
+    );
+  }
+
+  if (target.agents && (!current?.agents || current.agents.archiveDigest !== target.agents.archiveDigest || current.agents.dependencyRelease !== target.agents.dependencyRelease)) {
+    pushPhase(
+      'P5_AGENTS_AND_DEPENDENCIES',
+      `Upgrade MDN Agents to ${target.agents.version} and refresh Foundry/model dependencies`,
+      'agent',
+      [
+        'verify_signed_native_agents_archive',
+        'update_foundry_dependency_pin',
+        'drain_worker_and_apply_via_apollo_adapter',
+        'verify_readyz_ui_csp_and_live_queue_settlement',
+      ],
+      'apollo-adapter retains prior release symlink + pre-upgrade pg_dump and automatically rolls back on health/queue failure',
+    );
+  }
+
+  pushPhase(
+    'P6_SCHEDULES_AND_ACCEPTANCE',
+    'Align scheduled discovery pins and execute business-level production acceptance',
+    'acceptance',
+    [
+      ...target.schedules.map(sc => `align_schedule:${sc.id}:release=${(sc.pinnedRelease ?? '').slice(0, 12)}`),
+      'run_business_workflow_acceptance_with_cost_and_readback',
+      'record_platform_baseline_and_acceptance_in_apollo',
+    ],
+    'Keep acceptance isolated from live customer mutations; restore prior schedule plist on failure',
+  );
+
+  const rollbackCheckpoint = {
+    capturedAt: new Date().toISOString(),
+    preserveOldArtifacts: true,
+    preserveInFlightTasks: true,
+    preservePendingApprovals: true,
+    canceledTasksPolicy: 'audit_only_no_replay',
+    previousBaselineId: current?.baselineId ?? null,
+    previousBaselineDigest: current?.baselineDigest ?? null,
+    previousEngineDigest: current?.foundry?.engineDigest ?? null,
+    previousSolutions: (current?.solutions ?? []).map(s => ({
+      ontology: s.ontology,
+      version: s.version,
+      ontologyRelease: s.ontologyRelease,
+      runtimeId: s.runtimeId,
+      archiveDigest: s.archiveDigest,
+    })),
+    previousAgentsDigest: current?.agents?.archiveDigest ?? null,
+  };
+
+  const planBody = {
+    format: 'mdn-platform-hot-upgrade-plan-v1',
+    currentBaselineId: current?.baselineId ?? null,
+    currentBaselineDigest: current?.baselineDigest ?? null,
+    targetBaselineId: target.baselineId,
+    targetBaselineDigest: target.baselineDigest,
+    phases,
+  };
+
+  return {
+    ...planBody,
+    planDigest: sha256Hex(canonicalJson(planBody)),
+    readyToExecute: targetCheck.ok,
+    targetCheck,
+    currentCheck,
+    rollbackCheckpoint,
+  };
+}
+
+/**
+ * Fail-closed unified hot-cutover executor.
+ * Validates preflight and candidate readiness before switching traffic;
+ * on any failure after mutation begins, automatically executes reverse rollback hooks
+ * while preserving prior artifacts, in-flight tasks, and approvals.
+ */
+export async function executePlatformHotCutover({ plan, steps, onPhase = null }) {
+  if (!plan || !Array.isArray(plan.phases) || plan.phases.length === 0) {
+    throw new Error('Hot cutover requires a valid plan with phases');
+  }
+  if (!plan.readyToExecute) {
+    const err = new Error('Platform hot cutover blocked: target baseline failed dependency check');
+    err.code = 'CUTOVER_PREFLIGHT_BLOCKED';
+    err.findings = plan.targetCheck?.findings ?? [];
+    throw err;
+  }
+  if (!steps || typeof steps !== 'object') {
+    throw new Error('steps handler map is required');
+  }
+
+  const completed = [];
+  const receipts = [];
+
+  for (const phase of plan.phases) {
+    const handler = steps[phase.id];
+    if (!handler || typeof handler.apply !== 'function') {
+      throw new Error(`Missing step handler for phase ${phase.id}`);
+    }
+    const startedAt = new Date().toISOString();
+    try {
+      if (typeof handler.preflight === 'function') {
+        const pre = await handler.preflight(phase);
+        if (pre === false || pre?.ok === false) {
+          throw new Error(pre?.reason || `Preflight failed for ${phase.id}`);
+        }
+      }
+      const applyResult = await handler.apply(phase);
+      let verifyResult = { ok: true };
+      if (typeof handler.verify === 'function') {
+        verifyResult = await handler.verify(phase, applyResult);
+        if (verifyResult === false || verifyResult?.ok === false) {
+          throw new Error(verifyResult?.reason || `Post-switch verification failed for ${phase.id}`);
+        }
+      }
+      const rec = {
+        phaseId: phase.id,
+        status: 'verified',
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        applyResult,
+        verifyResult,
+      };
+      completed.push({ phase, handler, applyResult });
+      receipts.push(rec);
+      if (onPhase) await onPhase(rec);
+    } catch (cause) {
+      const rollbackReceipts = [];
+      // Roll back the failed phase (if it provides rollback) and then previously completed phases in reverse order.
+      const toRollback = [
+        ...(typeof handler.rollback === 'function' ? [{ phase, handler, applyResult: null }] : []),
+        ...[...completed].reverse(),
+      ];
+      let rollbackOk = true;
+      for (const item of toRollback) {
+        if (typeof item.handler.rollback !== 'function') continue;
+        try {
+          const rbRes = await item.handler.rollback(item.phase, item.applyResult);
+          rollbackReceipts.push({ phaseId: item.phase.id, status: 'rolled_back', result: rbRes ?? null });
+        } catch (rbErr) {
+          rollbackOk = false;
+          rollbackReceipts.push({
+            phaseId: item.phase.id,
+            status: 'rollback_failed',
+            error: rbErr instanceof Error ? rbErr.message : String(rbErr),
+          });
+        }
+      }
+      return {
+        ok: false,
+        status: rollbackOk ? 'rolled_back' : 'rollback_incomplete',
+        failedPhaseId: phase.id,
+        error: cause instanceof Error ? cause.message : String(cause),
+        planDigest: plan.planDigest,
+        receipts,
+        rollbackReceipts,
+        rollbackCheckpoint: plan.rollbackCheckpoint,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    status: 'converged',
+    planDigest: plan.planDigest,
+    targetBaselineId: plan.targetBaselineId,
+    targetBaselineDigest: plan.targetBaselineDigest,
+    receipts,
+    rollbackReceipts: [],
+    rollbackCheckpoint: plan.rollbackCheckpoint,
+  };
+}
+
+/**
+ * Validates business-level production acceptance evidence.
+ * Explicitly rejects health-only acceptance: requires real workflow execution metrics,
+ * before/after comparison, metered token/cost ledger, invariant preservation, and readback.
+ */
+export function validateBusinessAcceptance(input, expectedBaseline = null) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Acceptance payload must be a JSON object');
+  }
+  const format = input.format ?? PLATFORM_ACCEPTANCE_FORMAT;
+  if (format !== PLATFORM_ACCEPTANCE_FORMAT) {
+    throw new Error(`Unsupported acceptance format: ${format}`);
+  }
+  const baselineId = requireNonEmptyString(input.baselineId, 'baselineId');
+  const baselineDigest = requireSha256(input.baselineDigest, 'baselineDigest');
+  if (expectedBaseline) {
+    if (expectedBaseline.baselineId !== baselineId || expectedBaseline.baselineDigest !== baselineDigest) {
+      throw new Error('Acceptance baselineId/baselineDigest does not match registered baseline');
+    }
+  }
+
+  const wf = input.workflowsVerified;
+  if (!wf || typeof wf !== 'object' || !Number.isInteger(wf.total) || wf.total < 1 ||
+      wf.matchedActiveRelease !== wf.total || wf.failed !== 0) {
+    throw new Error('workflowsVerified must confirm all published workflows match active release with 0 failures');
+  }
+
+  const exec = input.realExecution;
+  if (!exec || typeof exec !== 'object' || !Number.isInteger(exec.executedCount) || exec.executedCount < 1 ||
+      !Number.isInteger(exec.passedCount) || exec.passedCount < 1 || exec.failedCount !== 0 ||
+      !exec.beforeMetrics || !exec.afterMetrics || typeof exec.beforeMetrics !== 'object' || typeof exec.afterMetrics !== 'object') {
+    throw new Error('realExecution requires real executed/passed workflow counts (>0), 0 failures, and beforeMetrics/afterMetrics (health-only acceptance is rejected)');
+  }
+
+  const cost = input.consumptionAndCost;
+  if (!cost || typeof cost !== 'object' || !Number.isInteger(cost.meteredCalls) || cost.meteredCalls < 1 ||
+      typeof cost.promptTokens !== 'number' || typeof cost.completionTokens !== 'number' ||
+      typeof cost.estimatedUsd !== 'number' || cost.estimatedUsd < 0 || !Number.isFinite(cost.estimatedUsd)) {
+    throw new Error('consumptionAndCost requires meteredCalls >= 1, promptTokens, completionTokens, and finite non-negative estimatedUsd');
+  }
+  const ledgerDigest = requireSha256(cost.ledgerDigest, 'consumptionAndCost.ledgerDigest');
+
+  const inv = input.invariantsPreserved;
+  if (!inv || typeof inv !== 'object' || inv.approvalsPreserved !== true ||
+      inv.canceledTasksNotReplayed !== true || inv.rollbackVerified !== true) {
+    throw new Error('invariantsPreserved must confirm approvalsPreserved, canceledTasksNotReplayed, and rollbackVerified');
+  }
+
+  const rb = input.independentReadback;
+  if (!rb || typeof rb !== 'object' || !Array.isArray(rb.servicesChecked) || rb.servicesChecked.length === 0) {
+    throw new Error('independentReadback requires verifiedAt and non-empty servicesChecked');
+  }
+  const verifiedAt = requireNonEmptyString(rb.verifiedAt, 'independentReadback.verifiedAt');
+  if (Number.isNaN(Date.parse(verifiedAt))) {
+    throw new Error('independentReadback.verifiedAt must be a valid ISO timestamp');
+  }
+
+  const normalized = {
+    format: PLATFORM_ACCEPTANCE_FORMAT,
+    baselineId,
+    baselineDigest,
+    scope: input.scope ? String(input.scope).trim() : 'production_isolated_acceptance',
+    workflowsVerified: {
+      total: wf.total,
+      matchedActiveRelease: wf.matchedActiveRelease,
+      failed: wf.failed,
+    },
+    realExecution: {
+      executedCount: exec.executedCount,
+      passedCount: exec.passedCount,
+      failedCount: exec.failedCount,
+      beforeMetrics: exec.beforeMetrics,
+      afterMetrics: exec.afterMetrics,
+    },
+    consumptionAndCost: {
+      meteredCalls: cost.meteredCalls,
+      promptTokens: cost.promptTokens,
+      completionTokens: cost.completionTokens,
+      estimatedUsd: cost.estimatedUsd,
+      currency: cost.currency ? String(cost.currency) : 'USD',
+      ledgerDigest,
+    },
+    invariantsPreserved: {
+      approvalsPreserved: true,
+      canceledTasksNotReplayed: true,
+      rollbackVerified: true,
+    },
+    independentReadback: {
+      verifiedAt,
+      servicesChecked: rb.servicesChecked.map(String),
+    },
+    evidencePath: input.evidencePath ? String(input.evidencePath) : null,
+  };
+
+  return {
+    ...normalized,
+    acceptanceDigest: sha256Hex(canonicalJson(normalized)),
+  };
+}
