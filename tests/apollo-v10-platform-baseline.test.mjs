@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createApolloHubServer } from '../hub.mjs';
+import { PgFleetRegistry } from '../pg-fleet.mjs';
 import {
   checkPlatformBaseline,
   computeOntologyRuntimeId,
@@ -338,3 +339,107 @@ test('Apollo Hub HTTP API persists platform baselines, plans upgrades, records b
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('checkPlatformBaseline validates nested live registry.status() desired/actual/health shapes for solutions and agents', () => {
+  const baseline = makeBaseline();
+  const companySol = baseline.solutions.find(s => s.ontology === 'MDNCompany');
+  const mondaySol = baseline.solutions.find(s => s.ontology === 'MondayV2');
+
+  const aligned = checkPlatformBaseline(baseline, {
+    installations: [
+      {
+        installationId: 'mdn-company-local',
+        desired: { solutionVersion: companySol.version, archiveDigest: companySol.archiveDigest },
+        actual: { solutionVersion: companySol.version, archiveDigest: companySol.archiveDigest },
+        healthStatus: 'healthy',
+      },
+      {
+        installationId: 'mdn-agents-local',
+        desired: { solutionVersion: baseline.agents.version, archiveDigest: baseline.agents.archiveDigest },
+        actual: { solutionVersion: baseline.agents.version, archiveDigest: baseline.agents.archiveDigest },
+        healthStatus: 'healthy',
+      },
+    ],
+    releases: [
+      { archiveDigest: companySol.archiveDigest },
+      { archiveDigest: mondaySol.archiveDigest },
+      { archiveDigest: baseline.agents.archiveDigest },
+    ],
+    queueHealth: { otherBlockers: 0, indexErrors: 0 },
+    runtimeCapabilities: { workerAllowLocalHttp: true, indexerAllowLocalHttp: true },
+  });
+  assert.equal(aligned.ok, true, JSON.stringify(aligned.findings));
+  assert.equal(aligned.blockingCount, 0);
+
+  const driftedAgents = checkPlatformBaseline(baseline, {
+    installations: [
+      {
+        installationId: 'mdn-agents-local',
+        desired: { solutionVersion: '0.3.0+git.oldsha', archiveDigest: sha('old-agents') },
+        actual: { solutionVersion: '0.3.0+git.oldsha' },
+        healthStatus: 'degraded',
+      },
+    ],
+  });
+  assert.equal(driftedAgents.ok, false);
+  const agentCodes = new Set(driftedAgents.findings.map(f => f.code));
+  assert.ok(agentCodes.has('APOLLO_VERSION_DRIFT'));
+  assert.ok(agentCodes.has('APOLLO_DIGEST_DRIFT'));
+  assert.ok(agentCodes.has('APOLLO_ACTUAL_VERSION_DRIFT'));
+  assert.ok(agentCodes.has('APOLLO_INSTALLATION_UNHEALTHY'));
+});
+
+test(
+  'PgFleetRegistry persists platform baselines, acceptances, and audit chain on PostgreSQL',
+  { skip: !process.env.APOLLO_TEST_DATABASE_URL ? 'APOLLO_TEST_DATABASE_URL not set' : false },
+  async () => {
+    const schema = `apollo_pb_${Date.now().toString(36)}`;
+    const registry = new PgFleetRegistry(process.env.APOLLO_TEST_DATABASE_URL, {
+      schema,
+      requireSignature: false,
+    });
+    await registry.initialize();
+    try {
+      const baseline = validatePlatformBaseline(makeBaseline({ baselineId: `pg-${schema}` }));
+      const reg = await registry.registerPlatformBaseline(baseline, { actor: 'ci-test' });
+      assert.equal(reg.baselineId, baseline.baselineId);
+      assert.equal(reg.status, 'registered');
+
+      const acc = await registry.recordPlatformAcceptance(baseline.baselineId, {
+        baselineId: baseline.baselineId,
+        baselineDigest: reg.baselineDigest,
+        workflowsVerified: { total: 15, matchedActiveRelease: 15, failed: 0 },
+        realExecution: {
+          executedCount: 102,
+          passedCount: 102,
+          failedCount: 0,
+          beforeMetrics: { actions: 102 },
+          afterMetrics: { actions: 54 },
+        },
+        consumptionAndCost: {
+          meteredCalls: 6,
+          promptTokens: 5472,
+          completionTokens: 870,
+          estimatedUsd: 0.00117346,
+          ledgerDigest: sha('pg-ledger'),
+        },
+        invariantsPreserved: { approvalsPreserved: true, canceledTasksNotReplayed: true, rollbackVerified: true },
+        independentReadback: { verifiedAt: new Date().toISOString(), servicesChecked: ['apollo-hub'] },
+      }, { actor: 'ci-test' });
+      assert.equal(acc.status, 'accepted');
+
+      const fetched = await registry.getPlatformBaseline(baseline.baselineId);
+      assert.equal(fetched.status, 'accepted');
+      assert.equal(fetched.acceptances.length, 1);
+
+      const list = await registry.listPlatformBaselines({ stage: 'production' });
+      assert.equal(list.length, 1);
+
+      const audit = await registry.verifyAuditChain();
+      assert.equal(audit.valid, true);
+    } finally {
+      await registry.pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
+      await registry.close();
+    }
+  },
+);
