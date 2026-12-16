@@ -254,8 +254,8 @@ export function checkPlatformBaseline(rawBaseline, context = {}) {
     }
     if (sol.apolloInstallationId && installById.has(sol.apolloInstallationId)) {
       const inst = installById.get(sol.apolloInstallationId);
-      const desiredVer = inst.desiredSolutionVersion ?? inst.desired_solution_version;
-      const desiredDig = inst.desiredArchiveDigest ?? inst.desired_archive_digest;
+      const desiredVer = inst.desired?.solutionVersion ?? inst.desiredSolutionVersion ?? inst.desired_solution_version ?? null;
+      const desiredDig = inst.desired?.archiveDigest ?? inst.desiredArchiveDigest ?? inst.desired_archive_digest ?? null;
       const actualVer = inst.actual?.solutionVersion ?? null;
       const healthStatus = inst.health?.status ?? inst.healthStatus ?? null;
       if (desiredVer !== sol.version) {
@@ -379,9 +379,21 @@ export function checkPlatformBaseline(rawBaseline, context = {}) {
     }
     if (ag.installationId && installById.has(ag.installationId)) {
       const inst = installById.get(ag.installationId);
-      const desiredDig = inst.desiredArchiveDigest ?? inst.desired_archive_digest;
+      const desiredVer = inst.desired?.solutionVersion ?? inst.desiredSolutionVersion ?? inst.desired_solution_version ?? null;
+      const desiredDig = inst.desired?.archiveDigest ?? inst.desiredArchiveDigest ?? inst.desired_archive_digest ?? null;
+      const actualVer = inst.actual?.solutionVersion ?? null;
+      const healthStatus = inst.health?.status ?? inst.healthStatus ?? null;
+      if (desiredVer && desiredVer !== ag.version) {
+        add('error', 'APOLLO_VERSION_DRIFT', `apollo:${ag.installationId}`, `Apollo desired version (${desiredVer}) diverges from baseline agents version (${ag.version})`, ag.version, desiredVer);
+      }
       if (desiredDig && desiredDig !== ag.archiveDigest) {
         add('error', 'APOLLO_DIGEST_DRIFT', `apollo:${ag.installationId}`, `Apollo desired archive for ${ag.installationId} diverges from baseline`, ag.archiveDigest, desiredDig);
+      }
+      if (actualVer && actualVer !== ag.version) {
+        add('error', 'APOLLO_ACTUAL_VERSION_DRIFT', `apollo:${ag.installationId}`, `Apollo reported actual version (${actualVer}) diverges from live agents version (${ag.version})`, ag.version, actualVer);
+      }
+      if (healthStatus && healthStatus !== 'healthy') {
+        add('error', 'APOLLO_INSTALLATION_UNHEALTHY', `apollo:${ag.installationId}`, `Apollo installation ${ag.installationId} reports non-healthy status (${healthStatus})`, 'healthy', healthStatus);
       }
     }
   }
