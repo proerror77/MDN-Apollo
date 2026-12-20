@@ -1544,6 +1544,28 @@ fn parse_directive_steps(directive: &Map<String, Value>, action: &str) -> Result
     }
 }
 
+fn is_resumable_failure_blocked_reason(reason: &str) -> bool {
+    reason.starts_with("auto_rolled_back:")
+        || reason.starts_with("partial_rollback:")
+        || reason.starts_with("rollback_probe_failed:")
+        || reason.starts_with("spoke_apply_failed:")
+        || reason.starts_with("artifact_pull_failed:")
+        || reason.starts_with("circuit_breaker:")
+}
+
+fn with_resume_generation_check(
+    checks: Value,
+    blocked_reason: Option<&str>,
+    resume_generation: u64,
+) -> Value {
+    if blocked_reason.is_none() {
+        return checks;
+    }
+    let mut map = checks.as_object().cloned().unwrap_or_default();
+    map.insert("_resumeGeneration".to_string(), json!(resume_generation));
+    Value::Object(map)
+}
+
 pub(crate) fn build_state_heartbeat(
     config: &SpokeRuntimeConfig,
     state: &LocalState,
@@ -1551,6 +1573,8 @@ pub(crate) fn build_state_heartbeat(
     health: (&str, Value, Option<String>, Option<String>),
 ) -> Result<Value, String> {
     let (health_status, checks, blocked_reason, last_verified_at) = health;
+    let checks =
+        with_resume_generation_check(checks, blocked_reason.as_deref(), state.last_resume_generation);
     build_fleet_report(&FleetReportInput {
         installation_id: config.installation_id.clone(),
         customer: config.customer.clone(),
@@ -3062,7 +3086,7 @@ pub async fn reconcile_once(
         effective_health_status,
         effective_last_verified_at,
         effective_checks,
-        effective_blocked_reason,
+        mut effective_blocked_reason,
     ) = if let Some(probe) = probe_result {
         let blocked = if probe.ok {
             None
@@ -3194,6 +3218,19 @@ pub async fn reconcile_once(
         if let Some(g) = resume_gen {
             state.last_resume_generation = state.last_resume_generation.max(g);
         }
+        if state
+            .blocked_reason
+            .as_deref()
+            .is_some_and(is_resumable_failure_blocked_reason)
+        {
+            state.blocked_reason = None;
+        }
+        if effective_blocked_reason
+            .as_deref()
+            .is_some_and(is_resumable_failure_blocked_reason)
+        {
+            effective_blocked_reason = None;
+        }
         if let Some(ref receipt_path) = config.receipt_file {
             if receipt_path.exists() {
                 let mut prev = read_existing_receipt_map(receipt_path);
@@ -3207,7 +3244,7 @@ pub async fn reconcile_once(
                 if prev
                     .get("blockedReason")
                     .and_then(Value::as_str)
-                    .is_some_and(|r| r.starts_with("circuit_breaker:"))
+                    .is_some_and(is_resumable_failure_blocked_reason)
                 {
                     prev.insert("blockedReason".to_string(), Value::Null);
                 }
@@ -3296,7 +3333,11 @@ pub async fn reconcile_once(
                     active_eval_run_id: state.active_eval_run_id.clone(),
                     evolve_provenance: state.evolve_provenance.clone(),
                     health_status: "unhealthy".to_string(),
-                    checks: q_checks_val,
+                    checks: with_resume_generation_check(
+                        q_checks_val,
+                        Some(&quarantine_blocked),
+                        state.last_resume_generation,
+                    ),
                     blocked_reason: Some(quarantine_blocked),
                     reported_at: q_at,
                     last_verified_at: effective_last_verified_at.clone(),
@@ -3470,7 +3511,11 @@ pub async fn reconcile_once(
                 active_eval_run_id: state.active_eval_run_id.clone(),
                 evolve_provenance: state.evolve_provenance.clone(),
                 health_status: effective_health_status.clone(),
-                checks: Value::Object(cb_checks),
+                checks: with_resume_generation_check(
+                    Value::Object(cb_checks),
+                    Some(&cb_blocked),
+                    state.last_resume_generation,
+                ),
                 blocked_reason: Some(cb_blocked),
                 reported_at: cb_at,
                 last_verified_at: effective_last_verified_at.clone(),
@@ -3522,7 +3567,11 @@ pub async fn reconcile_once(
             "targetDigest": directive_archive_digest,
         }),
     );
-    let ka_checks = Value::Object(ka_checks_map);
+    let ka_checks = with_resume_generation_check(
+        Value::Object(ka_checks_map),
+        ka_blocked.as_deref(),
+        state.last_resume_generation,
+    );
 
     let keepalive_handle = tokio::spawn(async move {
         let mut ticker =
@@ -3655,7 +3704,11 @@ pub async fn reconcile_once(
                     active_eval_run_id: state.active_eval_run_id.clone(),
                     evolve_provenance: state.evolve_provenance.clone(),
                     health_status: effective_health_status.clone(),
-                    checks: Value::Object(pull_checks),
+                    checks: with_resume_generation_check(
+                        Value::Object(pull_checks),
+                        Some(&pull_blocked),
+                        state.last_resume_generation,
+                    ),
                     blocked_reason: Some(pull_blocked),
                     reported_at: pull_fail_at,
                     last_verified_at: effective_last_verified_at.clone(),
@@ -5674,7 +5727,11 @@ pub async fn reconcile_once(
                 active_eval_run_id: active_state.active_eval_run_id,
                 evolve_provenance: active_state.evolve_provenance,
                 health_status: fail_status.to_string(),
-                checks: fail_checks,
+                checks: with_resume_generation_check(
+                    fail_checks,
+                    Some(&fail_blocked),
+                    active_state.last_resume_generation,
+                ),
                 blocked_reason: Some(fail_blocked.clone()),
                 reported_at: fail_reported_at,
                 last_verified_at: fail_verified_at,

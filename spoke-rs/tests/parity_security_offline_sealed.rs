@@ -511,14 +511,21 @@ async fn circuit_breaker_unlocks_on_resume_generation_and_cleared_failed_target_
     assert!(!adapter_log.exists());
 
     // Tick 2: noop directive with resumeGeneration: 1 -> clears failedTargetDigest & persists lastResumeGeneration=1!
+    // Tick 2: Hub sends blocked (e.g. maintenance window) with resumeGeneration=1 while local receipt has stale auto_rolled_back blockedReason
+    {
+        let mut stale_rec: Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        stale_rec["blockedReason"] = json!("auto_rolled_back: prior_failure");
+        fs::write(&receipt_path, serde_json::to_string_pretty(&stale_rec).unwrap()).unwrap();
+    }
     let hub2 = ScriptedHub::start(
         vec![(
             200,
             json!({
                 "ok": true,
                 "directive": {
-                    "action": "noop",
-                    "reason": "in_sync",
+                    "action": "blocked",
+                    "reason": "outside_maintenance_window",
                     "resumeGeneration": 1
                 }
             }),
@@ -526,11 +533,18 @@ async fn circuit_breaker_unlocks_on_resume_generation_and_cleared_failed_target_
         BTreeMap::new(),
     );
     cfg.hub_url = hub2.url.clone();
-    let noop = reconcile_once(&client, &cfg).await.expect("resume noop");
-    assert_eq!(noop["action"], "noop");
+    let blocked_resume = reconcile_once(&client, &cfg).await.expect("resume blocked");
+    assert_eq!(blocked_resume["action"], "blocked");
+    // Outgoing initial heartbeat with stale blockedReason MUST stamp _resumeGeneration = 0
+    let hbs2 = hub2.heartbeats.lock().unwrap().clone();
+    assert_eq!(hbs2[0]["health"]["checks"]["_resumeGeneration"], json!(0));
     let after_resume = read_local_state(&cfg).unwrap();
     assert_eq!(after_resume.failed_target_digest, None);
     assert_eq!(after_resume.last_resume_generation, 1);
+    assert_eq!(
+        after_resume.blocked_reason, None,
+        "resumeGeneration advance must clear stale resumable auto_rolled_back blockedReason"
+    );
 
     // Tick 3: apply now succeeds!
     let mut artifacts = BTreeMap::new();
