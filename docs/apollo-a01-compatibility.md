@@ -37,11 +37,10 @@ do not certify full parity or a production switch.
 
 ## Reproduce
 
-Use Node 22.22.3 and build the Rust CLI before running the focused tests.
+Use Node 22.22.3. The focused contract test builds the locked Rust CLI before invoking it.
 
 ```sh
 npm ci --no-audit --no-fund
-cargo build --locked --manifest-path spoke-rs/Cargo.toml
 node --test tests/apollo-a01-contracts.test.mjs
 npm test
 ```
@@ -77,3 +76,44 @@ synthetic driver. There is no prior version of that driver or runtime
 speedup claim. A02 must measure actual distribution through the Hub,
 Spoke and adapter with independent readback. Test seeds are public and
 must never be enrolled in a real installation.
+
+## Calibration before comparing revisions
+
+[The initial 856b212 run](https://github.com/proerror77/MDN-Apollo/actions/runs/50579315843)
+did not establish stable 1 MiB generation. No pair out of the first five
+passed both P95 and maximum limits. Preserve these results, including
+outliers. Do not pool them with new measurements.
+
+The calibration job pins a fresh Node subprocess per arm to one allowed
+logical CPU on the same runner and uses its ordinary temporary filesystem.
+The CPU mask restricts affinity but does not guarantee exclusive CPU access.
+It preserves the original generator, fresh directory, payload allocation,
+disk writes, signing and verification for every operation. No forced GC,
+in-memory filesystem, fastest-run selection or outlier removal is used.
+
+1. Measure the base against itself (A/A) in alternating order. For each
+   size capture 100 independent cold launches separately. Cold process
+   time includes startup, the complete sample and exit. It is diagnostic.
+2. Each warm arm preheats with 200 small or 10 large generations, then
+   keeps five blocks of 100 small operations or one block of 100 large
+   operations. Every sample uses a fresh directory. Negative indices are
+   the retained warm-up. Compute median, nearest-rank P95 and maximum
+   directly over all measured samples per arm. No block averaging.
+3. Compare generation P95 and maximum for every pair. Both must increase
+   by at most 5% together for at least 4 of 5 pairs. Both signed median
+   changes must pass the same cap. A/A additionally requires both medians
+   of absolute changes to stay within 5%. A failure, any missed pair or
+   a median within one percentage point of the ceiling triggers exactly
+   five further pairs. Count all ten, requiring at least eight joint passes.
+4. If either size fails A/A, stop before loading the candidate runtime.
+   Otherwise use the same CPU and protocol for base versus candidate and
+   remeasure the base. Keep the original unpinned, mixed-cache series
+   separate. It cannot replace a failed calibration or comparison.
+
+The artifact includes separate generation and verification timings, process
+CPU, RSS and array buffer memory, GC entries in milliseconds from the same
+process time origin (start, duration, kind), source pins and raw samples.
+GC overlap with the enclosing sample interval is correlation only. The gate
+files report paired percentage changes in P95, maximum order. Verification
+timing and resource stability remain separate A0 checks. The A01 sample
+gate does not certify rollout, recovery, fleet capacity or Rust speedup.

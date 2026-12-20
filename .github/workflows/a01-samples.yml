@@ -9,7 +9,7 @@ permissions:
 jobs:
   signed-samples:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 65
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -35,7 +35,7 @@ jobs:
           for revision in base head; do
             (cd "$revision" && npm ci --ignore-scripts --no-audit --no-fund)
           done
-      - name: Measure five alternating pairs and repeat the baseline
+      - name: Calibrate on an isolated A/A baseline before comparing revisions
         shell: bash
         run: |
           mkdir evidence
@@ -44,6 +44,18 @@ jobs:
             --arg kernel "$(uname -srmo)" --arg image "$ImageVersion" --arg run "$GITHUB_RUN_ID" \
             --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{base:$base,head:$head,node:$node,kernel:$kernel,image:$image,run:$run,attempt:$attempt}' > evidence/environment.json
+          cpu=$(awk '/^Cpus_allowed_list:/ {n=split($2,a,/[-,]/);print a[n]}' /proc/self/status)
+          echo "CPU=$cpu" >> "$GITHUB_ENV"
+          node head/tests/apollo-a01-calibrate.mjs selftest
+          taskset -c "$cpu" node head/tests/apollo-a01-calibrate.mjs aa evidence
+      - name: Compare pinned revisions with the same calibrated driver
+        id: comparison
+        shell: bash
+        run: taskset -c "$CPU" node head/tests/apollo-a01-calibrate.mjs bc evidence
+      - name: Retain the legacy mixed-cache comparison as a separate diagnostic
+        if: ${{ !cancelled() && (steps.comparison.outcome == 'success' || steps.comparison.outcome == 'failure') }}
+        shell: bash
+        run: |
           driver=head/tests/apollo-a01-bench.mjs
           for mib in 1 100; do
             for pair in 1 2 3 4 5; do
@@ -57,6 +69,7 @@ jobs:
             node "$driver" base "$mib" 100 > "evidence/$mib-repeat-base.json"
           done
       - name: Verify standalone contract tests on a checkout without a prebuilt Spoke
+        if: ${{ !cancelled() }}
         working-directory: head
         run: |
           test ! -e spoke-rs/target/debug/apollo-spoke
