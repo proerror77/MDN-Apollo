@@ -6,9 +6,11 @@
 // 4. Release Channel auto-promotion rules (dev -> rc -> release after healthy soak & optional pinned business gate)
 // 5. Autonomous Channel Auto-Planning for autoTrackChannel installations & entities
 import { randomUUID } from 'node:crypto';
+import { queryPrometheusMetrics } from './canary-slo.mjs';
 import {
   CHANNEL_ORDER,
   evaluateCompatibility,
+  freezeTargetFromEntry,
 } from './fleet-store.mjs';
 import {
   isFreezeActiveFor,
@@ -25,12 +27,14 @@ export class ApolloReconciler {
     hubId = `hub-${randomUUID().slice(0, 8)}`,
     leaseTtlMs = 30_000,
     defaultHeartbeatTimeoutSeconds = 0,
+    allowLoopbackWebhooks = false,
     nowFn = () => new Date(),
   }) {
     this.registry = registry;
     this.hubId = hubId;
     this.leaseTtlMs = leaseTtlMs;
     this.defaultHeartbeatTimeoutSeconds = defaultHeartbeatTimeoutSeconds;
+    this.allowLoopbackWebhooks = Boolean(allowLoopbackWebhooks);
     this.nowFn = nowFn;
     this._timer = null;
     this._inFlight = null;
@@ -119,7 +123,19 @@ export class ApolloReconciler {
         summary.advancedWaves.push({ id: wave.id, state: halted.state, haltReason: halted.haltReason });
         continue;
       }
-      const next = await this.registry.tickWave(wave.id, { now: nowDate });
+      let prometheusMetrics = null;
+      if (wave.sloPolicy?.prometheusUrl && wave.sloPolicy?.promqlQueries) {
+        try {
+          prometheusMetrics = await queryPrometheusMetrics(
+            wave.sloPolicy.prometheusUrl,
+            wave.sloPolicy.promqlQueries,
+            { allowLoopback: this.allowLoopbackWebhooks || Boolean(this.registry?.allowLoopbackWebhooks) },
+          );
+        } catch {
+          prometheusMetrics = null;
+        }
+      }
+      const next = await this.registry.tickWave(wave.id, { now: nowDate, prometheusMetrics });
       summary.advancedWaves.push({ id: wave.id, state: next.state, currentBatch: next.currentBatch });
     }
 
@@ -350,21 +366,28 @@ export class ApolloReconciler {
         if (inst.paused || staleSet.has(inst.installationId) || inst.blockedReason || inst.drift === 'recalled') {
           continue;
         }
-        if (activeFreezes.some(f => isFreezeActiveFor(f, inst, nowDate))) {
+        if (activeFreezes.some(f => isFreezeActiveFor(f, { installationId: inst.installationId, customer: inst.customer }, nowDate))) {
           continue;
         }
         if (inst.autoTrackChannel) {
-          await planTarget({
-            inst,
-            product: inst.desired.solution,
-            subscribedChannel: inst.channel,
-            currentDesiredVer: inst.desired.solutionVersion,
-            currentDesiredDigest: inst.desired.archiveDigest,
-            currentActualVer: inst.actual?.solutionVersion ?? null,
-          });
+          const baseFreezeTarget = freezeTargetFromEntry(inst, { product: inst.desired.solution, channel: inst.channel });
+          if (!activeFreezes.some(f => isFreezeActiveFor(f, baseFreezeTarget, nowDate))) {
+            await planTarget({
+              inst,
+              product: inst.desired.solution,
+              subscribedChannel: inst.channel,
+              currentDesiredVer: inst.desired.solutionVersion,
+              currentDesiredDigest: inst.desired.archiveDigest,
+              currentActualVer: inst.actual?.solutionVersion ?? null,
+            });
+          }
         }
         for (const entity of inst.entities ?? []) {
           if (!entity.autoTrackChannel) continue;
+          const entityFreezeTarget = freezeTargetFromEntry(inst, { product: entity.product, channel: entity.channel });
+          if (activeFreezes.some(f => isFreezeActiveFor(f, entityFreezeTarget, nowDate))) {
+            continue;
+          }
           await planTarget({
             inst,
             product: entity.product,

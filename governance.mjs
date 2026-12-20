@@ -218,15 +218,23 @@ export function isWithinSuppressionWindow(windowOrList, nowInput = new Date()) {
 }
 
 /**
- * Checks whether a freeze record is active at `nowInput` and matches the given installation/customer.
+ * Checks whether a freeze record is active at `nowInput` and matches the given installation/customer/product/channel.
+ * Supported scopes: `global`, `customer:<id>`, `installation:<id>`, `product:<name>`, `channel:<name>`.
  */
-export function isFreezeActiveFor(freeze, { installationId, customer }, nowInput = new Date()) {
+export function isFreezeActiveFor(
+  freeze,
+  { installationId, customer, product = null, solution = null, channel = null },
+  nowInput = new Date(),
+) {
   if (!freeze || !freeze.active) return false;
   const nowMs = parseNowMs(nowInput);
   if (freeze.startsAt && nowMs < Date.parse(freeze.startsAt)) return false;
   if (freeze.endsAt && nowMs >= Date.parse(freeze.endsAt)) return false;
   if (freeze.scope === 'global') return true;
-  if (freeze.scope === `customer:${customer}`) return true;
-  if (freeze.scope === `installation:${installationId}`) return true;
+  if (customer && freeze.scope === `customer:${customer}`) return true;
+  if (installationId && freeze.scope === `installation:${installationId}`) return true;
+  const effectiveProduct = product ?? solution ?? null;
+  if (effectiveProduct && freeze.scope === `product:${effectiveProduct}`) return true;
+  if (channel && freeze.scope === `channel:${channel}`) return true;
   return false;
 }
