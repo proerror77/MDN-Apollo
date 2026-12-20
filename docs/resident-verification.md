@@ -37,3 +37,33 @@ This check trusts the local evidence and endpoint. It does not validate a
 publisher signature or recompute the archive digest from an archive. It gives
 no assurance of cloud placement, deployment authorization, fleet readiness,
 data integrity, or business acceptance. Verify those independently.
+
+## Existing Spoke installations over SSH
+
+Use the updated Apollo VM helper in the packaged directory layout. For a
+Foundry service whose installed views omit the archive digest, place
+`resident-attest.json` beside the VM's `deployment-target` file. Keep this
+file and the referenced evidence under trusted local control. Supply only
+these three absolute paths.
+
+```json
+{
+  "spokeConfig": "/etc/apollo/spoke-config.json",
+  "adapterConfig": "/etc/apollo/adapter-config.json",
+  "installationDir": "/opt/company/installation"
+}
+```
+
+The VM helper runs the following command on the target host.
+
+```sh
+node infrastructure/resident-ssh.mjs /etc/eigos/resident-attest.json \
+  "$TARGET" "$EXPECTED_ARCHIVE_DIGEST" "$SOLUTION"
+```
+
+The wrapper allows 20 seconds for the local verifier. It checks the target,
+solution, archive digest and live release before returning the minimal
+deployment receipt. A missing referenced file, failed check or timeout ends
+the request without falling back to cached installation state. The controller
+checks the cloud resource and SSH route separately. The receipt establishes
+identity only. A degraded service can still have the expected release.
