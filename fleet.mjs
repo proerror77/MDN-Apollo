@@ -38,7 +38,7 @@ import { computePlanDigest, defaultMigrationMode, solveUpgradePlan } from './sol
 import {
   checkPlatformBaseline,
   planPlatformHotUpgrade,
-  validateBusinessAcceptance,
+  evaluateAcceptanceSubmission,
   validateBusinessGate,
   promotionGateForRule,
   verifyStoredPromotion,
@@ -2837,8 +2837,8 @@ export class FleetRegistry {
     return rows.map(row => {
       const manifest = JSON.parse(row.manifest_json);
       const latestAcc = this.db.prepare(
-        'SELECT id, acceptance_digest, scope, actor, recorded_at FROM fleet_platform_acceptances WHERE baseline_id=? ORDER BY recorded_at DESC LIMIT 1',
-      ).get(row.baseline_id);
+        'SELECT id, acceptance_digest, scope, actor, recorded_at FROM fleet_platform_acceptances WHERE baseline_id=? AND id=?',
+      ).get(row.baseline_id, row.latest_acceptance_id);
       return {
         baselineId: row.baseline_id,
         name: row.name,
@@ -2865,8 +2865,8 @@ export class FleetRegistry {
     const row = this.db.prepare('SELECT * FROM fleet_platform_baselines WHERE baseline_id=?').get(baselineId);
     if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
     const acceptances = this.db.prepare(
-      'SELECT * FROM fleet_platform_acceptances WHERE baseline_id=? ORDER BY recorded_at DESC',
-    ).all(baselineId).map(a => ({
+      'SELECT * FROM fleet_platform_acceptances WHERE baseline_id=? ORDER BY (id=?) DESC, recorded_at DESC, rowid DESC',
+    ).all(baselineId, row.latest_acceptance_id).map(a => ({
       id: a.id,
       baselineId: a.baseline_id,
       baselineDigest: a.baseline_digest,
@@ -2887,6 +2887,7 @@ export class FleetRegistry {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       manifest: JSON.parse(row.manifest_json),
+      latestAcceptanceId: row.latest_acceptance_id,
       acceptances,
     };
   }
@@ -2914,14 +2915,17 @@ export class FleetRegistry {
   }
 
   recordPlatformAcceptance(baselineId, input, { actor = 'operator' } = {}) {
-    return transaction(this.db, () => {
+    const result = transaction(this.db, () => {
       const existing = this.getPlatformBaseline(baselineId);
-      const validated = validateBusinessAcceptance(input, {
-        baselineId: existing.baselineId,
-        baselineDigest: existing.baselineDigest,
-        workflows: existing.manifest?.workflows,
-        solutions: existing.manifest?.solutions,
-      });
+      const { validated, invalidation, error } = evaluateAcceptanceSubmission(input, existing.manifest, existing.latestAcceptanceId);
+      if (invalidation) {
+        this.db.prepare(`
+          UPDATE fleet_platform_baselines SET status='registered', latest_acceptance_id=NULL, updated_at=CURRENT_TIMESTAMP
+          WHERE baseline_id=?
+        `).run(baselineId);
+        this._emitEvent('__platform__', 'platform_acceptance_invalidated', invalidation, actor);
+        return { error };
+      }
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO fleet_platform_acceptances (id, baseline_id, baseline_digest, acceptance_digest, scope, acceptance_json, actor)
@@ -2954,6 +2958,8 @@ export class FleetRegistry {
         status: 'accepted',
       };
     });
+    if (result.error) throw result.error;
+    return result;
   }
 }
 

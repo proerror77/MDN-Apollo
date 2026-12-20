@@ -35,7 +35,7 @@ import { computePlanDigest, defaultMigrationMode, solveUpgradePlan } from './sol
 import {
   checkPlatformBaseline,
   planPlatformHotUpgrade,
-  validateBusinessAcceptance,
+  evaluateAcceptanceSubmission,
   validateBusinessGate,
   promotionGateForRule,
   verifyStoredPromotion,
@@ -2886,8 +2886,8 @@ export class PgFleetRegistry {
     const out = [];
     for (const row of res.rows) {
       const accRes = await this.pool.query(
-        `SELECT id, acceptance_digest, scope, actor, recorded_at FROM ${this._t('fleet_platform_acceptances')} WHERE baseline_id=$1 ORDER BY recorded_at DESC LIMIT 1`,
-        [row.baseline_id],
+        `SELECT id, acceptance_digest, scope, actor, recorded_at FROM ${this._t('fleet_platform_acceptances')} WHERE baseline_id=$1 AND id=$2`,
+        [row.baseline_id, row.latest_acceptance_id],
       );
       const latestAcc = accRes.rows[0] ?? null;
       out.push({
@@ -2921,8 +2921,8 @@ export class PgFleetRegistry {
     const row = res.rows[0];
     if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
     const accRes = await this.pool.query(
-      `SELECT * FROM ${this._t('fleet_platform_acceptances')} WHERE baseline_id=$1 ORDER BY recorded_at DESC`,
-      [baselineId],
+      `SELECT * FROM ${this._t('fleet_platform_acceptances')} WHERE baseline_id=$1 ORDER BY (id=$2) DESC, recorded_at DESC, id DESC`,
+      [baselineId, row.latest_acceptance_id],
     );
     return {
       baselineId: row.baseline_id,
@@ -2935,6 +2935,7 @@ export class PgFleetRegistry {
       createdAt: new Date(row.created_at).toISOString(),
       updatedAt: new Date(row.updated_at).toISOString(),
       manifest: parseMaybeJson(row.manifest_json, null),
+      latestAcceptanceId: row.latest_acceptance_id,
       acceptances: accRes.rows.map(a => ({
         id: a.id,
         baselineId: a.baseline_id,
@@ -2976,15 +2977,24 @@ export class PgFleetRegistry {
   }
 
   async recordPlatformAcceptance(baselineId, input, { actor = 'operator' } = {}) {
-    const existing = await this.getPlatformBaseline(baselineId);
-    const validated = validateBusinessAcceptance(input, {
-      baselineId: existing.baselineId,
-      baselineDigest: existing.baselineDigest,
-      workflows: existing.manifest?.workflows,
-      solutions: existing.manifest?.solutions,
-    });
     const id = randomUUID();
-    await this._withTx(async (client, emitted) => {
+    const result = await this._withTx(async (client, emitted) => {
+      const row = (await client.query(
+        `SELECT manifest_json, latest_acceptance_id FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR UPDATE`,
+        [baselineId],
+      )).rows[0];
+      if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
+      const { validated, invalidation, error } = evaluateAcceptanceSubmission(
+        input, parseMaybeJson(row.manifest_json, null), row.latest_acceptance_id,
+      );
+      if (invalidation) {
+        await client.query(
+          `UPDATE ${this._t('fleet_platform_baselines')} SET status='registered', latest_acceptance_id=NULL, updated_at=NOW()
+           WHERE baseline_id=$1`, [baselineId],
+        );
+        await this._emitEvent(client, emitted, '__platform__', 'platform_acceptance_invalidated', invalidation, actor);
+        return { error };
+      }
       await client.query(`
         INSERT INTO ${this._t('fleet_platform_acceptances')} (id, baseline_id, baseline_digest, acceptance_digest, scope, acceptance_json, actor)
         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
@@ -2997,8 +3007,6 @@ export class PgFleetRegistry {
         JSON.stringify(validated),
         actor,
       ]);
-      // Registration can replace a manifest under the same id during validation.
-      // A digest change must roll back the new receipt as well.
       const updated = await client.query(
         `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', latest_acceptance_id=$3, updated_at=NOW()
          WHERE baseline_id=$1 AND baseline_digest=$2`,
@@ -3016,12 +3024,9 @@ export class PgFleetRegistry {
         estimatedUsd: validated.consumptionAndCost.estimatedUsd,
         ledgerDigest: validated.consumptionAndCost.ledgerDigest,
       }, actor);
+      return { id, ...validated, actor, status: 'accepted' };
     });
-    return {
-      id,
-      ...validated,
-      actor,
-      status: 'accepted',
-    };
+    if (result.error) throw result.error;
+    return result;
   }
 }

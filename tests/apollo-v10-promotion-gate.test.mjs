@@ -124,12 +124,40 @@ for (const backend of ['sqlite', 'pg']) {
       }
       await blocked(/Missing baseline/);
       await registry.recordPlatformAcceptance(baselineId, evidence());
+      const green = await registry.recordPlatformAcceptance(baselineId, evidence());
+      const latest = async () => (await registry.listPlatformBaselines())[0].latestAcceptance?.id ?? null;
+      assert.equal(await latest(), green.id);
+      assert.equal((await registry.getPlatformBaseline(baselineId)).acceptances[0].id, green.id);
+      const failed = evidence();
+      failed.realExecution.failedCount = 1;
+      failed.realExecution.passedCount = 1;
+      await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, {
+        ...failed, baselineDigest: sha('another'),
+      }), /does not match/);
+      assert.equal(await latest(), green.id);
+      await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, failed), /realExecution/);
+      await blocked(/Missing baseline/);
+      assert.equal(await latest(), null);
+      const event = (await registry.listEvents({ installationId: '__platform__' }))[0];
+      assert.equal(event.kind, 'platform_acceptance_invalidated');
+      assert.equal(event.detail.invalidatedAcceptanceId, green.id);
+      const history = await registry.getPlatformBaseline(baselineId);
+      assert.equal(history.latestAcceptanceId, null);
+      assert.equal(history.acceptances.length, 2);
+      await registry.recordPlatformAcceptance(baselineId, evidence());
+      const skipped = evidence();
+      skipped.realExecution.skippedCount = 1;
+      await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, skipped), /realExecution/);
+      await blocked(/Missing baseline/);
+      await registry.recordPlatformAcceptance(baselineId, evidence());
       const bad = evidence();
       bad.realExecution.afterMetrics.p95Ms = 10000;
       await registry.recordPlatformAcceptance(baselineId, bad);
       await blocked(/regressed/);
       await registry.recordPlatformAcceptance(baselineId, evidence());
       await registry.registerPlatformBaseline({ ...baseline, name: 'other' });
+      assert.equal(await latest(), null);
+      assert.equal((await registry.getPlatformBaseline(baselineId)).latestAcceptanceId, null);
       await registry.registerPlatformBaseline(baseline);
       await blocked(/Missing baseline/);
       await registry.recordPlatformAcceptance(baselineId, evidence());

@@ -856,6 +856,37 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
   };
 }
 
+// A reported failure for this exact manifest revokes an earlier green
+// receipt. Return its validation error so the caller can commit the revocation
+// and its audit event *before* rejecting the request.
+export function evaluateAcceptanceSubmission(input, manifest, latestId) {
+  try {
+    return { validated: validateBusinessAcceptance(input, manifest) };
+  } catch (error) {
+    const wf = input?.workflowsVerified;
+    const exec = input?.realExecution;
+    const inv = input?.invariantsPreserved;
+    const positive = n => Number.isSafeInteger(n) && n > 0;
+    const negative = positive(wf?.failed) || positive(wf?.skipped) ||
+      positive(exec?.failedCount) || positive(exec?.skippedCount) ||
+      (positive(exec?.executedCount) && Number.isSafeInteger(exec.passedCount) && exec.passedCount < exec.executedCount) ||
+      (positive(wf?.total) && Number.isSafeInteger(wf.matchedActiveRelease) && wf.matchedActiveRelease < wf.total) ||
+      inv?.approvalsPreserved === false || inv?.canceledTasksNotReplayed === false || inv?.rollbackVerified === false;
+    if (!latestId || !negative || (input.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
+        input.baselineId?.trim?.() !== manifest.baselineId || input.baselineDigest?.trim?.() !== manifest.baselineDigest) {
+      throw error;
+    }
+    return {
+      error,
+      invalidation: {
+        baselineId: manifest.baselineId, baselineDigest: manifest.baselineDigest,
+        invalidatedAcceptanceId: latestId, reason: 'negative_business_evidence',
+        submissionDigest: sha256Hex(canonicalJson(input)),
+      },
+    };
+  }
+}
+
 // The rule owns the policy. A receipt cannot loosen the latency budget or
 // declare a smaller set of services to be sufficient for promotion.
 export function validateBusinessGate(gate) {

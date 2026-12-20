@@ -62,3 +62,11 @@ Re-registering a changed manifest clears eligibility. Legacy receipts stay
 readable but cannot authorize a gated promotion by themselves. A blocked
 tick reports blockedPromotions. Successful promotions audit the evidence ID
 and digests. See tests/apollo-v10-promotion-gate.test.mjs for both stores.
+
+For the same baseline ID and digest, an operator report of failed or skipped
+work, incomplete pass counts, or violated invariants invalidates the current
+receipt. The API still rejects the negative submission. The invalidation
+and its audit event commit together before the error is returned. A fresh
+passing receipt is required to promote again. Use latestAcceptanceId in
+baseline detail or latestAcceptance in the list to identify the current
+receipt. The acceptances array also includes ineligible historical records.
