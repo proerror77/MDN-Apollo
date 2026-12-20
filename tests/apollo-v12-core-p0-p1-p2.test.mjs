@@ -320,13 +320,15 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
 // =============================================================================
 // P0 #3: Spoke Circuit-Breaker Unlock on Hub resume()
 // =============================================================================
-test('P0 #3: Hub resume() bumps monotonic resumeGeneration, persists clearedFailedTargetDigest, and emits both in directives', async t => {
+test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre-resume failure, and re-locks circuit breaker on second failure', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-v12-p0-3-'));
+  const artifactDir = join(dir, 'artifacts');
   const token = 'op-token-p03-12345678';
   const spoke = makeEd25519KeyPair();
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
     dbPath: join(dir, 'hub.sqlite'),
+    artifactDir,
     operatorToken: token,
     nowFn: () => new Date(fakeNowMs),
   });
@@ -338,9 +340,17 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, persists clearedFail
   });
 
   const d1 = sha('cb-v1');
-  const d2 = sha('cb-v2');
+  const d2Buf = Buffer.from('cb-v2-archive');
+  const d2 = sha(d2Buf);
+  const d3 = sha('cb-v3');
+  assert.equal((await fetch(`${baseUrl}/api/v1/artifacts/${d2}`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${token}` },
+    body: d2Buf,
+  })).status, 201);
   hub.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
   hub.registry.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release' });
+  hub.registry.registerRelease({ archiveDigest: d3, solution: 'eigos', solutionVersion: '3.0.0', channel: 'release' });
   hub.registry.registerInstallation({
     installationId: 'inst-cb',
     customer: 'acme',
@@ -349,49 +359,100 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, persists clearedFail
     desiredSolution: 'eigos',
     desiredSolutionVersion: '2.0.0',
     desiredArchiveDigest: d2,
+    autoPauseOnUnhealthy: true,
     publicKeyPem: spoke.pub,
   });
 
-  // Spoke reports failed rollout & auto rollback -> Hub sets failedTargetDigest=d2 and auto-pauses
-  const hbFail = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+  // 1. Spoke fails d2 at _resumeGeneration=0 -> Hub sets failedTargetDigest=d2 and auto-pauses
+  const hbFail1 = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
     method: 'POST',
     body: JSON.stringify(signSpokeReport({
       installationId: 'inst-cb',
       reportedAt: new Date(fakeNowMs).toISOString(),
       actual: { solution: 'eigos', solutionVersion: '1.0.0', archiveDigest: d1 },
-      health: { status: 'unhealthy' },
+      health: { status: 'unhealthy', checks: { _resumeGeneration: 0 } },
       blockedReason: 'auto_rolled_back: health probe failed',
     }, spoke.priv)),
   });
-  assert.equal(hbFail.status, 200);
-  assert.equal(hbFail.body.directive.resumeGeneration, 0);
-  assert.equal(hbFail.body.directive.clearedFailedTargetDigest, undefined);
+  assert.equal(hbFail1.status, 200);
+  assert.equal(hbFail1.body.directive.action, 'blocked');
+  assert.equal(hbFail1.body.directive.resumeGeneration, 0);
+  assert.equal(hbFail1.body.directive.clearedFailedTargetDigest, undefined);
   assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, d2);
+  assert.equal(hub.registry.statusOne('inst-cb').paused, true);
 
-  // Operator resumes installation via Hub API -> bumps resumeGeneration to 1 and records clearedFailedTargetDigest
+  // 2. Operator resumes installation -> bumps resumeGeneration to 1 and records clearedFailedTargetDigest=d2
   const res1 = await apiFetch(baseUrl, token, '/api/v1/installations/inst-cb/resume', { method: 'POST', body: '{}' });
   assert.equal(res1.status, 200);
   assert.equal(res1.body.resumeGeneration, 1);
   assert.equal(res1.body.clearedFailedTargetDigest, d2);
   assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, null);
+  assert.equal(hub.registry.statusOne('inst-cb').paused, false);
 
+  // 3. Stale pre-resume heartbeat carrying old blockedReason & _resumeGeneration=0 MUST NOT re-pause or re-set failedTargetDigest!
   fakeNowMs += 5000;
-  const hbAfter = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+  const hbStale = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
     method: 'POST',
     body: JSON.stringify(signSpokeReport({
       installationId: 'inst-cb',
       reportedAt: new Date(fakeNowMs).toISOString(),
       actual: { solution: 'eigos', solutionVersion: '1.0.0', archiveDigest: d1 },
-      health: { status: 'healthy', lastVerifiedAt: new Date(fakeNowMs).toISOString() },
+      health: { status: 'unhealthy', checks: { _resumeGeneration: 0 } },
+      blockedReason: 'auto_rolled_back: health probe failed',
     }, spoke.priv)),
   });
-  assert.equal(hbAfter.status, 200);
-  assert.equal(hbAfter.body.directive.resumeGeneration, 1);
-  assert.equal(hbAfter.body.directive.clearedFailedTargetDigest, d2);
+  assert.equal(hbStale.status, 200);
+  assert.equal(hbStale.body.ingested.autoPaused, false, 'Stale pre-resume heartbeat must NOT auto-pause');
+  assert.equal(hbStale.body.directive.action, 'apply', 'Stale pre-resume heartbeat must receive apply directive, not deadlock');
+  assert.equal(hbStale.body.directive.archiveDigest, d2);
+  assert.equal(hbStale.body.directive.resumeGeneration, 1);
+  assert.equal(hbStale.body.directive.clearedFailedTargetDigest, d2);
+  assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, null);
+  assert.equal(hub.registry.statusOne('inst-cb').paused, false);
 
-  // Second resume bumps monotonically to 2
+  // 4. Genuine SECOND failure of d2 at _resumeGeneration=1 MUST re-lock circuit breaker and clear clearedFailedTargetDigest!
+  fakeNowMs += 5000;
+  const hbFail2 = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-cb',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: { solution: 'eigos', solutionVersion: '1.0.0', archiveDigest: d1 },
+      health: { status: 'unhealthy', checks: { _resumeGeneration: 1 } },
+      blockedReason: 'auto_rolled_back: second failure',
+    }, spoke.priv)),
+  });
+  assert.equal(hbFail2.status, 200);
+  assert.equal(hbFail2.body.ingested.autoPaused, true);
+  assert.equal(hbFail2.body.directive.action, 'blocked');
+  assert.equal(hbFail2.body.directive.resumeGeneration, 1);
+  assert.equal(hbFail2.body.directive.clearedFailedTargetDigest, undefined, 'Second failure must clear clearedFailedTargetDigest so Spoke stays locked');
+  assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, d2);
+  assert.equal(hub.registry.statusOne('inst-cb').clearedFailedTargetDigest, null);
+
+  // 5. Second resume bumps monotonically to 2; foundry_recovery_hold is NEVER suppressed even at _resumeGeneration=0
   const res2 = await apiFetch(baseUrl, token, '/api/v1/installations/inst-cb/resume', { method: 'POST', body: '{}' });
   assert.equal(res2.body.resumeGeneration, 2);
+  assert.equal(res2.body.clearedFailedTargetDigest, d2);
+  fakeNowMs += 5000;
+  const hbHold = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-cb',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: { solution: 'eigos', solutionVersion: '1.0.0', archiveDigest: d1 },
+      health: { status: 'unhealthy', checks: { _resumeGeneration: 0 } },
+      blockedReason: 'foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED',
+    }, spoke.priv)),
+  });
+  assert.equal(hbHold.body.ingested.autoPaused, true, 'foundry_recovery_hold must NEVER be suppressed');
+  assert.equal(hbHold.body.directive.action, 'blocked');
+  assert.equal(hub.registry.statusOne('inst-cb').clearedFailedTargetDigest, null);
+
+  // 6. setDesired to a new digest clears clearedFailedTargetDigest
+  hub.registry.db.prepare('UPDATE fleet_installations SET cleared_failed_target_digest=? WHERE installation_id=?').run(d2, 'inst-cb');
+  hub.registry.setDesired({ installationId: 'inst-cb', desiredSolutionVersion: '3.0.0', desiredArchiveDigest: d3 });
+  assert.equal(hub.registry.statusOne('inst-cb').clearedFailedTargetDigest, null);
 });
 
 // =============================================================================

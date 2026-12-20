@@ -1304,6 +1304,10 @@ export class FleetRegistry {
             WHEN excluded.desired_archive_digest IS NOT fleet_installations.desired_archive_digest THEN NULL
             ELSE fleet_installations.failed_target_digest
           END,
+          cleared_failed_target_digest = CASE
+            WHEN excluded.desired_archive_digest IS NOT fleet_installations.desired_archive_digest THEN NULL
+            ELSE fleet_installations.cleared_failed_target_digest
+          END,
           updated_at = CURRENT_TIMESTAMP
       `).run(
         installationId,
@@ -1578,7 +1582,7 @@ export class FleetRegistry {
       }
       this.db.prepare(`
         UPDATE fleet_installations
-        SET desired_solution_version = ?, desired_archive_digest = ?, failed_target_digest = NULL, updated_at = CURRENT_TIMESTAMP
+        SET desired_solution_version = ?, desired_archive_digest = ?, failed_target_digest = NULL, cleared_failed_target_digest = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId);
       this._emitEvent(
@@ -1815,8 +1819,21 @@ export class FleetRegistry {
       }
 
       const blockedStr = report.blockedReason ?? '';
-      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
+      const rawReportedGen = report.health?.checks?._resumeGeneration;
+      const reportedGen = Number.isInteger(rawReportedGen) && rawReportedGen >= 0 ? rawReportedGen : null;
+      const isFoundryRecoveryHold = /^foundry_recovery_hold:/.test(blockedStr);
+      const isStalePreResumeFailure = Boolean(
+        !isFoundryRecoveryHold &&
+        reportedGen !== null &&
+        reportedGen < Number(inst.resume_generation ?? 0) &&
+        !inst.failed_target_digest &&
+        inst.cleared_failed_target_digest &&
+        inst.cleared_failed_target_digest === inst.desired_archive_digest,
+      );
+      const isRollbackCircuitBreak = !isStalePreResumeFailure &&
+        /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
+        !isStalePreResumeFailure &&
         inst.desired_archive_digest &&
         report.actual.archiveDigest !== inst.desired_archive_digest &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
@@ -1843,6 +1860,7 @@ export class FleetRegistry {
             last_heartbeat_at_ms = ?,
             last_audit_event_at_ms = COALESCE(?, last_audit_event_at_ms),
             failed_target_digest = ?,
+            cleared_failed_target_digest = CASE WHEN ? IS NOT NULL THEN NULL ELSE cleared_failed_target_digest END,
             updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(
@@ -1853,13 +1871,18 @@ export class FleetRegistry {
         reportedAtMs,
         auditRecorded ? reportedAtMs : null,
         nextFailedTargetDigest,
+        isFailedDesiredTarget ? nextFailedTargetDigest : null,
         report.installationId,
       );
 
       this._pruneInstallationReports(report.installationId, refNowMs);
 
       let autoPaused = false;
-      if (!inst.paused && (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))) {
+      if (
+        !isStalePreResumeFailure &&
+        !inst.paused &&
+        (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))
+      ) {
         const autoReason = isRollbackCircuitBreak && !inst.auto_pause_on_unhealthy
           ? `circuit_breaker: ${blockedStr}`
           : `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;
