@@ -2503,6 +2503,20 @@ function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir }) {
   return { driftedConfigs, secretDrift };
 }
 
+function markEntitiesSecretDrift(baseEntities, secretDrift) {
+  if (!Array.isArray(secretDrift) || secretDrift.length === 0) {
+    return isPlainObject(baseEntities) ? cloneJson(baseEntities) : null;
+  }
+  const out = isPlainObject(baseEntities) ? cloneJson(baseEntities) : {};
+  for (const item of secretDrift) {
+    const eid = nonEmptyString(item?.entityId);
+    if (!eid || !SAFE_ENTITY_ID_REGEX.test(eid)) continue;
+    const prev = isPlainObject(out[eid]) ? out[eid] : {};
+    out[eid] = { ...prev, status: 'secret_drift' };
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 async function reconcileOfflineFromCache(config, {
   state,
   effectiveHealthStatus,
@@ -2731,12 +2745,15 @@ async function reconcileOfflineFromCache(config, {
       };
       if (config.receiptFile) {
         const prevRec = existsSync(config.receiptFile) ? JSON.parse(readFileSync(config.receiptFile, 'utf8')) : {};
+        const persistedEntities = hasSecretDrift
+          ? markEntitiesSecretDrift(nextEntities, secretDrift)
+          : nextEntities;
         writeJsonAtomic0600(
           config.receiptFile,
           buildPersistedReceipt(prevRec, {}, {
             ...state,
             configDigest: nextPrimaryConfigDigest,
-            entities: nextEntities,
+            entities: persistedEntities,
           }, {
             lastVerifiedAt: postVerifiedAt,
             healthStatus: postHealthStatus,
@@ -2764,9 +2781,13 @@ async function reconcileOfflineFromCache(config, {
       if (config.receiptFile && existsSync(config.receiptFile)) {
         try {
           const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+          const driftedEntities = markEntitiesSecretDrift(state.entities, secretDrift);
           writeJsonAtomic0600(
             config.receiptFile,
-            buildPersistedReceipt(prevRec, {}, state, {
+            buildPersistedReceipt(prevRec, {}, {
+              ...state,
+              entities: driftedEntities,
+            }, {
               lastVerifiedAt: effectiveLastVerifiedAt ?? null,
               healthStatus: 'degraded',
               checks: { ...(effectiveChecks ?? {}), secretDrift },
@@ -2921,7 +2942,9 @@ async function reconcileOfflineFromCache(config, {
       }
     }
 
-    const mergedOfflineEntities = healedConfigsResult?.nextEntities ?? state.entities ?? null;
+    const mergedOfflineEntities = secretDrift.length > 0
+      ? markEntitiesSecretDrift(healedConfigsResult?.nextEntities ?? state.entities ?? null, secretDrift)
+      : (healedConfigsResult?.nextEntities ?? state.entities ?? null);
     const primaryOfflineConfigDigest = (mergedOfflineEntities?.[solutionName]?.configDigest)
       ?? state.configDigest
       ?? null;
@@ -3099,11 +3122,14 @@ export async function reconcileOnce(config) {
   let effectiveMetrics = null;
 
   if (probeResult) {
-    effectiveHealthStatus = probeResult.healthStatus;
+    const preserveSecretDrift = probeResult.ok && state.blockedReason === 'offline_secret_drift_requires_hub';
+    effectiveHealthStatus = preserveSecretDrift ? 'degraded' : probeResult.healthStatus;
     effectiveLastVerifiedAt = probeResult.lastVerifiedAt;
     effectiveChecks = probeResult.checks;
     effectiveMetrics = probeResult.metrics ?? null;
-    effectiveBlockedReason = probeResult.ok ? null : probeResult.blockedReason;
+    effectiveBlockedReason = probeResult.ok
+      ? (preserveSecretDrift ? 'offline_secret_drift_requires_hub' : null)
+      : probeResult.blockedReason;
     if (config.receiptFile && existsSync(config.receiptFile)) {
       const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
       writeJsonAtomic0600(config.receiptFile, {

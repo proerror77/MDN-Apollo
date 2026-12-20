@@ -3619,6 +3619,36 @@ fn heal_drifted_entity_configs(
     Ok((healed, next_entities))
 }
 
+fn mark_entities_secret_drift(base: Option<&Value>, secret_drift: &[Value]) -> Option<Value> {
+    if secret_drift.is_empty() {
+        return base.cloned();
+    }
+    let mut map = base
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for item in secret_drift {
+        if let Some(eid) = item
+            .get("entityId")
+            .and_then(Value::as_str)
+            .filter(|s| validate_safe_entity_id(s).is_ok())
+        {
+            let mut ent = map
+                .get(eid)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            ent.insert("status".to_string(), Value::String("secret_drift".to_string()));
+            map.insert(eid.to_string(), Value::Object(ent));
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_offline(
     client: &reqwest::Client,
@@ -3996,10 +4026,15 @@ async fn reconcile_offline(
 
             if let Some(ref receipt_path) = config.receipt_file {
                 let prev_rec = read_existing_receipt_map(receipt_path);
+                let mut persisted_state = next_state.clone();
+                if has_secret_drift {
+                    persisted_state.entities =
+                        mark_entities_secret_drift(persisted_state.entities.as_ref(), &secret_drift);
+                }
                 let rec_val = build_persisted_receipt_with_metrics(
                     &prev_rec,
                     &Map::new(),
-                    &next_state,
+                    &persisted_state,
                     post_verified_at.as_deref(),
                     post_health_status,
                     Some(&post_checks_val),
@@ -4038,10 +4073,13 @@ async fn reconcile_offline(
                     let mut checks_map = effective_checks.as_object().cloned().unwrap_or_default();
                     checks_map.insert("secretDrift".to_string(), Value::Array(secret_drift.clone()));
                     let checks_val = Value::Object(checks_map);
+                    let mut drifted_state = state.clone();
+                    drifted_state.entities =
+                        mark_entities_secret_drift(state.entities.as_ref(), &secret_drift);
                     let rec_val = build_persisted_receipt_with_metrics(
                         &prev_rec,
                         &Map::new(),
-                        state,
+                        &drifted_state,
                         effective_last_verified_at.as_deref(),
                         "degraded",
                         Some(&checks_val),
@@ -4607,10 +4645,15 @@ async fn reconcile_offline(
 
     if let Some(ref receipt_path) = config.receipt_file {
         let empty_prev = Map::new();
+        let mut persisted_state = next_state.clone();
+        if has_secret_drift {
+            persisted_state.entities =
+                mark_entities_secret_drift(persisted_state.entities.as_ref(), &secret_drift);
+        }
         let rec_val = build_persisted_receipt_with_metrics(
             &empty_prev,
             &final_inst,
-            &next_state,
+            &persisted_state,
             verified_at.as_deref(),
             post_health_status,
             Some(&verified_checks),
@@ -4731,8 +4774,19 @@ pub async fn reconcile_once(
         effective_metrics,
         mut effective_blocked_reason,
     ) = if let Some(probe) = probe_result {
+        let preserve_secret_drift =
+            probe.ok && state.blocked_reason.as_deref() == Some("offline_secret_drift_requires_hub");
+        let effective_probe_status = if preserve_secret_drift {
+            "degraded".to_string()
+        } else {
+            probe.health_status.clone()
+        };
         let blocked = if probe.ok {
-            None
+            if preserve_secret_drift {
+                Some("offline_secret_drift_requires_hub".to_string())
+            } else {
+                None
+            }
         } else {
             probe.blocked_reason.clone()
         };
@@ -4748,7 +4802,7 @@ pub async fn reconcile_once(
                         .unwrap_or(Value::Null),
                 );
                 let mut health_obj = Map::new();
-                health_obj.insert("status".to_string(), Value::String(probe.health_status.clone()));
+                health_obj.insert("status".to_string(), Value::String(effective_probe_status.clone()));
                 health_obj.insert(
                     "lastVerifiedAt".to_string(),
                     probe
@@ -4770,7 +4824,7 @@ pub async fn reconcile_once(
             }
         }
         (
-            probe.health_status,
+            effective_probe_status,
             probe.last_verified_at,
             probe.checks,
             probe.metrics,

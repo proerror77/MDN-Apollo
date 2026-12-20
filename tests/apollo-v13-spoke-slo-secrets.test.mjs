@@ -940,9 +940,14 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
 
   let hubMode = 'apply_config'; // 'apply_config' | 'noop' | 'offline_503'
   let hbCount = 0;
+  const capturedHeartbeats = [];
 
   hubSrv = createServer(async (req, res) => {
     const rawBody = await readRequestBody(req);
+    if (req.method === 'GET' && req.url === '/health-ok') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, status: 'healthy' }));
+    }
     if (hubMode === 'offline_503') {
       res.writeHead(503, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ error: 'hub_temporarily_unreachable' }));
@@ -950,6 +955,7 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
     if (req.method === 'POST' && req.url === '/spoke/v1/heartbeat') {
       const body = JSON.parse(rawBody);
       assert.equal(verifyFleetReportSignature(body, spokeKeys.pub), true);
+      capturedHeartbeats.push(body);
       hbCount += 1;
       if (hubMode === 'apply_config' && hbCount === 1) {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -1174,7 +1180,30 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
       assert.equal(tSec.secretDrift[0].secretName, 'db_password');
       assert.equal(readFileSync(join(secretsDir, 'ent-api', 'db_password'), 'utf8'), 'corrupted-secret-bytes');
       assert.equal(existsSync(sentinelMarker), false, `${mode} tick ${tickNum}: secretDrift must NOT trigger binary re-apply`);
+      const recAfterDrift = JSON.parse(readFileSync(recPath, 'utf8'));
+      assert.equal(recAfterDrift.entities['ent-api'].status, 'secret_drift', `${mode} tick ${tickNum}: receipt entity status must be secret_drift`);
     }
+
+    // Tick 8 (reconnect WITH passing healthUrl 200 OK): MUST preserve blockedReason='offline_secret_drift_requires_hub'
+    // and entities['ent-api'].status === 'secret_drift' in the reconnect heartbeat so Hub re-delivers apply_config!
+    hubMode = 'apply_config';
+    hbCount = 0;
+    capturedHeartbeats.length = 0;
+    const t8 = await runTick({ healthUrl: `${hubUrl}/health-ok` });
+    assert.equal(t8.action, 'applied_config', `${mode}: reconnect apply_config must heal secret`);
+    assert.equal(capturedHeartbeats.length, 2);
+    assert.equal(
+      capturedHeartbeats[0].blockedReason,
+      'offline_secret_drift_requires_hub',
+      `${mode}: passing healthUrl must NOT wipe offline_secret_drift_requires_hub before reconnect heartbeat`,
+    );
+    assert.equal(capturedHeartbeats[0].health.status, 'degraded');
+    assert.equal(capturedHeartbeats[0].actual.entities['ent-api'].status, 'secret_drift');
+    // After Hub re-delivers apply_config, secret is restored and post-heartbeat clears blockedReason + restores converged!
+    assert.equal(readFileSync(join(secretsDir, 'ent-api', 'db_password'), 'utf8'), secretVal);
+    assert.equal(capturedHeartbeats[1].blockedReason, null);
+    assert.equal(capturedHeartbeats[1].health.status, 'healthy');
+    assert.equal(capturedHeartbeats[1].actual.entities['ent-api'].status, 'converged');
   }
 });
 
