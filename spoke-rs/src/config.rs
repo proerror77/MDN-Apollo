@@ -106,6 +106,10 @@ struct RawSpokeFileConfig {
     decryption_private_key_pem: Option<String>,
     decryption_kek: Option<String>,
     decryption_recipient_id: Option<String>,
+    metrics_url: Option<String>,
+    metrics_timeout_ms: Option<u64>,
+    secrets_dir: Option<String>,
+    config_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +167,10 @@ pub struct SpokeRuntimeConfig {
     pub decryption_private_key_pem: Option<String>,
     pub decryption_kek: Option<String>,
     pub decryption_recipient_id: Option<String>,
+    pub metrics_url: Option<String>,
+    pub metrics_timeout_ms: u64,
+    pub secrets_dir: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for SpokeRuntimeConfig {
@@ -204,6 +212,10 @@ impl Default for SpokeRuntimeConfig {
             decryption_private_key_pem: None,
             decryption_kek: None,
             decryption_recipient_id: None,
+            metrics_url: None,
+            metrics_timeout_ms: 5_000,
+            secrets_dir: None,
+            config_dir: None,
         }
     }
 }
@@ -495,6 +507,56 @@ pub fn load_spoke_runtime_config(
         .or(raw_cfg.decryption_recipient_id)
         .or_else(|| env_non_empty("APOLLO_DECRYPTION_RECIPIENT_ID"));
 
+    let metrics_url = flags
+        .get("metrics-url")
+        .and_then(FlagValue::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw_cfg
+                .metrics_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| env_non_empty("APOLLO_METRICS_URL"));
+    let metrics_timeout_ms = flags
+        .get("metrics-timeout-ms")
+        .and_then(FlagValue::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(raw_cfg.metrics_timeout_ms)
+        .or_else(|| {
+            env_non_empty("APOLLO_METRICS_TIMEOUT_MS").and_then(|s| s.parse::<u64>().ok())
+        })
+        .filter(|&v| v > 0)
+        .unwrap_or(5_000)
+        .max(100);
+    let secrets_dir = flags
+        .get("secrets-dir")
+        .and_then(FlagValue::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw_cfg
+                .secrets_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| env_non_empty("APOLLO_SECRETS_DIR"))
+        .map(PathBuf::from);
+    let config_dir = flags
+        .get("config-dir")
+        .and_then(FlagValue::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw_cfg
+                .config_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| env_non_empty("APOLLO_CONFIG_DIR"))
+        .map(PathBuf::from);
+
     let (Some(hub_url), Some(installation_id), Some(customer), Some(private_key_pem)) =
         (hub_url, installation_id, customer, private_key_pem)
     else {
@@ -541,6 +603,10 @@ pub fn load_spoke_runtime_config(
         decryption_private_key_pem,
         decryption_kek,
         decryption_recipient_id,
+        metrics_url,
+        metrics_timeout_ms,
+        secrets_dir,
+        config_dir,
     })
 }
 
@@ -557,6 +623,9 @@ pub struct LocalState {
     pub pipeline_digests: Map<String, Value>,
     pub overlay_digest: Option<String>,
     pub overlay_config_digest: Option<String>,
+    pub config_digest: Option<String>,
+    pub secret_digests: Option<Value>,
+    pub entities: Option<Value>,
     pub components: Option<Value>,
     pub active_candidate_digest: Option<String>,
     pub active_proposal_id: Option<String>,
@@ -731,6 +800,27 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         .or_else(|| installation_sub.and_then(|inst| extract_hot_package_digest(inst, None)));
     let overlay_config_digest = get_non_empty_str(&receipt, "overlayConfigDigest")
         .or_else(|| installation_sub.and_then(|inst| get_non_empty_str(inst, "overlayConfigDigest")));
+    let config_digest = get_opt_str(&receipt, "configDigest")
+        .or_else(|| installation_sub.and_then(|inst| get_opt_str(inst, "configDigest")))
+        .filter(|s| is_sha256_hex(s));
+    let secret_digests = receipt
+        .get("secretDigests")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            installation_sub
+                .and_then(|inst| inst.get("secretDigests"))
+                .filter(|v| v.is_object())
+        })
+        .cloned();
+    let entities = receipt
+        .get("entities")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            installation_sub
+                .and_then(|inst| inst.get("entities"))
+                .filter(|v| v.is_object())
+        })
+        .cloned();
     let components = receipt
         .get("components")
         .filter(|v| !v.is_null())
@@ -782,6 +872,9 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         pipeline_digests,
         overlay_digest,
         overlay_config_digest,
+        config_digest,
+        secret_digests,
+        entities,
         components,
         active_candidate_digest,
         active_proposal_id,
