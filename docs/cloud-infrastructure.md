@@ -1,0 +1,82 @@
+# Apollo Infrastructure for Alibaba Cloud and GCP
+
+Apollo uses the operator's existing cloud account to check where a release will
+run. Foundry owns data permissions, compute queues and lineage. Agent Stack
+executes business tasks within those permissions. Neither needs a cloud CLI
+credential for the checks below. A running VM or cluster says nothing about
+customer acceptance, workload capacity, or the cost of an individual task.
+
+## Installation and target registration
+
+Use a trusted controller with a protected PATH and a single, stable cloud
+identity per CLI. Configure the SDKs externally. For the read path grant
+GetCallerIdentity and DescribeInstances or DescribeClusterDetail on Alibaba
+Cloud, and compute.instances.get or container.clusters.get in the intended
+Google project. Do not store provider secrets or API addresses in Apollo.
+Protect controller configuration, the SQLite journal and adapter executable
+together. Use one shared journal and lock path per control domain.
+
+The following example adds an optional infrastructure map to the existing
+deployment JSON. Use verified account IDs, region or zone, and immutable
+identifiers from the resource owner. Replace every example value. Use one
+target per distinct resource. The supplied single adapter must support all
+configured stages, or the operator must supply a trusted dispatch adapter.
+
+```json
+{
+  "solution": "example",
+  "database": "/var/lib/mdn-apollo/example.sqlite",
+  "adapter": "/opt/mdn-apollo/adapters/vm/mdn-ssh",
+  "targets": { "dev": "dev-vm", "staging": "staging-vm", "production": "prod-vm" },
+  "infrastructure": {
+    "dev-vm": { "provider": "aliyun", "kind": "vm", "account": "1234567890123456", "location": "cn-hangzhou", "resourceId": "i-development", "uid": "i-development" },
+    "staging-vm": { "provider": "gcp", "kind": "vm", "account": "sales-demo", "location": "us-central1-a", "resourceId": "sales-staging", "uid": "1234567890123456789" },
+    "prod-vm": { "provider": "gcp", "kind": "vm", "account": "sales-demo", "location": "us-central1-b", "resourceId": "sales-prod", "uid": "2345678901234567890" }
+  }
+}
+```
+
+For ACK and GKE use kind `kubernetes` and the built-in
+`kubernetes/mdn-kubernetes` adapter. ACK uses the cluster ID for both resourceId
+and uid. GKE uses the cluster name, location (region or zone) and the immutable
+cluster id. All fields including numeric IDs are strings. Inspect a single
+specification before planning, including resources that may be stopped.
+
+```sh
+node bin/apollo-infrastructure.mjs inspect resource.json
+node deploy.mjs plan config.json dev /path/to/archive.tar.gz "$SHA256"
+```
+
+The first command performs an identity and state read without deployment.
+Planning also checks readiness and records a binding in the local journal.
+A previously used alias cannot be rebound, upgraded from an unscoped history,
+or silently downgraded by removing the infrastructure map. Use new aliases
+when migrating or replacing resources. Unbound legacy configs continue to work.
+
+## Verification and recovery
+
+- The Alibaba CLI checks the STS account and exact ECS instance in the region,
+  or the ACK cluster and region. Google Cloud CLI receives an explicit project
+  and location. Both GCE and GKE must return matching resource names, IDs and
+  canonical project links. Unrecognized API output fails closed.
+- For built-in SSH adapters the hostname resolved by ssh -G must be a listed
+  instance IP. Use strict host keys and a dedicated, unambiguous operator
+  alias. For built-in Kubernetes adapters the minified context server must
+  equal an advertised HTTPS API address. TLS trust and namespace permissions
+  remain mandatory. Custom adapter paths are operator-managed. They must
+  independently bind the transport destination to the configured resource.
+  Never rely on a private IP alone to distinguish overlapping networks.
+- The controller repeats checks immediately before and after adapter calls.
+  The receipt carries cloud identity, observation time, state and transport
+  mode. Cloud CLI output is discarded. A resource observation is a point-in-time
+  check and provides no lease on the remote host.
+- On failure, inspect history before recovery. A failed cloud probe during
+  recovery cannot initiate a fallback write. Preserve the previous archive,
+  resolve any uncertain VM lifecycle command and restore the verified
+  resource identity before invoking the existing recover flow. The controller
+  still checks original installation invariants and applicable fleet gates.
+
+Run `node --test tests/deploy.test.mjs tests/apollo-v10-infrastructure.test.mjs`.
+The CLI fixtures are synthetic. They exercise retries, mismatches, redaction
+and local recovery without accessing cloud accounts. These probes do not
+purchase resources, change network configuration or issue scheduling requests.
