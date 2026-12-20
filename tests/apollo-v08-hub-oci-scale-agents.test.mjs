@@ -131,6 +131,14 @@ test('Apollo v0.8 (1): Streaming PUT /api/v1/artifacts/:digest, zero-rehash GET 
   });
   assert.equal(rePutRes.status, 200);
 
+  // Authorize spoke-dl-1 for validDigest (P0 cross-tenant artifact authorization)
+  const setDes1 = await fetch(`${baseUrl}/api/v1/installations/spoke-dl-1/desired`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${operatorToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ desiredSolutionVersion: '1.0.0', desiredArchiveDigest: validDigest }),
+  });
+  assert.equal(setDes1.status, 200);
+
   // 5 consecutive Spoke GET downloads must perform ZERO full-file SHA-256 re-computations!
   assert.equal(hub.artifactHashComputations, 0);
   for (let i = 0; i < 5; i++) {
@@ -149,6 +157,12 @@ test('Apollo v0.8 (1): Streaming PUT /api/v1/artifacts/:digest, zero-rehash GET 
   const extDigest = sha(extBuf);
   const extPath = join(artifactDir, `${extDigest}.tar.gz`);
   writeFileSync(extPath, extBuf);
+  const setDes2 = await fetch(`${baseUrl}/api/v1/installations/spoke-dl-1/desired`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${operatorToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ desiredSolutionVersion: '1.0.1', desiredArchiveDigest: extDigest }),
+  });
+  assert.equal(setDes2.status, 200);
   for (let i = 0; i < 4; i++) {
     const dl = await fetch(`${baseUrl}/spoke/v1/artifacts/${extDigest}`, {
       headers: signSpokeArtifactHeaders('spoke-dl-1', extDigest, spokeKey.priv),

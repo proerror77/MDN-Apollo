@@ -828,6 +828,7 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
       failedCount: exec.failedCount,
       beforeMetrics: exec.beforeMetrics,
       afterMetrics: exec.afterMetrics,
+      ...(exec.runs === undefined ? {} : { runs: normalizeRuns(exec.runs) }),
     },
     consumptionAndCost: {
       meteredCalls: cost.meteredCalls,
@@ -853,4 +854,168 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
     ...normalized,
     acceptanceDigest: sha256Hex(canonicalJson(normalized)),
   };
+}
+
+// A reported failure for this exact manifest revokes an earlier green
+// receipt. Return its validation error so the caller can commit the revocation
+// and its audit event *before* rejecting the request.
+export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.now()) {
+  const latestId = row?.latest_acceptance_id ?? null;
+  const prior = row?.readback_watermark_ms == null ? -Infinity : Number(row.readback_watermark_ms);
+  if (!Number.isFinite(nowMs) || Number.isNaN(prior)) throw new Error('Invalid acceptance clock');
+  let validated;
+  try {
+    validated = validateBusinessAcceptance(input, manifest);
+  } catch (error) {
+    const wf = input?.workflowsVerified;
+    const exec = input?.realExecution;
+    const inv = input?.invariantsPreserved;
+    const positive = n => Number.isSafeInteger(n) && n > 0;
+    const negative = positive(wf?.failed) || positive(wf?.skipped) ||
+      positive(exec?.failedCount) || positive(exec?.skippedCount) ||
+      (positive(exec?.executedCount) && Number.isSafeInteger(exec.passedCount) && exec.passedCount < exec.executedCount) ||
+      (positive(wf?.total) && Number.isSafeInteger(wf.matchedActiveRelease) && wf.matchedActiveRelease < wf.total) ||
+      inv?.approvalsPreserved === false || inv?.canceledTasksNotReplayed === false || inv?.rollbackVerified === false;
+    if (!negative || (input.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
+        input.baselineId?.trim?.() !== manifest.baselineId || input.baselineDigest?.trim?.() !== manifest.baselineDigest) {
+      throw error;
+    }
+    // Repeated failures advance the floor even when no active receipt remains.
+    const at = Date.parse(input.independentReadback?.verifiedAt);
+    const watermarkMs = Math.max(prior, Number.isFinite(at) && at <= nowMs ? at : nowMs);
+    return {
+      error,
+      watermarkMs,
+      invalidation: {
+        watermarkMs,
+        baselineId: manifest.baselineId,
+        baselineDigest: manifest.baselineDigest,
+        invalidatedAcceptanceId: latestId,
+        reason: 'negative_business_evidence',
+        submissionDigest: sha256Hex(canonicalJson(input)),
+      },
+    };
+  }
+  const watermarkMs = Date.parse(validated.independentReadback.verifiedAt);
+  if (watermarkMs > nowMs || watermarkMs <= prior) {
+    throw new Error('independentReadback.verifiedAt must be newer than the last observation and not in the future');
+  }
+  return { validated, watermarkMs };
+}
+
+// The rule/installation owns the policy. A receipt cannot loosen the latency budget or
+// declare a smaller set of services to be sufficient for promotion or rollout.
+export function validateBusinessGate(gate) {
+  if (!gate || typeof gate !== 'object' || Array.isArray(gate) ||
+      Object.keys(gate).some(k => !['baselineId', 'baselineDigest', 'scope', 'requiredServices', 'maxAgeSeconds', 'maxP95Ratio'].includes(k))) {
+    throw new Error('Invalid businessGate policy');
+  }
+  const baselineId = requireNonEmptyString(gate.baselineId, 'businessGate.baselineId');
+  if (!ID_RE.test(baselineId)) throw new Error('Invalid businessGate.baselineId');
+  const baselineDigest = requireSha256(gate.baselineDigest, 'businessGate.baselineDigest');
+  const scope = requireNonEmptyString(gate.scope, 'businessGate.scope');
+  if (!Array.isArray(gate.requiredServices) || !gate.requiredServices.length) {
+    throw new Error('businessGate.requiredServices must be non-empty');
+  }
+  const requiredServices = gate.requiredServices.map(s => requireNonEmptyString(s, 'businessGate.requiredServices')).sort();
+  const { maxAgeSeconds, maxP95Ratio } = gate;
+  if (!Number.isSafeInteger(maxAgeSeconds) || maxAgeSeconds < 1 ||
+      !Number.isFinite(maxP95Ratio) || maxP95Ratio <= 0) {
+    throw new Error('businessGate requires a positive integer maxAgeSeconds and a positive maxP95Ratio');
+  }
+  return { baselineId, baselineDigest, scope, requiredServices, maxAgeSeconds, maxP95Ratio };
+}
+
+function normalizeRuns(runs) {
+  if (!Array.isArray(runs)) throw new Error('realExecution.runs must be an array');
+  return runs.map(r => ({
+    ontology: requireNonEmptyString(r?.ontology, 'run.ontology'),
+    workflowId: requireNonEmptyString(r.workflowId, 'run.workflowId'),
+    publishedRelease: requireSha256(r.publishedRelease, 'run.publishedRelease'),
+    publishedRevision: r.publishedRevision,
+    generation: requireNonEmptyString(r.generation, 'run.generation'),
+    runId: requireNonEmptyString(r.runId, 'run.runId'),
+    consumerReceiptDigest: requireSha256(r.consumerReceiptDigest, 'run.consumerReceiptDigest'),
+  }));
+}
+
+export function assertPromotionEvidence({ businessGate, baseline, acceptance, release, toChannel, nowMs = Date.now() }) {
+  const gate = validateBusinessGate(businessGate);
+  if (!baseline || !acceptance) throw new Error('Missing baseline or business acceptance');
+  const manifest = validatePlatformBaseline(baseline);
+  if (manifest.baselineId !== gate.baselineId || manifest.baselineDigest !== gate.baselineDigest ||
+      manifest.channel !== toChannel || ![...manifest.solutions, manifest.agents].some(s =>
+        s && s.solutionId === release.solution && s.version === release.solutionVersion &&
+        s.archiveDigest && s.archiveDigest === release.archiveDigest)) {
+    throw new Error('Promotion target does not match the pinned baseline');
+  }
+  const evidence = validateBusinessAcceptance(acceptance, manifest);
+  if (evidence.scope !== gate.scope) throw new Error('Acceptance scope mismatch');
+  const { verifiedAt, servicesChecked } = evidence.independentReadback;
+  const age = nowMs - Date.parse(verifiedAt);
+  if (!Number.isFinite(age) || age < 0 || age > gate.maxAgeSeconds * 1000 ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(verifiedAt)) {
+    throw new Error('Stale, invalid or future independent readback');
+  }
+  if (gate.requiredServices.some(s => !servicesChecked.includes(s))) {
+    throw new Error('Missing required service readback');
+  }
+  const { runs, executedCount, beforeMetrics, afterMetrics } = evidence.realExecution;
+  const before = beforeMetrics.p95Ms;
+  const after = afterMetrics.p95Ms;
+  if (!Number.isFinite(before) || before <= 0 || !Number.isFinite(after) || after <= 0 ||
+      after / before > gate.maxP95Ratio) {
+    throw new Error('Missing or regressed p95Ms');
+  }
+  if (!runs || runs.length !== executedCount || new Set(runs.map(r => r.runId)).size !== executedCount ||
+      new Set(runs.map(r => r.consumerReceiptDigest)).size !== executedCount) {
+    throw new Error('Each execution requires a distinct run and consumer receipt');
+  }
+  const key = w => JSON.stringify([w.ontology, w.workflowId, w.publishedRelease, w.publishedRevision, w.generation]);
+  const expected = new Set(manifest.workflows.map(key));
+  const covered = new Set(runs.map(key));
+  if (covered.size !== expected.size || runs.some(r => !expected.has(key(r)) ||
+      !Number.isSafeInteger(r.publishedRevision) || r.publishedRevision < 1 || !/^[1-9]\d*$/.test(r.generation))) {
+    throw new Error('Incomplete or mismatched workflow execution coverage');
+  }
+  return true;
+}
+
+export class PromotionBlocked extends Error {}
+
+// Re-read the rule inside the release update transaction. The reconciler may
+// have evaluated health before an operator changed or disabled the rule.
+export function promotionGateForRule(row, autoRule) {
+  if (autoRule && (!row || !row.enabled || row.id !== autoRule.id ||
+      row.min_healthy_installations !== autoRule.minHealthyInstallations ||
+      row.soak_seconds !== autoRule.soakSeconds || row.from_channel !== autoRule.fromChannel)) {
+    throw new PromotionBlocked('Channel rule changed during reconciliation');
+  }
+  if (row?.business_gate_json == null) return null;
+  return typeof row.business_gate_json === 'string' ? JSON.parse(row.business_gate_json) : row.business_gate_json;
+}
+
+export function verifyStoredPromotion(gate, record, candidate, toChannel, nowMs = Date.now()) {
+  try {
+    const decode = value => typeof value === 'string' ? JSON.parse(value) : value;
+    const baseline = decode(record?.manifest_json);
+    const acceptance = decode(record?.acceptance_json);
+    const release = {
+      solution: candidate.solution,
+      solutionVersion: candidate.solution_version ?? candidate.solutionVersion,
+      archiveDigest: candidate.archive_digest ?? candidate.archiveDigest,
+    };
+    assertPromotionEvidence({ businessGate: gate, baseline, acceptance, release, toChannel, nowMs });
+    const digest = validateBusinessAcceptance(acceptance, baseline).acceptanceDigest;
+    if (record.baseline_digest !== gate.baselineDigest || record.acceptance_digest !== digest) {
+      throw new Error('Stored business evidence digest mismatch');
+    }
+    return {
+      baselineDigest: gate.baselineDigest,
+      acceptanceDigest: digest,
+      acceptanceId: record.latest_acceptance_id,
+    };
+  } catch (error) {
+    throw new PromotionBlocked(error.message);
+  }
 }
