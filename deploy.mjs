@@ -8,6 +8,8 @@ import { createReadStream, existsSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
+import { enrollTargets, ensureBindingTable, requireBinding } from './infrastructure/bindings.mjs';
+import { probeResource, validateTargets } from './infrastructure/providers.mjs';
 import { FleetRegistry } from './fleet.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 
@@ -26,6 +28,9 @@ if (typeof config.solution !== 'string' || !name.test(config.solution) || !isAbs
 const targets = stages.map(stage => config.targets[stage]);
 if (targets.some(target => typeof target !== 'string' || !name.test(target)) || new Set(targets).size !== stages.length)
   throw Error('Configure a distinct target for each stage');
+
+const infrastructure = config.infrastructure === undefined
+  ? null : validateTargets(config.infrastructure, targets);
 
 const fleetDatabaseUrl = config.fleet?.databaseUrl ?? config.databaseUrl ?? process.env.APOLLO_DATABASE_URL ?? null;
 const fleetPgSchema = config.fleet?.pgSchema ?? config.fleet?.schema ?? config.pgSchema ?? process.env.APOLLO_PG_SCHEMA ?? 'apollo';
@@ -64,6 +69,7 @@ db.exec(`PRAGMA busy_timeout=5000;
  INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;
  CREATE TRIGGER IF NOT EXISTS deployment_changed AFTER UPDATE OF state ON deployment BEGIN
  INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;`);
+ensureBindingTable(db);
 const one = (sql, ...params) => db.prepare(sql).get(...params);
 const latest = (solution, stage, target) => one(
   "SELECT * FROM deployment WHERE solution=? AND stage=? AND target=? AND state='verified' ORDER BY rowid DESC LIMIT 1",
@@ -120,22 +126,43 @@ async function autoPauseFleetOnFailure(stage, error) {
     await registry.close();
   }
 }
+function checkBinding(target) {
+  requireBinding(db, config, stages[targets.indexOf(target)], infrastructure?.[target]);
+}
+function requireSettledVM(target) {
+  if (one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vm_lifecycle'") &&
+      one("SELECT 1 FROM vm_lifecycle WHERE target=? AND state='uncertain'", target))
+    throw Error('Unresolved VM lifecycle operation');
+}
+function cloudObservation(target) {
+  requireSettledVM(target);
+  return infrastructure && probeResource(infrastructure[target], { adapter: config.adapter, target });
+}
+function probe(target) {
+  checkBinding(target);
+  return cloudObservation(target);
+}
 function qualifyLocal(stage, digest) {
   const index = stages.indexOf(stage);
   if (index < 0) throw Error('Unknown stage');
   if (index && one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", targets[index-1]))
     throw Error('Previous stage has an unresolved rollout');
-  if (index && latest(config.solution, stages[index-1], targets[index-1])?.digest !== digest)
-    throw Error('Previous stage must verify this exact archive first');
+  if (index) {
+    const prior = latest(config.solution, stages[index-1], targets[index-1]);
+    if (prior?.digest !== digest) throw Error('Previous stage must verify this exact archive first');
+    checkBinding(prior.target);
+  }
 }
-function plan(stage, archive, digest) {
+function plan(stage, archive, digest, observation) {
   qualifyLocal(stage, digest);
   const target = config.targets[stage];
+  if (infrastructure) enrollTargets(db, config);
+  else checkBinding(target);
   const previous = latest(config.solution, stage, target)?.id ?? null;
   const id = randomUUID();
   db.prepare(`INSERT INTO deployment(id,solution,stage,target,archive,digest,config,previous,state)
     VALUES(?,?,?,?,?,?,?,?,'planned')`).run(id, config.solution, stage, target, archive, digest, configHash, previous);
-  return {id, stage, target, archive, digest, previous};
+  return {id, stage, target, archive, digest, previous, ...(observation && { infrastructure: observation })};
 }
 function transition(row, from, to, receipt = null) {
   const result = db.prepare('UPDATE deployment SET state=?,receipt=? WHERE id=? AND state=?')
@@ -145,14 +172,40 @@ function transition(row, from, to, receipt = null) {
 async function execute(id) {
   const row = one('SELECT * FROM deployment WHERE id=? AND solution=?', id, config.solution);
   if (!row || row.config !== configHash) throw Error('Plan or controller configuration mismatch');
-  if (row.state === 'verified' && command !== 'recover') return JSON.parse(row.receipt);
+  checkBinding(row.target);
+  if (!infrastructure && row.state === 'verified' && command !== 'recover') return JSON.parse(row.receipt);
   const lock = new DatabaseSync(config.database + '.' + row.target + '.lock');
   try {
     lock.exec('BEGIN IMMEDIATE');
+    requireSettledVM(row.target);
+    if (row.state === 'verified' && command !== 'recover') {
+      if (latest(config.solution, row.stage, row.target)?.id !== row.id ||
+          one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", row.target))
+        throw Error('Deployment is no longer current');
+      return inspect(row, 'verify');
+    }
     return await run(row);
   } finally { lock.close(); }
 }
+// Only an adapter-level verification failure permits recovery by reapplying
+// the archive. A cloud identity or health failure must never trigger writes.
+class AdapterFailure extends Error {}
 function inspect(row, operation) {
+  probe(row.target);
+  return dispatchAndObserve(row, operation);
+}
+function dispatchAndObserve(row, operation) {
+  let receipt;
+  try {
+    receipt = inspectAdapter(row, operation);
+  } catch (error) {
+    throw new AdapterFailure(error.message);
+  }
+  const observed = probe(row.target);
+  if (observed) receipt.infrastructure = observed;
+  return receipt;
+}
+function inspectAdapter(row, operation) {
   const output = execFileSync(config.adapter, [operation,row.target,row.digest,row.archive],
     {encoding:'utf8', stdio:['ignore','pipe','inherit']});
   const receipt = JSON.parse(output);
@@ -173,6 +226,9 @@ async function run(row) {
     qualifyLocal(row.stage, row.digest);
     await checkFleetGate(row.stage, row.digest);
   }
+  // The shared lock is held. A failed preflight has not dispatched a write.
+  // Keep planned rows restartable and interrupted rows in their original state.
+  probe(row.target);
   const busy = apply ? 'applying' : 'verifying';
   transaction(() => {
     if (apply) {
@@ -189,9 +245,9 @@ async function run(row) {
     let receipt;
     if (recovering) {
       try {
-        receipt = inspect(expected, 'verify');
+        receipt = dispatchAndObserve(expected, 'verify');
       } catch (verifyError) {
-        if (config.reconcileOnRecover !== false && existsSync(expected.archive) && await checksum(expected.archive) === expected.digest) {
+        if (verifyError instanceof AdapterFailure && config.reconcileOnRecover !== false && existsSync(expected.archive) && await checksum(expected.archive) === expected.digest) {
           if (expected === row) {
             qualifyLocal(expected.stage, expected.digest);
           }
@@ -207,7 +263,7 @@ async function run(row) {
           if (!prior[key] || receipt.installation[key] !== prior[key]) throw Error('Restored installation differs: ' + key);
       }
     } else {
-      receipt = inspect(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
+      receipt = dispatchAndObserve(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
     }
     transition(row,busy,recovering ? 'recovered' : 'verified',JSON.stringify(receipt));
     return receipt;
@@ -225,7 +281,8 @@ try {
     if (await checksum(archive) !== digest) throw Error('Archive checksum mismatch');
     qualifyLocal(stage, digest);
     await checkFleetGate(stage, digest);
-    result = transaction(() => plan(stage, archive, digest));
+    const observation = cloudObservation(config.targets[stage]);
+    result = transaction(() => plan(stage, archive, digest, observation));
   } else if (['apply','verify','recover'].includes(command) && args.length === 1) {
     result = await execute(args[0]);
   } else if (command === 'status' && args.length === 1 && stages.includes(args[0])) {
