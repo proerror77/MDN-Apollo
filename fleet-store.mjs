@@ -1,6 +1,6 @@
 // Shared validation, compatibility, drift, release-registration, and incremental audit-chain helpers
 // used by both FleetRegistry (SQLite) and PgFleetRegistry (PostgreSQL 17).
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -119,6 +119,70 @@ export function requireChannel(value) {
   const ch = value ?? 'release';
   if (!CHANNELS.has(ch)) throw new Error(`Invalid channel: ${ch} (expected dev, rc, or release)`);
   return ch;
+}
+
+export function validateFreezeScope(rawScope) {
+  const scope = rawScope ?? 'global';
+  if (typeof scope !== 'string' || !scope.trim()) {
+    const err = new Error('Invalid freeze scope');
+    err.statusCode = 400;
+    throw err;
+  }
+  const s = scope.trim();
+  if (s === 'global') return s;
+  if (s.startsWith('customer:')) {
+    requireId(s.slice('customer:'.length), 'freeze customer scope');
+    return s;
+  }
+  if (s.startsWith('installation:')) {
+    requireId(s.slice('installation:'.length), 'freeze installation scope');
+    return s;
+  }
+  if (s.startsWith('product:')) {
+    requireId(s.slice('product:'.length), 'freeze product scope');
+    return s;
+  }
+  if (s.startsWith('channel:')) {
+    requireChannel(s.slice('channel:'.length));
+    return s;
+  }
+  const err = new Error(
+    `Invalid freeze scope: ${s} (expected global, customer:<id>, installation:<id>, product:<name>, or channel:<dev|rc|release>)`,
+  );
+  err.statusCode = 400;
+  throw err;
+}
+
+export function freezeTargetFromEntry(entry, { product = null, solution = null, channel = null } = {}) {
+  return {
+    installationId: entry?.installationId ?? entry?.installation_id ?? null,
+    customer: entry?.customer ?? null,
+    product: product ?? solution ?? entry?.desired?.solution ?? entry?.desired_solution ?? null,
+    channel: channel ?? entry?.channel ?? null,
+  };
+}
+
+export function validateEncryptionPublicKeyPem(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    const err = new Error('encryptionPublicKeyPem must be an X25519 SPKI PEM string');
+    err.statusCode = 400;
+    throw err;
+  }
+  let keyObj;
+  try {
+    keyObj = createPublicKey(raw.trim());
+  } catch {
+    const err = new Error('Invalid encryptionPublicKeyPem: failed to parse PEM public key');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (keyObj.asymmetricKeyType !== 'x25519') {
+    const err = new Error(`Invalid encryptionPublicKeyPem key type "${keyObj.asymmetricKeyType}": expected x25519`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return raw.trim();
 }
 
 export function parseMaybeJson(val, fallback = null) {

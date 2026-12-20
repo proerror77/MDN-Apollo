@@ -11,6 +11,7 @@ import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator, isNamedApprovalActor } from './auth.mjs';
 import { SEALED_BUNDLE_FORMAT, SEALED_BUNDLE_MAGIC } from './bundle-crypto.mjs';
+import { queryPrometheusMetrics } from './canary-slo.mjs';
 import {
   assertEvolveProvenanceDigestIntegrity,
   inspectReleaseArchiveProvenance,
@@ -20,6 +21,7 @@ import { ADDON_PRODUCT_KINDS } from './fleet-store.mjs';
 import { FleetRegistry } from './fleet.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
+import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
 
 export { verifyCandidateDeliveryConvergence };
 import { assertSafeWebhookUrl, dispatchEventWebhooks, renderPrometheusMetrics } from './observability.mjs';
@@ -92,7 +94,7 @@ async function drainRequestBounded(req, maxDrainBytes = 4 * 1024 * 1024) {
   }
 }
 
-function readJsonBody(req) {
+function readRawBody(req) {
   return new Promise((resolvePromise, rejectPromise) => {
     const chunks = [];
     let total = 0;
@@ -105,15 +107,19 @@ function readJsonBody(req) {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => {
-      if (chunks.length === 0) return resolvePromise({});
-      try {
-        resolvePromise(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        rejectPromise(Object.assign(new Error('Invalid JSON request body'), { statusCode: 400 }));
-      }
-    });
+    req.on('end', () => resolvePromise(Buffer.concat(chunks)));
     req.on('error', rejectPromise);
+  });
+}
+
+function readJsonBody(req) {
+  return readRawBody(req).then(buf => {
+    if (buf.length === 0) return {};
+    try {
+      return JSON.parse(buf.toString('utf8'));
+    } catch {
+      throw Object.assign(new Error('Invalid JSON request body'), { statusCode: 400 });
+    }
   });
 }
 
@@ -164,6 +170,12 @@ export async function verifySpokeArtifactRequest(req, digest, registry, nowMs = 
     }
   }
   return { ok: false, reason: 'invalid_spoke_signature' };
+}
+
+export async function verifySpokeSignedBodyRequest(req, rawBodyBuf, registry, nowMs = Date.now()) {
+  const bodyBuf = Buffer.isBuffer(rawBodyBuf) ? rawBodyBuf : Buffer.from(rawBodyBuf ?? '', 'utf8');
+  const bodySha256 = createHash('sha256').update(bodyBuf).digest('hex');
+  return verifySpokeArtifactRequest(req, bodySha256, registry, nowMs);
 }
 
 const TRANSIENT_STORAGE_ERROR_CODES = new Set([
@@ -301,6 +313,8 @@ export function createApolloHubServer({
   licensePublicKeys = undefined,
   licensePublicKeyFile = undefined,
   licenseOptions = {},
+  vaultKek = process.env.APOLLO_VAULT_KEK ?? null,
+  spokeSecretKek = process.env.APOLLO_SPOKE_SECRET_KEK ?? null,
   nowFn = () => new Date(),
 }) {
   const authenticator = new ApolloAuthenticator({ operatorToken, principals });
@@ -559,6 +573,9 @@ export function createApolloHubServer({
     onEvent,
     nowFn,
     apolloVersion: HUB_VERSION,
+    vaultKek,
+    spokeSecretKek,
+    allowLoopbackWebhooks,
     ...(heartbeatAuditCheckpointMs !== undefined ? { heartbeatAuditCheckpointMs } : {}),
     ...(maxReportsPerInstallation !== undefined ? { maxReportsPerInstallation } : {}),
     ...(reportRetentionMs !== undefined ? { reportRetentionMs } : {}),
@@ -572,6 +589,7 @@ export function createApolloHubServer({
     hubId,
     leaseTtlMs,
     defaultHeartbeatTimeoutSeconds,
+    allowLoopbackWebhooks,
     nowFn,
   });
 
@@ -670,11 +688,18 @@ export function createApolloHubServer({
       desiredDigest: e.desiredDigest,
       configOverrides: e.configOverrides,
       configDigest: e.configDigest,
+      secretRefs: e.secretRefs ?? [],
+      secretDigests: e.secretDigests ?? {},
+      effectiveConfigDigest: e.effectiveConfigDigest ?? null,
       autoTrackChannel: e.autoTrackChannel,
     }));
     const matchedEntity = directive.entityId
       ? entities.find(e => e.entityId === directive.entityId)
       : entities.find(e => e.product === (directive.product ?? entry.desired?.solution));
+    const effectiveSecretRefs = directive.secretRefs ?? matchedEntity?.secretRefs ?? [];
+    const effectiveSecretDigests = directive.secretDigests ?? matchedEntity?.secretDigests ?? {};
+    const effectiveConfigDigest = directive.effectiveConfigDigest ?? matchedEntity?.effectiveConfigDigest ?? null;
+    const isApplyLike = directive.action === 'apply' || directive.action === 'apply_config' || directive.action === 'apply_plan';
     return {
       ...directive,
       resumeGeneration: Number(entry.resumeGeneration ?? 0),
@@ -691,6 +716,18 @@ export function createApolloHubServer({
         : {}),
       ...(matchedEntity?.configDigest && directive.configDigest === undefined
         ? { configDigest: matchedEntity.configDigest }
+        : {}),
+      ...(effectiveSecretRefs.length > 0 && directive.secretRefs === undefined
+        ? { secretRefs: effectiveSecretRefs }
+        : {}),
+      ...(Object.keys(effectiveSecretDigests).length > 0 && directive.secretDigests === undefined
+        ? { secretDigests: effectiveSecretDigests }
+        : {}),
+      ...(effectiveConfigDigest && directive.effectiveConfigDigest === undefined
+        ? { effectiveConfigDigest }
+        : {}),
+      ...(isApplyLike && effectiveSecretRefs.length > 0 && directive.secretsResolvePath === undefined
+        ? { secretsResolvePath: '/spoke/v1/secrets/resolve' }
         : {}),
     };
   }
@@ -905,14 +942,77 @@ export function createApolloHubServer({
         }
       }
 
-      // Check for drifted co-located entities (multi-entity environment parity).
+      // Check for drifted co-located entities (archive drift OR config/secret-only drift).
       for (const ent of entry.entities ?? []) {
-        if (!ent.desiredDigest) continue;
-        if (ent.product === entry.desired.solution && ent.desiredDigest === desiredDigest) continue;
+        const actualEnt = entry.actual?.entities?.[ent.entityId] ?? null;
         const actualComp = entry.actual?.components?.[ent.product] ?? entry.components?.[ent.product] ?? null;
-        const digestDrifted = actualComp?.archiveDigest !== ent.desiredDigest;
-        const configDrifted = Boolean(ent.configDigest && actualComp?.configDigest !== ent.configDigest);
+        const isPrimarySolution = ent.product === entry.desired.solution;
+        const actualEntDigest = actualEnt?.archiveDigest
+          ?? actualComp?.archiveDigest
+          ?? (isPrimarySolution ? actualDigest : null)
+          ?? null;
+        const digestDrifted = Boolean(ent.desiredDigest && actualEntDigest !== ent.desiredDigest);
+
+        const actualEntConfigDigest = actualEnt?.configDigest
+          ?? actualComp?.configDigest
+          ?? (isPrimarySolution ? (entry.actual?.configDigest ?? null) : null)
+          ?? null;
+        const actualEntSecretDigests = actualEnt?.secretDigests
+          ?? (isPrimarySolution ? (entry.actual?.secretDigests ?? null) : null)
+          ?? null;
+        const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
+        const desiredEffectiveDigest = ent.effectiveConfigDigest ?? ent.configDigest ?? null;
+        const hasSecrets = (ent.secretRefs?.length ?? 0) > 0;
+        const configDrifted = Boolean(
+          desiredEffectiveDigest && (
+            actualEntEffectiveDigest !== null
+              ? actualEntEffectiveDigest !== desiredEffectiveDigest
+              : (hasSecrets || actualEntConfigDigest !== ent.configDigest)
+          ),
+        );
+
         if (!digestDrifted && !configDrifted) continue;
+
+        if (!digestDrifted && configDrifted) {
+          const targetDigest = ent.desiredDigest ?? actualEntDigest ?? desiredDigest;
+          try {
+            await registry.checkEntityConfigGate(installationId, ent.entityId, {
+              effectiveConfigDigest: desiredEffectiveDigest,
+              configDigest: ent.configDigest,
+              product: ent.product,
+              channel: ent.channel,
+              now,
+            });
+            return {
+              action: 'apply_config',
+              reason: 'entity_config_update_permitted',
+              entityId: ent.entityId,
+              kind: ent.kind ?? 'solution',
+              product: ent.product,
+              productVersion: ent.desiredVersion ?? null,
+              solution: entry.desired.solution,
+              solutionVersion: entry.desired.solutionVersion,
+              archiveDigest: targetDigest,
+              configOverrides: ent.configOverrides ?? null,
+              configDigest: ent.configDigest ?? null,
+              secretRefs: ent.secretRefs ?? [],
+              secretDigests: ent.secretDigests ?? {},
+              effectiveConfigDigest: desiredEffectiveDigest,
+              ...((ent.secretRefs?.length ?? 0) > 0 ? { secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
+            };
+          } catch (error) {
+            return {
+              action: 'blocked',
+              reason: error.message,
+              entityId: ent.entityId,
+              product: ent.product,
+              archiveDigest: targetDigest,
+              effectiveConfigDigest: desiredEffectiveDigest,
+            };
+          }
+        }
+
+        if (!ent.desiredDigest) continue;
         try {
           const entRel = await registry.getRelease(ent.desiredDigest);
           const entKind = entRel?.kind ?? ent.kind ?? 'solution';
@@ -959,6 +1059,9 @@ export function createApolloHubServer({
             ...(entPlanDigest ? { planDigest: entPlanDigest } : {}),
             ...(ent.configOverrides ? { configOverrides: ent.configOverrides } : {}),
             ...(ent.configDigest ? { configDigest: ent.configDigest } : {}),
+            ...(ent.secretRefs?.length > 0 ? { secretRefs: ent.secretRefs, secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
+            ...(ent.secretDigests && Object.keys(ent.secretDigests).length > 0 ? { secretDigests: ent.secretDigests } : {}),
+            ...(ent.effectiveConfigDigest ? { effectiveConfigDigest: ent.effectiveConfigDigest } : {}),
             artifactPath: hasEntArtifact ? `/spoke/v1/artifacts/${ent.desiredDigest}` : null,
             migrationMode: entMigMode,
             reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
@@ -1020,8 +1123,12 @@ export function createApolloHubServer({
               ...(stepOciImage ? { ociImage: stepOciImage } : {}),
               ...(stepRel?.evolve_provenance ? { evolve_provenance: stepRel.evolve_provenance } : {}),
               ...resolveSealedDirectiveFields(s.archiveDigest, stepRel),
+              ...(stepEntity?.entityId ? { entityId: stepEntity.entityId } : {}),
               ...(stepEntity?.configOverrides ? { configOverrides: stepEntity.configOverrides } : {}),
               ...(stepEntity?.configDigest ? { configDigest: stepEntity.configDigest } : {}),
+              ...(stepEntity?.secretRefs?.length > 0 ? { secretRefs: stepEntity.secretRefs, secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
+              ...(stepEntity?.secretDigests && Object.keys(stepEntity.secretDigests).length > 0 ? { secretDigests: stepEntity.secretDigests } : {}),
+              ...(stepEntity?.effectiveConfigDigest ? { effectiveConfigDigest: stepEntity.effectiveConfigDigest } : {}),
               artifactPath: stepHasArtifact ? `/spoke/v1/artifacts/${s.archiveDigest}` : null,
               releaseSignature: stepRel?.signature ?? null,
             });
@@ -1421,6 +1528,34 @@ export function createApolloHubServer({
         return sendJson(res, 200, { ingested, directive });
       }
 
+      if (method === 'POST' && path === '/spoke/v1/secrets/resolve') {
+        const rawBody = await readRawBody(req);
+        const auth = await verifySpokeSignedBodyRequest(req, rawBody, registry, nowFn().getTime());
+        if (!auth.ok) return sendJson(res, 401, { error: auth.reason });
+        let body = {};
+        if (rawBody.length > 0) {
+          try {
+            body = JSON.parse(rawBody.toString('utf8'));
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid JSON request body' });
+          }
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendJson(res, 400, { error: 'Request body must be a JSON object' });
+        }
+        const resolved = await registry.resolveSecretsForSpoke({
+          installationId: auth.installationId,
+          entityId: body.entityId ?? null,
+          secretRefs: body.secretRefs ?? null,
+          recipientId: body.recipientId ?? null,
+          recipientPublicKeyPem: body.recipientPublicKeyPem ?? null,
+          spokeSecretKek,
+          vaultKek,
+          now: nowFn(),
+        });
+        return sendJson(res, 200, resolved);
+      }
+
       const artifactMatch = /^\/spoke\/v1\/artifacts\/([a-f0-9]{64})$/.exec(path);
       if (method === 'GET' && artifactMatch) {
         const digest = artifactMatch[1];
@@ -1614,11 +1749,98 @@ export function createApolloHubServer({
           if (method === 'PUT') {
             if (!requirePerm(principal, 'operate', res)) return;
             const body = await readJsonBody(req);
-            return sendJson(res, 200, await registry.upsertEntity(installationId, { ...body, entityId }, { actor: principal.id }));
+            return sendJson(res, 200, await registry.upsertEntity(installationId, { ...body, entityId }, {
+              actor: principal.id,
+              enforceGates: Boolean(body.enforceGates),
+              now: body.now ? new Date(Date.parse(body.now)) : nowFn(),
+            }));
           }
           if (method === 'DELETE') {
             if (!requirePerm(principal, 'operate', res)) return;
             return sendJson(res, 200, await registry.deleteEntity(installationId, entityId, { actor: principal.id }));
+          }
+        }
+
+        // --- Installation & Entity Secrets Vault + Config Diff & Governed Config Updates ---
+        const instSecrets = /^\/api\/v1\/installations\/([^/]+)\/secrets$/.exec(path);
+        if (method === 'GET' && instSecrets) {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, await registry.listSecrets(decodeURIComponent(instSecrets[1]), {
+            entityId: url.searchParams.get('entityId') ?? null,
+            includeDeleted: url.searchParams.get('all') === 'true',
+          }));
+        }
+        const entSecrets = /^\/api\/v1\/installations\/([^/]+)\/entities\/([^/]+)\/secrets$/.exec(path);
+        if (entSecrets) {
+          const installationId = decodeURIComponent(entSecrets[1]);
+          const entityId = decodeURIComponent(entSecrets[2]);
+          if (method === 'GET') {
+            if (!requirePerm(principal, 'read', res)) return;
+            return sendJson(res, 200, await registry.listSecrets(installationId, {
+              entityId,
+              includeDeleted: url.searchParams.get('all') === 'true',
+            }));
+          }
+          if (method === 'POST') {
+            if (!requirePerm(principal, 'operate', res)) return;
+            const body = await readJsonBody(req);
+            return sendJson(res, 201, await registry.putSecret(installationId, entityId, {
+              name: body.name,
+              value: body.value,
+              description: body.description ?? null,
+              actor: principal.id,
+            }));
+          }
+        }
+        const entSecretSingle = /^\/api\/v1\/installations\/([^/]+)\/entities\/([^/]+)\/secrets\/([^/]+)$/.exec(path);
+        if (method === 'DELETE' && entSecretSingle) {
+          if (!requirePerm(principal, 'operate', res)) return;
+          return sendJson(res, 200, await registry.deleteSecret(
+            decodeURIComponent(entSecretSingle[1]),
+            decodeURIComponent(entSecretSingle[2]),
+            decodeURIComponent(entSecretSingle[3]),
+            { actor: principal.id },
+          ));
+        }
+        const entConfigDiff = /^\/api\/v1\/installations\/([^/]+)\/entities\/([^/]+)\/config-diff$/.exec(path);
+        if (method === 'POST' && entConfigDiff) {
+          if (!requirePerm(principal, 'read', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, await registry.diffEntityConfig(
+            decodeURIComponent(entConfigDiff[1]),
+            decodeURIComponent(entConfigDiff[2]),
+            body,
+          ));
+        }
+        const entConfigUpdate = /^\/api\/v1\/installations\/([^/]+)\/entities\/([^/]+)\/config$/.exec(path);
+        if (method === 'PUT' && entConfigUpdate) {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, await registry.updateEntityConfig(
+            decodeURIComponent(entConfigUpdate[1]),
+            decodeURIComponent(entConfigUpdate[2]),
+            body,
+            {
+              actor: principal.id,
+              enforceGates: body.enforceGates !== false,
+              now: body.now ? new Date(Date.parse(body.now)) : nowFn(),
+            },
+          ));
+        }
+        const instReconcilePlan = /^\/api\/v1\/installations\/([^/]+)\/reconcile-plan$/.exec(path);
+        if (method === 'POST' && instReconcilePlan) {
+          if (!requirePerm(principal, 'read', res)) return;
+          const body = await readJsonBody(req);
+          try {
+            return sendJson(res, 200, await registry.computeJointReconcilePlan(decodeURIComponent(instReconcilePlan[1]), {
+              targets: body.targets ?? null,
+              now: body.now ? new Date(Date.parse(body.now)) : nowFn(),
+            }));
+          } catch (error) {
+            if (/no valid|conflict|unsatisfiable|cannot satisfy/i.test(error.message)) {
+              return sendJson(res, 409, { error: error.message, code: 'reconcile_conflict' });
+            }
+            throw error;
           }
         }
         const instVerifyConv = /^\/api\/v1\/installations\/([^/]+)\/verify-convergence$/.exec(path);
@@ -1914,13 +2136,53 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/waves') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
+          if (body?.sloPolicy?.prometheusUrl) {
+            await assertSafeWebhookUrl(body.sloPolicy.prometheusUrl, { allowLoopback: allowLoopbackWebhooks });
+          }
           return sendJson(res, 201, await registry.createWave({ ...body, now: body.now ?? nowFn(), actor: principal.id }));
+        }
+        const waveSloReport = /^\/api\/v1\/waves\/([^/]+)\/slo-report$/.exec(path);
+        if (method === 'GET' && waveSloReport) {
+          if (!requirePerm(principal, 'read', res)) return;
+          const waveId = decodeURIComponent(waveSloReport[1]);
+          const wave = await registry.getWave(waveId);
+          if (!wave) return sendJson(res, 404, { error: `Unknown wave: ${waveId}` });
+          let prometheusMetrics = null;
+          let prometheusError = null;
+          if (wave.sloPolicy?.prometheusUrl && wave.sloPolicy?.promqlQueries) {
+            try {
+              prometheusMetrics = await queryPrometheusMetrics(wave.sloPolicy.prometheusUrl, wave.sloPolicy.promqlQueries, {
+                allowLoopback: allowLoopbackWebhooks,
+              });
+            } catch (err) {
+              prometheusError = err.message;
+            }
+          }
+          const report = await registry.getWaveSloReport(waveId, { prometheusMetrics, now: nowFn() });
+          return sendJson(res, 200, {
+            ...report,
+            ...(prometheusError ? { prometheusError } : {}),
+          });
         }
         const waveTick = /^\/api\/v1\/waves\/([^/]+)\/tick$/.exec(path);
         if (method === 'POST' && waveTick) {
           if (!requirePerm(principal, 'operate', res)) return;
+          const waveId = decodeURIComponent(waveTick[1]);
           const body = await readJsonBody(req);
-          return sendJson(res, 200, await registry.tickWave(decodeURIComponent(waveTick[1]), { now: body.now ?? nowFn() }));
+          let prometheusMetrics = body.prometheusMetrics ?? null;
+          if (!prometheusMetrics) {
+            const wave = await registry.getWave(waveId);
+            if (wave?.sloPolicy?.prometheusUrl && wave?.sloPolicy?.promqlQueries) {
+              try {
+                prometheusMetrics = await queryPrometheusMetrics(wave.sloPolicy.prometheusUrl, wave.sloPolicy.promqlQueries, {
+                  allowLoopback: allowLoopbackWebhooks,
+                });
+              } catch {
+                prometheusMetrics = null;
+              }
+            }
+          }
+          return sendJson(res, 200, await registry.tickWave(waveId, { now: body.now ?? nowFn(), prometheusMetrics }));
         }
         const waveHalt = /^\/api\/v1\/waves\/([^/]+)\/halt$/.exec(path);
         if (method === 'POST' && waveHalt) {
@@ -2146,6 +2408,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     : (process.env.APOLLO_LICENSE_REQUIRED === '1' || process.env.APOLLO_LICENSE_REQUIRED === 'true');
   const licenseFile = flags['license-file'] ?? process.env.APOLLO_LICENSE_FILE ?? null;
   const licensePublicKeyFile = flags['license-public-key'] ?? process.env.APOLLO_LICENSE_PUBLIC_KEY_FILE ?? null;
+  const vaultKek = flags['vault-kek'] ?? process.env.APOLLO_VAULT_KEK ?? null;
+  const spokeSecretKek = flags['spoke-secret-kek'] ?? process.env.APOLLO_SPOKE_SECRET_KEK ?? null;
   if (!databaseUrl && !dbPath) {
     throw new Error('Apollo Hub requires --database-url / APOLLO_DATABASE_URL (PostgreSQL) or --db / APOLLO_HUB_DB (SQLite)');
   }
@@ -2162,6 +2426,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     licenseRequired,
     licenseFile,
     licensePublicKeyFile,
+    vaultKek,
+    spokeSecretKek,
     hubId,
     reconcileIntervalMs,
   });

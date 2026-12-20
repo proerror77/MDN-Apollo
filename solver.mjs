@@ -203,6 +203,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
 export function solveUpgradePlan({
   currentComponents = {},
   entities = [],
+  additionalTargets = [],
   targetProduct,
   targetVersion = '*',
   targetDigest = null,
@@ -239,11 +240,62 @@ export function solveUpgradePlan({
     }
   }
 
+  // Resolve optional additional multi-entity targets to solve jointly alongside `targetProduct`.
+  const pinnedTargetSpecs = new Map();
+  if (Array.isArray(additionalTargets)) {
+    for (const rawTarget of additionalTargets) {
+      if (!rawTarget?.product) continue;
+      const prod = rawTarget.product;
+      const tChannel = rawTarget.channel ?? channel;
+      const tMinRank = CHANNEL_RANK[tChannel];
+      if (tMinRank === undefined) throw new Error(`Invalid target channel for ${prod}: ${tChannel}`);
+      if (prod === targetProduct) {
+        if (rawTarget.digest && targetDigest && rawTarget.digest !== targetDigest) {
+          const err = new Error(`Conflicting target digests for ${prod}: ${targetDigest} vs ${rawTarget.digest}`);
+          err.code = 'SOLVER_CONFLICT';
+          throw err;
+        }
+        continue;
+      }
+      if (pinnedTargetSpecs.has(prod)) {
+        const prev = pinnedTargetSpecs.get(prod);
+        if (rawTarget.digest && prev.targetDigest && rawTarget.digest !== prev.targetDigest) {
+          const err = new Error(`Conflicting entity target digests for ${prod}: ${prev.targetDigest} vs ${rawTarget.digest}`);
+          err.code = 'SOLVER_CONFLICT';
+          throw err;
+        }
+        continue;
+      }
+      let cands = [];
+      if (rawTarget.digest) {
+        const exact = catalog.find(r => r.archiveDigest === rawTarget.digest && r.solution === prod) ?? null;
+        if (!exact) throw new Error(`Target release ${prod}@${rawTarget.digest} not found in catalog`);
+        if (exact.recalled || recalls.has(exact.archiveDigest)) {
+          throw new Error(`Target release ${prod}@${exact.solutionVersion} is recalled`);
+        }
+        if ((CHANNEL_RANK[exact.channel] ?? 0) < tMinRank) {
+          throw new Error(`Target release channel ${exact.channel} cannot promote to ${tChannel} channel`);
+        }
+        if (parseSemver(exact.solutionVersion) === null) {
+          throw new Error(`Target release ${prod}@${rawTarget.digest} has invalid semantic version`);
+        }
+        cands = [exact];
+      } else {
+        const tVer = rawTarget.version ?? '*';
+        cands = getEligibleCandidates(prod, [tVer], catalog, tMinRank, recalls);
+        if (cands.length === 0) {
+          throw new Error(`No eligible ${tChannel}-channel release found for ${prod} matching "${tVer}"`);
+        }
+      }
+      pinnedTargetSpecs.set(prod, { candidates: cands, minRank: tMinRank, targetDigest: rawTarget.digest ?? null });
+    }
+  }
+
   // Build effective installed-component map including any co-located entity pins (if provided).
   const effectiveComponents = { ...currentComponents };
   if (Array.isArray(entities)) {
     for (const ent of entities) {
-      if (!ent?.product || ent.product === targetProduct) continue;
+      if (!ent?.product || ent.product === targetProduct || pinnedTargetSpecs.has(ent.product)) continue;
       if (effectiveComponents[ent.product]?.version) continue;
       const entRel = ent.desiredDigest
         ? catalog.find(r => r.archiveDigest === ent.desiredDigest && r.solution === ent.product)
@@ -435,9 +487,10 @@ export function solveUpgradePlan({
       }
     }
 
-    // Identify all unassigned required products (from active constraints AND installed environment siblings)
-    // in canonical sorted order.
+    // Identify all unassigned required products (from active constraints, additional targets,
+    // AND installed environment siblings) in canonical sorted order.
     const requiredSet = new Set(activeConstraints.keys());
+    for (const pinnedProd of pinnedTargetSpecs.keys()) requiredSet.add(pinnedProd);
     for (const sib of installedSiblings) requiredSet.add(sib);
     const unassigned = [...requiredSet]
       .filter(p => !assignment.has(p))
@@ -454,18 +507,28 @@ export function solveUpgradePlan({
       const reqs = activeConstraints.get(product) ?? [];
       const ranges = reqs.map(c => c.range);
       const cands = [];
-      const keep = makeKeepCurrentCandidate(product, ranges);
-      if (keep) cands.push(keep);
-      const eligible = getEligibleCandidates(product, ranges, catalog, minRank, recalls);
-      for (const cand of eligible) {
-        if (keep && (
-          (keep.archiveDigest && cand.archiveDigest === keep.archiveDigest) ||
-          (!keep.archiveDigest && cand.solutionVersion === keep.solutionVersion)
-        )) {
-          continue;
+      const pinnedSpec = pinnedTargetSpecs.get(product) ?? null;
+      if (pinnedSpec) {
+        for (const cand of pinnedSpec.candidates) {
+          if (!ranges.every(rng => satisfiesRange(cand.solutionVersion, rng))) continue;
+          if (findUpgradePath(product, cand) !== null) {
+            cands.push(cand);
+          }
         }
-        if (findUpgradePath(product, cand) !== null) {
-          cands.push(cand);
+      } else {
+        const keep = makeKeepCurrentCandidate(product, ranges);
+        if (keep) cands.push(keep);
+        const eligible = getEligibleCandidates(product, ranges, catalog, minRank, recalls);
+        for (const cand of eligible) {
+          if (keep && (
+            (keep.archiveDigest && cand.archiveDigest === keep.archiveDigest) ||
+            (!keep.archiveDigest && cand.solutionVersion === keep.solutionVersion)
+          )) {
+            continue;
+          }
+          if (findUpgradePath(product, cand) !== null) {
+            cands.push(cand);
+          }
         }
       }
 
@@ -658,6 +721,16 @@ export function solveUpgradePlan({
   }
 
   const planDigest = computePlanDigest(steps);
+  const resolved = {};
+  for (const [prod, cand] of [...solvedAssignment.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    resolved[prod] = {
+      product: prod,
+      version: cand.solutionVersion,
+      archiveDigest: cand.archiveDigest ?? null,
+      kind: cand.kind ?? 'solution',
+      channel: cand.channel ?? channel,
+    };
+  }
 
   return {
     target: {
@@ -673,5 +746,74 @@ export function solveUpgradePlan({
     upToDate: steps.length === 0,
     requiresMaintenanceWindow: steps.some(s => s.migrationMode === 'maintenance'),
     steps,
+    resolved,
   };
+}
+
+/**
+ * Convenience wrapper solving a joint multi-entity deployment plan across a base product and
+ * all co-located entity targets simultaneously.
+ */
+export function solveJointEntityPlan({
+  currentComponents = {},
+  entities = [],
+  baseTarget,
+  targetOverrides = null,
+  catalog = [],
+  channel = 'release',
+  recalls = new Set(),
+  maxSteps = DEFAULT_MAX_SOLVER_STEPS,
+}) {
+  if (!baseTarget?.product) {
+    throw new Error('solveJointEntityPlan requires baseTarget.product');
+  }
+  let effectiveBase = {
+    product: baseTarget.product,
+    version: baseTarget.version ?? '*',
+    digest: baseTarget.digest ?? null,
+    channel: baseTarget.channel ?? channel,
+  };
+  const targetsByProduct = new Map();
+  for (const e of entities ?? []) {
+    if (!e?.product || (!e.desiredDigest && !e.desiredVersion)) continue;
+    targetsByProduct.set(e.product, {
+      product: e.product,
+      version: e.desiredVersion ?? '*',
+      digest: e.desiredDigest ?? null,
+      channel: e.channel ?? channel,
+    });
+  }
+  if (Array.isArray(targetOverrides)) {
+    for (const ov of targetOverrides) {
+      if (!ov?.product) continue;
+      if (ov.product === effectiveBase.product) {
+        effectiveBase = {
+          product: ov.product,
+          version: ov.version ?? ov.targetVersion ?? '*',
+          digest: ov.digest ?? ov.targetDigest ?? null,
+          channel: ov.channel ?? effectiveBase.channel,
+        };
+      } else {
+        targetsByProduct.set(ov.product, {
+          product: ov.product,
+          version: ov.version ?? ov.targetVersion ?? '*',
+          digest: ov.digest ?? ov.targetDigest ?? null,
+          channel: ov.channel ?? channel,
+        });
+      }
+    }
+  }
+  const additionalTargets = [...targetsByProduct.values()];
+  return solveUpgradePlan({
+    currentComponents,
+    entities,
+    additionalTargets,
+    targetProduct: effectiveBase.product,
+    targetVersion: effectiveBase.version,
+    targetDigest: effectiveBase.digest,
+    catalog,
+    channel: effectiveBase.channel,
+    recalls,
+    maxSteps,
+  });
 }
