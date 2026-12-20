@@ -1432,3 +1432,191 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
   assert.equal(hbOfflineDrift.body.directive.secretsResolvePath, '/spoke/v1/secrets/resolve');
   assert.ok(ent0);
 });
+
+// =============================================================================
+// Verifier Regressions (#144): finalizeSpokeDirective scoping
+// (a) noop (in_sync) MUST NOT hoist top-level configOverrides/secretRefs/effectiveConfigDigest
+//     while preserving directive.entities
+// (b) root apply when entityId !== product MUST include entityId: matchedEntity.entityId
+//     and scope directive.entities to [matchedEntity]
+// (c) blocked directives MUST NOT leak unapproved entity configs in directive.entities
+// =============================================================================
+test('W2.6: Verifier #144 directive scoping (clean noop, root apply entityId hoisting, blocked non-leakage)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-v13-reg144-'));
+  const artifactDir = join(dir, 'artifacts');
+  const vaultKek = randomBytes(32).toString('hex');
+  const token = 'tok-reg144-12345678';
+  let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
+  const hub = createApolloHubServer({
+    dbPath: join(dir, 'hub.sqlite'),
+    artifactDir,
+    operatorToken: token,
+    vaultKek,
+    nowFn: () => new Date(fakeNowMs),
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const stage = async (label) => {
+    const buf = Buffer.from(`reg144-${label}`);
+    const d = sha(buf);
+    await fetch(`${baseUrl}/api/v1/artifacts/${d}`, { method: 'PUT', headers: { authorization: `Bearer ${token}` }, body: buf });
+    return d;
+  };
+
+  const ed = makeEd25519KeyPair();
+  const x = makeX25519KeyPair();
+  const d1 = await stage('erp-1.0.0');
+  const d2 = await stage('erp-2.0.0');
+  const dSidecar = await stage('sidecar-1.0.0');
+  hub.registry.registerRelease({ archiveDigest: d1, solution: 'erp-suite', solutionVersion: '1.0.0', channel: 'release' });
+  hub.registry.registerRelease({ archiveDigest: d2, solution: 'erp-suite', solutionVersion: '2.0.0', channel: 'release' });
+  hub.registry.registerRelease({ archiveDigest: dSidecar, solution: 'sidecar', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
+
+  hub.registry.registerInstallation({
+    installationId: 'inst-144',
+    customer: 'acme',
+    stage: 'production',
+    channel: 'release',
+    desiredSolution: 'erp-suite',
+    desiredSolutionVersion: '2.0.0',
+    desiredArchiveDigest: d2,
+    publicKeyPem: ed.pub,
+    encryptionPublicKeyPem: x.pub,
+  });
+
+  // Entity whose entityId ('acme-app') !== product ('erp-suite') + a second untargeted entity ('sidecar-svc')
+  hub.registry.upsertEntity('inst-144', {
+    entityId: 'acme-app',
+    product: 'erp-suite',
+    desiredDigest: d2,
+    configOverrides: { region: 'us-east' },
+  });
+  hub.registry.putSecret('inst-144', 'acme-app', { name: 'ERP_API_KEY', value: 'erp-secret-v1' });
+  const appEnt = hub.registry.upsertEntity('inst-144', {
+    entityId: 'acme-app',
+    product: 'erp-suite',
+    desiredDigest: d2,
+    configOverrides: { region: 'us-east' },
+    secretRefs: [{ name: 'ERP_API_KEY', version: 1 }],
+  });
+  const sidecarEnt = hub.registry.upsertEntity('inst-144', {
+    entityId: 'sidecar-svc',
+    product: 'sidecar',
+    kind: 'bundle',
+    desiredDigest: dSidecar,
+    configOverrides: { secretFlag: 'unapproved-yet' },
+  });
+
+  // (b) Root `apply` (d1 -> d2) when entityId ('acme-app') !== product ('erp-suite'):
+  // MUST include entityId: 'acme-app', top-level config/secret fields, secretsResolvePath,
+  // AND scope directive.entities strictly to [acme-app] (NOT sidecar-svc)!
+  const hbRootApply = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-144',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: { solution: 'erp-suite', solutionVersion: '1.0.0', archiveDigest: d1 },
+      health: { status: 'healthy', lastVerifiedAt: new Date(fakeNowMs).toISOString() },
+    }, ed.priv)),
+  });
+  assert.equal(hbRootApply.status, 200);
+  const applyDir = hbRootApply.body.directive;
+  assert.equal(applyDir.action, 'apply');
+  assert.equal(applyDir.entityId, 'acme-app', 'Root apply MUST attach matchedEntity.entityId when entityId !== product');
+  assert.deepEqual(applyDir.configOverrides, { region: 'us-east' });
+  assert.equal(applyDir.effectiveConfigDigest, appEnt.effectiveConfigDigest);
+  assert.equal(applyDir.secretsResolvePath, '/spoke/v1/secrets/resolve');
+  assert.deepEqual(applyDir.entities.map(e => e.entityId), ['acme-app'], 'Root apply must scope entities to matched entity only');
+
+  // (a) Converged `noop` (`in_sync`):
+  // MUST NOT hoist top-level configOverrides/configDigest/secretRefs/secretDigests/effectiveConfigDigest/secretsResolvePath,
+  // while preserving directive.entities containing all converged entities!
+  fakeNowMs += 2000;
+  const hbNoop = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-144',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: {
+        solution: 'erp-suite',
+        solutionVersion: '2.0.0',
+        archiveDigest: d2,
+        entities: {
+          'acme-app': {
+            archiveDigest: d2,
+            configDigest: appEnt.configDigest,
+            secretDigests: appEnt.secretDigests,
+            effectiveConfigDigest: appEnt.effectiveConfigDigest,
+          },
+          'sidecar-svc': {
+            archiveDigest: dSidecar,
+            configDigest: sidecarEnt.configDigest,
+            effectiveConfigDigest: sidecarEnt.effectiveConfigDigest,
+          },
+        },
+      },
+      health: { status: 'healthy', lastVerifiedAt: new Date(fakeNowMs).toISOString() },
+    }, ed.priv)),
+  });
+  assert.equal(hbNoop.status, 200);
+  const noopDir = hbNoop.body.directive;
+  assert.equal(noopDir.action, 'noop');
+  assert.equal(noopDir.reason, 'in_sync');
+  assert.equal(noopDir.configOverrides, undefined, 'noop MUST NOT hoist top-level configOverrides');
+  assert.equal(noopDir.configDigest, undefined, 'noop MUST NOT hoist top-level configDigest');
+  assert.equal(noopDir.secretRefs, undefined, 'noop MUST NOT hoist top-level secretRefs');
+  assert.equal(noopDir.secretDigests, undefined, 'noop MUST NOT hoist top-level secretDigests');
+  assert.equal(noopDir.effectiveConfigDigest, undefined, 'noop MUST NOT hoist top-level effectiveConfigDigest');
+  assert.equal(noopDir.secretsResolvePath, undefined, 'noop MUST NOT emit secretsResolvePath');
+  assert.deepEqual(noopDir.entities.map(e => e.entityId).sort(), ['acme-app', 'sidecar-svc']);
+
+  // (c) `blocked` directive under active freeze:
+  // MUST NOT leak unapproved entity configs/secrets in directive.entities OR top-level configOverrides!
+  hub.registry.createFreeze({ scope: 'product:sidecar', reason: 'freeze_sidecar' });
+  hub.registry.upsertEntity('inst-144', {
+    entityId: 'sidecar-svc',
+    product: 'sidecar',
+    kind: 'bundle',
+    desiredDigest: dSidecar,
+    configOverrides: { secretFlag: 'blocked-new-config' },
+  });
+  fakeNowMs += 2000;
+  const hbBlocked = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-144',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: {
+        solution: 'erp-suite',
+        solutionVersion: '2.0.0',
+        archiveDigest: d2,
+        entities: {
+          'acme-app': {
+            archiveDigest: d2,
+            configDigest: appEnt.configDigest,
+            secretDigests: appEnt.secretDigests,
+            effectiveConfigDigest: appEnt.effectiveConfigDigest,
+          },
+          'sidecar-svc': {
+            archiveDigest: dSidecar,
+            configDigest: sidecarEnt.configDigest,
+            effectiveConfigDigest: sidecarEnt.effectiveConfigDigest,
+          },
+        },
+      },
+      health: { status: 'healthy', lastVerifiedAt: new Date(fakeNowMs).toISOString() },
+    }, ed.priv)),
+  });
+  assert.equal(hbBlocked.status, 200);
+  const blockedDir = hbBlocked.body.directive;
+  assert.equal(blockedDir.action, 'blocked');
+  assert.equal(blockedDir.entities, undefined, 'blocked directive MUST omit entities so unapproved configs never leak');
+  assert.equal(blockedDir.configOverrides, undefined, 'blocked directive MUST NOT hoist configOverrides');
+  assert.equal(blockedDir.secretRefs, undefined, 'blocked directive MUST NOT hoist secretRefs');
+  assert.ok(!JSON.stringify(blockedDir).includes('blocked-new-config'), 'blocked directive MUST NOT leak blocked configOverrides');
+});

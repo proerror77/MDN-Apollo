@@ -694,13 +694,51 @@ export function createApolloHubServer({
       effectiveConfigDigest: e.effectiveConfigDigest ?? null,
       autoTrackChannel: e.autoTrackChannel,
     }));
-    const matchedEntity = directive.entityId
-      ? entities.find(e => e.entityId === directive.entityId)
-      : entities.find(e => e.product === (directive.product ?? entry.desired?.solution));
-    const effectiveSecretRefs = directive.secretRefs ?? matchedEntity?.secretRefs ?? [];
-    const effectiveSecretDigests = directive.secretDigests ?? matchedEntity?.secretDigests ?? {};
-    const effectiveConfigDigest = directive.effectiveConfigDigest ?? matchedEntity?.effectiveConfigDigest ?? null;
-    const isApplyLike = directive.action === 'apply' || directive.action === 'apply_config' || directive.action === 'apply_plan';
+    const isSingleEntityApply = directive.action === 'apply' || directive.action === 'apply_config';
+    const isApplyPlan = directive.action === 'apply_plan';
+    const isInSyncNoop = directive.action === 'noop' && directive.reason === 'in_sync';
+
+    let matchedEntity = null;
+    if (isSingleEntityApply) {
+      if (directive.entityId) {
+        matchedEntity = entities.find(e => e.entityId === directive.entityId) ?? null;
+      } else {
+        const targetProduct = directive.product ?? entry.desired?.solution;
+        const matches = entities.filter(e => e.product === targetProduct);
+        if (matches.length === 1) {
+          matchedEntity = matches[0];
+        }
+      }
+    }
+
+    let scopedEntities = [];
+    if (isSingleEntityApply) {
+      scopedEntities = matchedEntity ? [matchedEntity] : [];
+    } else if (isApplyPlan) {
+      const stepEntityIds = new Set((directive.steps ?? []).map(s => s.entityId).filter(Boolean));
+      const stepProducts = new Set((directive.steps ?? []).map(s => s.product).filter(Boolean));
+      scopedEntities = entities.filter(e => stepEntityIds.has(e.entityId) || stepProducts.has(e.product));
+    } else if (isInSyncNoop) {
+      scopedEntities = entities;
+    }
+
+    const hoistEntity = isSingleEntityApply ? matchedEntity : null;
+    const effectiveSecretRefs = isSingleEntityApply
+      ? (directive.secretRefs ?? hoistEntity?.secretRefs ?? [])
+      : [];
+    const effectiveSecretDigests = isSingleEntityApply
+      ? (directive.secretDigests ?? hoistEntity?.secretDigests ?? {})
+      : {};
+    const effectiveConfigDigest = isSingleEntityApply
+      ? (directive.effectiveConfigDigest ?? hoistEntity?.effectiveConfigDigest ?? null)
+      : null;
+    const planHasSecrets = isApplyPlan && (
+      (directive.steps ?? []).some(s => (s.secretRefs?.length ?? 0) > 0) ||
+      scopedEntities.some(e => (e.secretRefs?.length ?? 0) > 0)
+    );
+    const shouldEmitSecretsResolvePath =
+      (isSingleEntityApply && effectiveSecretRefs.length > 0) || planHasSecrets;
+
     return {
       ...directive,
       resumeGeneration: Number(entry.resumeGeneration ?? 0),
@@ -711,23 +749,26 @@ export function createApolloHubServer({
       ...(Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0
         ? { suppressionWindows: entry.suppressionWindows }
         : {}),
-      ...(entities.length > 0 ? { entities } : {}),
-      ...(matchedEntity?.configOverrides && directive.configOverrides === undefined
-        ? { configOverrides: matchedEntity.configOverrides }
+      ...(scopedEntities.length > 0 ? { entities: scopedEntities } : {}),
+      ...(hoistEntity && directive.entityId === undefined
+        ? { entityId: hoistEntity.entityId }
         : {}),
-      ...(matchedEntity?.configDigest && directive.configDigest === undefined
-        ? { configDigest: matchedEntity.configDigest }
+      ...(hoistEntity?.configOverrides && directive.configOverrides === undefined
+        ? { configOverrides: hoistEntity.configOverrides }
         : {}),
-      ...(effectiveSecretRefs.length > 0 && directive.secretRefs === undefined
+      ...(hoistEntity?.configDigest && directive.configDigest === undefined
+        ? { configDigest: hoistEntity.configDigest }
+        : {}),
+      ...(isSingleEntityApply && effectiveSecretRefs.length > 0 && directive.secretRefs === undefined
         ? { secretRefs: effectiveSecretRefs }
         : {}),
-      ...(Object.keys(effectiveSecretDigests).length > 0 && directive.secretDigests === undefined
+      ...(isSingleEntityApply && Object.keys(effectiveSecretDigests).length > 0 && directive.secretDigests === undefined
         ? { secretDigests: effectiveSecretDigests }
         : {}),
-      ...(effectiveConfigDigest && directive.effectiveConfigDigest === undefined
+      ...(isSingleEntityApply && effectiveConfigDigest && directive.effectiveConfigDigest === undefined
         ? { effectiveConfigDigest }
         : {}),
-      ...(isApplyLike && effectiveSecretRefs.length > 0 && directive.secretsResolvePath === undefined
+      ...(shouldEmitSecretsResolvePath && directive.secretsResolvePath === undefined
         ? { secretsResolvePath: '/spoke/v1/secrets/resolve' }
         : {}),
     };
@@ -1133,7 +1174,8 @@ export function createApolloHubServer({
             if (!stepHasArtifact && !stepOciImage) {
               allStaged = false;
             }
-            const stepEntity = (entry.entities ?? []).find(e => e.product === s.product);
+            const stepEntityMatches = (entry.entities ?? []).filter(e => e.product === s.product);
+            const stepEntity = stepEntityMatches.length === 1 ? stepEntityMatches[0] : null;
             steps.push({
               ...s,
               ...(stepOciImage ? { ociImage: stepOciImage } : {}),
