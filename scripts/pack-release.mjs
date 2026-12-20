@@ -107,6 +107,7 @@ export function packRelease(options = {}) {
     'spoke.mjs',
     'prepared-recovery.mjs',
     'platform-baseline.mjs',
+    'private-inference.mjs',
     'airgap.mjs',
     'eigos-rollout',
     'eigos-ssh',
