@@ -170,3 +170,35 @@ test('a stalled probe aborts and never exposes the first slot', async t => {
   assert.ok(signal.aborted);
   assert.equal(existsSync(join(root, 'active')), false);
 });
+
+test('a synchronous probe cannot return a valid readback after blocking past the deadline', async t => {
+  const { make, root } = setup(t);
+  let signal;
+  await assert.rejects(deployBundle({
+    ...make('blocking'), requirements: { ...policy, probeTimeoutMs: 25 },
+    verify(slot) {
+      signal = slot.signal;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      return read(slot);
+    },
+  }), /timed out/);
+  assert.ok(signal.aborted);
+  assert.equal(existsSync(join(root, 'active')), false);
+});
+
+test('a probe that resolves on abort cannot outrun timeout rejection', async t => {
+  const { make, root } = setup(t);
+  let resolvedOnAbort = false;
+  await assert.rejects(deployBundle({
+    ...make('resolve-on-abort'), requirements: { ...policy, probeTimeoutMs: 25 },
+    verify(slot) {
+      const report = read(slot);
+      return new Promise(resolve => slot.signal.addEventListener('abort', () => {
+        resolvedOnAbort = true;
+        resolve(report);
+      }, { once: true }));
+    },
+  }), /timed out/);
+  assert.ok(resolvedOnAbort);
+  assert.equal(existsSync(join(root, 'active')), false);
+});

@@ -212,16 +212,23 @@ export async function deployBundle({ directory, signature, publicKey, root, requ
     async function inspect(path, phase) {
       const { data, ...slot } = readSlot(path, publicKey, policy);
       const controller = new AbortController();
+      const deadline = performance.now() + policy.probeTimeoutMs;
+      const timeoutError = new Error('inference probe timed out');
       let timer;
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => {
+          reject(timeoutError);
           controller.abort();
-          reject(new Error('inference probe timed out'));
         }, policy.probeTimeoutMs);
       });
       let report;
       try {
         report = await Promise.race([verify({ ...slot, phase, signal: controller.signal }), timeout]);
+        // A synchronous probe can block the event loop until after the timer was due.
+        if (performance.now() >= deadline) {
+          controller.abort();
+          throw timeoutError;
+        }
       } finally {
         clearTimeout(timer);
       }
