@@ -348,15 +348,16 @@ console.log(JSON.stringify({
   assert.equal(safeTargetIrrevRes.action, 'rolled_back');
   assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2);
 
-  // 2c. Circuit-breaker unlock via Hub `resumeGeneration`:
-  // Re-seed failedTargetDigest = dV2 with lastResumeGeneration = 0
+  // 2c. Circuit-breaker unlock via Hub `resumeGeneration` + `_resumeGeneration` check stamping & stale blockedReason cleanup:
+  // Re-seed failedTargetDigest = dV2 with lastResumeGeneration = 0 and stale auto_rolled_back blockedReason
   writeFileSync(receiptFile, JSON.stringify({
     solution: 'eigos',
     solutionVersion: '1.0.0',
     digest: dV1,
     failedTargetDigest: dV2,
     lastResumeGeneration: 0,
-    health: { status: 'healthy', lastVerifiedAt: '2026-01-01T00:00:00.000Z' },
+    blockedReason: 'auto_rolled_back: previous_failure',
+    health: { status: 'degraded', lastVerifiedAt: '2026-01-01T00:00:00.000Z' },
   }));
   currentDirective = {
     action: 'apply',
@@ -372,6 +373,7 @@ console.log(JSON.stringify({
     releaseSignature: sigV2,
     resumeGeneration: 0,
   };
+  const hbCountBeforeCb = heartbeats.length;
   const cbBlocked = await reconcileOnce({
     hubUrl,
     installationId: 'inst-irrev',
@@ -387,9 +389,46 @@ console.log(JSON.stringify({
   assert.equal(cbBlocked.action, 'blocked');
   assert.equal(cbBlocked.reason, 'circuit_breaker_failed_target_digest');
   assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2);
+  // Outgoing heartbeat with non-null blockedReason MUST carry health.checks._resumeGeneration === 0
+  assert.equal(heartbeats[hbCountBeforeCb].health.checks._resumeGeneration, 0);
+  assert.equal(cbBlocked.report.health.checks._resumeGeneration, 0);
 
-  // Hub resumes installation -> bumps resumeGeneration to 1 -> Spoke clears failedTargetDigest & applies!
-  currentDirective = { ...currentDirective, resumeGeneration: 1 };
+  // Hub resumes installation during a maintenance-window `blocked` directive -> clears failedTargetDigest & stale auto_rolled_back!
+  currentDirective = { action: 'blocked', reason: 'outside_maintenance_window', resumeGeneration: 1 };
+  const resumedWhileBlocked = await reconcileOnce({
+    hubUrl,
+    installationId: 'inst-irrev',
+    customer: 'acme',
+    stage: 'prod',
+    adapter,
+    receiptFile,
+    archiveCacheDir: cacheDir,
+    privateKeyPem: spokeKey.priv,
+    publisherPublicKeys: { 'pub-1': pubKey.pub },
+    requirePublisherSignature: true,
+  });
+  assert.equal(resumedWhileBlocked.action, 'blocked');
+  const recAfterResumeBlocked = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  assert.equal(recAfterResumeBlocked.failedTargetDigest, undefined);
+  assert.equal(recAfterResumeBlocked.lastResumeGeneration, 1);
+  assert.equal(recAfterResumeBlocked.blockedReason, null, 'Unlock must clear stale resumable auto_rolled_back blockedReason');
+  assert.equal(recAfterResumeBlocked.health?.checks?._resumeGeneration, undefined, '_resumeGeneration must not be persisted into receipt.json');
+
+  // Next tick with apply directive now proceeds cleanly!
+  currentDirective = {
+    action: 'apply',
+    solution: 'eigos',
+    solutionVersion: '2.0.0',
+    product: 'eigos',
+    productVersion: '2.0.0',
+    kind: 'solution',
+    migrationMode: 'online',
+    archiveDigest: dV2,
+    artifactPath: `/spoke/v1/artifacts/${dV2}`,
+    reversible: true,
+    releaseSignature: sigV2,
+    resumeGeneration: 1,
+  };
   const cbUnlocked = await reconcileOnce({
     hubUrl,
     installationId: 'inst-irrev',

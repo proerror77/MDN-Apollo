@@ -415,6 +415,26 @@ function findLocalAirgapBundle(localAirgapDir, installationId) {
   return null;
 }
 
+function isResumableFailureBlockedReason(reason) {
+  if (typeof reason !== 'string') return false;
+  return (
+    reason.startsWith('auto_rolled_back:') ||
+    reason.startsWith('partial_rollback:') ||
+    reason.startsWith('rollback_probe_failed:') ||
+    reason.startsWith('spoke_apply_failed:') ||
+    reason.startsWith('artifact_pull_failed:') ||
+    reason.startsWith('circuit_breaker:')
+  );
+}
+
+function withResumeGenerationCheck(checks, blockedReason, resumeGeneration) {
+  const base = isPlainObject(checks) ? cloneJson(checks) : {};
+  if (blockedReason) {
+    base._resumeGeneration = Number.isInteger(resumeGeneration) && resumeGeneration >= 0 ? resumeGeneration : 0;
+  }
+  return base;
+}
+
 function isFoundryRecoveryReceipt(receipt, kind) {
   return kind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' &&
     ['recovery_blocked', 'recovery_required', 'recovered'].includes(receipt.status);
@@ -1833,7 +1853,7 @@ export async function reconcileOnce(config) {
     active_eval_run_id: state.active_eval_run_id ?? null,
     evolve_provenance: state.evolve_provenance ?? null,
     healthStatus: effectiveHealthStatus,
-    checks: effectiveChecks,
+    checks: withResumeGenerationCheck(effectiveChecks, effectiveBlockedReason, state.lastResumeGeneration ?? 0),
     blockedReason: effectiveBlockedReason,
     reportedAt: heartbeatAt,
     lastVerifiedAt: effectiveLastVerifiedAt,
@@ -1903,12 +1923,21 @@ export async function reconcileOnce(config) {
   if (shouldUnlockCircuitBreaker) {
     state.failedTargetDigest = null;
     state.lastResumeGeneration = Math.max(currentResumeGen, dirResumeGen ?? currentResumeGen);
+    if (isResumableFailureBlockedReason(state.blockedReason)) {
+      state.blockedReason = null;
+    }
+    if (isResumableFailureBlockedReason(effectiveBlockedReason)) {
+      effectiveBlockedReason = null;
+    }
     if (config.receiptFile && existsSync(config.receiptFile)) {
       try {
         const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
         if (isPlainObject(prevRec)) {
           delete prevRec.failedTargetDigest;
           prevRec.lastResumeGeneration = state.lastResumeGeneration;
+          if (isResumableFailureBlockedReason(prevRec.blockedReason)) {
+            prevRec.blockedReason = null;
+          }
           writeJsonAtomic0600(config.receiptFile, prevRec);
         }
       } catch {
@@ -1971,14 +2000,14 @@ export async function reconcileOnce(config) {
           active_eval_run_id: state.active_eval_run_id ?? null,
           evolve_provenance: state.evolve_provenance ?? null,
           healthStatus: 'unhealthy',
-          checks: {
+          checks: withResumeGenerationCheck({
             ...effectiveChecks,
             recalled: {
               quarantined: true,
               recalledDigest: directive.recalledDigest ?? directive.archiveDigest ?? state.archiveDigest,
               reason: directive.reason ?? 'release_recalled',
             },
-          },
+          }, quarantineBlocked, state.lastResumeGeneration ?? 0),
           blockedReason: quarantineBlocked,
           reportedAt: qTime.toISOString(),
           lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -2080,7 +2109,7 @@ export async function reconcileOnce(config) {
       active_eval_run_id: state.active_eval_run_id ?? null,
       evolve_provenance: state.evolve_provenance ?? null,
       healthStatus: 'unhealthy',
-      checks: irrevChecks,
+      checks: withResumeGenerationCheck(irrevChecks, irrevBlocked, state.lastResumeGeneration ?? 0),
       blockedReason: irrevBlocked,
       reportedAt: irrevTime.toISOString(),
       lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -2129,10 +2158,10 @@ export async function reconcileOnce(config) {
         active_eval_run_id: state.active_eval_run_id ?? null,
         evolve_provenance: state.evolve_provenance ?? null,
         healthStatus: effectiveHealthStatus,
-        checks: {
+        checks: withResumeGenerationCheck({
           ...effectiveChecks,
           circuitBreaker: { failedTargetDigest: state.failedTargetDigest },
-        },
+        }, cbBlocked, state.lastResumeGeneration ?? 0),
         blockedReason: cbBlocked,
         reportedAt: cbTime.toISOString(),
         lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -2219,13 +2248,13 @@ export async function reconcileOnce(config) {
       active_eval_run_id: state.active_eval_run_id ?? null,
       evolve_provenance: state.evolve_provenance ?? null,
       healthStatus: effectiveHealthStatus,
-      checks: {
+      checks: withResumeGenerationCheck({
         ...effectiveChecks,
         _rolloutInProgress: {
           action: directive.action,
           targetDigest: directive.archiveDigest,
         },
-      },
+      }, effectiveBlockedReason, state.lastResumeGeneration ?? 0),
       blockedReason: effectiveBlockedReason,
       lastVerifiedAt: effectiveLastVerifiedAt,
       privateKeyPem,
@@ -2307,13 +2336,13 @@ export async function reconcileOnce(config) {
           active_eval_run_id: state.active_eval_run_id ?? null,
           evolve_provenance: state.evolve_provenance ?? null,
           healthStatus: effectiveHealthStatus,
-          checks: {
+          checks: withResumeGenerationCheck({
             ...effectiveChecks,
             pullError: {
               targetDigest: directive.archiveDigest ?? null,
               error: truncateChars(pullErr.message, 240),
             },
-          },
+          }, pullBlockedReason, state.lastResumeGeneration ?? 0),
           blockedReason: pullBlockedReason,
           reportedAt: pullFailTime.toISOString(),
           lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -3353,7 +3382,7 @@ export async function reconcileOnce(config) {
         active_eval_run_id: activeAfterFailure.active_eval_run_id ?? null,
         evolve_provenance: activeAfterFailure.evolve_provenance ?? null,
         healthStatus: failStatus,
-        checks: failChecks,
+        checks: withResumeGenerationCheck(failChecks, failBlockedReason, state.lastResumeGeneration ?? 0),
         blockedReason: failBlockedReason,
         reportedAt: failTime.toISOString(),
         lastVerifiedAt: failVerifiedAt,
