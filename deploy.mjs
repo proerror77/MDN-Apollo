@@ -14,13 +14,19 @@ import { FleetRegistry } from './fleet.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 
 const [command, configFile, ...args] = process.argv.slice(2);
-if (!configFile) throw Error('Usage: deploy.mjs plan|apply|verify|recover|status|history|events CONFIG [arguments]');
+if (!configFile) throw Error('Usage: deploy.mjs register|attest|plan|apply|verify|recover|status|history|events CONFIG [arguments]');
 process.umask(0o077);
 const configBytes = await readFile(configFile);
 const config = JSON.parse(configBytes);
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const configHash = hash(configBytes);
-const stages = ['dev', 'staging', 'production'];
+const allStages = ['dev', 'staging', 'production'];
+// A standalone site can be inspected without inventing a promotion chain.
+// Every plan, rollout and recovery command still requires the full chain.
+const singleStage = ['register', 'attest'].includes(command) &&
+  allStages.includes(args[0]) && Object.keys(config.targets ?? {}).length === 1 &&
+  Object.hasOwn(config.targets, args[0]);
+const stages = singleStage ? [args[0]] : allStages;
 const name = /^[a-z][a-z0-9-]{0,62}$/;
 const pgUrlRegex = /^postgres(?:ql)?:\/\//i;
 if (typeof config.solution !== 'string' || !name.test(config.solution) || !isAbsolute(config.database) || !isAbsolute(config.adapter))
@@ -55,8 +61,10 @@ const fleetConfigured = Boolean(
   fleetDatabaseUrl,
 );
 
-const db = new DatabaseSync(config.database);
-db.exec(`PRAGMA busy_timeout=5000;
+const readOnly = command === 'attest';
+const db = new DatabaseSync(config.database, { readOnly });
+db.exec('PRAGMA busy_timeout=5000');
+if (!readOnly) db.exec(`
  CREATE TABLE IF NOT EXISTS deployment (
  id TEXT PRIMARY KEY, solution TEXT NOT NULL, stage TEXT NOT NULL, target TEXT NOT NULL,
  archive TEXT NOT NULL, digest TEXT NOT NULL, config TEXT NOT NULL, previous TEXT,
@@ -69,7 +77,7 @@ db.exec(`PRAGMA busy_timeout=5000;
  INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;
  CREATE TRIGGER IF NOT EXISTS deployment_changed AFTER UPDATE OF state ON deployment BEGIN
  INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;`);
-ensureBindingTable(db);
+if (!readOnly) ensureBindingTable(db);
 const one = (sql, ...params) => db.prepare(sql).get(...params);
 const latest = (solution, stage, target) => one(
   "SELECT * FROM deployment WHERE solution=? AND stage=? AND target=? AND state='verified' ORDER BY rowid DESC LIMIT 1",
@@ -169,6 +177,42 @@ function transition(row, from, to, receipt = null) {
     .run(to, receipt, row.id, from);
   if (result.changes !== 1) throw Error('Deployment state changed concurrently');
 }
+// A reservation pins identity for all stages. Only a successful live probe
+// explicitly registers one stage. Neither operation supplies promotion evidence.
+function registration(stage, digest) {
+  if (!stages.includes(stage) || !infrastructure) throw Error('Expected a configured cloud stage');
+  if (command === 'attest' && !/^[a-f0-9]{64}$/.test(digest)) throw Error('Expected archive SHA256');
+  const target = config.targets[stage];
+  const lock = new DatabaseSync(config.database + '.' + target + '.lock');
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    if (one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", target))
+      throw Error('Target has an unresolved rollout');
+    const registered = one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment_registration'") &&
+      one('SELECT adapter FROM deployment_registration WHERE target=?', target);
+    if (registered && registered.adapter !== config.adapter) throw Error('Registered adapter changed');
+    if (command === 'register') {
+      if (registered) checkBinding(target);
+      const observation = cloudObservation(target);
+      transaction(() => {
+        if (singleStage) requireBinding(db, config, stage, infrastructure[target], true);
+        else enrollTargets(db, config);
+        db.exec(`CREATE TABLE IF NOT EXISTS deployment_registration (
+          target TEXT PRIMARY KEY REFERENCES deployment_binding(target), adapter TEXT NOT NULL,
+          registered TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+        if (!registered) db.prepare('INSERT INTO deployment_registration(target,adapter) VALUES(?,?)')
+          .run(target, config.adapter);
+      });
+      return { solution: config.solution, stage, target, infrastructure: observation };
+    }
+    if (!registered) throw Error('Cloud target is not registered');
+    const receipt = inspect({ target, digest, archive: '' }, 'verify');
+    const release = receipt.installation.release;
+    if (typeof release !== 'string' || !release.trim()) throw Error('Missing installation release');
+    return { solution: config.solution, stage, target, digest, installation: { release },
+      infrastructure: receipt.infrastructure };
+  } finally { lock.close(); }
+}
 async function execute(id) {
   const row = one('SELECT * FROM deployment WHERE id=? AND solution=?', id, config.solution);
   if (!row || row.config !== configHash) throw Error('Plan or controller configuration mismatch');
@@ -206,9 +250,16 @@ function dispatchAndObserve(row, operation) {
   return receipt;
 }
 function inspectAdapter(row, operation) {
-  const output = execFileSync(config.adapter, [operation,row.target,row.digest,row.archive],
-    {encoding:'utf8', stdio:['ignore','pipe','inherit']});
-  const receipt = JSON.parse(output);
+  let receipt;
+  try {
+    const output = execFileSync(config.adapter, [operation,row.target,row.digest,row.archive],
+      {encoding:'utf8', stdio:['ignore','pipe',readOnly ? 'ignore' : 'inherit']});
+    receipt = JSON.parse(output);
+  } catch (error) {
+    // Failed attestation must not print raw adapter streams or JSON fragments.
+    if (readOnly) throw Error('Read-only adapter verification failed');
+    throw error;
+  }
   if (receipt.target !== row.target || receipt.digest !== row.digest || !receipt.installation?.release)
     throw Error('Target receipt does not identify the planned deployment');
   return receipt;
@@ -275,7 +326,9 @@ async function run(row) {
 }
 try {
   let result;
-  if (command === 'plan' && args.length === 3) {
+  if ((command === 'register' && args.length === 1) || (command === 'attest' && args.length === 2)) {
+    result = registration(...args);
+  } else if (command === 'plan' && args.length === 3) {
     const [stage, path, digest] = args;
     const archive = await realpath(path);
     if (await checksum(archive) !== digest) throw Error('Archive checksum mismatch');
@@ -298,6 +351,6 @@ try {
   } else if (command === 'history' && !args.length) {
     result = db.prepare('SELECT id,stage,target,digest,previous,state,created,receipt FROM deployment WHERE solution=? ORDER BY rowid')
       .all(config.solution);
-  } else throw Error('Expected plan CONFIG STAGE ARCHIVE SHA256, apply|verify CONFIG PLAN_ID, or history CONFIG');
+  } else throw Error('Expected register CONFIG STAGE, attest CONFIG STAGE SHA256, plan CONFIG STAGE ARCHIVE SHA256, apply|verify CONFIG PLAN_ID, or history CONFIG');
   console.log(JSON.stringify(result,null,2));
 } finally { db.close(); }
