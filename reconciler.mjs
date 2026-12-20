@@ -4,6 +4,7 @@
 // 2. Pending Change Request TTL expiration
 // 3. Active autonomous wave advancement (canary soak & batch promotion / auto-halt)
 // 4. Release Channel auto-promotion rules (dev -> rc -> release after healthy soak)
+import { PromotionBlocked } from './platform-baseline.mjs';
 import { randomUUID } from 'node:crypto';
 
 export class ApolloReconciler {
@@ -67,6 +68,7 @@ export class ApolloReconciler {
       expiredChangeRequests: [],
       advancedWaves: [],
       autoPromotedReleases: [],
+      blockedPromotions: [],
     };
 
     // 1. Stale Spoke Detection
@@ -128,9 +130,17 @@ export class ApolloReconciler {
           }
         }
         if (healthyOnChannel.length >= rule.minHealthyInstallations) {
-          const promoted = await this.registry.promoteReleaseChannel(rel.archiveDigest, rule.toChannel, {
-            reason: `auto_promoted_by_rule:${rule.id} (${healthyOnChannel.length} healthy on ${rule.fromChannel} for >=${rule.soakSeconds}s)`,
-          });
+          let promoted;
+          try {
+            promoted = await this.registry.promoteReleaseChannel(rel.archiveDigest, rule.toChannel, {
+              autoRule: rule,
+              reason: `auto_promoted_by_rule:${rule.id} (${healthyOnChannel.length} healthy on ${rule.fromChannel} for >=${rule.soakSeconds}s)`,
+            });
+          } catch (error) {
+            if (!(error instanceof PromotionBlocked)) throw error;
+            summary.blockedPromotions.push({ ruleId: rule.id, archiveDigest: rel.archiveDigest, reason: error.message });
+            continue;
+          }
           summary.autoPromotedReleases.push({
             ruleId: rule.id,
             solution: rel.solution,

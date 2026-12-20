@@ -113,8 +113,21 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
         r.previous_desired_version ?? null, r.previous_desired_archive_digest ?? null, r.previous_desired_oci_image ?? null, toIso(r.updated_at),
       ]);
 
-      await copy('fleet_channel_rules', ['id', 'solution', 'from_channel', 'to_channel', 'min_healthy_installations', 'soak_seconds', 'enabled', 'created_at'], r => [
-        r.id, r.solution, r.from_channel, r.to_channel, r.min_healthy_installations, r.soak_seconds, toBool(r.enabled), toIso(r.created_at),
+      await copy('fleet_channel_rules', ['id', 'solution', 'from_channel', 'to_channel', 'min_healthy_installations', 'soak_seconds', 'enabled', 'created_at', 'business_gate_json'], r => [
+        r.id, r.solution, r.from_channel, r.to_channel, r.min_healthy_installations, r.soak_seconds, toBool(r.enabled), toIso(r.created_at), r.business_gate_json ?? null,
+      ], 'id');
+
+      await copy('fleet_platform_baselines', [
+        'baseline_id', 'name', 'stage', 'channel', 'baseline_digest', 'manifest_json', 'status', 'actor',
+        'created_at', 'updated_at', 'latest_acceptance_id',
+      ], r => [
+        r.baseline_id, r.name, r.stage, r.channel, r.baseline_digest, r.manifest_json, r.status, r.actor,
+        toIso(r.created_at), toIso(r.updated_at), r.latest_acceptance_id ?? null,
+      ], 'baseline_id');
+      await copy('fleet_platform_acceptances', [
+        'id', 'baseline_id', 'baseline_digest', 'acceptance_digest', 'scope', 'acceptance_json', 'actor', 'recorded_at',
+      ], r => [
+        r.id, r.baseline_id, r.baseline_digest, r.acceptance_digest, r.scope, r.acceptance_json, r.actor, toIso(r.recorded_at),
       ], 'id');
 
       await copy('fleet_publisher_keys', ['key_id', 'public_key_pem', 'status', 'revoke_reason', 'created_at', 'revoked_at'], r => [

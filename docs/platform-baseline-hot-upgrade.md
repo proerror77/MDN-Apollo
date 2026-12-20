@@ -35,3 +35,30 @@ readbacks. Every execution must pass, with zero failures and no skips.
 Metrics must be nonempty, token counts must be nonnegative integers with a
 positive total, and readback service names cannot be blank. Existing receipts
 remain readable without rewriting their stored evidence or digests.
+
+## Business-gated channel promotions
+
+Configure each governed channel transition via POST /api/v1/channel-rules.
+Add a businessGate object with baselineId, baselineDigest, requiredServices
+(nonempty list), scope, maxAgeSeconds (positive integer), and maxP95Ratio
+(positive number). The manifest channel is the destination. A solution or
+Agents pin must match the exact product, version and archive. Existing
+ungoverned transitions keep their behavior. Configure every allowed path.
+Omitting the policy during updates preserves it. Removing a policy requires
+deleting its rule.
+
+Add p95Ms to both realExecution metric objects and a realExecution.runs
+array with one entry per execution. Each entry contains ontology, workflowId,
+publishedRelease, publishedRevision, generation (positive decimal string),
+runId and consumerReceiptDigest (SHA-256). Cover every published pin.
+Run IDs and consumption receipt digests must each be unique. The trusted
+operator must independently collect and retain the underlying evidence.
+Apollo validates reported fields and bindings without fetching external
+receipts.
+
+Recording an observation and authorizing a promotion are separate.
+The latest receipt recorded under this manifest wins, including regressions.
+Re-registering a changed manifest clears eligibility. Legacy receipts stay
+readable but cannot authorize a gated promotion by themselves. A blocked
+tick reports blockedPromotions. Successful promotions audit the evidence ID
+and digests. See tests/apollo-v10-promotion-gate.test.mjs for both stores.

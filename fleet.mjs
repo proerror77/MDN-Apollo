@@ -39,6 +39,9 @@ import {
   checkPlatformBaseline,
   planPlatformHotUpgrade,
   validateBusinessAcceptance,
+  validateBusinessGate,
+  promotionGateForRule,
+  verifyStoredPromotion,
   validatePlatformBaseline,
 } from './platform-baseline.mjs';
 
@@ -262,6 +265,12 @@ function openFleetDb(dbPath) {
     );`);
 
   // Non-destructive upgrade for pre-existing Apollo SQLite databases.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_channel_rules') WHERE name='business_gate_json'").get()) {
+    db.exec('ALTER TABLE fleet_channel_rules ADD COLUMN business_gate_json TEXT');
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_platform_baselines') WHERE name='latest_acceptance_id'").get()) {
+    db.exec('ALTER TABLE fleet_platform_baselines ADD COLUMN latest_acceptance_id TEXT');
+  }
   const evCols = new Set(db.prepare('PRAGMA table_info(fleet_events)').all().map(col => col.name));
   if (!evCols.has('actor')) db.exec("ALTER TABLE fleet_events ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'");
   if (!evCols.has('prev_hash')) db.exec('ALTER TABLE fleet_events ADD COLUMN prev_hash TEXT');
@@ -2486,29 +2495,31 @@ export class FleetRegistry {
     });
   }
 
-  setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true }) {
+  setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true, businessGate }) {
     requireId(solution, 'solution');
     const from = requireChannel(fromChannel);
     const to = requireChannel(toChannel);
     if (CHANNEL_ORDER[to] <= CHANNEL_ORDER[from]) {
       throw new Error(`toChannel (${to}) must be higher than fromChannel (${from})`);
     }
+    const gateJson = businessGate === undefined ? null : JSON.stringify(validateBusinessGate(businessGate));
     const minHealthy = Math.max(1, Number(minHealthyInstallations));
     const soak = Math.max(0, Number(soakSeconds));
     const id = randomUUID();
     return transaction(this.db, () => {
       this.db.prepare(`
-        INSERT INTO fleet_channel_rules (id, solution, from_channel, to_channel, min_healthy_installations, soak_seconds, enabled)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO fleet_channel_rules (id, solution, from_channel, to_channel, min_healthy_installations, soak_seconds, enabled, business_gate_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(solution, from_channel, to_channel) DO UPDATE SET
           min_healthy_installations = excluded.min_healthy_installations,
           soak_seconds = excluded.soak_seconds,
+          business_gate_json = COALESCE(excluded.business_gate_json, fleet_channel_rules.business_gate_json),
           enabled = excluded.enabled
-      `).run(id, solution, from, to, minHealthy, soak, enabled ? 1 : 0);
+      `).run(id, solution, from, to, minHealthy, soak, enabled ? 1 : 0, gateJson);
       const row = this.db.prepare(
         'SELECT * FROM fleet_channel_rules WHERE solution=? AND from_channel=? AND to_channel=?',
       ).get(solution, from, to);
-      this._emitEvent('__catalog__', 'channel_rule_saved', { id: row.id, solution, fromChannel: from, toChannel: to, minHealthyInstallations: minHealthy, soakSeconds: soak, enabled: Boolean(enabled) }, 'operator');
+      this._emitEvent('__catalog__', 'channel_rule_saved', { id: row.id, solution, fromChannel: from, toChannel: to, minHealthyInstallations: minHealthy, soakSeconds: soak, enabled: Boolean(enabled), businessGate: promotionGateForRule(row) }, 'operator');
       return {
         id: row.id,
         solution: row.solution,
@@ -2516,7 +2527,7 @@ export class FleetRegistry {
         toChannel: row.to_channel,
         minHealthyInstallations: row.min_healthy_installations,
         soakSeconds: row.soak_seconds,
-        enabled: Boolean(row.enabled),
+        businessGate: promotionGateForRule(row), enabled: Boolean(row.enabled),
         createdAt: row.created_at,
       };
     });
@@ -2533,7 +2544,7 @@ export class FleetRegistry {
       toChannel: row.to_channel,
       minHealthyInstallations: row.min_healthy_installations,
       soakSeconds: row.soak_seconds,
-      enabled: Boolean(row.enabled),
+      businessGate: promotionGateForRule(row), enabled: Boolean(row.enabled),
       createdAt: row.created_at,
     }));
   }
@@ -2546,7 +2557,7 @@ export class FleetRegistry {
     });
   }
 
-  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion' } = {}) {
+  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', autoRule } = {}) {
     requireDigest(archiveDigest);
     const target = requireChannel(toChannel);
     return transaction(this.db, () => {
@@ -2557,8 +2568,21 @@ export class FleetRegistry {
       if (CHANNEL_ORDER[target] <= CHANNEL_ORDER[existing.channel]) {
         throw new Error(`Target channel ${target} is not higher than current channel ${existing.channel}`);
       }
+      const rule = this.db.prepare(
+        'SELECT * FROM fleet_channel_rules WHERE solution=? AND from_channel=? AND to_channel=?',
+      ).get(existing.solution, existing.channel, target);
+      const gate = promotionGateForRule(rule, autoRule);
+      let evidence = null;
+      if (gate) {
+        const record = this.db.prepare(`
+          SELECT b.*, a.acceptance_json, a.acceptance_digest FROM fleet_platform_baselines b
+          JOIN fleet_platform_acceptances a ON a.baseline_id=b.baseline_id AND a.id=b.latest_acceptance_id
+          WHERE b.baseline_id=?
+        `).get(gate.baselineId);
+        evidence = verifyStoredPromotion(gate, record, existing, target, this.nowFn().getTime());
+      }
       this.db.prepare('UPDATE fleet_releases SET channel=? WHERE archive_digest=?').run(target, archiveDigest);
-      this._emitEvent('__catalog__', 'channel_auto_promoted', { archiveDigest, solution: existing.solution, solutionVersion: existing.solution_version, fromChannel: existing.channel, toChannel: target, reason }, 'reconciler');
+      this._emitEvent('__catalog__', 'channel_auto_promoted', { archiveDigest, solution: existing.solution, solutionVersion: existing.solution_version, fromChannel: existing.channel, toChannel: target, evidence, reason }, 'reconciler');
       return this.getRelease(archiveDigest);
     });
   }
@@ -2776,6 +2800,8 @@ export class FleetRegistry {
           channel = excluded.channel,
           baseline_digest = excluded.baseline_digest,
           manifest_json = excluded.manifest_json,
+          latest_acceptance_id = CASE WHEN fleet_platform_baselines.baseline_digest = excluded.baseline_digest
+            THEN fleet_platform_baselines.latest_acceptance_id END,
           status = excluded.status,
           actor = excluded.actor,
           updated_at = CURRENT_TIMESTAMP
@@ -2909,7 +2935,7 @@ export class FleetRegistry {
         JSON.stringify(validated),
         actor,
       );
-      this.db.prepare("UPDATE fleet_platform_baselines SET status='accepted', updated_at=CURRENT_TIMESTAMP WHERE baseline_id=?").run(baselineId);
+      this.db.prepare("UPDATE fleet_platform_baselines SET status='accepted', latest_acceptance_id=?, updated_at=CURRENT_TIMESTAMP WHERE baseline_id=?").run(id, baselineId);
       this._emitEvent('__platform__', 'platform_acceptance_recorded', {
         acceptanceId: id,
         baselineId: validated.baselineId,

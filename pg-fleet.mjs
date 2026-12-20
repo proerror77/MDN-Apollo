@@ -36,6 +36,9 @@ import {
   checkPlatformBaseline,
   planPlatformHotUpgrade,
   validateBusinessAcceptance,
+  validateBusinessGate,
+  promotionGateForRule,
+  verifyStoredPromotion,
   validatePlatformBaseline,
 } from './platform-baseline.mjs';
 
@@ -305,6 +308,8 @@ export class PgFleetRegistry {
         actor TEXT NOT NULL DEFAULT 'operator',
         recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE "${s}".fleet_channel_rules ADD COLUMN IF NOT EXISTS business_gate_json JSONB;
+      ALTER TABLE "${s}".fleet_platform_baselines ADD COLUMN IF NOT EXISTS latest_acceptance_id TEXT;
       ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS oci_image TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS evolve_provenance_json JSONB;
@@ -823,7 +828,7 @@ export class PgFleetRegistry {
     const archiveDigest = requireDigest(input.archiveDigest);
     if (typeof input.reason !== 'string' || !input.reason.trim()) throw new Error('Recall requires a non-empty reason');
     await this._withTx(async (client, events) => {
-      const cat = await client.query(`SELECT solution, solution_version FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`, [archiveDigest]);
+      const cat = await client.query(`SELECT solution, solution_version FROM ${this._t('fleet_releases')} WHERE archive_digest=$1 FOR UPDATE`, [archiveDigest]);
       const solution = input.solution ?? cat.rows[0]?.solution ?? null;
       const solutionVersion = input.solutionVersion ?? cat.rows[0]?.solution_version ?? null;
       await client.query(
@@ -2460,33 +2465,35 @@ export class PgFleetRegistry {
     return this.getWave(waveId);
   }
 
-  async setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true }) {
+  async setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true, businessGate }) {
     requireId(solution, 'solution');
     const from = requireChannel(fromChannel);
     const to = requireChannel(toChannel);
     if (CHANNEL_ORDER[to] <= CHANNEL_ORDER[from]) throw new Error(`toChannel (${to}) must be higher than fromChannel (${from})`);
+    const gateJson = businessGate === undefined ? null : JSON.stringify(validateBusinessGate(businessGate));
     const minHealthy = Math.max(1, Number(minHealthyInstallations));
     const soak = Math.max(0, Number(soakSeconds));
     const id = randomUUID();
     return this._withTx(async (client, events) => {
       const res = await client.query(
-        `INSERT INTO ${this._t('fleet_channel_rules')} (id, solution, from_channel, to_channel, min_healthy_installations, soak_seconds, enabled)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
+        `INSERT INTO ${this._t('fleet_channel_rules')} (id, solution, from_channel, to_channel, min_healthy_installations, soak_seconds, enabled, business_gate_json)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
          ON CONFLICT (solution, from_channel, to_channel) DO UPDATE SET
            min_healthy_installations = EXCLUDED.min_healthy_installations,
            soak_seconds = EXCLUDED.soak_seconds,
+           business_gate_json = COALESCE(EXCLUDED.business_gate_json, fleet_channel_rules.business_gate_json),
            enabled = EXCLUDED.enabled
          RETURNING *`,
-        [id, solution, from, to, minHealthy, soak, Boolean(enabled)],
+        [id, solution, from, to, minHealthy, soak, Boolean(enabled), gateJson],
       );
       const row = res.rows[0];
       await this._emitEvent(client, events, '__catalog__', 'channel_rule_saved', {
-        id: row.id, solution, fromChannel: from, toChannel: to, minHealthyInstallations: minHealthy, soakSeconds: soak, enabled: Boolean(enabled),
+        id: row.id, solution, fromChannel: from, toChannel: to, minHealthyInstallations: minHealthy, soakSeconds: soak, enabled: Boolean(enabled), businessGate: promotionGateForRule(row),
       }, 'operator');
       return {
         id: row.id, solution: row.solution, fromChannel: row.from_channel, toChannel: row.to_channel,
         minHealthyInstallations: row.min_healthy_installations, soakSeconds: row.soak_seconds,
-        enabled: Boolean(row.enabled), createdAt: new Date(row.created_at).toISOString(),
+        businessGate: promotionGateForRule(row), enabled: Boolean(row.enabled), createdAt: new Date(row.created_at).toISOString(),
       };
     });
   }
@@ -2499,7 +2506,7 @@ export class PgFleetRegistry {
     return res.rows.map(row => ({
       id: row.id, solution: row.solution, fromChannel: row.from_channel, toChannel: row.to_channel,
       minHealthyInstallations: row.min_healthy_installations, soakSeconds: row.soak_seconds,
-      enabled: Boolean(row.enabled), createdAt: new Date(row.created_at).toISOString(),
+      businessGate: promotionGateForRule(row), enabled: Boolean(row.enabled), createdAt: new Date(row.created_at).toISOString(),
     }));
   }
 
@@ -2509,7 +2516,7 @@ export class PgFleetRegistry {
     return { id, deleted: true };
   }
 
-  async promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion' } = {}) {
+  async promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', autoRule } = {}) {
     requireDigest(archiveDigest);
     const target = requireChannel(toChannel);
     await this._withTx(async (client, events) => {
@@ -2520,9 +2527,27 @@ export class PgFleetRegistry {
       if (CHANNEL_ORDER[target] <= CHANNEL_ORDER[ex.channel]) {
         throw new Error(`Target channel ${target} is not higher than current channel ${ex.channel}`);
       }
+      const rule = (await client.query(
+        `SELECT * FROM ${this._t('fleet_channel_rules')} WHERE solution=$1 AND from_channel=$2 AND to_channel=$3 FOR SHARE`,
+        [ex.solution, ex.channel, target],
+      )).rows[0];
+      const gate = promotionGateForRule(rule, autoRule);
+      let evidence = null;
+      if (gate) {
+        // Serialize with acceptance insertion and manifest replacement, then
+        // read the receipt selected by that exact baseline update.
+        const baseline = (await client.query(
+          `SELECT * FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR SHARE`, [gate.baselineId],
+        )).rows[0];
+        const receipt = (await client.query(
+          `SELECT acceptance_json, acceptance_digest FROM ${this._t('fleet_platform_acceptances')}
+           WHERE id=$1 AND baseline_id=$2`, [baseline?.latest_acceptance_id, gate.baselineId],
+        )).rows[0];
+        evidence = verifyStoredPromotion(gate, { ...baseline, ...receipt }, ex, target, this.nowFn().getTime());
+      }
       await client.query(`UPDATE ${this._t('fleet_releases')} SET channel=$1 WHERE archive_digest=$2`, [target, archiveDigest]);
       await this._emitEvent(client, events, '__catalog__', 'channel_auto_promoted', {
-        archiveDigest, solution: ex.solution, solutionVersion: ex.solution_version, fromChannel: ex.channel, toChannel: target, reason,
+        archiveDigest, solution: ex.solution, solutionVersion: ex.solution_version, fromChannel: ex.channel, toChannel: target, evidence, reason,
       }, 'reconciler');
     });
     return this.getRelease(archiveDigest);
@@ -2818,6 +2843,8 @@ export class PgFleetRegistry {
           channel = EXCLUDED.channel,
           baseline_digest = EXCLUDED.baseline_digest,
           manifest_json = EXCLUDED.manifest_json,
+          latest_acceptance_id = CASE WHEN fleet_platform_baselines.baseline_digest = EXCLUDED.baseline_digest
+            THEN fleet_platform_baselines.latest_acceptance_id END,
           status = EXCLUDED.status,
           actor = EXCLUDED.actor,
           updated_at = NOW()
@@ -2973,9 +3000,9 @@ export class PgFleetRegistry {
       // Registration can replace a manifest under the same id during validation.
       // A digest change must roll back the new receipt as well.
       const updated = await client.query(
-        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', updated_at=NOW()
+        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', latest_acceptance_id=$3, updated_at=NOW()
          WHERE baseline_id=$1 AND baseline_digest=$2`,
-        [baselineId, validated.baselineDigest],
+        [baselineId, validated.baselineDigest, id],
       );
       if (updated.rowCount !== 1) throw new Error('Registered baseline changed during acceptance');
       await this._emitEvent(client, emitted, '__platform__', 'platform_acceptance_recorded', {

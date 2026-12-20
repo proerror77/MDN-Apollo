@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { FleetRegistry } from '../fleet.mjs';
+import { PgFleetRegistry } from '../pg-fleet.mjs';
+import { ApolloReconciler } from '../reconciler.mjs';
+import { buildFleetReport } from '../fleet-report.mjs';
+import { assertPromotionEvidence, validatePlatformBaseline } from '../platform-baseline.mjs';
+import { migrateSqliteToPostgres } from '../scripts/migrate-sqlite-to-pg.mjs';
+
+const sha = s => createHash('sha256').update(s).digest('hex');
+const url = process.env.APOLLO_TEST_DATABASE_URL;
+const release = { solution: 'demo', solutionVersion: '1.0.0', archiveDigest: sha('artifact'), channel: 'dev' };
+const rule = { solution: release.solution, fromChannel: 'dev', toChannel: 'release', soakSeconds: 0 };
+const baseline = validatePlatformBaseline({
+  baselineId: 'demo-pilot', channel: rule.toChannel, stage: 'staging',
+  apollo: { version: '1.0.0' }, foundry: { version: '1.0.0', engineDigest: sha('engine') },
+  solutions: [{
+    solutionId: release.solution, version: release.solutionVersion, archiveDigest: release.archiveDigest,
+    ontology: 'Demo', ontologyRelease: sha('release'), definitionDigest: sha('def'), runtimeId: sha('runtime'),
+  }],
+  workflows: ['a', 'b'].map(workflowId => ({
+    ontology: 'Demo', workflowId, name: workflowId, publishedRelease: sha('release'), publishedRevision: 2, generation: '3',
+  })),
+});
+const { baselineId, baselineDigest } = baseline;
+const businessGate = {
+  baselineId, baselineDigest, scope: 'isolated', requiredServices: ['agents', 'apollo', 'foundry'],
+  maxAgeSeconds: 600, maxP95Ratio: 1.25,
+};
+function evidence() {
+  return {
+    baselineId, baselineDigest, scope: businessGate.scope,
+    workflowsVerified: { total: 2, matchedActiveRelease: 2, failed: 0 },
+    realExecution: {
+      executedCount: 2, passedCount: 2, failedCount: 0, beforeMetrics: { p95Ms: 100 }, afterMetrics: { p95Ms: 125 },
+      runs: baseline.workflows.map(w => ({ ...w, runId: w.name, consumerReceiptDigest: sha(w.name) })),
+    },
+    consumptionAndCost: { meteredCalls: 2, promptTokens: 10, completionTokens: 5, estimatedUsd: 0.01, ledgerDigest: sha('cost') },
+    invariantsPreserved: { approvalsPreserved: true, canceledTasksNotReplayed: true, rollbackVerified: true },
+    independentReadback: { verifiedAt: new Date().toISOString(), servicesChecked: [...businessGate.requiredServices] },
+  };
+}
+
+test('binds release, scope, coverage, readback, and p95 to operator policy', () => {
+  const params = { businessGate, baseline, release, toChannel: rule.toChannel, acceptance: evidence() };
+  assert.equal(assertPromotionEvidence(params), true);
+  for (const patch of [
+    { toChannel: 'rc' }, { release: { ...release, archiveDigest: sha('other') } },
+    { release: { ...release, solutionVersion: '2.0.0' } },
+    { businessGate: { ...businessGate, requiredServices: [] } }, { businessGate: { ...businessGate, maxP95Ratio: Infinity } },
+    { baseline: { ...baseline, name: 'replaced' } },
+  ]) assert.throws(() => assertPromotionEvidence({ ...params, ...patch }));
+  for (const change of [
+    a => { a.scope = 'different'; },
+    a => { a.independentReadback.verifiedAt = '2020-01-01T00:00:00.000Z'; },
+    a => { a.independentReadback.verifiedAt = '2999-01-01T00:00:00.000Z'; },
+    a => { a.independentReadback.servicesChecked.pop(); },
+    a => { a.realExecution.afterMetrics.p95Ms = 10000; },
+    a => { a.realExecution.beforeMetrics = { n: 1 }; },
+    a => { a.realExecution.runs[1].generation = '2'; },
+    a => { a.realExecution.runs[1].workflowId = 'a'; },
+    a => { a.realExecution.runs[1].runId = 'a'; },
+    a => { a.realExecution.runs[1].consumerReceiptDigest = sha('a'); },
+    a => { a.realExecution.runs.pop(); a.realExecution.executedCount = a.realExecution.passedCount = 1; },
+    a => { delete a.realExecution.runs; },
+  ]) {
+    const acceptance = evidence();
+    change(acceptance);
+    assert.throws(() => assertPromotionEvidence({ ...params, acceptance }), undefined, String(change));
+  }
+});
+
+function sqlite(t) {
+  const root = mkdtempSync(join(tmpdir(), 'gate-'));
+  const sqlitePath = join(root, 'fleet.sqlite');
+  const registry = new FleetRegistry(sqlitePath);
+  t.after(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
+  return { registry, sqlitePath };
+}
+async function postgres(t) {
+  const schema = 'gate_' + randomUUID().replaceAll('-', '');
+  const registry = new PgFleetRegistry(url, { schema });
+  await registry.initialize();
+  t.after(async () => {
+    try { await registry.pool.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await registry.close(); }
+  });
+  return registry;
+}
+
+async function prepare(registry) {
+  await registry.registerRelease(release);
+  await registry.setChannelRule({ ...rule, businessGate });
+  await registry.registerPlatformBaseline(baseline);
+}
+
+for (const backend of ['sqlite', 'pg']) {
+  test(backend + ': healthy signed canary stays blocked until fresh complete evidence, recall still wins',
+    { skip: backend === 'pg' && !url }, async t => {
+      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+      await prepare(registry);
+      const saved = await registry.setChannelRule(rule);
+      assert.deepEqual(saved.businessGate, businessGate);
+      const keys = generateKeyPairSync('ed25519');
+      const installation = { installationId: 'demo-1', customer: 'demo', stage: 'dev' };
+      await registry.registerInstallation({
+        ...installation, channel: 'dev', desiredSolution: release.solution, desiredSolutionVersion: release.solutionVersion,
+        desiredArchiveDigest: release.archiveDigest, publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }),
+      });
+      const at = new Date().toISOString();
+      await registry.ingestReport(buildFleetReport({
+        ...installation, ...release, healthStatus: 'healthy', reportedAt: at, lastVerifiedAt: at,
+        privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      }), { requireSignature: true });
+      const reconciler = new ApolloReconciler({ registry });
+      async function blocked(pattern) {
+        const tick = await reconciler.reconcileTick();
+        assert.equal(tick.autoPromotedReleases.length, 0);
+        assert.match(tick.blockedPromotions[0].reason, pattern);
+        assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'dev');
+      }
+      await blocked(/Missing baseline/);
+      await registry.recordPlatformAcceptance(baselineId, evidence());
+      const bad = evidence();
+      bad.realExecution.afterMetrics.p95Ms = 10000;
+      await registry.recordPlatformAcceptance(baselineId, bad);
+      await blocked(/regressed/);
+      await registry.recordPlatformAcceptance(baselineId, evidence());
+      await registry.registerPlatformBaseline({ ...baseline, name: 'other' });
+      await registry.registerPlatformBaseline(baseline);
+      await blocked(/Missing baseline/);
+      await registry.recordPlatformAcceptance(baselineId, evidence());
+      await registry.recallRelease({ archiveDigest: release.archiveDigest, reason: 'test' });
+      assert.equal((await reconciler.reconcileTick()).autoPromotedReleases.length, 0);
+      await assert.rejects(async () => registry.promoteReleaseChannel(release.archiveDigest, 'release'), /recalled/);
+      await registry.clearRecall(release.archiveDigest);
+      assert.equal((await reconciler.reconcileTick()).autoPromotedReleases.length, 1);
+      assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'release');
+      assert.equal((await registry.verifyAuditChain()).valid, true);
+    });
+}
+
+test('migration retains policy and current receipt', { skip: !url }, async t => {
+  const { registry, sqlitePath } = sqlite(t);
+  await prepare(registry);
+  await registry.recordPlatformAcceptance(baselineId, evidence());
+  const pg = await postgres(t);
+  await migrateSqliteToPostgres({ sqlitePath, databaseUrl: url, schema: pg.schema });
+  assert.deepEqual((await pg.listChannelRules())[0].businessGate, businessGate);
+  assert.equal((await pg.promoteReleaseChannel(release.archiveDigest, 'release')).channel, 'release');
+});
