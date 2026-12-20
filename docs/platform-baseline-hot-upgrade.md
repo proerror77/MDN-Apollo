@@ -70,3 +70,12 @@ and its audit event commit together before the error is returned. A fresh
 passing receipt is required to promote again. Use latestAcceptanceId in
 baseline detail or latestAcceptance in the list to identify the current
 receipt. The acceptances array also includes ineligible historical records.
+
+Each baseline ID has a persisted verification time watermark in milliseconds.
+New acceptance records must have a strictly later independent readback
+than the watermark and cannot be future dated. Replacing and restoring a
+manifest under the same ID preserves the watermark. Matching negative
+reports revoke eligibility and never lower the watermark. If their readback
+time is missing, invalid or in the future, Apollo uses the registry clock.
+An upgrade from a store without this watermark retains all historical
+receipts and requires a fresh independent readback after upgrade.

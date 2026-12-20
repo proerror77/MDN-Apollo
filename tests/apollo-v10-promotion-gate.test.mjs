@@ -31,7 +31,7 @@ const businessGate = {
   baselineId, baselineDigest, scope: 'isolated', requiredServices: ['agents', 'apollo', 'foundry'],
   maxAgeSeconds: 600, maxP95Ratio: 1.25,
 };
-function evidence() {
+function evidence(verifiedAt = new Date().toISOString()) {
   return {
     baselineId, baselineDigest, scope: businessGate.scope,
     workflowsVerified: { total: 2, matchedActiveRelease: 2, failed: 0 },
@@ -41,7 +41,7 @@ function evidence() {
     },
     consumptionAndCost: { meteredCalls: 2, promptTokens: 10, completionTokens: 5, estimatedUsd: 0.01, ledgerDigest: sha('cost') },
     invariantsPreserved: { approvalsPreserved: true, canceledTasksNotReplayed: true, rollbackVerified: true },
-    independentReadback: { verifiedAt: new Date().toISOString(), servicesChecked: [...businessGate.requiredServices] },
+    independentReadback: { verifiedAt, servicesChecked: [...businessGate.requiredServices] },
   };
 }
 
@@ -122,13 +122,19 @@ for (const backend of ['sqlite', 'pg']) {
         assert.match(tick.blockedPromotions[0].reason, pattern);
         assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'dev');
       }
+      let observed = Date.parse(at) - 60_000;
+      const fresh = () => evidence(new Date(++observed).toISOString());
       await blocked(/Missing baseline/);
-      await registry.recordPlatformAcceptance(baselineId, evidence());
-      const green = await registry.recordPlatformAcceptance(baselineId, evidence());
+      await registry.recordPlatformAcceptance(baselineId, fresh());
+      const original = fresh();
+      const green = await registry.recordPlatformAcceptance(baselineId, original);
+      async function rejectReplay(observation) {
+        await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, observation), /verifiedAt must be newer/);
+      }
       const latest = async () => (await registry.listPlatformBaselines())[0].latestAcceptance?.id ?? null;
       assert.equal(await latest(), green.id);
       assert.equal((await registry.getPlatformBaseline(baselineId)).acceptances[0].id, green.id);
-      const failed = evidence();
+      const failed = fresh();
       failed.realExecution.failedCount = 1;
       failed.realExecution.passedCount = 1;
       await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, {
@@ -136,6 +142,8 @@ for (const backend of ['sqlite', 'pg']) {
       }), /does not match/);
       assert.equal(await latest(), green.id);
       await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, failed), /realExecution/);
+      await rejectReplay(original);
+      await rejectReplay(evidence(failed.independentReadback.verifiedAt));
       await blocked(/Missing baseline/);
       assert.equal(await latest(), null);
       const event = (await registry.listEvents({ installationId: '__platform__' }))[0];
@@ -144,23 +152,28 @@ for (const backend of ['sqlite', 'pg']) {
       const history = await registry.getPlatformBaseline(baselineId);
       assert.equal(history.latestAcceptanceId, null);
       assert.equal(history.acceptances.length, 2);
-      await registry.recordPlatformAcceptance(baselineId, evidence());
-      const skipped = evidence();
+      await registry.recordPlatformAcceptance(baselineId, fresh());
+      const skipped = fresh();
       skipped.realExecution.skippedCount = 1;
       await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, skipped), /realExecution/);
       await blocked(/Missing baseline/);
-      await registry.recordPlatformAcceptance(baselineId, evidence());
-      const bad = evidence();
+      const restored = fresh();
+      await registry.recordPlatformAcceptance(baselineId, restored);
+      const bad = fresh();
       bad.realExecution.afterMetrics.p95Ms = 10000;
-      await registry.recordPlatformAcceptance(baselineId, bad);
+      const degraded = await registry.recordPlatformAcceptance(baselineId, bad);
+      await rejectReplay(restored);
+      await rejectReplay(evidence(bad.independentReadback.verifiedAt));
+      assert.equal(await latest(), degraded.id);
       await blocked(/regressed/);
-      await registry.recordPlatformAcceptance(baselineId, evidence());
+      await registry.recordPlatformAcceptance(baselineId, fresh());
       await registry.registerPlatformBaseline({ ...baseline, name: 'other' });
       assert.equal(await latest(), null);
       assert.equal((await registry.getPlatformBaseline(baselineId)).latestAcceptanceId, null);
       await registry.registerPlatformBaseline(baseline);
+      await rejectReplay(original);
       await blocked(/Missing baseline/);
-      await registry.recordPlatformAcceptance(baselineId, evidence());
+      await registry.recordPlatformAcceptance(baselineId, fresh());
       await registry.recallRelease({ archiveDigest: release.archiveDigest, reason: 'test' });
       assert.equal((await reconciler.reconcileTick()).autoPromotedReleases.length, 0);
       await assert.rejects(async () => registry.promoteReleaseChannel(release.archiveDigest, 'release'), /recalled/);
@@ -174,9 +187,11 @@ for (const backend of ['sqlite', 'pg']) {
 test('migration retains policy and current receipt', { skip: !url }, async t => {
   const { registry, sqlitePath } = sqlite(t);
   await prepare(registry);
-  await registry.recordPlatformAcceptance(baselineId, evidence());
+  const original = evidence();
+  await registry.recordPlatformAcceptance(baselineId, original);
   const pg = await postgres(t);
   await migrateSqliteToPostgres({ sqlitePath, databaseUrl: url, schema: pg.schema });
+  await assert.rejects(pg.recordPlatformAcceptance(baselineId, original), /verifiedAt must be newer/);
   assert.deepEqual((await pg.listChannelRules())[0].businessGate, businessGate);
   assert.equal((await pg.promoteReleaseChannel(release.archiveDigest, 'release')).channel, 'release');
 });

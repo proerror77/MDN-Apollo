@@ -310,6 +310,15 @@ export class PgFleetRegistry {
       );
       ALTER TABLE "${s}".fleet_channel_rules ADD COLUMN IF NOT EXISTS business_gate_json JSONB;
       ALTER TABLE "${s}".fleet_platform_baselines ADD COLUMN IF NOT EXISTS latest_acceptance_id TEXT;
+      DO $migration$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='${s}'
+          AND table_name='fleet_platform_baselines' AND column_name='readback_watermark_ms') THEN
+          ALTER TABLE "${s}".fleet_platform_baselines ADD COLUMN readback_watermark_ms BIGINT;
+          UPDATE "${s}".fleet_platform_baselines SET readback_watermark_ms=floor(extract(epoch FROM clock_timestamp()) * 1000),
+            latest_acceptance_id=NULL, status='registered';
+        END IF;
+      END $migration$;
       ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS oci_image TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS evolve_provenance_json JSONB;
@@ -2980,17 +2989,17 @@ export class PgFleetRegistry {
     const id = randomUUID();
     const result = await this._withTx(async (client, emitted) => {
       const row = (await client.query(
-        `SELECT manifest_json, latest_acceptance_id FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR UPDATE`,
+        `SELECT manifest_json, latest_acceptance_id, readback_watermark_ms FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR UPDATE`,
         [baselineId],
       )).rows[0];
       if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
-      const { validated, invalidation, error } = evaluateAcceptanceSubmission(
-        input, parseMaybeJson(row.manifest_json, null), row.latest_acceptance_id,
+      const { validated, invalidation, error, watermarkMs } = evaluateAcceptanceSubmission(
+        input, parseMaybeJson(row.manifest_json, null), row, this.nowFn().getTime(),
       );
       if (invalidation) {
         await client.query(
-          `UPDATE ${this._t('fleet_platform_baselines')} SET status='registered', latest_acceptance_id=NULL, updated_at=NOW()
-           WHERE baseline_id=$1`, [baselineId],
+          `UPDATE ${this._t('fleet_platform_baselines')} SET status='registered', latest_acceptance_id=NULL, readback_watermark_ms=$2, updated_at=NOW()
+           WHERE baseline_id=$1`, [baselineId, watermarkMs],
         );
         await this._emitEvent(client, emitted, '__platform__', 'platform_acceptance_invalidated', invalidation, actor);
         return { error };
@@ -3008,9 +3017,9 @@ export class PgFleetRegistry {
         actor,
       ]);
       const updated = await client.query(
-        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', latest_acceptance_id=$3, updated_at=NOW()
+        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', latest_acceptance_id=$3, readback_watermark_ms=$4, updated_at=NOW()
          WHERE baseline_id=$1 AND baseline_digest=$2`,
-        [baselineId, validated.baselineDigest, id],
+        [baselineId, validated.baselineDigest, id, watermarkMs],
       );
       if (updated.rowCount !== 1) throw new Error('Registered baseline changed during acceptance');
       await this._emitEvent(client, emitted, '__platform__', 'platform_acceptance_recorded', {

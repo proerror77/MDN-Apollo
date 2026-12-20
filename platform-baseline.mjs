@@ -859,9 +859,13 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
 // A reported failure for this exact manifest revokes an earlier green
 // receipt. Return its validation error so the caller can commit the revocation
 // and its audit event *before* rejecting the request.
-export function evaluateAcceptanceSubmission(input, manifest, latestId) {
+export function evaluateAcceptanceSubmission(input, manifest, row, nowMs) {
+  const latestId = row.latest_acceptance_id;
+  const prior = row.readback_watermark_ms == null ? -Infinity : Number(row.readback_watermark_ms);
+  if (!Number.isFinite(nowMs) || Number.isNaN(prior)) throw new Error('Invalid acceptance clock');
+  let validated;
   try {
-    return { validated: validateBusinessAcceptance(input, manifest) };
+    validated = validateBusinessAcceptance(input, manifest);
   } catch (error) {
     const wf = input?.workflowsVerified;
     const exec = input?.realExecution;
@@ -872,19 +876,28 @@ export function evaluateAcceptanceSubmission(input, manifest, latestId) {
       (positive(exec?.executedCount) && Number.isSafeInteger(exec.passedCount) && exec.passedCount < exec.executedCount) ||
       (positive(wf?.total) && Number.isSafeInteger(wf.matchedActiveRelease) && wf.matchedActiveRelease < wf.total) ||
       inv?.approvalsPreserved === false || inv?.canceledTasksNotReplayed === false || inv?.rollbackVerified === false;
-    if (!latestId || !negative || (input.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
+    if (!negative || (input.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
         input.baselineId?.trim?.() !== manifest.baselineId || input.baselineDigest?.trim?.() !== manifest.baselineDigest) {
       throw error;
     }
+    // Repeated failures advance the floor even when no active receipt remains.
+    const at = Date.parse(input.independentReadback?.verifiedAt);
+    const watermarkMs = Math.max(prior, Number.isFinite(at) && at <= nowMs ? at : nowMs);
     return {
-      error,
+      error, watermarkMs,
       invalidation: {
+        watermarkMs,
         baselineId: manifest.baselineId, baselineDigest: manifest.baselineDigest,
         invalidatedAcceptanceId: latestId, reason: 'negative_business_evidence',
         submissionDigest: sha256Hex(canonicalJson(input)),
       },
     };
   }
+  const watermarkMs = Date.parse(validated.independentReadback.verifiedAt);
+  if (watermarkMs > nowMs || watermarkMs <= prior) {
+    throw new Error('independentReadback.verifiedAt must be newer than the last observation and not in the future');
+  }
+  return { validated, watermarkMs };
 }
 
 // The rule owns the policy. A receipt cannot loosen the latency budget or

@@ -119,10 +119,12 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
 
       await copy('fleet_platform_baselines', [
         'baseline_id', 'name', 'stage', 'channel', 'baseline_digest', 'manifest_json', 'status', 'actor',
-        'created_at', 'updated_at', 'latest_acceptance_id',
+        'created_at', 'updated_at', 'latest_acceptance_id', 'readback_watermark_ms',
       ], r => [
-        r.baseline_id, r.name, r.stage, r.channel, r.baseline_digest, r.manifest_json, r.status, r.actor,
-        toIso(r.created_at), toIso(r.updated_at), r.latest_acceptance_id ?? null,
+        r.baseline_id, r.name, r.stage, r.channel, r.baseline_digest, r.manifest_json,
+        'readback_watermark_ms' in r ? r.status : 'registered', r.actor,
+        toIso(r.created_at), toIso(r.updated_at), 'readback_watermark_ms' in r ? r.latest_acceptance_id : null,
+        'readback_watermark_ms' in r ? r.readback_watermark_ms : Date.now(),
       ], 'baseline_id');
       await copy('fleet_platform_acceptances', [
         'id', 'baseline_id', 'baseline_digest', 'acceptance_digest', 'scope', 'acceptance_json', 'actor', 'recorded_at',

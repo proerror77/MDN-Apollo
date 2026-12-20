@@ -271,6 +271,15 @@ function openFleetDb(dbPath) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_platform_baselines') WHERE name='latest_acceptance_id'").get()) {
     db.exec('ALTER TABLE fleet_platform_baselines ADD COLUMN latest_acceptance_id TEXT');
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_platform_baselines') WHERE name='readback_watermark_ms'").get()) {
+    // Pre-watermark stores cannot reconstruct rejected observations. Keep
+    // history but require a new readback before authorizing promotion.
+    transaction(db, () => db.exec(`
+      ALTER TABLE fleet_platform_baselines ADD COLUMN readback_watermark_ms INTEGER;
+      UPDATE fleet_platform_baselines SET readback_watermark_ms=CAST(unixepoch('subsec') * 1000 AS INTEGER),
+        latest_acceptance_id=NULL, status='registered';
+    `));
+  }
   const evCols = new Set(db.prepare('PRAGMA table_info(fleet_events)').all().map(col => col.name));
   if (!evCols.has('actor')) db.exec("ALTER TABLE fleet_events ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'");
   if (!evCols.has('prev_hash')) db.exec('ALTER TABLE fleet_events ADD COLUMN prev_hash TEXT');
@@ -2916,13 +2925,16 @@ export class FleetRegistry {
 
   recordPlatformAcceptance(baselineId, input, { actor = 'operator' } = {}) {
     const result = transaction(this.db, () => {
-      const existing = this.getPlatformBaseline(baselineId);
-      const { validated, invalidation, error } = evaluateAcceptanceSubmission(input, existing.manifest, existing.latestAcceptanceId);
+      const row = this.db.prepare('SELECT * FROM fleet_platform_baselines WHERE baseline_id=?').get(baselineId);
+      if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
+      const { validated, invalidation, error, watermarkMs } = evaluateAcceptanceSubmission(
+        input, JSON.parse(row.manifest_json), row, this.nowFn().getTime(),
+      );
       if (invalidation) {
         this.db.prepare(`
-          UPDATE fleet_platform_baselines SET status='registered', latest_acceptance_id=NULL, updated_at=CURRENT_TIMESTAMP
+          UPDATE fleet_platform_baselines SET status='registered', latest_acceptance_id=NULL, readback_watermark_ms=?, updated_at=CURRENT_TIMESTAMP
           WHERE baseline_id=?
-        `).run(baselineId);
+        `).run(watermarkMs, baselineId);
         this._emitEvent('__platform__', 'platform_acceptance_invalidated', invalidation, actor);
         return { error };
       }
@@ -2939,7 +2951,7 @@ export class FleetRegistry {
         JSON.stringify(validated),
         actor,
       );
-      this.db.prepare("UPDATE fleet_platform_baselines SET status='accepted', latest_acceptance_id=?, updated_at=CURRENT_TIMESTAMP WHERE baseline_id=?").run(id, baselineId);
+      this.db.prepare("UPDATE fleet_platform_baselines SET status='accepted', latest_acceptance_id=?, readback_watermark_ms=?, updated_at=CURRENT_TIMESTAMP WHERE baseline_id=?").run(id, watermarkMs, baselineId);
       this._emitEvent('__platform__', 'platform_acceptance_recorded', {
         acceptanceId: id,
         baselineId: validated.baselineId,
