@@ -780,6 +780,14 @@ pub fn assert_step_matches_release_signature(
     step: &RolloutStepSpec,
     release_signature: &Value,
 ) -> Result<(), String> {
+    assert_step_matches_release_signature_for_mode(step, release_signature, false)
+}
+
+pub fn assert_step_matches_release_signature_for_mode(
+    step: &RolloutStepSpec,
+    release_signature: &Value,
+    is_rollback: bool,
+) -> Result<(), String> {
     let Some(sig_obj) = release_signature.as_object() else {
         return Err("Release signature envelope must be a JSON object".to_string());
     };
@@ -859,7 +867,7 @@ pub fn assert_step_matches_release_signature(
         .and_then(Value::as_object)
         .and_then(|m| m.get("reversible"))
         .and_then(Value::as_bool);
-    if sig_reversible == Some(false) && step.reversible == Some(true) {
+    if !is_rollback && sig_reversible == Some(false) && step.reversible == Some(true) {
         return Err(
             "Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)"
                 .to_string(),

@@ -22,7 +22,7 @@ use crate::config::{
     resolve_preserved_hot_package_digest, LocalState, SpokeRuntimeConfig, VerifiedTimestamp,
 };
 use crate::crypto::{
-    assert_step_matches_release_signature, build_fleet_report, canonical_json,
+    assert_step_matches_release_signature_for_mode, build_fleet_report, canonical_json,
     default_migration_mode, extract_evolve_provenance, extract_oci_image_digest, format_millis_utc,
     is_hot_small_package_kind, is_sha256_hex, is_valid_oci_image, parse_iso_millis,
     sign_artifact_headers, validate_evolve_provenance, verify_ed25519_base64,
@@ -209,6 +209,7 @@ pub(crate) struct PullArtifactParams<'a> {
     pub(crate) publisher_public_keys: Option<&'a PublisherKeys>,
     pub(crate) require_publisher_signature: bool,
     pub(crate) prefer_verified_cache: bool,
+    pub(crate) is_rollback: bool,
     pub(crate) work_dir: &'a Path,
     pub(crate) archive_cache_dir: Option<&'a Path>,
     pub(crate) decryption_private_key_pem: Option<&'a str>,
@@ -595,7 +596,7 @@ pub(crate) async fn pull_and_verify_artifact(
     }
 
     if let Some(ref sig_env) = params.step.release_signature {
-        assert_step_matches_release_signature(params.step, sig_env)?;
+        assert_step_matches_release_signature_for_mode(params.step, sig_env, params.is_rollback)?;
         if must_verify_sig {
             let Some(pub_keys) = params.publisher_public_keys else {
                 return Err(
@@ -1905,19 +1906,78 @@ fn persist_desired_state_cache(
             }
         }
     }
+    let existing_obj = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned());
+    let existing_dir = existing_obj
+        .as_ref()
+        .and_then(|o| o.get("directive"))
+        .filter(|v| v.is_object());
+
+    let raw_action = dir_obj.get("action").and_then(Value::as_str).unwrap_or("");
+    let is_actionable = matches!(raw_action, "apply" | "apply_plan" | "rollback");
+    let cached_directive = if is_actionable || raw_action == "recalled" {
+        directive_val.clone()
+    } else if raw_action == "noop" {
+        let dir_digest = dir_obj.get("archiveDigest").and_then(Value::as_str);
+        let existing_digest = existing_dir
+            .and_then(|d| d.get("archiveDigest"))
+            .and_then(Value::as_str);
+        let existing_has_target = existing_dir.is_some_and(|d| {
+            let a = d.get("action").and_then(Value::as_str).unwrap_or("");
+            a != "noop"
+                && a != "recalled"
+                && (d
+                    .get("archiveDigest")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_sha256_hex)
+                    || d.get("steps")
+                        .and_then(Value::as_array)
+                        .is_some_and(|s| !s.is_empty()))
+        });
+        if existing_has_target && (dir_digest.is_none() || dir_digest == existing_digest) {
+            existing_dir.unwrap().clone()
+        } else {
+            directive_val.clone()
+        }
+    } else if let Some(prev_dir) = existing_dir {
+        let dir_has_target = dir_obj
+            .get("archiveDigest")
+            .and_then(Value::as_str)
+            .is_some_and(is_sha256_hex)
+            || dir_obj
+                .get("steps")
+                .and_then(Value::as_array)
+                .is_some_and(|s| !s.is_empty());
+        if dir_has_target {
+            directive_val.clone()
+        } else {
+            prev_dir.clone()
+        }
+    } else {
+        directive_val.clone()
+    };
+
     let mut cache_doc = Map::new();
     cache_doc.insert("cachedAt".to_string(), Value::String(cached_at.to_string()));
     cache_doc.insert(
         "installationId".to_string(),
         Value::String(config.installation_id.clone()),
     );
-    cache_doc.insert("directive".to_string(), directive_val.clone());
+    cache_doc.insert("directive".to_string(), cached_directive);
 
     let mw = dir_obj
         .get("maintenanceWindow")
         .filter(|v| v.is_object())
         .or_else(|| hb_body.get("maintenanceWindow").filter(|v| v.is_object()))
-        .or_else(|| config.maintenance_window.as_ref().filter(|v| v.is_object()));
+        .or_else(|| config.maintenance_window.as_ref().filter(|v| v.is_object()))
+        .or_else(|| {
+            existing_obj
+                .as_ref()
+                .and_then(|o| o.get("maintenanceWindow"))
+                .filter(|v| v.is_object())
+        });
     if let Some(mw_val) = mw {
         cache_doc.insert("maintenanceWindow".to_string(), mw_val.clone());
     }
@@ -1933,6 +1993,12 @@ fn persist_desired_state_cache(
             "suppressionWindows".to_string(),
             Value::Array(config.suppression_windows.clone()),
         );
+    } else if let Some(prev_sw) = existing_obj
+        .as_ref()
+        .and_then(|o| o.get("suppressionWindows"))
+        .and_then(Value::as_array)
+    {
+        cache_doc.insert("suppressionWindows".to_string(), Value::Array(prev_sw.clone()));
     }
 
     let _ = write_json_atomic_0600(&cache_path, &Value::Object(cache_doc));
@@ -2088,6 +2154,9 @@ fn load_airgap_bundle_directive(
     if let Some(pt) = manifest.get("plaintextSha256").filter(|v| v.is_string()) {
         dir_obj.insert("plaintextSha256".to_string(), pt.clone());
     }
+    if let Some(prev_digest) = manifest.get("expectedPreviousDigest").filter(|v| !v.is_null()) {
+        dir_obj.insert("expectedPreviousDigest".to_string(), prev_digest.clone());
+    }
     if let Some(sig) = release_signature {
         dir_obj.insert("releaseSignature".to_string(), sig);
     }
@@ -2099,6 +2168,7 @@ async fn locate_local_verified_artifact(
     step: &RolloutStepSpec,
     config: &SpokeRuntimeConfig,
     work_dir: &Path,
+    is_rollback: bool,
 ) -> Result<Option<StagedArtifact>, String> {
     if !is_sha256_hex(&step.archive_digest) {
         return Err(format!(
@@ -2122,7 +2192,7 @@ async fn locate_local_verified_artifact(
         );
     }
     if let Some(ref sig_env) = step.release_signature {
-        assert_step_matches_release_signature(step, sig_env)?;
+        assert_step_matches_release_signature_for_mode(step, sig_env, is_rollback)?;
         if must_verify_sig {
             let pub_keys = config.publisher_public_keys.as_ref().ok_or_else(|| {
                 "Refusing offline rollout: publisher signature required but no publisher public keys configured"
@@ -2329,6 +2399,37 @@ async fn reconcile_offline(
         .unwrap_or_default()
         .to_string();
 
+    if let Some(expected_prev) = directive_obj
+        .get("expectedPreviousDigest")
+        .filter(|v| !v.is_null())
+    {
+        let Some(expected_prev_str) = expected_prev.as_str().filter(|s| is_sha256_hex(s)) else {
+            return Ok(json!({
+                "action": "offline_blocked",
+                "offline": true,
+                "reason": "expected_previous_digest_invalid",
+                "archiveDigest": directive_archive_digest,
+                "hubError": hub_error,
+                "directive": directive_val,
+            }));
+        };
+        if state.archive_digest.as_deref() != Some(expected_prev_str)
+            && state.archive_digest.as_deref() != Some(directive_archive_digest.as_str())
+        {
+            return Ok(json!({
+                "action": "offline_blocked",
+                "offline": true,
+                "reason": format!(
+                    "expected_previous_digest_mismatch: expected {expected_prev_str}, got {}",
+                    state.archive_digest.as_deref().unwrap_or("none")
+                ),
+                "archiveDigest": directive_archive_digest,
+                "hubError": hub_error,
+                "directive": directive_val,
+            }));
+        }
+    }
+
     let steps = parse_directive_steps(directive_obj, effective_action)?;
 
     let state_is_healthy = effective_health_status == "healthy"
@@ -2459,7 +2560,9 @@ async fn reconcile_offline(
     let mut staged_steps: Vec<(RolloutStepSpec, Option<StagedArtifact>)> =
         Vec::with_capacity(steps.len());
     for step in &steps {
-        let staged = locate_local_verified_artifact(step, config, &work_dir.path).await?;
+        let staged =
+            locate_local_verified_artifact(step, config, &work_dir.path, is_rollback_directive)
+                .await?;
         staged_steps.push((step.clone(), staged));
     }
 
@@ -2529,16 +2632,16 @@ async fn reconcile_offline(
             ));
         }
 
+        // NEVER fabricate active_candidate_digest / evolve_provenance from directive when offline
+        // adapter omits live readback; fail closed if adapter returns a contradicting digest!
         let rec_inst_opt = receipt_installation_obj(Some(&receipt));
-        let resolved_step_prov = rec_inst_opt
+        let live_step_prov = rec_inst_opt
             .as_ref()
             .and_then(|inst| inst.get("evolve_provenance"))
             .filter(|v| v.is_object())
             .map(validate_evolve_provenance)
-            .transpose()?
-            .or(effective_step_prov);
-        let resolved_step_prov_obj = resolved_step_prov.as_ref().and_then(Value::as_object);
-        let resolved_step_cand = rec_inst_opt
+            .transpose()?;
+        let live_step_cand = rec_inst_opt
             .as_ref()
             .and_then(|inst| {
                 inst.get("active_candidate_digest")
@@ -2546,12 +2649,41 @@ async fn reconcile_offline(
                     .map(String::from)
             })
             .or_else(|| {
-                resolved_step_prov_obj.and_then(|p| {
+                live_step_prov.as_ref().and_then(|p| {
                     p.get("candidate_digest")
                         .and_then(Value::as_str)
                         .map(String::from)
                 })
             });
+        if let (Some(ref expected_prov), Some(ref live_cand)) =
+            (&effective_step_prov, &live_step_cand)
+        {
+            if let Some(expected_cand) = expected_prov.get("candidate_digest").and_then(Value::as_str) {
+                if live_cand != expected_cand {
+                    return Err(format!(
+                        "Offline adapter live active_candidate_digest ({live_cand}) does not match expected candidate_digest ({expected_cand}) on step {}@{}",
+                        step.product, step.to_version
+                    ));
+                }
+            }
+        }
+        let resolved_step_prov = if live_step_prov.is_some() {
+            live_step_prov
+        } else if let (Some(ref expected_prov), Some(ref live_cand)) =
+            (&effective_step_prov, &live_step_cand)
+        {
+            if expected_prov.get("candidate_digest").and_then(Value::as_str)
+                == Some(live_cand.as_str())
+            {
+                Some(expected_prov.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let resolved_step_prov_obj = resolved_step_prov.as_ref().and_then(Value::as_object);
+        let resolved_step_cand = live_step_cand;
         let resolved_step_prop = rec_inst_opt
             .as_ref()
             .and_then(|inst| {
@@ -2736,26 +2868,38 @@ async fn reconcile_offline(
         overlay_digest: reported_overlay_digest,
         overlay_config_digest: reported_overlay_config_digest,
         components: Some(Value::Object(updated_components)),
-        active_candidate_digest: live_main
-            .as_ref()
-            .and_then(|m| m.active_candidate_digest.clone())
-            .or_else(|| live_overlay.as_ref().and_then(|o| o.active_candidate_digest.clone()))
-            .or_else(|| state.active_candidate_digest.clone()),
-        active_proposal_id: live_main
-            .as_ref()
-            .and_then(|m| m.active_proposal_id.clone())
-            .or_else(|| live_overlay.as_ref().and_then(|o| o.active_proposal_id.clone()))
-            .or_else(|| state.active_proposal_id.clone()),
-        active_eval_run_id: live_main
-            .as_ref()
-            .and_then(|m| m.active_eval_run_id.clone())
-            .or_else(|| live_overlay.as_ref().and_then(|o| o.active_eval_run_id.clone()))
-            .or_else(|| state.active_eval_run_id.clone()),
-        evolve_provenance: live_main
-            .as_ref()
-            .and_then(|m| m.evolve_provenance.clone())
-            .or_else(|| live_overlay.as_ref().and_then(|o| o.evolve_provenance.clone()))
-            .or_else(|| state.evolve_provenance.clone()),
+        active_candidate_digest: if let Some(ref m) = live_main {
+            m.active_candidate_digest.clone()
+        } else {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.active_candidate_digest.clone())
+                .or_else(|| state.active_candidate_digest.clone())
+        },
+        active_proposal_id: if let Some(ref m) = live_main {
+            m.active_proposal_id.clone()
+        } else {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.active_proposal_id.clone())
+                .or_else(|| state.active_proposal_id.clone())
+        },
+        active_eval_run_id: if let Some(ref m) = live_main {
+            m.active_eval_run_id.clone()
+        } else {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.active_eval_run_id.clone())
+                .or_else(|| state.active_eval_run_id.clone())
+        },
+        evolve_provenance: if let Some(ref m) = live_main {
+            m.evolve_provenance.clone()
+        } else {
+            live_overlay
+                .as_ref()
+                .and_then(|o| o.evolve_provenance.clone())
+                .or_else(|| state.evolve_provenance.clone())
+        },
         health_status: "unknown".to_string(),
         last_verified_at: match effective_last_verified_at.clone() {
             Some(iso) => VerifiedTimestamp::Iso(iso),
@@ -2835,12 +2979,21 @@ fn directive_is_irreversible_rollback(
     directive_obj: &Map<String, Value>,
     steps: &[RolloutStepSpec],
 ) -> bool {
-    let dir_rev = directive_obj.get("reversible").and_then(Value::as_bool);
-    let dir_mig_rev = directive_obj
+    // On recall rollback, Hub sets `directive.reversible` from the currently running recalled
+    // release (`actualRel.migration.reversible`), while `releaseSignature` signs the fallback
+    // target (`safeTarget`). Only fall back to `releaseSignature.migration.reversible == Some(false)`
+    // when `directive.reversible` is omitted!
+    if let Some(dir_rev) = directive_obj.get("reversible").and_then(Value::as_bool) {
+        return !dir_rev;
+    }
+    if let Some(dir_mig_rev) = directive_obj
         .get("migration")
         .and_then(Value::as_object)
         .and_then(|m| m.get("reversible"))
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+    {
+        return !dir_mig_rev;
+    }
     let sig_mig_rev = directive_obj
         .get("releaseSignature")
         .and_then(Value::as_object)
@@ -2848,13 +3001,13 @@ fn directive_is_irreversible_rollback(
         .and_then(Value::as_object)
         .and_then(|m| m.get("reversible"))
         .and_then(Value::as_bool);
-    if dir_rev == Some(false) || dir_mig_rev == Some(false) || sig_mig_rev == Some(false) {
+    if sig_mig_rev == Some(false) {
         return true;
     }
-    steps.iter().any(|step| {
-        step.reversible == Some(false)
-            || step
-                .release_signature
+    steps.iter().any(|step| match step.reversible {
+        Some(rev) => !rev,
+        None => {
+            step.release_signature
                 .as_ref()
                 .and_then(Value::as_object)
                 .and_then(|s| s.get("migration"))
@@ -2862,6 +3015,7 @@ fn directive_is_irreversible_rollback(
                 .and_then(|m| m.get("reversible"))
                 .and_then(Value::as_bool)
                 == Some(false)
+        }
     })
 }
 
@@ -3454,6 +3608,7 @@ pub async fn reconcile_once(
             publisher_public_keys: config.publisher_public_keys.as_ref(),
             require_publisher_signature: config.require_publisher_signature,
             prefer_verified_cache: is_rollback_directive,
+            is_rollback: is_rollback_directive,
             work_dir: &work_dir.path,
             archive_cache_dir: config.archive_cache_dir.as_deref(),
             decryption_private_key_pem: config.decryption_private_key_pem.as_deref(),

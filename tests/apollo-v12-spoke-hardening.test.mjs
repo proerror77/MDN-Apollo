@@ -37,6 +37,7 @@ import {
 import {
   extractFoundryBundleDeliveryProvenance,
   inspectReleaseArchiveProvenance,
+  resolveActiveEvolveReadback,
 } from '../evolve-provenance.mjs';
 import { FleetRegistry } from '../fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
@@ -316,6 +317,37 @@ console.log(JSON.stringify({
   assert.equal(forcedRes.action, 'rolled_back');
   assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 1);
 
+  // 2b2. Safe reversible recall rollback (`directive.reversible === true` from current recalled release)
+  //      targeting an older `safeTarget` whose own `releaseSignature.migration.reversible === false`
+  //      MUST SUCCEED without force override and without failing assertStepMatchesReleaseSignature!
+  currentDirective = {
+    action: 'rollback',
+    solution: 'eigos',
+    solutionVersion: '1.0.0',
+    product: 'eigos',
+    productVersion: '1.0.0',
+    kind: 'solution',
+    archiveDigest: dV1,
+    artifactPath: `/spoke/v1/artifacts/${dV1}`,
+    reversible: true,
+    releaseSignature: sigV1Irrev,
+    resumeGeneration: 0,
+  };
+  const safeTargetIrrevRes = await reconcileOnce({
+    hubUrl,
+    installationId: 'inst-irrev',
+    customer: 'acme',
+    stage: 'prod',
+    adapter,
+    receiptFile,
+    archiveCacheDir: cacheDir,
+    privateKeyPem: spokeKey.priv,
+    publisherPublicKeys: { 'pub-1': pubKey.pub },
+    requirePublisherSignature: true,
+  });
+  assert.equal(safeTargetIrrevRes.action, 'rolled_back');
+  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2);
+
   // 2c. Circuit-breaker unlock via Hub `resumeGeneration`:
   // Re-seed failedTargetDigest = dV2 with lastResumeGeneration = 0
   writeFileSync(receiptFile, JSON.stringify({
@@ -354,7 +386,7 @@ console.log(JSON.stringify({
   });
   assert.equal(cbBlocked.action, 'blocked');
   assert.equal(cbBlocked.reason, 'circuit_breaker_failed_target_digest');
-  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 1);
+  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2);
 
   // Hub resumes installation -> bumps resumeGeneration to 1 -> Spoke clears failedTargetDigest & applies!
   currentDirective = { ...currentDirective, resumeGeneration: 1 };
@@ -371,7 +403,7 @@ console.log(JSON.stringify({
     requirePublisherSignature: true,
   });
   assert.equal(cbUnlocked.action, 'applied');
-  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2);
+  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 3);
   const finalRec = JSON.parse(readFileSync(receiptFile, 'utf8'));
   assert.equal(finalRec.failedTargetDigest, undefined);
   assert.equal(finalRec.lastResumeGeneration, 1);
@@ -1036,6 +1068,12 @@ console.log(JSON.stringify({
   });
   assert.equal(appliedSingle.signedReport.signature.keyId, 'spoke-key-7');
   assert.equal(appliedSingle.signedReport.actual.active_candidate_digest, undefined, 'airgap.mjs must NEVER fabricate active_candidate_digest');
+  assert.equal(appliedSingle.signedReport.actual.evolve_provenance, undefined, 'airgap.mjs must NEVER fabricate evolve_provenance when adapter omits live readback');
+  assert.equal(
+    resolveActiveEvolveReadback(appliedSingle.signedReport.actual).active_candidate_digest,
+    null,
+    'Hub resolveActiveEvolveReadback must not derive a fabricated active_candidate_digest',
+  );
 
   // 5d. CLI `--spoke-key-id`, `--current-digest`, `--publisher-keyring`
   const keyringPath = join(dir, 'keyring.json');
@@ -1135,6 +1173,12 @@ test('v1.2 P2 #8: Spoke caches verified Hub directive + local windows and reconc
     archiveDigest: dV1,
     channel: 'release',
     migration: { mode: 'maintenance', reversible: true },
+    evolve_provenance: {
+      candidate_digest: dV1,
+      proposal_id: 'prop-off-v1',
+      eval_run_id: 'eval-off-v1',
+      delivery_mode: 'artifact_backed',
+    },
   }, pubKey.priv, 'pub-1');
 
   const adapter = join(dir, 'offline-adapter.mjs');
@@ -1295,6 +1339,16 @@ console.log(JSON.stringify({
   assert.equal(offHealed.archiveDigest, dV1);
   assert.equal(readLocalState({ receiptFile }).archiveDigest, dV1);
   assert.equal(JSON.parse(readFileSync(receiptFile, 'utf8')).health.status, 'healthy');
+  assert.equal(
+    readLocalState({ receiptFile }).active_candidate_digest,
+    null,
+    'Offline reconcile must never fabricate active_candidate_digest when adapter omits live readback',
+  );
+  assert.equal(
+    readLocalState({ receiptFile }).evolve_provenance,
+    null,
+    'Offline reconcile must never fabricate evolve_provenance when adapter omits live readback',
+  );
 });
 
 // =============================================================================

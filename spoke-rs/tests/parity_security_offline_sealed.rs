@@ -388,6 +388,30 @@ async fn irreversible_recall_rollback_blocks_before_adapter_unless_forced() {
     assert_eq!(res2["action"], "rolled_back");
     assert!(adapter_log.exists());
 
+    // 2b. Safe reversible rollback (`directive.reversible: true` from current recalled release)
+    //     targeting an older `safeTarget` whose own `releaseSignature.migration.reversible` is `false`
+    //     MUST SUCCEED without force override and without failing signature binding!
+    let mut safe_rb_dir = rollback_dir.clone();
+    safe_rb_dir["reversible"] = json!(true);
+    let mut artifacts2b = BTreeMap::new();
+    artifacts2b.insert(
+        d_prev.clone(),
+        ArtifactEntry {
+            bytes: prev_bytes.clone(),
+            headers: vec![],
+        },
+    );
+    let hub2b = ScriptedHub::start(
+        vec![(200, json!({ "ok": true, "directive": safe_rb_dir }))],
+        artifacts2b,
+    );
+    let mut cfg2b = cfg.clone();
+    cfg2b.hub_url = hub2b.url.clone();
+    let res2b = reconcile_once(&client, &cfg2b)
+        .await
+        .expect("safe reversible rollback to irreversible safeTarget must succeed");
+    assert_eq!(res2b["action"], "rolled_back");
+
     // 3. Config loader accepts --allow-irreversible-rollback & APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK=1
     let key_path = dir.join("spoke.pem");
     fs::write(&key_path, &spoke_priv).unwrap();
@@ -1178,11 +1202,52 @@ async fn autonomous_offline_reconciliation_cache_windows_airgap_and_convergence(
     assert_eq!(t5["reason"], "in_sync");
     assert_eq!(fs::read_to_string(&adapter_log).unwrap().lines().count(), lines_before);
 
-    // Also test local_airgap_dir bundle with completely closed port (transport error)
+    // Tick 5b: Online converged `noop` (`in_sync`) MUST NOT clobber the cached `apply` directive;
+    // subsequent offline drift MUST still self-heal via cached `apply`!
+    let noop_hub = ScriptedHub::start(
+        vec![
+            (
+                200,
+                json!({ "ok": true, "directive": { "action": "noop", "reason": "in_sync", "archiveDigest": d_v2 } }),
+            ),
+            (503, json!({ "error": "hub_down_again" })),
+        ],
+        BTreeMap::new(),
+    );
+    let mut cfg_noop = cfg.clone();
+    cfg_noop.hub_url = noop_hub.url.clone();
+    let t5_online_noop = reconcile_once(&client, &cfg_noop)
+        .await
+        .expect("online converged noop");
+    assert_eq!(t5_online_noop["action"], "noop");
+    // Simulate local drift after converged noop
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "eigos",
+            "solutionVersion": "1.0.0",
+            "digest": sha256_hex(b"drifted-after-noop"),
+            "health": { "status": "unhealthy", "lastVerifiedAt": Value::Null }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let t5_offline_heal = reconcile_once(&client, &cfg_noop)
+        .await
+        .expect("offline heal after converged noop");
+    assert_eq!(t5_offline_heal["action"], "offline_applied");
+    assert_eq!(t5_offline_heal["offline"], true);
+    assert_eq!(
+        read_local_state(&cfg_noop).unwrap().archive_digest.as_deref(),
+        Some(d_v2.as_str())
+    );
+
+    // Also test local_airgap_dir bundle with completely closed port (transport error) + expectedPreviousDigest!
     let airgap_dir = dir.join("airgap-bundle");
     fs::create_dir_all(&airgap_dir).unwrap();
     let v3_bytes = b"airgap-v3-payload".to_vec();
     let d_v3 = sha256_hex(&v3_bytes);
+    let d_expected_prev = sha256_hex(b"expected-prior-v2");
     let sig_v3 = sign_release_full(
         "eigos",
         "3.0.0",
@@ -1191,7 +1256,12 @@ async fn autonomous_offline_reconciliation_cache_windows_airgap_and_convergence(
         "online",
         true,
         None,
-        None,
+        Some(json!({
+            "candidate_digest": d_v3,
+            "proposal_id": "prop-off-300",
+            "eval_run_id": "eval-off-300",
+            "delivery_mode": "artifact_backed"
+        })),
         &pub_priv,
         "ci-key",
     );
@@ -1213,6 +1283,13 @@ async fn autonomous_offline_reconciliation_cache_windows_airgap_and_convergence(
         "productName": "eigos",
         "productKind": "solution",
         "archiveDigest": d_v3,
+        "expectedPreviousDigest": d_expected_prev,
+        "evolve_provenance": {
+            "candidate_digest": d_v3,
+            "proposal_id": "prop-off-300",
+            "eval_run_id": "eval-off-300",
+            "delivery_mode": "artifact_backed"
+        },
         "migrationMode": "online",
     });
     let manifest_sig =
@@ -1249,14 +1326,43 @@ async fn autonomous_offline_reconciliation_cache_windows_airgap_and_convergence(
         require_publisher_signature: true,
         ..SpokeRuntimeConfig::default()
     };
+    // Without matching prior receipt -> expectedPreviousDigest MUST block!
+    let ag_blocked = reconcile_once(&client, &airgap_cfg)
+        .await
+        .expect("airgap expectedPreviousDigest mismatch returns offline_blocked");
+    assert_eq!(ag_blocked["action"], "offline_blocked");
+    assert!(ag_blocked["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("expected_previous_digest_mismatch:"));
+
+    // Seed matching prior receipt -> offline apply succeeds, and adapter omitting active_candidate_digest
+    // MUST NOT cause offline reconcile to fabricate active_candidate_digest or evolve_provenance!
+    fs::write(
+        &airgap_receipt,
+        serde_json::to_string_pretty(&json!({
+            "solution": "eigos",
+            "solutionVersion": "2.0.0",
+            "digest": d_expected_prev,
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-10T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let ag_res = reconcile_once(&client, &airgap_cfg)
         .await
         .expect("airgap offline apply");
     assert_eq!(ag_res["action"], "offline_applied");
     assert_eq!(ag_res["offline"], true);
+    let ag_state = read_local_state(&airgap_cfg).unwrap();
+    assert_eq!(ag_state.archive_digest.as_deref(), Some(d_v3.as_str()));
     assert_eq!(
-        read_local_state(&airgap_cfg).unwrap().archive_digest.as_deref(),
-        Some(d_v3.as_str())
+        ag_state.active_candidate_digest, None,
+        "offline reconcile must never fabricate active_candidate_digest when adapter omits it"
+    );
+    assert_eq!(
+        ag_state.evolve_provenance, None,
+        "offline reconcile must never fabricate evolve_provenance when adapter omits it"
     );
 }
 

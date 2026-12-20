@@ -693,7 +693,9 @@ export async function applyAirgapBundle({
         ?? null;
       const stepLiveEvolveProv = receipt.installation?.evolve_provenance
         ? validateEvolveProvenance(receipt.installation.evolve_provenance)
-        : (step.evolveProvenance ?? null);
+        : (step.evolveProvenance && stepLiveCandidateDigest === step.evolveProvenance.candidate_digest
+          ? step.evolveProvenance
+          : null);
 
       mergedComponents[step.productName] = {
         version: step.productVersion,

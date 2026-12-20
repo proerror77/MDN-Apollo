@@ -955,7 +955,7 @@ function verifyReleaseAttestationWithKeyring(envelope, publisherPublicKeys) {
   return verifyReleaseAttestation(envelope, publisherPublicKeys);
 }
 
-function assertStepMatchesReleaseSignature(step, releaseSignature) {
+function assertStepMatchesReleaseSignature(step, releaseSignature, { isRollback = false } = {}) {
   if (!releaseSignature) return;
   if (step.archiveDigest !== releaseSignature.archiveDigest) {
     throw new Error(
@@ -993,7 +993,7 @@ function assertStepMatchesReleaseSignature(step, releaseSignature) {
       `Refusing rollout: directive ociImage (${stepOci}) diverges from publisher signature ociImage (${sigOci})`,
     );
   }
-  if (isPlainObject(releaseSignature.migration) && releaseSignature.migration.reversible === false && step.reversible === true) {
+  if (!isRollback && isPlainObject(releaseSignature.migration) && releaseSignature.migration.reversible === false && step.reversible === true) {
     throw new Error(
       'Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)',
     );
@@ -1067,7 +1067,9 @@ async function pullAndVerifyArtifact({
     throw new Error('Refusing rollout: Hub directive missing publisher Ed25519 release signature');
   }
   if (releaseSignature && step) {
-    assertStepMatchesReleaseSignature(step, releaseSignature);
+    assertStepMatchesReleaseSignature(step, releaseSignature, {
+      isRollback: Boolean(step.isRollback || step.preferVerifiedCache),
+    });
   }
   if (publisherPublicKeys || requirePublisherSignature) {
     if (!publisherPublicKeys) {
@@ -1654,6 +1656,25 @@ async function reconcileOfflineFromCache(config, {
     };
     mergeComponentsFromReceipt(updatedComponents, receipt);
 
+    // NEVER fabricate active_candidate_digest / evolve_provenance from signed directive when offline adapter omits live readback!
+    const offlineLiveCand = receipt?.installation?.active_candidate_digest
+      ?? receipt?.installation?.evolve_provenance?.candidate_digest
+      ?? null;
+    if (evolveProvenance && offlineLiveCand && offlineLiveCand !== evolveProvenance.candidate_digest) {
+      throw new Error(
+        `Offline adapter live active_candidate_digest (${offlineLiveCand}) does not match expected candidate_digest (${evolveProvenance.candidate_digest})`,
+      );
+    }
+    const offlineLiveProv = receipt?.installation?.evolve_provenance
+      ? validateEvolveProvenance(receipt.installation.evolve_provenance)
+      : (evolveProvenance && offlineLiveCand === evolveProvenance.candidate_digest ? evolveProvenance : null);
+    const offlineLiveProp = receipt?.installation?.active_proposal_id
+      ?? receipt?.installation?.evolve_provenance?.proposal_id
+      ?? (offlineLiveProv ? offlineLiveProv.proposal_id : null);
+    const offlineLiveEval = receipt?.installation?.active_eval_run_id
+      ?? receipt?.installation?.evolve_provenance?.eval_run_id
+      ?? (offlineLiveProv ? offlineLiveProv.eval_run_id : null);
+
     const appliedState = {
       solution: solutionName,
       solutionVersion: isHotSmall ? state.solutionVersion : productVersion,
@@ -1667,10 +1688,10 @@ async function reconcileOfflineFromCache(config, {
         ? (extractHotPackageDigest(receipt?.installation, productKind) ?? targetDigest)
         : (resolvePreservedHotPackageDigest(receipt?.installation, state.overlayDigest) ?? state.overlayDigest ?? null),
       overlayConfigDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null,
-      active_candidate_digest: receipt?.installation?.active_candidate_digest ?? evolveProvenance?.candidate_digest ?? state.active_candidate_digest ?? null,
-      active_proposal_id: receipt?.installation?.active_proposal_id ?? evolveProvenance?.proposal_id ?? state.active_proposal_id ?? null,
-      active_eval_run_id: receipt?.installation?.active_eval_run_id ?? evolveProvenance?.eval_run_id ?? state.active_eval_run_id ?? null,
-      evolve_provenance: evolveProvenance ?? state.evolve_provenance ?? null,
+      active_candidate_digest: offlineLiveCand ?? (isHotSmall ? (state.active_candidate_digest ?? null) : null),
+      active_proposal_id: offlineLiveProp ?? (isHotSmall ? (state.active_proposal_id ?? null) : null),
+      active_eval_run_id: offlineLiveEval ?? (isHotSmall ? (state.active_eval_run_id ?? null) : null),
+      evolve_provenance: offlineLiveProv ?? (isHotSmall ? (state.evolve_provenance ?? null) : null),
       components: updatedComponents,
       lastResumeGeneration: state.lastResumeGeneration ?? 0,
     };
@@ -2000,9 +2021,12 @@ export async function reconcileOnce(config) {
     directive.allowIrreversibleRollback === true ||
     configAllowIrreversibleRollback === true,
   );
-  const directiveIrreversible =
-    directive.reversible === false ||
-    directive.releaseSignature?.migration?.reversible === false;
+  // On recall rollback, Hub sets `directive.reversible` from the currently running recalled release
+  // (`actualRel.migration.reversible`), while `releaseSignature` signs the fallback target (`safeTarget`).
+  // Only fall back to `releaseSignature.migration.reversible === false` when `directive.reversible` is omitted.
+  const directiveIrreversible = directive.reversible !== undefined && directive.reversible !== null
+    ? directive.reversible === false
+    : directive.releaseSignature?.migration?.reversible === false;
   if (isRollbackDirective && directiveIrreversible && !allowIrreversibleRollback) {
     const irrevProduct = directive.product ?? directive.solution ?? state.solution ?? 'solution';
     const irrevBlocked = truncateChars(
@@ -2158,6 +2182,7 @@ export async function reconcileOnce(config) {
       plaintextSha256: validSha256(directive.plaintextSha256),
       migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
       reversible: directive.reversible,
+      isRollback: isRollbackDirective,
       preferVerifiedCache: isRollbackDirective,
       evolve_provenance: directive.evolve_provenance ?? null,
       releaseSignature: directive.releaseSignature ?? null,
