@@ -87,9 +87,37 @@ outliers. Do not pool them with new measurements.
 The calibration job pins a fresh Node subprocess per arm to one allowed
 logical CPU on the same runner and uses its ordinary temporary filesystem.
 The CPU mask restricts affinity but does not guarantee exclusive CPU access.
-It preserves the original generator, fresh directory, payload allocation,
-disk writes, signing and verification for every operation. No forced GC,
-in-memory filesystem, fastest-run selection or outlier removal is used.
+Every operation creates a fresh directory, writes the entire payload and
+receipt to disk, streams the file for hashing, signs and verifies. No
+forced GC, in-memory filesystem, fastest-run selection or outlier removal
+is used.
+
+### Isolating synthetic input allocation
+
+[The 3539449 baseline](https://github.com/proerror77/MDN-Apollo/actions/runs/50580158375)
+failed the 1 MiB A/A check. Six of ten pairs passed and maximum-time
+noise was 20.51%. Sixteen of twenty generation peaks overlapped GC.
+These observations motivate a paired diagnostic and remain in the record.
+
+First run the same base code on 1 MiB samples with one change to fixture
+setup. The fresh control fills a new buffer inside every timed operation.
+The reuse arm fills the same bytes once per process before warm-up and
+records that cost in `setupMs`. The source is read-only by convention
+and stays inside the test driver. Each file is independently hashed
+and the expected signed sample digest is checked on every iteration.
+Cold process wall time always includes setup.
+
+Each diagnostic pair has four independent warm processes. The left side
+runs fresh then reuse and the right side runs reuse then fresh. Side
+order alternates by pair. `allocation-control.json` reports the fresh A/A
+check and paired fresh-to-reuse changes in execution order. They are
+diagnostic only. `allocation-gate.json` applies steps 2 and 3 below to
+the two reuse arms. A failure stops the experiment. A pass allows a new
+two-size A/A and, if successful, B/C using the same reused source policy
+throughout. No control sample enters another series or replaces a failed
+gate. The original CLI continues to allocate on every operation.
+
+### Comparison protocol
 
 1. Measure the base against itself (A/A) in alternating order. For each
    size capture 100 independent cold launches separately. Cold process
@@ -113,7 +141,13 @@ in-memory filesystem, fastest-run selection or outlier removal is used.
 The artifact includes separate generation and verification timings, process
 CPU, RSS and array buffer memory, GC entries in milliseconds from the same
 process time origin (start, duration, kind), source pins and raw samples.
-GC overlap with the enclosing sample interval is correlation only. The gate
+Each sample records monotonic boundaries for source preparation, file
+write, hash, signing, receipt write, report encoding, archive validation
+and report validation. GC overlap counts use the generation and verification
+windows separately and show correlation only. Per-process `startIo` and
+`endIo` bracket the measured loop using Linux `/proc/self/io`. Kernel
+counters can reflect page caching and need not equal physical disk traffic.
+The gate
 files report paired percentage changes in P95, maximum order. Verification
 timing and resource stability remain separate A0 checks. The A01 sample
 gate does not certify rollout, recovery, fleet capacity or Rust speedup.

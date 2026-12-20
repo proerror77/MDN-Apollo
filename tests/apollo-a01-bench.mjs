@@ -32,22 +32,29 @@ export async function loadTarget(root) {
   return { signing, fleet };
 }
 
-export async function generate({ signing, fleet }, dir, mib) {
+export async function generate({ signing, fleet }, dir, mib, source) {
   assert.ok(mib === 1 || mib === 100);
   const archive = join(dir, 'payload.bin');
   const receiptFile = join(dir, 'receipt.json');
   const start = performance.now();
   // Opaque bytes, like the v0.8 Spoke tests. No adapter or extraction.
-  writeFileSync(archive, Buffer.alloc(mib * 1024 * 1024, 0x41));
+  let payload = source ?? Buffer.alloc(mib * 1024 * 1024, 0x41);
+  const payloadReady = performance.now();
+  writeFileSync(archive, payload);
+  payload = undefined; // Do not retain a fresh buffer across the asynchronous file reads.
+  const written = performance.now();
   const archiveDigest = await signing.fileSha256(archive);
+  const hashed = performance.now();
   const release = signing.signReleaseAttestation({
     solution: 'a01-synthetic', solutionVersion: '1.0.0', archiveDigest, signedAt: fixedTime,
   }, publisher.privateKeyPem, 'a01-publisher');
+  const signed = performance.now();
   const receipt = {
     instance: installation.installationId, solution: release.solution,
     solutionVersion: release.solutionVersion, digest: archiveDigest,
   };
   writeFileSync(receiptFile, fleet.canonicalJson(receipt));
+  const receiptWritten = performance.now();
   const report = fleet.buildFleetReport({
     ...installation, receiptFile, reportedAt: fixedTime, healthStatus: 'unknown',
     privateKeyPem: spoke.privateKeyPem, keyId: 'a01-spoke',
@@ -56,6 +63,7 @@ export async function generate({ signing, fleet }, dir, mib) {
   const sampleDigest = sha(wire);
   const generated = performance.now();
   assert.equal((await signing.verifySignedArchive(archive, release, publisher.publicKeyPem)).valid, true);
+  const archiveVerified = performance.now();
   assert.equal(fleet.verifyFleetReportSignature(report, spoke.publicKeyPem), true);
   assert.equal(report.actual.archiveDigest, archiveDigest);
   const verified = performance.now();
@@ -63,6 +71,7 @@ export async function generate({ signing, fleet }, dir, mib) {
     release, report, archive, receiptFile, archiveDigest, sampleDigest,
     bytes: statSync(archive).size, protocolBytes: Buffer.byteLength(wire),
     generationMs: generated - start, verificationMs: verified - generated,
+    clocks: { start, payloadReady, written, hashed, signed, receiptWritten, generated, archiveVerified, verified },
   };
 }
 

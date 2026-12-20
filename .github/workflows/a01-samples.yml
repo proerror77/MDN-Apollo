@@ -35,7 +35,7 @@ jobs:
           for revision in base head; do
             (cd "$revision" && npm ci --ignore-scripts --no-audit --no-fund)
           done
-      - name: Calibrate on an isolated A/A baseline before comparing revisions
+      - name: Check baseline stability with fresh and reused source bytes
         shell: bash
         run: |
           mkdir evidence
@@ -47,7 +47,10 @@ jobs:
           cpu=$(awk '/^Cpus_allowed_list:/ {n=split($2,a,/[-,]/);print a[n]}' /proc/self/status)
           echo "CPU=$cpu" >> "$GITHUB_ENV"
           node head/tests/apollo-a01-calibrate.mjs selftest
-          taskset -c "$cpu" node head/tests/apollo-a01-calibrate.mjs aa evidence
+          taskset -c "$cpu" node head/tests/apollo-a01-calibrate.mjs allocation evidence
+      - name: Calibrate both sizes on the pinned baseline
+        shell: bash
+        run: taskset -c "$CPU" node head/tests/apollo-a01-calibrate.mjs aa evidence
       - name: Compare pinned revisions with the same calibrated driver
         id: comparison
         shell: bash
