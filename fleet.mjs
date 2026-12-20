@@ -2893,6 +2893,8 @@ export class FleetRegistry {
       const validated = validateBusinessAcceptance(input, {
         baselineId: existing.baselineId,
         baselineDigest: existing.baselineDigest,
+        workflows: existing.manifest?.workflows,
+        solutions: existing.manifest?.solutions,
       });
       const id = randomUUID();
       this.db.prepare(`

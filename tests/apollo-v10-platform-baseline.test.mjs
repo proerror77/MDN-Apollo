@@ -200,13 +200,102 @@ test('planPlatformHotUpgrade and executePlatformHotCutover auto-rollback on post
   assert.ok(log.indexOf('rollback:P4_WORKFLOW_REPIN') < log.indexOf('rollback:P2_FOUNDRY_SHARED_ENGINE'));
 });
 
+function cutoverFixture() {
+  const calls = [];
+  const plan = { readyToExecute: true, phases: [{ id: 'first' }, { id: 'second' }] };
+  const steps = Object.fromEntries(plan.phases.map(({ id }) => [id, {
+    apply() {
+      calls.push('apply:' + id);
+      return { previous: id };
+    },
+    verify: () => ({ ok: true }),
+    rollback(phase, applied) {
+      calls.push('rollback:' + id);
+      assert.deepEqual(applied, { previous: id });
+      return { restored: true };
+    },
+  }]));
+  return { plan, steps, calls };
+}
+
+test('reject the entire cutover before apply when a later handler is incomplete or duplicate', async () => {
+  for (const key of ['apply', 'verify', 'rollback', 'handler', 'duplicate']) {
+    const fixture = cutoverFixture();
+    if (key === 'handler') delete fixture.steps.second;
+    else if (key === 'duplicate') fixture.plan.phases[1].id = 'first';
+    else delete fixture.steps.second[key];
+    await assert.rejects(executePlatformHotCutover(fixture), /handler|duplicate/i);
+    assert.deepEqual(fixture.calls, []);
+  }
+});
+
+test('absence of positive verification rolls back once using the actual apply result', async () => {
+  for (const result of [undefined, {}, false, { ok: false }]) {
+    const fixture = cutoverFixture();
+    fixture.steps.second.verify = () => result;
+    const outcome = await executePlatformHotCutover(fixture);
+    assert.equal(outcome.status, 'rolled_back');
+    assert.deepEqual(fixture.calls, ['apply:first', 'apply:second', 'rollback:second', 'rollback:first']);
+  }
+});
+
+test('a failed receipt callback cannot enqueue a second rollback for the verified phase', async () => {
+  const fixture = cutoverFixture();
+  const outcome = await executePlatformHotCutover({
+    ...fixture,
+    onPhase: () => { throw new Error('write interrupted'); },
+  });
+  assert.equal(outcome.status, 'rolled_back');
+  assert.deepEqual(fixture.calls, ['apply:first', 'rollback:first']);
+});
+
+test('failed or unconfirmed recovery is incomplete and still attempts the earlier phases', async () => {
+  for (const result of [undefined, {}, false, { ok: false }, { ok: false, restored: true }, { restored: false }, { ok: true }]) {
+    const fixture = cutoverFixture();
+    fixture.steps.second.verify = () => false;
+    fixture.steps.second.rollback = () => result;
+    const outcome = await executePlatformHotCutover(fixture);
+    assert.equal(outcome.status, 'rollback_incomplete');
+    assert.deepEqual(outcome.rollbackReceipts.map(r => r.status), ['rollback_failed', 'rolled_back']);
+  }
+});
+
+test('a rejected preflight never compensates a phase that did not start', async () => {
+  const first = cutoverFixture();
+  first.steps.first.preflight = () => false;
+  const blocked = await executePlatformHotCutover(first);
+  assert.equal(blocked.status, 'preflight_failed');
+  assert.deepEqual(first.calls, []);
+  const later = cutoverFixture();
+  later.steps.second.preflight = () => { throw new Error('not ready'); };
+  const outcome = await executePlatformHotCutover(later);
+  assert.equal(outcome.status, 'rolled_back');
+  assert.deepEqual(later.calls, ['apply:first', 'rollback:first']);
+});
+
+test('a failed apply may have partially changed state and must be compensated', async () => {
+  for (const throws of [true, false]) {
+    const fixture = cutoverFixture();
+    fixture.steps.first.apply = () => {
+      if (throws) throw new Error('partially applied');
+      return { ok: false, previous: 'first' };
+    };
+    fixture.steps.first.rollback = (phase, result) => {
+      assert.deepEqual(result, throws ? null : { ok: false, previous: 'first' });
+      return { restored: true };
+    };
+    assert.equal((await executePlatformHotCutover(fixture)).status, 'rolled_back');
+  }
+  assert.equal((await executePlatformHotCutover(cutoverFixture())).status, 'converged');
+});
+
 test('validateBusinessAcceptance rejects health-only checks and accepts full business + cost evidence', () => {
   const baseline = validatePlatformBaseline(makeBaseline());
   assert.throws(
     () => validateBusinessAcceptance({
       baselineId: baseline.baselineId,
       baselineDigest: baseline.baselineDigest,
-      workflowsVerified: { total: 15, matchedActiveRelease: 15, failed: 0 },
+      workflowsVerified: { total: 1, matchedActiveRelease: 1, failed: 0 },
       realExecution: { executedCount: 0, passedCount: 0, failedCount: 0 },
       consumptionAndCost: { meteredCalls: 0, promptTokens: 0, completionTokens: 0, estimatedUsd: 0, ledgerDigest: sha('empty') },
       invariantsPreserved: { approvalsPreserved: true, canceledTasksNotReplayed: true, rollbackVerified: true },
@@ -218,7 +307,7 @@ test('validateBusinessAcceptance rejects health-only checks and accepts full bus
   const valid = validateBusinessAcceptance({
     baselineId: baseline.baselineId,
     baselineDigest: baseline.baselineDigest,
-    workflowsVerified: { total: 15, matchedActiveRelease: 15, failed: 0 },
+    workflowsVerified: { total: 1, matchedActiveRelease: 1, failed: 0 },
     realExecution: {
       executedCount: 102,
       passedCount: 102,
@@ -245,6 +334,31 @@ test('validateBusinessAcceptance rejects health-only checks and accepts full bus
     },
   }, baseline);
   assert.match(valid.acceptanceDigest, /^[a-f0-9]{64}$/);
+  for (const patch of [{ passedCount: 1 }, { passedCount: 103 }, { skippedCount: 1 },
+    { failedCount: 1 }, { beforeMetrics: {} }, { afterMetrics: [] }]) {
+    assert.throws(() => validateBusinessAcceptance({
+      ...valid, realExecution: { ...valid.realExecution, ...patch },
+    }, baseline), /realExecution/);
+  }
+  for (const total of [2, 15]) {
+    assert.throws(() => validateBusinessAcceptance({
+      ...valid, workflowsVerified: { total, matchedActiveRelease: total, failed: 0 },
+    }, baseline), /workflowsVerified/);
+  }
+  const stale = validatePlatformBaseline(makeBaseline({ workflowRelease: sha('stale') }));
+  assert.throws(() => validateBusinessAcceptance({ ...valid, baselineDigest: stale.baselineDigest }, stale), /workflowsVerified/);
+  const duplicate = makeBaseline();
+  duplicate.workflows.push(duplicate.workflows[0]);
+  const repeated = validatePlatformBaseline(duplicate);
+  assert.throws(() => validateBusinessAcceptance({
+    ...valid, baselineDigest: repeated.baselineDigest,
+    workflowsVerified: { total: 2, matchedActiveRelease: 2, failed: 0 },
+  }, repeated), /workflowsVerified/);
+  for (const patch of [{ promptTokens: -1 }, { completionTokens: 0.5 }, { promptTokens: 0, completionTokens: 0 }]) {
+    assert.throws(() => validateBusinessAcceptance({
+      ...valid, consumptionAndCost: { ...valid.consumptionAndCost, ...patch },
+    }, baseline), /consumptionAndCost/);
+  }
 });
 
 test('Apollo Hub HTTP API persists platform baselines, plans upgrades, records business acceptance & keeps audit chain valid', async () => {
@@ -298,10 +412,11 @@ test('Apollo Hub HTTP API persists platform baselines, plans upgrades, records b
     assert.equal(plan.body.readyToExecute, true);
     assert.ok(plan.body.phases.length >= 4);
 
-    const acc = await req('POST', `/api/v1/platform/baselines/${baseline.baselineId}/acceptance`, {
+    const endpoint = `/api/v1/platform/baselines/${baseline.baselineId}/acceptance`;
+    const evidence = {
       baselineId: baseline.baselineId,
       baselineDigest: reg.body.baselineDigest,
-      workflowsVerified: { total: 15, matchedActiveRelease: 15, failed: 0 },
+      workflowsVerified: { total: 1, matchedActiveRelease: 1, failed: 0 },
       realExecution: {
         executedCount: 102,
         passedCount: 102,
@@ -318,7 +433,15 @@ test('Apollo Hub HTTP API persists platform baselines, plans upgrades, records b
       },
       invariantsPreserved: { approvalsPreserved: true, canceledTasksNotReplayed: true, rollbackVerified: true },
       independentReadback: { verifiedAt: new Date().toISOString(), servicesChecked: ['apollo', 'foundry', 'agents'] },
+    };
+    const rejected = await req('POST', endpoint, {
+      ...evidence, workflowsVerified: { total: 2, matchedActiveRelease: 2, failed: 0 },
     });
+    assert.match(JSON.stringify(rejected.body), /workflowsVerified/);
+    const prior = await req('GET', `/api/v1/platform/baselines/${baseline.baselineId}`);
+    assert.equal(prior.body.status, 'registered');
+    assert.equal(prior.body.acceptances.length, 0);
+    const acc = await req('POST', endpoint, evidence);
     assert.equal(acc.status, 201);
     assert.equal(acc.body.status, 'accepted');
 
@@ -405,10 +528,10 @@ test(
       assert.equal(reg.baselineId, baseline.baselineId);
       assert.equal(reg.status, 'registered');
 
-      const acc = await registry.recordPlatformAcceptance(baseline.baselineId, {
+      const evidence = {
         baselineId: baseline.baselineId,
         baselineDigest: reg.baselineDigest,
-        workflowsVerified: { total: 15, matchedActiveRelease: 15, failed: 0 },
+        workflowsVerified: { total: 1, matchedActiveRelease: 1, failed: 0 },
         realExecution: {
           executedCount: 102,
           passedCount: 102,
@@ -425,7 +548,14 @@ test(
         },
         invariantsPreserved: { approvalsPreserved: true, canceledTasksNotReplayed: true, rollbackVerified: true },
         independentReadback: { verifiedAt: new Date().toISOString(), servicesChecked: ['apollo-hub'] },
-      }, { actor: 'ci-test' });
+      };
+      await assert.rejects(registry.recordPlatformAcceptance(baseline.baselineId, {
+        ...evidence, workflowsVerified: { total: 2, matchedActiveRelease: 2, failed: 0 },
+      }), /workflowsVerified/);
+      const prior = await registry.getPlatformBaseline(baseline.baselineId);
+      assert.equal(prior.status, 'registered');
+      assert.equal(prior.acceptances.length, 0);
+      const acc = await registry.recordPlatformAcceptance(baseline.baselineId, evidence, { actor: 'ci-test' });
       assert.equal(acc.status, 'accepted');
 
       const fetched = await registry.getPlatformBaseline(baseline.baselineId);
