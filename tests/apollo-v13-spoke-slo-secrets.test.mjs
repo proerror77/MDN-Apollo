@@ -1424,3 +1424,181 @@ console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app
     assert.equal(heartbeats[1].actual.entities['acme-app'].effectiveConfigDigest, effDigest);
   }
 });
+
+// =============================================================================
+// 6. Defense-in-depth regressions (#145): apply_config archiveDigest preservation,
+//    blocked cache non-poisoning, single-entity scoping, and no phantom "primary"
+// =============================================================================
+test('v1.3 (6): apply_config preserves installed archiveDigest, blocked never poisons cache, single-entity scoping & no phantom primary (Node & Rust)', async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-defense-')));
+  let hubSrv;
+  t.after(async () => {
+    await closeServer(hubSrv);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const spokeKeys = makeEd25519();
+  const installedDigest = sha256Hex('installed-v1');
+  const unappliedDesiredDigest = sha256Hex('unapplied-v2-binary');
+  const apiCfg1 = { retries: 3 };
+  const apiCfg1Digest = computeConfigDigest(apiCfg1);
+  const workerCfg1 = { workers: 4 };
+  const workerCfg1Digest = computeConfigDigest(workerCfg1);
+  const blockedCfg = { retries: 999, unapproved: true };
+  const blockedCfgDigest = computeConfigDigest(blockedCfg);
+
+  let nextDirective = null;
+  const heartbeats = [];
+
+  hubSrv = createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/spoke/v1/heartbeat') {
+      const body = JSON.parse(await readRequestBody(req));
+      assert.equal(verifyFleetReportSignature(body, spokeKeys.pub), true);
+      heartbeats.push(body);
+      const replyDir = heartbeats.length === 1 ? nextDirective : { action: 'noop', reason: 'in_sync' };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, directive: replyDir }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const hubPort = await listenServer(hubSrv);
+  const hubUrl = `http://127.0.0.1:${hubPort}`;
+
+  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin}`);
+
+  for (const mode of modes) {
+    const runDir = join(dir, mode);
+    mkdirSync(runDir, { recursive: true });
+    const recPath = join(runDir, 'receipt.json');
+    const cachePath = join(runDir, 'desired-cache.json');
+    const configDir = join(runDir, 'config');
+    const secretsDir = join(runDir, 'secrets');
+    const keyPath = join(runDir, 'spoke.pem');
+    writeFileSync(keyPath, spokeKeys.priv, { mode: 0o600 });
+    writeFileSync(recPath, JSON.stringify({
+      solution: 'acme-app',
+      solutionVersion: '1.0.0',
+      digest: installedDigest,
+      entities: {
+        'ent-api': { product: 'acme-api', archiveDigest: installedDigest, status: 'converged' },
+      },
+      health: { status: 'healthy', lastVerifiedAt: new Date().toISOString(), checks: {} },
+      blockedReason: null,
+    }, null, 2), { mode: 0o600 });
+
+    const runTick = async () => {
+      heartbeats.length = 0;
+      if (mode === 'node') {
+        return await reconcileOnce({
+          hubUrl,
+          installationId: `inst-def-${mode}`,
+          customer: 'acme',
+          stage: 'production',
+          solution: 'acme-app',
+          receiptFile: recPath,
+          desiredStateCacheFile: cachePath,
+          offlineReconcile: true,
+          configDir,
+          secretsDir,
+          privateKeyPem: spokeKeys.priv,
+        });
+      }
+      const cfgPath = join(runDir, 'spoke.json');
+      writeFileSync(cfgPath, JSON.stringify({
+        hubUrl,
+        installationId: `inst-def-${mode}`,
+        customer: 'acme',
+        stage: 'production',
+        solution: 'acme-app',
+        receiptFile: recPath,
+        desiredStateCacheFile: cachePath,
+        offlineReconcile: true,
+        configDir,
+        secretsDir,
+        privateKeyFile: keyPath,
+      }, null, 2), { mode: 0o600 });
+      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once']);
+      return JSON.parse(stdout);
+    };
+
+    // (1) Single-entity apply_config with explicit entityId + unapplied desiredDigest + unrelated entity in entities[]
+    nextDirective = {
+      action: 'apply_config',
+      entityId: 'ent-api',
+      product: 'acme-api',
+      kind: 'solution',
+      configOverrides: apiCfg1,
+      configDigest: apiCfg1Digest,
+      entities: [
+        {
+          entityId: 'ent-api',
+          product: 'acme-api',
+          kind: 'solution',
+          desiredDigest: unappliedDesiredDigest,
+          configOverrides: apiCfg1,
+          configDigest: apiCfg1Digest,
+        },
+        {
+          entityId: 'ent-worker',
+          product: 'acme-worker',
+          kind: 'service',
+          desiredDigest: unappliedDesiredDigest,
+          configOverrides: workerCfg1,
+          configDigest: workerCfg1Digest,
+        },
+      ],
+    };
+    const r1 = await runTick();
+    assert.equal(r1.action, 'applied_config');
+    // Must preserve previously installed archiveDigest, NEVER claiming unappliedDesiredDigest!
+    assert.equal(heartbeats[1].actual.entities['ent-api'].archiveDigest, installedDigest, `${mode}: apply_config must preserve installed archiveDigest`);
+    assert.notEqual(heartbeats[1].actual.entities['ent-api'].archiveDigest, unappliedDesiredDigest);
+    // Single-entity directive.entityId scoping: must NOT materialize or cache untargeted ent-worker!
+    assert.equal(existsSync(join(configDir, 'ent-worker', 'config.json')), false, `${mode}: must not materialize untargeted ent-worker`);
+    const cache1 = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.deepEqual(Object.keys(cache1.entities), ['ent-api'], `${mode}: cache must scope to directive.entityId`);
+
+    // (2) Blocked directive carrying unapproved configOverrides MUST NOT poison desiredStateCacheFile!
+    nextDirective = {
+      action: 'blocked',
+      reason: 'freeze_active',
+      entities: [
+        {
+          entityId: 'ent-api',
+          product: 'acme-api',
+          configOverrides: blockedCfg,
+          configDigest: blockedCfgDigest,
+        },
+      ],
+    };
+    const r2 = await runTick();
+    assert.equal(r2.action, 'blocked');
+    const cache2 = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.equal(cache2.entities['ent-api'].configDigest, apiCfg1Digest, `${mode}: blocked directive must NOT poison cached configDigest`);
+    assert.deepEqual(cache2.entities['ent-api'].configOverrides, apiCfg1);
+
+    // (3) noop (in_sync) with top-level configOverrides & NO top-level entityId/product/solution alongside entities[]
+    //     must NOT synthesize a phantom "primary" entity in desiredStateCacheFile!
+    nextDirective = {
+      action: 'noop',
+      reason: 'in_sync',
+      configOverrides: apiCfg1,
+      configDigest: apiCfg1Digest,
+      entities: [
+        {
+          entityId: 'ent-api',
+          product: 'acme-api',
+          configOverrides: apiCfg1,
+          configDigest: apiCfg1Digest,
+        },
+      ],
+    };
+    const r3 = await runTick();
+    assert.equal(r3.action, 'noop');
+    const cache3 = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.equal(Object.prototype.hasOwnProperty.call(cache3.entities, 'primary'), false, `${mode}: must NEVER create phantom "primary" entity`);
+    assert.deepEqual(Object.keys(cache3.entities), ['ent-api']);
+  }
+});

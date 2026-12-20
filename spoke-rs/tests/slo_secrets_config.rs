@@ -1345,7 +1345,6 @@ async fn multi_entity_cache_persists_across_noop_and_offline_heals_config_drift_
 
     let multi_directive = json!({
         "action": "apply_config",
-        "entityId": "svc-api",
         "product": "eigos",
         "entities": [
             {

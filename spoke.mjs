@@ -874,9 +874,17 @@ function extractDirectiveEntitySpecs(directive, state) {
     sanitizeSecretDigestsMap(directive?.secretDigests) ||
     validSha256(directive?.effectiveConfigDigest),
   );
-  if (topHasExplicitConfigOrSecret || (directive?.action === 'apply_config' && !hasEntityList)) {
+  const explicitTopId = nonEmptyString(directive?.entityId)
+    ?? nonEmptyString(directive?.product)
+    ?? nonEmptyString(directive?.solution)
+    ?? nonEmptyString(state?.solution)
+    ?? null;
+  if (
+    (topHasExplicitConfigOrSecret && (explicitTopId !== null || !hasEntityList)) ||
+    (directive?.action === 'apply_config' && !hasEntityList)
+  ) {
     upsert({
-      entityId: directive.entityId ?? directive.product ?? directive.solution ?? state?.solution ?? 'primary',
+      entityId: explicitTopId ?? 'primary',
       product: directive.product ?? directive.solution ?? state?.solution,
       kind: directive.kind ?? 'solution',
       archiveDigest: directive.archiveDigest ?? state?.archiveDigest ?? null,
@@ -892,6 +900,37 @@ function extractDirectiveEntitySpecs(directive, state) {
     for (const ent of directive.entities) upsert(ent);
   }
   return [...byId.values()];
+}
+
+function isAuthorizedForEntityCache(directive) {
+  const action = directive?.action;
+  if (action === 'apply' || action === 'apply_config' || action === 'apply_plan') {
+    return true;
+  }
+  return action === 'noop' && directive?.reason !== 'unhealthy_on_desired_digest';
+}
+
+function scopeDirectiveEntitySpecs(directive, specs, steps = null) {
+  const action = directive?.action;
+  const explicitEntityId = nonEmptyString(directive?.entityId);
+  if ((action === 'apply_config' || action === 'apply') && explicitEntityId) {
+    return specs.filter(s => s.entityId === explicitEntityId);
+  }
+  const stepList = Array.isArray(steps) && steps.length > 0
+    ? steps
+    : (Array.isArray(directive?.steps) ? directive.steps : []);
+  if (action === 'apply_plan' && stepList.length > 0) {
+    const stepEntityIds = new Set(stepList.map(s => nonEmptyString(s?.entityId)).filter(Boolean));
+    const stepProducts = new Set(
+      stepList.map(s => nonEmptyString(s?.product) ?? nonEmptyString(s?.solution)).filter(Boolean),
+    );
+    return specs.filter(s =>
+      stepEntityIds.has(s.entityId) ||
+      stepProducts.has(s.entityId) ||
+      (s.product && stepProducts.has(s.product)),
+    );
+  }
+  return specs;
 }
 
 function getLocalWallClockParts(nowMs, windowConfig) {
@@ -1010,7 +1049,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       ?? existing.suppressionWindows
       ?? [];
     // Keep the last actionable binary desired directive (apply / apply_plan / rollback) if current tick is
-    // noop/blocked/apply_config with matching digest, or overwrite when a fresh actionable binary directive arrives.
+    // noop/blocked/recalled/apply_config with matching digest, or overwrite when a fresh actionable binary directive arrives.
     const isBinaryActionable = directive && ['apply', 'apply_plan', 'rollback'].includes(directive.action);
     const cachedDirective = isBinaryActionable
       ? cloneJson(directive)
@@ -1018,9 +1057,12 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
         ? (existing.directive?.archiveDigest === directive.archiveDigest ? existing.directive : cloneJson(directive))
         : (existing.directive ?? cloneJson(directive)));
 
-    // Preserve and merge per-entity desired state (NEVER persist secret plaintext; only configOverrides + digests).
+    // Preserve and merge per-entity desired state ONLY on authorized directives (NEVER on blocked/recalled
+    // or unhealthy_on_desired_digest, and NEVER persist secret plaintext; only configOverrides + digests).
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
-    const incomingSpecs = extractDirectiveEntitySpecs(directive, null);
+    const incomingSpecs = isAuthorizedForEntityCache(directive)
+      ? scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null))
+      : [];
     for (const spec of incomingSpecs) {
       const prev = isPlainObject(cachedEntities[spec.entityId]) ? cachedEntities[spec.entityId] : {};
       const nextConfigOverrides = spec.configOverrides !== undefined && spec.configOverrides !== null
@@ -3306,7 +3348,7 @@ export async function reconcileOnce(config) {
   if (directive.action === 'apply_config') {
     const configDir = resolveConfigDir(config);
     const secretsDir = resolveSecretsDir(config);
-    const targetEntities = extractDirectiveEntitySpecs(directive, state);
+    const targetEntities = scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, state));
     const primaryEntityId = nonEmptyString(directive.entityId)
       ?? nonEmptyString(directive.product)
       ?? nonEmptyString(directive.solution)
@@ -3332,16 +3374,27 @@ export async function reconcileOnce(config) {
           now,
         });
         const prevEnt = isPlainObject(nextEntities[resEnt.entityId]) ? nextEntities[resEnt.entityId] : {};
-        nextEntities[resEnt.entityId] = {
+        // Never advance installed archiveDigest from desiredDigest during config-only apply_config.
+        const prevArchiveDigest = validSha256(prevEnt.archiveDigest);
+        const preservedArchiveDigest = prevArchiveDigest
+          ?? (validSha256(state.archiveDigest) && resEnt.archiveDigest === state.archiveDigest
+            ? state.archiveDigest
+            : null);
+        const updatedEnt = {
           ...prevEnt,
           ...(resEnt.product ? { product: resEnt.product } : {}),
           ...(resEnt.kind ? { kind: resEnt.kind } : {}),
-          ...(resEnt.archiveDigest ? { archiveDigest: resEnt.archiveDigest } : {}),
           ...(resEnt.configDigest ? { configDigest: resEnt.configDigest } : {}),
           ...(resEnt.secretDigests ? { secretDigests: resEnt.secretDigests } : {}),
           ...(resEnt.effectiveConfigDigest ? { effectiveConfigDigest: resEnt.effectiveConfigDigest } : {}),
           status: 'converged',
         };
+        if (preservedArchiveDigest) {
+          updatedEnt.archiveDigest = preservedArchiveDigest;
+        } else {
+          delete updatedEnt.archiveDigest;
+        }
+        nextEntities[resEnt.entityId] = updatedEnt;
         if (resEnt.entityId === primaryEntityId || !primaryResult) {
           primaryResult = resEnt;
         }
@@ -3878,8 +3931,13 @@ export async function reconcileOnce(config) {
 
     const configDir = resolveConfigDir(config);
     const secretsDir = resolveSecretsDir(config);
-    const directiveEntitySpecs = extractDirectiveEntitySpecs(directive, state);
+    const directiveEntitySpecs = scopeDirectiveEntitySpecs(
+      directive,
+      extractDirectiveEntitySpecs(directive, state),
+      stagedSteps,
+    );
     const materializedEntitiesMap = isPlainObject(state.entities) ? cloneJson(state.entities) : {};
+    const materializedEntityIds = [];
     let materializedConfigDigest = state.configDigest ?? null;
     let materializedSecretDigests = state.secretDigests ? cloneJson(state.secretDigests) : null;
     const resolvePath = nonEmptyString(directive.secretsResolvePath) ?? '/spoke/v1/secrets/resolve';
@@ -3978,16 +4036,21 @@ export async function reconcileOnce(config) {
           now,
         });
         const prevEnt = isPlainObject(materializedEntitiesMap[resEnt.entityId]) ? materializedEntitiesMap[resEnt.entityId] : {};
-        materializedEntitiesMap[resEnt.entityId] = {
+        // Do NOT claim desired archiveDigest as installed before the adapter applies the binary.
+        const preAdapterEnt = {
           ...prevEnt,
           ...(resEnt.product ? { product: resEnt.product } : {}),
           ...(resEnt.kind ? { kind: resEnt.kind } : {}),
-          ...(resEnt.archiveDigest ? { archiveDigest: resEnt.archiveDigest } : {}),
           ...(resEnt.configDigest ? { configDigest: resEnt.configDigest } : {}),
           ...(resEnt.secretDigests ? { secretDigests: resEnt.secretDigests } : {}),
           ...(resEnt.effectiveConfigDigest ? { effectiveConfigDigest: resEnt.effectiveConfigDigest } : {}),
           status: 'converged',
         };
+        if (!validSha256(prevEnt.archiveDigest)) {
+          delete preAdapterEnt.archiveDigest;
+        }
+        materializedEntitiesMap[resEnt.entityId] = preAdapterEnt;
+        materializedEntityIds.push(resEnt.entityId);
         if (resEnt.entityId === primaryDirectiveEntityId || materializedConfigDigest === null) {
           if (resEnt.configDigest) materializedConfigDigest = resEnt.configDigest;
           if (resEnt.secretDigests) materializedSecretDigests = resEnt.secretDigests;
@@ -4260,6 +4323,22 @@ export async function reconcileOnce(config) {
         : (liveMain
           ? (liveMain.evolve_provenance ?? null)
           : (finalReceipt?.installation?.evolve_provenance ?? directive.evolve_provenance ?? null));
+
+      // Update materialized entities' archiveDigest ONLY after their corresponding binary step succeeded.
+      for (const eid of materializedEntityIds) {
+        const entObj = materializedEntitiesMap[eid];
+        if (!isPlainObject(entObj)) continue;
+        const matchedStep = stagedSteps.find(s =>
+          nonEmptyString(s.entityId) === eid ||
+          s.product === eid ||
+          (entObj.product && s.product === entObj.product) ||
+          (directive.action === 'apply' && eid === primaryDirectiveEntityId),
+        );
+        const appliedStepDigest = validSha256(matchedStep?.archiveDigest);
+        if (appliedStepDigest) {
+          entObj.archiveDigest = appliedStepDigest;
+        }
+      }
 
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
       appliedState = {

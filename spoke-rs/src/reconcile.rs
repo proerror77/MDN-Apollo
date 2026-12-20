@@ -797,13 +797,16 @@ fn extract_directive_entity_specs(
             .and_then(Value::as_str)
             .is_some_and(is_sha256_hex);
 
-    if top_has_explicit_config_or_secret || (action == "apply_config" && !has_entity_list) {
+    let explicit_top_id = get_non_empty_str(directive_obj, "entityId")
+        .or_else(|| get_non_empty_str(directive_obj, "product"))
+        .or_else(|| get_non_empty_str(directive_obj, "solution"))
+        .or_else(|| state.map(|s| s.solution.clone()).filter(|s| !s.trim().is_empty()));
+
+    if (top_has_explicit_config_or_secret && (explicit_top_id.is_some() || !has_entity_list))
+        || (action == "apply_config" && !has_entity_list)
+    {
         let mut top_map = Map::new();
-        let eid = get_non_empty_str(directive_obj, "entityId")
-            .or_else(|| get_non_empty_str(directive_obj, "product"))
-            .or_else(|| get_non_empty_str(directive_obj, "solution"))
-            .or_else(|| state.map(|s| s.solution.clone()).filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "primary".to_string());
+        let eid = explicit_top_id.unwrap_or_else(|| "primary".to_string());
         top_map.insert("entityId".to_string(), Value::String(eid));
         if let Some(p) = get_non_empty_str(directive_obj, "product")
             .or_else(|| get_non_empty_str(directive_obj, "solution"))
@@ -865,6 +868,63 @@ fn extract_directive_entity_specs(
         .into_iter()
         .filter_map(|id| by_id.remove(&id))
         .collect()
+}
+
+fn is_authorized_for_entity_cache(directive_obj: &Map<String, Value>) -> bool {
+    let action = directive_obj.get("action").and_then(Value::as_str).unwrap_or("");
+    if matches!(action, "apply" | "apply_config" | "apply_plan") {
+        return true;
+    }
+    action == "noop"
+        && directive_obj.get("reason").and_then(Value::as_str) != Some("unhealthy_on_desired_digest")
+}
+
+fn scope_directive_entity_specs(
+    directive_obj: &Map<String, Value>,
+    specs: Vec<DirectiveEntitySpec>,
+) -> Vec<DirectiveEntitySpec> {
+    let action = directive_obj.get("action").and_then(Value::as_str).unwrap_or("");
+    if matches!(action, "apply_config" | "apply") {
+        if let Some(explicit_eid) = get_non_empty_str(directive_obj, "entityId") {
+            return specs
+                .into_iter()
+                .filter(|s| s.entity_id == explicit_eid)
+                .collect();
+        }
+    }
+    if action == "apply_plan" {
+        if let Some(steps) = directive_obj
+            .get("steps")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            let mut step_eids: BTreeSet<String> = BTreeSet::new();
+            let mut step_products: BTreeSet<String> = BTreeSet::new();
+            for st in steps {
+                if let Some(st_obj) = st.as_object() {
+                    if let Some(eid) = get_non_empty_str(st_obj, "entityId") {
+                        step_eids.insert(eid);
+                    }
+                    if let Some(prod) = get_non_empty_str(st_obj, "product")
+                        .or_else(|| get_non_empty_str(st_obj, "solution"))
+                    {
+                        step_products.insert(prod);
+                    }
+                }
+            }
+            return specs
+                .into_iter()
+                .filter(|s| {
+                    step_eids.contains(&s.entity_id)
+                        || step_products.contains(&s.entity_id)
+                        || s.product
+                            .as_ref()
+                            .is_some_and(|p| step_products.contains(p))
+                })
+                .collect();
+        }
+    }
+    specs
 }
 
 struct MaterializedEntityResult {
@@ -3099,7 +3159,11 @@ fn persist_desired_state_cache(
         .cloned()
         .unwrap_or_default();
 
-    let incoming_specs = extract_directive_entity_specs(dir_obj, None);
+    let incoming_specs = if is_authorized_for_entity_cache(dir_obj) {
+        scope_directive_entity_specs(dir_obj, extract_directive_entity_specs(dir_obj, None))
+    } else {
+        Vec::new()
+    };
     for spec in incoming_specs {
         let prev = cached_entities
             .get(&spec.entity_id)
@@ -4980,7 +5044,10 @@ pub async fn reconcile_once(
         let directive_obj = directive_val
             .as_object()
             .ok_or_else(|| "Invalid Hub apply_config directive object".to_string())?;
-        let target_entities = extract_directive_entity_specs(directive_obj, Some(&state));
+        let target_entities = scope_directive_entity_specs(
+            directive_obj,
+            extract_directive_entity_specs(directive_obj, Some(&state)),
+        );
         let primary_entity_id = get_non_empty_str(directive_obj, "entityId")
             .or_else(|| get_non_empty_str(directive_obj, "product"))
             .or_else(|| get_non_empty_str(directive_obj, "solution"))
@@ -5022,14 +5089,31 @@ pub async fn reconcile_once(
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                let prev_archive_digest = ent_entry
+                    .get("archiveDigest")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_sha256_hex(s))
+                    .map(String::from);
                 if let Some(ref p) = res_ent.product {
                     ent_entry.insert("product".to_string(), Value::String(p.clone()));
                 }
                 if let Some(ref k) = res_ent.kind {
                     ent_entry.insert("kind".to_string(), Value::String(k.clone()));
                 }
-                if let Some(ref ad) = res_ent.archive_digest {
-                    ent_entry.insert("archiveDigest".to_string(), Value::String(ad.clone()));
+                // Never advance installed archiveDigest from desiredDigest during config-only apply_config.
+                let preserved_archive = prev_archive_digest.or_else(|| {
+                    state
+                        .archive_digest
+                        .as_deref()
+                        .filter(|sd| {
+                            is_sha256_hex(sd) && res_ent.archive_digest.as_deref() == Some(*sd)
+                        })
+                        .map(String::from)
+                });
+                if let Some(ad) = preserved_archive {
+                    ent_entry.insert("archiveDigest".to_string(), Value::String(ad));
+                } else {
+                    ent_entry.remove("archiveDigest");
                 }
                 if let Some(ref cd) = res_ent.config_digest {
                     ent_entry.insert("configDigest".to_string(), Value::String(cd.clone()));
@@ -5772,7 +5856,10 @@ pub async fn reconcile_once(
 
     let config_dir_opt = resolve_config_dir(config);
     let secrets_dir_opt = resolve_secrets_dir(config);
-    let directive_entity_specs = extract_directive_entity_specs(directive_obj, Some(&state));
+    let directive_entity_specs = scope_directive_entity_specs(
+        directive_obj,
+        extract_directive_entity_specs(directive_obj, Some(&state)),
+    );
     let mut applied_config_digest = state.config_digest.clone();
     let mut applied_secret_digests = state.secret_digests.clone();
     let mut applied_entities_map = state
@@ -5816,14 +5903,22 @@ pub async fn reconcile_once(
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                let prev_archive_digest = ent_entry
+                    .get("archiveDigest")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_sha256_hex(s))
+                    .map(String::from);
                 if let Some(ref p) = res_ent.product {
                     ent_entry.insert("product".to_string(), Value::String(p.clone()));
                 }
                 if let Some(ref k) = res_ent.kind {
                     ent_entry.insert("kind".to_string(), Value::String(k.clone()));
                 }
-                if let Some(ad) = res_ent.archive_digest.as_deref().filter(|s| is_sha256_hex(s)) {
-                    ent_entry.insert("archiveDigest".to_string(), Value::String(ad.to_string()));
+                // Do NOT claim desired archiveDigest as installed before the adapter applies the binary.
+                if let Some(ad) = prev_archive_digest {
+                    ent_entry.insert("archiveDigest".to_string(), Value::String(ad));
+                } else {
+                    ent_entry.remove("archiveDigest");
                 }
                 if let Some(ref cd) = res_ent.config_digest {
                     ent_entry.insert("configDigest".to_string(), Value::String(cd.clone()));
@@ -6467,13 +6562,35 @@ pub async fn reconcile_once(
                 .or_else(|| directive_obj.get("evolve_provenance").filter(|v| v.is_object()).cloned())
         };
 
+        // Update materialized entities' archiveDigest ONLY after their matching binary step succeeded.
         for eid in &materialized_entity_ids {
             if let Some(ent_obj) = applied_entities_map.get_mut(eid).and_then(Value::as_object_mut) {
-                if !ent_obj.contains_key("archiveDigest") && is_sha256_hex(&reported_archive_digest) {
-                    ent_obj.insert(
-                        "archiveDigest".to_string(),
-                        Value::String(reported_archive_digest.clone()),
-                    );
+                let ent_product = ent_obj
+                    .get("product")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let matched_digest = staged_steps
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, (step, _))| {
+                        let raw_step_eid = directive_obj
+                            .get("steps")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.get(idx))
+                            .and_then(Value::as_object)
+                            .and_then(|so| get_non_empty_str(so, "entityId"));
+                        let matches = raw_step_eid.as_deref() == Some(eid.as_str())
+                            || step.product == *eid
+                            || ent_product.as_deref() == Some(step.product.as_str())
+                            || (directive_action == "apply" && *eid == primary_directive_entity_id);
+                        if matches && is_sha256_hex(&step.archive_digest) {
+                            Some(step.archive_digest.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(ad) = matched_digest {
+                    ent_obj.insert("archiveDigest".to_string(), Value::String(ad));
                 }
             }
         }
