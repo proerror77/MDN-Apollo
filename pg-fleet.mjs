@@ -1293,6 +1293,10 @@ export class PgFleetRegistry {
              WHEN EXCLUDED.desired_archive_digest IS DISTINCT FROM ${this._t('fleet_installations')}.desired_archive_digest THEN NULL
              ELSE ${this._t('fleet_installations')}.failed_target_digest
            END,
+           cleared_failed_target_digest = CASE
+             WHEN EXCLUDED.desired_archive_digest IS DISTINCT FROM ${this._t('fleet_installations')}.desired_archive_digest THEN NULL
+             ELSE ${this._t('fleet_installations')}.cleared_failed_target_digest
+           END,
            updated_at = NOW()`,
         [
           installationId, customer, stage, channel, desiredSolution, input.desiredSolutionVersion.trim(), desiredArchiveDigest,
@@ -1535,7 +1539,7 @@ export class PgFleetRegistry {
         assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, rel, desiredArchiveDigest);
       }
       await client.query(
-        `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, failed_target_digest=NULL, updated_at=NOW() WHERE installation_id=$3`,
+        `UPDATE ${this._t('fleet_installations')} SET desired_solution_version=$1, desired_archive_digest=$2, failed_target_digest=NULL, cleared_failed_target_digest=NULL, updated_at=NOW() WHERE installation_id=$3`,
         [input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId],
       );
       await this._emitEvent(client, events, installationId, 'desired_updated', {
@@ -1776,8 +1780,21 @@ export class PgFleetRegistry {
       }
 
       const blockedStr = report.blockedReason ?? '';
-      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
+      const rawReportedGen = report.health?.checks?._resumeGeneration;
+      const reportedGen = Number.isInteger(rawReportedGen) && rawReportedGen >= 0 ? rawReportedGen : null;
+      const isFoundryRecoveryHold = /^foundry_recovery_hold:/.test(blockedStr);
+      const isStalePreResumeFailure = Boolean(
+        !isFoundryRecoveryHold &&
+        reportedGen !== null &&
+        reportedGen < Number(inst.resume_generation ?? 0) &&
+        !inst.failed_target_digest &&
+        inst.cleared_failed_target_digest &&
+        inst.cleared_failed_target_digest === inst.desired_archive_digest,
+      );
+      const isRollbackCircuitBreak = !isStalePreResumeFailure &&
+        /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
+        !isStalePreResumeFailure &&
         inst.desired_archive_digest &&
         report.actual.archiveDigest !== inst.desired_archive_digest &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
@@ -1803,6 +1820,7 @@ export class PgFleetRegistry {
              last_heartbeat_at_ms = $5,
              last_audit_event_at_ms = COALESCE($6, last_audit_event_at_ms),
              failed_target_digest = $7,
+             cleared_failed_target_digest = CASE WHEN $7 IS NOT NULL THEN NULL ELSE cleared_failed_target_digest END,
              updated_at = NOW()
          WHERE installation_id = $8`,
         [
@@ -1820,7 +1838,11 @@ export class PgFleetRegistry {
       await this._pruneInstallationReports(client, report.installationId, refNowMs);
 
       let autoPaused = false;
-      if (!inst.paused && (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))) {
+      if (
+        !isStalePreResumeFailure &&
+        !inst.paused &&
+        (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))
+      ) {
         const autoReason = isRollbackCircuitBreak && !inst.auto_pause_on_unhealthy
           ? `circuit_breaker: ${blockedStr}`
           : `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;

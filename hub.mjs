@@ -678,7 +678,9 @@ export function createApolloHubServer({
     return {
       ...directive,
       resumeGeneration: Number(entry.resumeGeneration ?? 0),
-      ...(entry.clearedFailedTargetDigest ? { clearedFailedTargetDigest: entry.clearedFailedTargetDigest } : {}),
+      ...(entry.clearedFailedTargetDigest && entry.clearedFailedTargetDigest !== entry.failedTargetDigest
+        ? { clearedFailedTargetDigest: entry.clearedFailedTargetDigest }
+        : {}),
       ...(entry.maintenanceWindow ? { maintenanceWindow: entry.maintenanceWindow } : {}),
       ...(Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0
         ? { suppressionWindows: entry.suppressionWindows }
