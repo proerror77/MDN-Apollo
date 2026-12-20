@@ -8,6 +8,12 @@ product_kind=${MDN_PRODUCT_KIND:-solution}
 [[ $migration_mode == maintenance || $migration_mode == online ]]
 [[ $product_kind == solution || $product_kind == engine || $product_kind == agent || $product_kind == overlay || $product_kind == function || $product_kind == agent-pack || $product_kind == bundle ]]
 case $op in
+  attest)
+    solution=$4
+    [[ $product_kind == solution && $solution =~ ^[a-z][a-z0-9-]{0,62}$ ]] || exit 2
+    [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]] || exit 2
+    # Two arguments only. Legacy helpers require $3 under nounset before setup.
+    exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" attest "$target:$digest:$solution" </dev/null ;;
   apply) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" apply "$target" "$digest" "$migration_mode" "$product_kind" < "$archive" ;;
   verify) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" verify "$target" "$digest" "$migration_mode" "$product_kind" </dev/null ;;
   *) exit 2 ;;

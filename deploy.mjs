@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 import { enrollTargets, ensureBindingTable, requireBinding } from './infrastructure/bindings.mjs';
 import { probeResource, validateTargets } from './infrastructure/providers.mjs';
 import { FleetRegistry } from './fleet.mjs';
@@ -206,7 +206,8 @@ function registration(stage, digest) {
       return { solution: config.solution, stage, target, infrastructure: observation };
     }
     if (!registered) throw Error('Cloud target is not registered');
-    const receipt = inspect({ target, digest, archive: '' }, 'verify');
+    const ssh = ['mdn-ssh', 'eigos-ssh'].includes(basename(config.adapter));
+    const receipt = inspect({ target, digest, archive: '' }, ssh ? 'attest' : 'verify');
     const release = receipt.installation.release;
     if (typeof release !== 'string' || !release.trim()) throw Error('Missing installation release');
     return { solution: config.solution, stage, target, digest, installation: { release },
@@ -252,11 +253,17 @@ function dispatchAndObserve(row, operation) {
 function inspectAdapter(row, operation) {
   let receipt;
   try {
-    const output = execFileSync(config.adapter, [operation,row.target,row.digest,row.archive],
-      {encoding:'utf8', stdio:['ignore','pipe',readOnly ? 'ignore' : 'inherit']});
+    const timeout = config.attestTimeoutMs ?? 60000;
+    if (readOnly && (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 120000))
+      throw Error('Invalid attest timeout');
+    const input = operation === 'attest' ? config.solution : row.archive;
+    const output = execFileSync(config.adapter, [operation,row.target,row.digest,input],
+      {...(readOnly && { timeout, killSignal: 'SIGKILL' }),
+        encoding:'utf8', stdio:['ignore','pipe',readOnly ? 'ignore' : 'inherit']});
     receipt = JSON.parse(output);
   } catch (error) {
     // Failed attestation must not print raw adapter streams or JSON fragments.
+    if (readOnly && error.code === 'ETIMEDOUT') throw Error('Read-only adapter verification timed out');
     if (readOnly) throw Error('Read-only adapter verification failed');
     throw error;
   }

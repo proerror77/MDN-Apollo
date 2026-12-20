@@ -35,6 +35,7 @@ function fixture(t) {
   script('mdn-ssh', `
     const [op,target,sha,archive] = process.argv.slice(2);
     fs.appendFileSync('operations', JSON.stringify([op,target,sha,archive]) + '\\n');
+    if (fs.existsSync('stall')) setInterval(() => {}, 1000);
     if (fs.existsSync('fail')) {
       console.error('PRIVATE_ERROR');
       console.log('PRIVATE_OUTPUT');
@@ -94,7 +95,7 @@ test('attest verifies only, rechecks resource, and never qualifies promotion or 
   const attested = cli('attest', 'production', digest);
   assert.equal(attested.installation.release, 'release-1');
   assert.equal(attested.infrastructure.uid, uid);
-  assert.deepEqual(JSON.parse(read('operations')), ['verify', 'prod', digest, '']);
+  assert.deepEqual(JSON.parse(read('operations')), ['attest', 'prod', digest, 'demo']);
   assert.throws(() => cli('attest', 'production', 'invalid'), /Expected archive SHA256/);
   assert.throws(() => cli('attest', 'production', 'f'.repeat(64)), /receipt does not identify/);
   json('receipt', { target: 'prod', digest, installation: { release: ' ' } });
@@ -110,7 +111,7 @@ test('attest verifies only, rechecks resource, and never qualifies promotion or 
   assert.throws(() => cli('attest', 'production', digest), /adapter changed/);
   assert.deepEqual(readFileSync(config.database), journal);
   assert.deepEqual(cli('history'), []);
-  assert.ok(read('operations').trim().split('\n').every(line => JSON.parse(line)[0] === 'verify'));
+  assert.ok(read('operations').trim().split('\n').every(line => JSON.parse(line)[0] === 'attest'));
 });
 
 test('attest refuses conflicts under the shared deployment and lifecycle lock', t => {
@@ -161,4 +162,17 @@ test('a standalone site pins production even when the promotion chain is configu
   assert.equal(count(), 3);
   assert.throws(() => cli('attest', 'dev', digest), /not registered/);
   assert.equal(read('operations').trim().split('\n').length, 1);
+});
+
+test('custom verify uses no archive and cannot hold the registration lock indefinitely', t => {
+  const { cli, config, json, read } = fixture(t);
+  config.adapter = config.adapter.replace('mdn-ssh', 'custom');
+  writeFileSync(config.adapter, read('mdn-ssh'), { mode: 0o700 });
+  cli('register', 'production');
+  cli('attest', 'production', digest);
+  assert.deepEqual(JSON.parse(read('operations')), ['verify', 'prod', digest, '']);
+  config.attestTimeoutMs = 200;
+  json('stall', true);
+  assert.throws(() => cli('attest', 'production', digest), /verification timed out/);
+  cli('register', 'production');
 });

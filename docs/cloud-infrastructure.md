@@ -79,9 +79,29 @@ the registered path and its runtime configuration against replacement.
 
 `attest` opens the journal read-only and uses the shared target lock. It rejects
 unresolved deployments and VM operations. It checks the registered resource
-before and after invoking `ADAPTER verify TARGET SHA256 ""`. The adapter must
-independently read back the active digest and release, and must keep verify
-free of workload mutations. A successful result includes the matching target,
+before and after calling the adapter. The adapter time limit defaults to
+60 seconds. Set `attestTimeoutMs` to an integer from 1 through 120000 to
+change it. A failed or timed-out check cannot initiate a rollout.
+
+- Built-in `mdn-ssh` and `eigos-ssh` use `attest TARGET SHA256 SOLUTION`.
+  Install the updated helper and adapters on the VM with their package layout.
+  The remote request uses two arguments so legacy helpers that require three
+  reject it before initialization. Only Foundry solutions are supported.
+  Set the target alias in `$MDN_ETC_DIR/deployment-target` (default directory
+  `/etc/eigos`). For current Foundry Spoke installations, provide the trusted
+  [resident verification config](resident-verification.md) `resident-attest.json`
+  there. An invalid resident config blocks attestation.
+- Without that file, the remote helper requires `foundry-target.json` or
+  `MDN_FOUNDRY_CONFIG`. This mode is only compatible with control planes that
+  expose exactly one installed solution view for the requested solution with
+  its `archiveDigest` and an `ontologyRelease` matching live health on every
+  configured control plane. Current Foundry views can omit the archive digest.
+  Cached receipts and healthy endpoints alone cannot qualify.
+- Kubernetes and custom adapters receive `ADAPTER verify TARGET SHA256 ""`.
+  They must independently read back the active digest and release and keep
+  verify free of workload mutations.
+
+A successful result includes the matching target,
 archive digest, nonempty installation release and the final cloud observation.
 Save this output separately for operational evidence.
 

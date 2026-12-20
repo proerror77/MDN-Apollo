@@ -5,7 +5,13 @@
 # while natively supporting real MDN-Agents (`release-descriptor.json` + `AgentRolloutDescriptor`) and `mdn-agents-packs`.
 set -euo pipefail
 umask 077
-op=$1 target=$2 digest=$3
+op=$1
+if [[ $op == attest ]]; then
+  [[ $# == 2 && $2 =~ ^([a-z][a-z0-9-]{0,62}):([a-f0-9]{64}):([a-z][a-z0-9-]{0,62})$ ]] || exit 2
+  target=${BASH_REMATCH[1]} digest=${BASH_REMATCH[2]} solution=${BASH_REMATCH[3]}
+else
+  target=$2 digest=$3
+fi
 etc_dir=${MDN_ETC_DIR:-/etc/eigos}
 base=${MDN_BASE_DIR:-/opt/eigos}
 state_dir_explicit=0
@@ -76,6 +82,18 @@ fi
 
 [[ $target == "$(cat "$etc_dir/deployment-target")" && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
+# Read-only attestation must precede directory creation and all legacy rollouts.
+if [[ $op == attest ]]; then
+  [[ $target == "$(cat "$etc_dir/deployment-target")" && ${MDN_PRODUCT_KIND:-solution} == solution ]] || exit 2
+  resident_config=$etc_dir/resident-attest.json
+  if [[ -e $resident_config || -L $resident_config ]]; then
+    exec "$node_bin" "$script_dir/../../infrastructure/resident-ssh.mjs" "$resident_config" "$target" "$digest" "$solution"
+  fi
+  [[ -n $foundry_ontology_adapter && -z ${MDN_COMPANY_ROLLOUT_CONFIG:-} ]] || exit 2
+  config=${MDN_FOUNDRY_CONFIG:-$etc_dir/foundry-target.json}
+  [[ -f $config ]] || exit 2
+  exec "$node_bin" "$foundry_ontology_adapter" attest "$target" "$digest" "$solution" --config "$config"
+fi
 [[ $product_kind == solution || $product_kind == engine || $product_kind == agent || $product_kind == overlay || $product_kind == function || $product_kind == agent-pack || $product_kind == bundle ]]
 dest=$base/releases/$digest
 units=("${unit_prefix}@gateway.service" "${unit_prefix}@worker.service" "${unit_prefix}@indexer.service")

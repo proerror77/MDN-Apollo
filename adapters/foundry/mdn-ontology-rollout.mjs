@@ -1127,6 +1127,34 @@ export async function verifyCandidateDeliveryConvergence({
   };
 }
 
+// Never read previous installation state here. A cached archive and a healthy
+// gateway can refer to different releases. Only the live view can bind them.
+async function attestSolution(target, digest, solution, configPath) {
+  const config = loadFoundryTargetConfig({ configPath, target });
+  if (!configPath || config.target !== target || !SHA256_REGEX.test(digest) ||
+      !solution || !/^[a-z][a-z0-9-]{0,62}$/.test(solution))
+    throw Error('Invalid solution attestation request');
+  let release;
+  for (const inst of selectTargetInstances(config, { env: {} })) {
+    const options = { method: 'GET', authHeader: config.authHeader,
+      authToken: inst.authToken ?? config.authToken, timeoutMs: config.healthTimeoutMs };
+    const views = await foundryHttpJson(joinUrlPath(inst.controlPlaneUrl, config.endpoints.installedSolutionViews), options);
+    const health = await foundryHttpJson(inst.healthUrl, options);
+    const matches = extractList(views.json, ['views', 'solutions', 'installedSolutionViews', 'items', 'data'])
+      .filter(v => (v?.solution ?? v?.solutionId) === solution);
+    const view = matches[0];
+    const live = extractFoundryHealthFields(health.json);
+    if (!views.ok || !health.ok || !live.ok || matches.length !== 1 || view.archiveDigest !== digest ||
+        typeof view.ontologyRelease !== 'string' || !view.ontologyRelease.trim() ||
+        view.ontologyRelease !== health.json.ontologyRelease ||
+        (release !== undefined && release !== view.ontologyRelease) ||
+        (view.definitionDigest && view.definitionDigest !== live.definitionDigest))
+      throw Error('Live Foundry installation does not confirm archive and release');
+    release = view.ontologyRelease;
+  }
+  return { target, digest, installation: { release } };
+}
+
 async function runCli() {
   const args = process.argv.slice(2);
   let configPath = null;
@@ -1143,6 +1171,12 @@ async function runCli() {
   const [op, target, digest, arg4, arg5, arg6] = positional;
   if (!op || !target || !digest) {
     throw new Error('Usage: mdn-ontology-rollout.mjs <apply|verify> <target> <archive-sha256> [archive-path] [migration-mode] [product-kind] [--config path]');
+  }
+  if (op === 'attest') {
+    if (positional.length !== 4) throw Error('Expected a solution identifier');
+    const result = await attestSolution(target, digest, arg4, configPath);
+    process.stdout.write(JSON.stringify(result) + '\n');
+    return;
   }
   let archivePath = null;
   let migrationMode = process.env.MDN_MIGRATION_MODE || 'online';
