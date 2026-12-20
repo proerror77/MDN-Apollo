@@ -76,7 +76,7 @@ function detectAssignmentCycle(assignment, rootProduct) {
     color.set(product, GRAY);
     stack.push(product);
     const cand = assignment.get(product);
-    const deps = cand && !cand.__keepCurrent ? Object.keys(cand.dependencies ?? {}).sort() : [];
+    const deps = cand ? Object.keys(cand.dependencies ?? {}).sort() : [];
     for (const dep of deps) {
       if (!assignment.has(dep)) continue;
       const st = color.get(dep) ?? WHITE;
@@ -111,7 +111,7 @@ function computeActiveConstraints(assignment) {
   const active = new Map(); // depProduct -> Array<{ by, byProduct, byVersion, range }>
   for (const product of [...assignment.keys()].sort()) {
     const cand = assignment.get(product);
-    if (!cand || cand.__keepCurrent) continue;
+    if (!cand) continue;
     const deps = cand.dependencies ?? {};
     for (const depProduct of Object.keys(deps).sort()) {
       const range = deps[depProduct];
@@ -202,6 +202,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  */
 export function solveUpgradePlan({
   currentComponents = {},
+  entities = [],
   targetProduct,
   targetVersion = '*',
   targetDigest = null,
@@ -238,24 +239,153 @@ export function solveUpgradePlan({
     }
   }
 
+  // Build effective installed-component map including any co-located entity pins (if provided).
+  const effectiveComponents = { ...currentComponents };
+  if (Array.isArray(entities)) {
+    for (const ent of entities) {
+      if (!ent?.product || ent.product === targetProduct) continue;
+      if (effectiveComponents[ent.product]?.version) continue;
+      const entRel = ent.desiredDigest
+        ? catalog.find(r => r.archiveDigest === ent.desiredDigest && r.solution === ent.product)
+        : null;
+      const entVer = ent.desiredVersion ?? entRel?.solutionVersion ?? null;
+      if (entVer && parseSemver(entVer)) {
+        effectiveComponents[ent.product] = {
+          version: entVer,
+          ...(ent.desiredDigest ? { archiveDigest: ent.desiredDigest } : {}),
+          ...(entRel?.kind ? { kind: entRel.kind } : ent.kind ? { kind: ent.kind } : {}),
+        };
+      }
+    }
+  }
+
+  // All installed sibling products (outside targetProduct) must remain mutually satisfied
+  // so upgrading a shared dependency can never break a sibling product in the environment.
+  const installedSiblings = Object.keys(effectiveComponents)
+    .filter(p => p !== targetProduct && effectiveComponents[p]?.version && parseSemver(effectiveComponents[p].version))
+    .sort();
+
+  const migrationBlocks = [];
+  const seenMigrationBlockKeys = new Set();
+  function recordMigrationBlock(block) {
+    const key = `${block.product}:${block.fromVersion}->${block.toVersion}:${block.minFromVersion}`;
+    if (seenMigrationBlockKeys.has(key)) return;
+    seenMigrationBlockKeys.add(key);
+    migrationBlocks.push(block);
+  }
+
+  // Deterministic BFS finding the shortest valid stepped upgrade path for `product` from its
+  // currently installed version to `cand`, honoring `migration.minFromVersion` on every hop.
+  const upgradePathCache = new Map();
+  function findUpgradePath(product, cand) {
+    if (!cand || cand.__keepCurrent) return [];
+    const cacheKey = `${product}:${cand.archiveDigest ?? cand.solutionVersion}`;
+    if (upgradePathCache.has(cacheKey)) return upgradePathCache.get(cacheKey);
+
+    const current = effectiveComponents[product] ?? null;
+    if (current?.archiveDigest && current.archiveDigest === cand.archiveDigest) {
+      upgradePathCache.set(cacheKey, []);
+      return [];
+    }
+    if (!current?.archiveDigest && current?.version === cand.solutionVersion && !(product === targetProduct && targetDigest === cand.archiveDigest)) {
+      upgradePathCache.set(cacheKey, []);
+      return [];
+    }
+
+    const fromVer = current?.version && parseSemver(current.version) ? current.version : null;
+    if (!fromVer || !cand.migration?.minFromVersion) {
+      const direct = [cand];
+      upgradePathCache.set(cacheKey, direct);
+      return direct;
+    }
+    if (compareSemver(fromVer, cand.migration.minFromVersion) >= 0) {
+      const direct = [cand];
+      upgradePathCache.set(cacheKey, direct);
+      return direct;
+    }
+
+    // Direct jump blocked by minFromVersion — search for shortest multi-hop stepping path
+    // through intermediate non-recalled, channel-eligible catalog releases of `product`.
+    const intermediates = catalog
+      .filter(r =>
+        r.solution === product &&
+        !r.recalled &&
+        !recalls.has(r.archiveDigest) &&
+        (CHANNEL_RANK[r.channel] ?? 0) >= minRank &&
+        parseSemver(r.solutionVersion) !== null &&
+        compareSemver(r.solutionVersion, fromVer) > 0 &&
+        compareSemver(r.solutionVersion, cand.solutionVersion) < 0,
+      )
+      .sort(compareCandidatesDesc);
+
+    const queue = [{ version: fromVer, path: [] }];
+    const visited = new Set();
+    let explored = 0;
+    let found = null;
+    while (queue.length > 0 && explored < 512) {
+      explored += 1;
+      const { version, path } = queue.shift();
+      if (compareSemver(version, cand.migration.minFromVersion) >= 0) {
+        found = [...path, cand];
+        break;
+      }
+      for (const mid of intermediates) {
+        const midKey = mid.archiveDigest ?? `${mid.solution}@${mid.solutionVersion}`;
+        if (visited.has(midKey)) continue;
+        if (compareSemver(mid.solutionVersion, version) <= 0) continue;
+        if (mid.migration?.minFromVersion && compareSemver(version, mid.migration.minFromVersion) < 0) continue;
+        visited.add(midKey);
+        queue.push({ version: mid.solutionVersion, path: [...path, mid] });
+      }
+    }
+
+    if (!found) {
+      recordMigrationBlock({
+        product,
+        fromVersion: fromVer,
+        toVersion: cand.solutionVersion,
+        minFromVersion: cand.migration.minFromVersion,
+      });
+    }
+    upgradePathCache.set(cacheKey, found);
+    return found;
+  }
+
   function makeKeepCurrentCandidate(product, ranges) {
     if (product === targetProduct) return null;
-    const current = currentComponents[product];
-    if (
-      current?.version &&
-      parseSemver(current.version) &&
-      (!current.archiveDigest || !recalls.has(current.archiveDigest)) &&
-      ranges.every(rng => satisfiesRange(current.version, rng))
-    ) {
-      return {
-        __keepCurrent: true,
-        solution: product,
-        solutionVersion: current.version,
-        archiveDigest: current.archiveDigest ?? null,
-        dependencies: {},
-      };
+    const current = effectiveComponents[product];
+    if (!current?.version || !parseSemver(current.version)) return null;
+    if (!ranges.every(rng => satisfiesRange(current.version, rng))) return null;
+
+    let catalogEntry = null;
+    if (current.archiveDigest) {
+      if (recalls.has(current.archiveDigest)) return null;
+      catalogEntry = catalog.find(r => r.solution === product && r.archiveDigest === current.archiveDigest) ?? null;
+      if (catalogEntry && (catalogEntry.recalled === true || recalls.has(catalogEntry.archiveDigest))) {
+        return null;
+      }
+    } else {
+      const matching = catalog
+        .filter(r => r.solution === product && r.solutionVersion === current.version)
+        .sort(compareCandidatesDesc);
+      if (matching.length > 0) {
+        // Reject if any matching catalog entry at this version is recalled (fail-closed when digest unknown)
+        if (matching.some(r => r.recalled === true || recalls.has(r.archiveDigest))) {
+          return null;
+        }
+        catalogEntry = matching[0];
+      }
     }
-    return null;
+
+    const dependencies = current.dependencies ?? catalogEntry?.dependencies ?? {};
+    return {
+      __keepCurrent: true,
+      solution: product,
+      solutionVersion: current.version,
+      archiveDigest: current.archiveDigest ?? catalogEntry?.archiveDigest ?? null,
+      kind: current.kind ?? catalogEntry?.kind ?? 'solution',
+      dependencies,
+    };
   }
 
   let stepsUsed = 0;
@@ -305,8 +435,11 @@ export function solveUpgradePlan({
       }
     }
 
-    // Identify all unassigned required products in canonical sorted order.
-    const unassigned = [...activeConstraints.keys()]
+    // Identify all unassigned required products (from active constraints AND installed environment siblings)
+    // in canonical sorted order.
+    const requiredSet = new Set(activeConstraints.keys());
+    for (const sib of installedSiblings) requiredSet.add(sib);
+    const unassigned = [...requiredSet]
       .filter(p => !assignment.has(p))
       .sort();
 
@@ -318,20 +451,33 @@ export function solveUpgradePlan({
     let nextProduct = null;
     let nextCandidates = null;
     for (const product of unassigned) {
-      const reqs = activeConstraints.get(product);
+      const reqs = activeConstraints.get(product) ?? [];
       const ranges = reqs.map(c => c.range);
       const cands = [];
       const keep = makeKeepCurrentCandidate(product, ranges);
       if (keep) cands.push(keep);
-      cands.push(...getEligibleCandidates(product, ranges, catalog, minRank, recalls));
+      const eligible = getEligibleCandidates(product, ranges, catalog, minRank, recalls);
+      for (const cand of eligible) {
+        if (keep && (
+          (keep.archiveDigest && cand.archiveDigest === keep.archiveDigest) ||
+          (!keep.archiveDigest && cand.solutionVersion === keep.solutionVersion)
+        )) {
+          continue;
+        }
+        if (findUpgradePath(product, cand) !== null) {
+          cands.push(cand);
+        }
+      }
 
       if (cands.length === 0) {
-        recordConflict({
-          kind: 'unsatisfiable',
-          depth: assignment.size,
-          product,
-          constraints: reqs,
-        });
+        if (reqs.length > 0) {
+          recordConflict({
+            kind: 'unsatisfiable',
+            depth: assignment.size,
+            product,
+            constraints: reqs,
+          });
+        }
         return null;
       }
 
@@ -341,7 +487,8 @@ export function solveUpgradePlan({
       }
     }
 
-    // Try candidates in deterministic highest-compatible-first order, synchronously rewinding on failure.
+    // Try candidates in deterministic highest-compatible-first order (with keep-current first for siblings),
+    // synchronously rewinding on failure.
     for (const cand of nextCandidates) {
       assignment.set(nextProduct, cand);
       const solved = backtrack(assignment);
@@ -360,6 +507,9 @@ export function solveUpgradePlan({
   let solvedAssignment = null;
   let chosenRoot = null;
   for (const rootCand of rootCandidates) {
+    if (findUpgradePath(targetProduct, rootCand) === null) {
+      continue;
+    }
     const initial = new Map([[targetProduct, rootCand]]);
     const result = backtrack(initial);
     if (result !== null) {
@@ -393,6 +543,16 @@ export function solveUpgradePlan({
       const err = new Error(`Cyclic product dependency detected: ${cyclePaths[0].join(' -> ')}`);
       err.code = 'SOLVER_CYCLE';
       err.cycle = cyclePaths[0];
+      throw err;
+    }
+
+    if (recordedConflicts.length === 0 && migrationBlocks.length > 0) {
+      const b = migrationBlocks[0];
+      const err = new Error(
+        `Migration step blocked for ${b.product}: current version ${b.fromVersion} is below migration.minFromVersion ${b.minFromVersion} (no valid stepped upgrade path to ${b.product}@${b.toVersion})`,
+      );
+      err.code = 'SOLVER_MIGRATION_BLOCKED';
+      err.migrationBlocks = migrationBlocks;
       throw err;
     }
 
@@ -470,38 +630,31 @@ export function solveUpgradePlan({
     throw new Error('Cyclic product dependency detected');
   }
 
-  // Verify migration.minFromVersion on every step we plan to apply
+  // Emit ordered steps, expanding multi-hop migration paths (e.g. 1.0 -> 2.0 -> 3.0) when
+  // direct jumps were blocked by migration.minFromVersion.
   const steps = [];
   for (const rel of topoOrder) {
-    const current = currentComponents[rel.solution] ?? null;
-    if (current?.archiveDigest && current.archiveDigest === rel.archiveDigest) {
-      continue;
+    const hopPath = findUpgradePath(rel.solution, rel);
+    if (!hopPath || hopPath.length === 0) continue;
+    let runningFromVer = effectiveComponents[rel.solution]?.version ?? null;
+    for (const hop of hopPath) {
+      const stepKind = hop.kind ?? 'solution';
+      steps.push({
+        order: steps.length + 1,
+        product: hop.solution,
+        kind: stepKind,
+        fromVersion: runningFromVer,
+        toVersion: hop.solutionVersion,
+        archiveDigest: hop.archiveDigest,
+        ...(hop.ociImage ? { ociImage: hop.ociImage } : {}),
+        ...(hop.evolve_provenance ? { evolve_provenance: hop.evolve_provenance } : {}),
+        channel: hop.channel,
+        migrationMode: hop.migration?.mode ?? defaultMigrationMode(stepKind),
+        reversible: hop.migration ? Boolean(hop.migration.reversible) : true,
+        dependencies: hop.dependencies ?? {},
+      });
+      runningFromVer = hop.solutionVersion;
     }
-    if (!current?.archiveDigest && current?.version === rel.solutionVersion && targetDigest !== rel.archiveDigest) {
-      continue;
-    }
-    if (rel.migration?.minFromVersion && current?.version && parseSemver(current.version)) {
-      if (compareSemver(current.version, rel.migration.minFromVersion) < 0) {
-        throw new Error(
-          `Migration step blocked for ${rel.solution}: current version ${current.version} is below migration.minFromVersion ${rel.migration.minFromVersion}`,
-        );
-      }
-    }
-    const stepKind = rel.kind ?? 'solution';
-    steps.push({
-      order: steps.length + 1,
-      product: rel.solution,
-      kind: stepKind,
-      fromVersion: current?.version ?? null,
-      toVersion: rel.solutionVersion,
-      archiveDigest: rel.archiveDigest,
-      ...(rel.ociImage ? { ociImage: rel.ociImage } : {}),
-      ...(rel.evolve_provenance ? { evolve_provenance: rel.evolve_provenance } : {}),
-      channel: rel.channel,
-      migrationMode: rel.migration?.mode ?? defaultMigrationMode(stepKind),
-      reversible: rel.migration ? Boolean(rel.migration.reversible) : true,
-      dependencies: rel.dependencies ?? {},
-    });
   }
 
   const planDigest = computePlanDigest(steps);

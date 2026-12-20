@@ -181,6 +181,8 @@ export function assertPreparedUnlock(status, request, recovery) {
 }
 
 
+const PREPARED_CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
+
 export function assertPreparedRelease(status, release, request, trust) {
   const signature = release?.signature;
   let trusted = false;
@@ -189,11 +191,16 @@ export function assertPreparedRelease(status, release, request, trust) {
   } catch {
     // A malformed envelope is ineligible.
   }
+  const relRank = PREPARED_CHANNEL_RANK[release?.channel];
+  const sigRank = PREPARED_CHANNEL_RANK[signature?.channel];
+  const statusRank = PREPARED_CHANNEL_RANK[status?.channel];
   if (!trusted || release.recalled || release.kind !== 'solution' || release.solution !== preparedRecoveryProduct ||
-      release.channel !== status.channel || release.solutionVersion !== status.desired.solutionVersion ||
+      relRank === undefined || statusRank === undefined || sigRank === undefined ||
+      relRank < statusRank || relRank < sigRank ||
+      release.solutionVersion !== status.desired.solutionVersion ||
       release.archiveDigest !== request.digest || signature.archiveDigest !== request.digest ||
       signature.solution !== release.solution || signature.solutionVersion !== release.solutionVersion ||
-      signature.kind !== release.kind || signature.channel !== release.channel ||
+      signature.kind !== release.kind ||
       release.ociImage || release.evolve_provenance || Object.keys(release.dependencies ?? {}).length ||
       recoveryFingerprint(signature) !== request.signatureSha256) {
     throw Object.assign(new Error('Prepared release is not eligible or trusted'), { statusCode: 409 });

@@ -43,43 +43,96 @@ export function compareSemver(aRaw, bRaw) {
   return 0;
 }
 
-function matchesClause(version, clause) {
+function parseClause(clause) {
   const trimmed = clause.trim();
-  if (!trimmed || trimmed === '*') return true;
-  if (trimmed.startsWith('>=')) return compareSemver(version, trimmed.slice(2)) >= 0;
-  if (trimmed.startsWith('<=')) return compareSemver(version, trimmed.slice(2)) <= 0;
-  if (trimmed.startsWith('>')) return compareSemver(version, trimmed.slice(1)) > 0;
-  if (trimmed.startsWith('<')) return compareSemver(version, trimmed.slice(1)) < 0;
-  if (trimmed.startsWith('=')) return compareSemver(version, trimmed.slice(1)) === 0;
+  if (!trimmed || trimmed === '*') return { isWildcard: true };
+  if (trimmed.startsWith('>=')) {
+    const target = parseSemver(trimmed.slice(2));
+    if (!target) throw new Error(`Invalid semver range clause: ${trimmed}`);
+    return { op: '>=', target };
+  }
+  if (trimmed.startsWith('<=')) {
+    const target = parseSemver(trimmed.slice(2));
+    if (!target) throw new Error(`Invalid semver range clause: ${trimmed}`);
+    return { op: '<=', target };
+  }
+  if (trimmed.startsWith('>')) {
+    const target = parseSemver(trimmed.slice(1));
+    if (!target) throw new Error(`Invalid semver range clause: ${trimmed}`);
+    return { op: '>', target };
+  }
+  if (trimmed.startsWith('<')) {
+    const target = parseSemver(trimmed.slice(1));
+    if (!target) throw new Error(`Invalid semver range clause: ${trimmed}`);
+    return { op: '<', target };
+  }
+  if (trimmed.startsWith('=')) {
+    const target = parseSemver(trimmed.slice(1));
+    if (!target) throw new Error(`Invalid semver range clause: ${trimmed}`);
+    return { op: '=', target };
+  }
   if (trimmed.startsWith('^')) {
     const base = parseSemver(trimmed.slice(1));
     if (!base) throw new Error(`Invalid semver range clause: ${trimmed}`);
     const upper = base.major > 0
-      ? { major: base.major + 1, minor: 0, patch: 0, prerelease: [] }
+      ? { major: base.major + 1, minor: 0, patch: 0, prerelease: ['0'] }
       : base.minor > 0
-        ? { major: 0, minor: base.minor + 1, patch: 0, prerelease: [] }
-        : { major: 0, minor: 0, patch: base.patch + 1, prerelease: [] };
-    return compareSemver(version, base) >= 0 && compareSemver(version, upper) < 0;
+        ? { major: 0, minor: base.minor + 1, patch: 0, prerelease: ['0'] }
+        : { major: 0, minor: 0, patch: base.patch + 1, prerelease: ['0'] };
+    return { op: '^', target: base, upper };
   }
   if (trimmed.startsWith('~')) {
     const base = parseSemver(trimmed.slice(1));
     if (!base) throw new Error(`Invalid semver range clause: ${trimmed}`);
-    const upper = { major: base.major, minor: base.minor + 1, patch: 0, prerelease: [] };
-    return compareSemver(version, base) >= 0 && compareSemver(version, upper) < 0;
+    const upper = { major: base.major, minor: base.minor + 1, patch: 0, prerelease: ['0'] };
+    return { op: '~', target: base, upper };
   }
-  return compareSemver(version, trimmed) === 0;
+  const target = parseSemver(trimmed);
+  if (!target) throw new Error(`Invalid semver range clause: ${trimmed}`);
+  return { op: '=', target };
+}
+
+function matchesParsedClause(version, parsed) {
+  if (parsed.isWildcard) return true;
+  switch (parsed.op) {
+    case '>=': return compareSemver(version, parsed.target) >= 0;
+    case '<=': return compareSemver(version, parsed.target) <= 0;
+    case '>': return compareSemver(version, parsed.target) > 0;
+    case '<': return compareSemver(version, parsed.target) < 0;
+    case '=': return compareSemver(version, parsed.target) === 0;
+    case '^':
+    case '~':
+      return compareSemver(version, parsed.target) >= 0 && compareSemver(version, parsed.upper) < 0;
+    default:
+      return false;
+  }
 }
 
 /**
  * Evaluates a version against a space/comma-separated comparator range (e.g. ">=0.11.0 <1.0.0", "^0.11.0").
- * Supports `||` OR branches.
+ * Supports `||` OR branches and npm/semver prerelease semantics on bounds and comparator sets.
  */
 export function satisfiesRange(versionRaw, rangeRaw) {
   const version = parseSemver(versionRaw);
   if (!version) return false;
   if (typeof rangeRaw !== 'string' || !rangeRaw.trim()) return true;
-  return rangeRaw.split('||').some(branch => {
+  const branches = rangeRaw.split('||').map(branch => {
     const clauses = branch.trim().split(/[\s,]+/).filter(Boolean);
-    return clauses.length > 0 && clauses.every(clause => matchesClause(version, clause));
+    return clauses.map(parseClause);
+  });
+  return branches.some(clauses => {
+    if (clauses.length === 0) return false;
+    if (!clauses.every(clause => matchesParsedClause(version, clause))) return false;
+    if (version.prerelease.length > 0 && !clauses.every(c => c.isWildcard)) {
+      const allowedByPrerelease = clauses.some(c =>
+        c.target &&
+        c.target.prerelease.length > 0 &&
+        c.target.major === version.major &&
+        c.target.minor === version.minor &&
+        c.target.patch === version.patch,
+      );
+      if (!allowedByPrerelease) return false;
+    }
+    return true;
   });
 }

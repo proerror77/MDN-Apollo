@@ -1359,6 +1359,9 @@ test('P0-4 & P1-5 static contracts: Dockerfile.spoke pins Node & kubectl/helm SH
       inst.failed_target_digest = params[6];
       return { rows: [], rowCount: 1 };
     }
+    if (norm.includes('FROM "apollo"."fleet_releases" WHERE archive_digest=$1')) {
+      return { rows: [], rowCount: 0 };
+    }
     if (norm.startsWith('DELETE FROM "apollo"."fleet_reports"')) return { rows: [], rowCount: 0 };
     throw new Error(`Unhandled mock PG SQL: ${norm}`);
   };

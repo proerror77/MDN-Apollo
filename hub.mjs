@@ -6,10 +6,11 @@
 // - / & /console/* : Strict-CSP Fleet Console Web UI.
 import { createServer } from 'node:http';
 import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator, isNamedApprovalActor } from './auth.mjs';
+import { SEALED_BUNDLE_FORMAT, SEALED_BUNDLE_MAGIC } from './bundle-crypto.mjs';
 import {
   assertEvolveProvenanceDigestIntegrity,
   inspectReleaseArchiveProvenance,
@@ -17,6 +18,8 @@ import {
 } from './evolve-provenance.mjs';
 import { ADDON_PRODUCT_KINDS } from './fleet-store.mjs';
 import { FleetRegistry } from './fleet.mjs';
+import { evaluateEntitlement, verifyLicense } from './license.mjs';
+import { PromotionBlocked } from './platform-baseline.mjs';
 
 export { verifyCandidateDeliveryConvergence };
 import { assertSafeWebhookUrl, dispatchEventWebhooks, renderPrometheusMetrics } from './observability.mjs';
@@ -189,6 +192,14 @@ export function classifyHubError(error) {
   const msg = typeof error?.message === 'string' ? error.message : 'Internal server error';
   const errCode = typeof error?.code === 'string' ? error.code : null;
 
+  if (error instanceof PromotionBlocked) {
+    return {
+      statusCode: 409,
+      message: msg,
+      code: 'promotion_blocked',
+    };
+  }
+
   if (Number.isInteger(error?.statusCode)) {
     const statusCode = error.statusCode;
     if (statusCode >= 500) {
@@ -284,6 +295,12 @@ export function createApolloHubServer({
   heartbeatAuditCheckpointMs = undefined,
   maxReportsPerInstallation = undefined,
   reportRetentionMs = undefined,
+  licenseRequired = undefined,
+  license = undefined,
+  licenseFile = undefined,
+  licensePublicKeys = undefined,
+  licensePublicKeyFile = undefined,
+  licenseOptions = {},
   nowFn = () => new Date(),
 }) {
   const authenticator = new ApolloAuthenticator({ operatorToken, principals });
@@ -295,6 +312,104 @@ export function createApolloHubServer({
   }
   const normalizedRedirectBaseUrl = normalizeArtifactRedirectBaseUrl(artifactRedirectBaseUrl);
   const effectiveMaxArtifactBytes = Math.max(1024, Number(maxArtifactBytes) || DEFAULT_MAX_ARTIFACT_BYTES);
+
+  const effectiveLicenseRequired = licenseRequired !== undefined
+    ? Boolean(licenseRequired)
+    : (process.env.APOLLO_LICENSE_REQUIRED === '1' || process.env.APOLLO_LICENSE_REQUIRED === 'true');
+  const resolvedLicenseFile = licenseFile ?? process.env.APOLLO_LICENSE_FILE ?? null;
+  const resolvedLicenseInput = license !== undefined
+    ? license
+    : (resolvedLicenseFile && existsSync(resolvedLicenseFile) ? readFileSync(resolvedLicenseFile, 'utf8') : null);
+  const resolvedLicenseKeyFile = licensePublicKeyFile ?? process.env.APOLLO_LICENSE_PUBLIC_KEY_FILE ?? null;
+  const resolvedLicensePublicKeys = licensePublicKeys !== undefined
+    ? licensePublicKeys
+    : (resolvedLicenseKeyFile && existsSync(resolvedLicenseKeyFile) ? readFileSync(resolvedLicenseKeyFile, 'utf8') : null);
+
+  function evaluateHubLicense(now = nowFn()) {
+    if (!effectiveLicenseRequired && !resolvedLicenseInput) {
+      return {
+        enforced: false,
+        valid: true,
+        status: 'not_configured',
+        readOnly: false,
+        inGracePeriod: false,
+        recommendedAccess: 'full',
+        reason: null,
+      };
+    }
+    if (!resolvedLicenseInput) {
+      return {
+        enforced: effectiveLicenseRequired,
+        valid: false,
+        status: 'missing_license',
+        readOnly: false,
+        inGracePeriod: false,
+        recommendedAccess: 'deny',
+        reason: 'license_missing',
+      };
+    }
+    if (!resolvedLicensePublicKeys) {
+      return {
+        enforced: effectiveLicenseRequired,
+        valid: false,
+        status: 'invalid_signature',
+        readOnly: false,
+        inGracePeriod: false,
+        recommendedAccess: 'deny',
+        reason: 'license_public_key_missing',
+      };
+    }
+    const res = verifyLicense(resolvedLicenseInput, resolvedLicensePublicKeys, {
+      ...licenseOptions,
+      now,
+    });
+    return {
+      enforced: effectiveLicenseRequired,
+      ...res,
+    };
+  }
+
+  function inspectStagedSealedFile(filePath) {
+    if (!filePath || !existsSync(filePath)) return { sealed: false };
+    let fd = null;
+    try {
+      fd = openSync(filePath, 'r');
+      const header = Buffer.alloc(SEALED_BUNDLE_MAGIC.length + 4);
+      const n = readSync(fd, header, 0, header.length, 0);
+      if (n < header.length) return { sealed: false };
+      if (!header.subarray(0, SEALED_BUNDLE_MAGIC.length).equals(SEALED_BUNDLE_MAGIC)) {
+        return { sealed: false };
+      }
+      const envLen = header.readUInt32BE(SEALED_BUNDLE_MAGIC.length);
+      if (envLen === 0 || envLen > 1024 * 1024) {
+        return { sealed: true, format: SEALED_BUNDLE_FORMAT, plaintextSha256: null };
+      }
+      const envBuf = Buffer.alloc(envLen);
+      const readEnv = readSync(fd, envBuf, 0, envLen, header.length);
+      if (readEnv !== envLen) {
+        return { sealed: true, format: SEALED_BUNDLE_FORMAT, plaintextSha256: null };
+      }
+      const env = JSON.parse(envBuf.toString('utf8'));
+      return {
+        sealed: true,
+        format: env.format ?? SEALED_BUNDLE_FORMAT,
+        plaintextSha256: typeof env.plaintextSha256 === 'string' && sha256Regex.test(env.plaintextSha256)
+          ? env.plaintextSha256
+          : null,
+        bundleId: typeof env.bundleId === 'string' ? env.bundleId : null,
+        customer: typeof env.customer === 'string' ? env.customer : null,
+        tenantId: typeof env.tenantId === 'string' ? env.tenantId : null,
+        contentType: typeof env.contentType === 'string' ? env.contentType : null,
+        publisherKeyId: typeof env.publisherKeyId === 'string' ? env.publisherKeyId : null,
+      };
+    } catch {
+      return { sealed: false };
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
+    }
+  }
 
   const counters = { heartbeats: 0, webhooksOk: 0, webhooksErr: 0, artifactHashComputations: 0 };
   const pendingWebhooks = new Set();
@@ -443,6 +558,7 @@ export function createApolloHubServer({
     requireSignature,
     onEvent,
     nowFn,
+    apolloVersion: HUB_VERSION,
     ...(heartbeatAuditCheckpointMs !== undefined ? { heartbeatAuditCheckpointMs } : {}),
     ...(maxReportsPerInstallation !== undefined ? { maxReportsPerInstallation } : {}),
     ...(reportRetentionMs !== undefined ? { reportRetentionMs } : {}),
@@ -462,6 +578,7 @@ export function createApolloHubServer({
   function resolveArtifactPath(digest) {
     if (!artifactDir || !sha256Regex.test(digest)) return null;
     for (const candidate of [
+      join(artifactDir, `${digest}.mdn-sealed`),
       join(artifactDir, `${digest}.tar.gz`),
       join(artifactDir, `${digest}.tgz`),
       join(artifactDir, digest),
@@ -475,8 +592,114 @@ export function createApolloHubServer({
     return Boolean(resolveArtifactPath(digest) || normalizedRedirectBaseUrl);
   }
 
+  function resolveSealedDirectiveFields(digest, rel = null) {
+    const filePath = digest ? resolveArtifactPath(digest) : null;
+    const fileInfo = filePath ? inspectStagedSealedFile(filePath) : { sealed: false };
+    const isSealed = Boolean(fileInfo.sealed || rel?.sealed);
+    if (!isSealed) return {};
+    const plaintextSha256 = fileInfo.plaintextSha256 ?? rel?.sealedMetadata?.plaintextSha256 ?? null;
+    return {
+      sealed: true,
+      ...(plaintextSha256 ? { plaintextSha256 } : {}),
+    };
+  }
+
+  async function isInstallationAuthorizedForDigest(installationId, digest) {
+    let entry;
+    try {
+      entry = await registry.statusOne(installationId);
+    } catch {
+      return false;
+    }
+    if (entry.desired?.archiveDigest === digest) return true;
+    if (entry.desired?.overlayDigest === digest) return true;
+    if (entry.desired?.overlayConfigDigest === digest) return true;
+    if ((entry.entities ?? []).some(e => e.desiredDigest === digest)) return true;
+
+    // Check active desired multi-step plan steps (base solution + any entity desiredDigest).
+    if (entry.desired?.archiveDigest) {
+      try {
+        const solved = await registry.solvePlan(installationId, {
+          targetProduct: entry.desired.solution,
+          targetDigest: entry.desired.archiveDigest,
+        });
+        if (solved.steps.some(s => s.archiveDigest === digest)) return true;
+      } catch {
+        // Ignore unsolvable plan errors when authorizing digest.
+      }
+    }
+    for (const ent of entry.entities ?? []) {
+      if (!ent.desiredDigest) continue;
+      try {
+        const solved = await registry.solvePlan(installationId, {
+          targetProduct: ent.product,
+          targetDigest: ent.desiredDigest,
+          channel: ent.channel,
+        });
+        if (solved.steps.some(s => s.archiveDigest === digest)) return true;
+      } catch {
+        // Ignore unsolvable entity plan errors.
+      }
+    }
+
+    // Check valid safe fallback releases for this installation's solution & channel.
+    try {
+      const safeFallbacks = await registry.listSafeFallbackReleases(installationId, {
+        excludeDigest: entry.actual?.archiveDigest ?? null,
+      });
+      if (safeFallbacks.some(rel => rel.archiveDigest === digest)) return true;
+    } catch {
+      // Ignore fallback lookup errors.
+    }
+
+    // Check actively authorized prepared recovery / forward recovery digests for this installation.
+    if (typeof registry.hasAuthorizedPreparedDigest === 'function') {
+      if (await registry.hasAuthorizedPreparedDigest(installationId, digest)) return true;
+    }
+
+    return false;
+  }
+
+  function finalizeSpokeDirective(directive, entry) {
+    const entities = (entry.entities ?? []).map(e => ({
+      entityId: e.entityId,
+      product: e.product,
+      kind: e.kind,
+      channel: e.channel,
+      desiredVersion: e.desiredVersion,
+      desiredDigest: e.desiredDigest,
+      configOverrides: e.configOverrides,
+      configDigest: e.configDigest,
+      autoTrackChannel: e.autoTrackChannel,
+    }));
+    const matchedEntity = directive.entityId
+      ? entities.find(e => e.entityId === directive.entityId)
+      : entities.find(e => e.product === (directive.product ?? entry.desired?.solution));
+    return {
+      ...directive,
+      resumeGeneration: Number(entry.resumeGeneration ?? 0),
+      ...(entry.clearedFailedTargetDigest ? { clearedFailedTargetDigest: entry.clearedFailedTargetDigest } : {}),
+      ...(entry.maintenanceWindow ? { maintenanceWindow: entry.maintenanceWindow } : {}),
+      ...(Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0
+        ? { suppressionWindows: entry.suppressionWindows }
+        : {}),
+      ...(entities.length > 0 ? { entities } : {}),
+      ...(matchedEntity?.configOverrides && directive.configOverrides === undefined
+        ? { configOverrides: matchedEntity.configOverrides }
+        : {}),
+      ...(matchedEntity?.configDigest && directive.configDigest === undefined
+        ? { configDigest: matchedEntity.configDigest }
+        : {}),
+    };
+  }
+
   async function evaluateSpokeDirective(installationId, now) {
     const entry = await registry.statusOne(installationId);
+    const result = await _evaluateSpokeDirectiveCore(installationId, entry, now);
+    return finalizeSpokeDirective(result, entry);
+  }
+
+  async function _evaluateSpokeDirectiveCore(installationId, entry, now) {
     const desiredDigest = entry.desired.archiveDigest;
     const actualDigest = entry.actual?.archiveDigest ?? null;
     // A guarded recovery hold also prevents a recall from applying a fallback archive.
@@ -523,7 +746,7 @@ export function createApolloHubServer({
     }
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
-    // BEFORE any `in_sync` noop early return so compromised spokes always receive remediation.
+    // BEFORE any `in_sync` noop early return or license block so compromised spokes always receive remediation.
     if (actualDigest) {
       const recalls = await registry.listRecalls();
       const actualRecall = recalls.find(r => r.archiveDigest === actualDigest) ?? null;
@@ -567,15 +790,17 @@ export function createApolloHubServer({
             archiveDigest: safeTarget.archiveDigest,
             ...(safeOciImage ? { ociImage: safeOciImage } : {}),
             ...(safeTarget.evolve_provenance ? { evolve_provenance: safeTarget.evolve_provenance } : {}),
+            ...resolveSealedDirectiveFields(safeTarget.archiveDigest, safeTarget),
             artifactPath: safeHasArtifact ? `/spoke/v1/artifacts/${safeTarget.archiveDigest}` : null,
             migrationMode: safeTarget.migration?.mode ?? defaultMigrationMode(safeKind),
-            reversible: safeTarget.migration ? Boolean(safeTarget.migration.reversible) : true,
+            // Reversibility is determined by the currently running recalled release being rolled back FROM.
+            reversible: actualRel?.migration ? Boolean(actualRel.migration.reversible) : true,
             releaseSignature: safeTarget.signature ?? null,
           };
         }
         if (!entry.paused) {
           try {
-            await registry.pause(installationId, `quarantined: ${compromisedReason}`);
+            await registry.pause(installationId, `quarantined: ${compromisedReason}`, { actor: 'system' });
           } catch {
             // Non-fatal if concurrently paused
           }
@@ -591,6 +816,18 @@ export function createApolloHubServer({
       }
     }
 
+    // Enforce optional fail-closed commercial license before authorizing rollouts.
+    const licStatus = evaluateHubLicense(now);
+    if (licStatus.enforced && !licStatus.valid) {
+      return {
+        action: 'blocked',
+        reason: licStatus.readOnly
+          ? `license_expired: ${licStatus.reason ?? 'read_only'}`
+          : `license_invalid: ${licStatus.reason ?? licStatus.status}`,
+        archiveDigest: desiredDigest ?? actualDigest,
+      };
+    }
+
     if (!desiredDigest) {
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
@@ -598,12 +835,15 @@ export function createApolloHubServer({
       if (entry.healthStatus === 'unhealthy' || entry.blockedReason) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
-      // Base solution is in sync; check if an independent customer overlay hot-update is desired and staged.
-      if (entry.drift === 'overlay_outdated' && entry.desired?.overlayDigest) {
-        const ovDigest = entry.desired.overlayDigest;
+      // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
+      if (entry.drift === 'overlay_outdated' && (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
+        const hasOverlayDigest = Boolean(entry.desired.overlayDigest);
+        const targetOvDigest = entry.desired.overlayDigest ?? entry.desired.overlayConfigDigest;
+        const ovCfgDigest = entry.desired.overlayConfigDigest ?? null;
+        let ovKind = 'overlay';
         try {
-          const ovRel = await registry.getRelease(ovDigest);
-          const ovKind = ovRel?.kind ?? 'overlay';
+          const ovRel = await registry.getRelease(targetOvDigest);
+          ovKind = ovRel?.kind ?? 'overlay';
           const ovOciImage = ovRel?.ociImage ?? null;
           const ovMigrationMode = ovRel?.migration?.mode ?? defaultMigrationMode(ovKind);
           const ovPlanDigest = ovRel?.solution && ovRel?.solutionVersion
@@ -612,33 +852,41 @@ export function createApolloHubServer({
               product: ovRel.solution,
               kind: ovKind,
               toVersion: ovRel.solutionVersion,
-              archiveDigest: ovDigest,
+              archiveDigest: targetOvDigest,
               ...(ovOciImage ? { ociImage: ovOciImage } : {}),
               ...(ovRel.evolve_provenance ? { evolve_provenance: ovRel.evolve_provenance } : {}),
               migrationMode: ovMigrationMode,
             }])
             : null;
           await registry.checkGate(installationId, {
-            archiveDigest: ovDigest,
+            archiveDigest: targetOvDigest,
             planDigest: ovPlanDigest,
             kind: ovKind,
             now,
           });
-          const hasOvArtifact = hasDeliverableArtifact(ovDigest);
-          const canDeliverOv = hasOvArtifact || Boolean(ovOciImage);
+          const hasOvArtifact = hasDeliverableArtifact(targetOvDigest);
+          const fallbackActualOvDigest = !hasOverlayDigest && !hasOvArtifact && entry.actual?.overlayDigest && hasDeliverableArtifact(entry.actual.overlayDigest)
+            ? entry.actual.overlayDigest
+            : null;
+          const deliverableDigest = fallbackActualOvDigest ?? targetOvDigest;
+          const canDeliverOv = hasOvArtifact || Boolean(fallbackActualOvDigest) || Boolean(ovOciImage);
           return {
             action: canDeliverOv ? 'apply' : 'blocked',
-            reason: canDeliverOv ? 'overlay_hot_update_permitted' : 'overlay_artifact_not_staged_on_hub',
+            reason: canDeliverOv
+              ? (hasOverlayDigest ? 'overlay_hot_update_permitted' : 'overlay_config_hot_update_permitted')
+              : (hasOverlayDigest ? 'overlay_artifact_not_staged_on_hub' : 'overlay_config_artifact_not_staged_on_hub'),
             kind: ovKind,
             product: ovRel?.solution ?? `overlay:${entry.customer}`,
             productVersion: ovRel?.solutionVersion ?? null,
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
-            archiveDigest: ovDigest,
+            archiveDigest: deliverableDigest,
+            ...(ovCfgDigest ? { overlayConfigDigest: ovCfgDigest } : {}),
             ...(ovOciImage ? { ociImage: ovOciImage } : {}),
             ...(ovRel?.evolve_provenance ? { evolve_provenance: ovRel.evolve_provenance } : {}),
+            ...resolveSealedDirectiveFields(deliverableDigest, ovRel),
             ...(ovPlanDigest ? { planDigest: ovPlanDigest } : {}),
-            artifactPath: hasOvArtifact ? `/spoke/v1/artifacts/${ovDigest}` : null,
+            artifactPath: (hasOvArtifact || Boolean(fallbackActualOvDigest)) ? `/spoke/v1/artifacts/${deliverableDigest}` : null,
             migrationMode: ovMigrationMode,
             reversible: ovRel?.migration ? Boolean(ovRel.migration.reversible) : true,
             releaseSignature: ovRel?.signature ?? null,
@@ -648,11 +896,86 @@ export function createApolloHubServer({
           return {
             action: isRecalled ? 'recalled' : 'blocked',
             reason: error.message,
-            kind: 'overlay',
-            archiveDigest: ovDigest,
+            kind: ovKind,
+            archiveDigest: targetOvDigest,
+            ...(ovCfgDigest ? { overlayConfigDigest: ovCfgDigest } : {}),
           };
         }
       }
+
+      // Check for drifted co-located entities (multi-entity environment parity).
+      for (const ent of entry.entities ?? []) {
+        if (!ent.desiredDigest) continue;
+        if (ent.product === entry.desired.solution && ent.desiredDigest === desiredDigest) continue;
+        const actualComp = entry.actual?.components?.[ent.product] ?? entry.components?.[ent.product] ?? null;
+        const digestDrifted = actualComp?.archiveDigest !== ent.desiredDigest;
+        const configDrifted = Boolean(ent.configDigest && actualComp?.configDigest !== ent.configDigest);
+        if (!digestDrifted && !configDrifted) continue;
+        try {
+          const entRel = await registry.getRelease(ent.desiredDigest);
+          const entKind = entRel?.kind ?? ent.kind ?? 'solution';
+          const entOciImage = entRel?.ociImage ?? null;
+          const entMigMode = entRel?.migration?.mode ?? defaultMigrationMode(entKind);
+          const entPlanDigest = entRel?.solution && entRel?.solutionVersion
+            ? computePlanDigest([{
+              order: 1,
+              product: entRel.solution,
+              kind: entKind,
+              toVersion: entRel.solutionVersion,
+              archiveDigest: ent.desiredDigest,
+              ...(entOciImage ? { ociImage: entOciImage } : {}),
+              ...(entRel.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
+              migrationMode: entMigMode,
+            }])
+            : null;
+          await registry.checkGate(installationId, {
+            archiveDigest: ent.desiredDigest,
+            planDigest: entPlanDigest,
+            kind: entKind,
+            entityProduct: ent.product,
+            channel: ent.channel,
+            now,
+          });
+          if (entry.businessGate && entRel) {
+            await registry.verifyInstallationBusinessGate(installationId, entRel, { now });
+          }
+          const hasEntArtifact = hasDeliverableArtifact(ent.desiredDigest);
+          const canDeliverEnt = hasEntArtifact || Boolean(entOciImage);
+          return {
+            action: canDeliverEnt ? 'apply' : 'blocked',
+            reason: canDeliverEnt ? 'entity_rollout_permitted' : 'entity_artifact_not_staged_on_hub',
+            entityId: ent.entityId,
+            kind: entKind,
+            product: ent.product,
+            productVersion: entRel?.solutionVersion ?? ent.desiredVersion ?? null,
+            solution: entry.desired.solution,
+            solutionVersion: entry.desired.solutionVersion,
+            archiveDigest: ent.desiredDigest,
+            ...(entOciImage ? { ociImage: entOciImage } : {}),
+            ...(entRel?.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
+            ...resolveSealedDirectiveFields(ent.desiredDigest, entRel),
+            ...(entPlanDigest ? { planDigest: entPlanDigest } : {}),
+            ...(ent.configOverrides ? { configOverrides: ent.configOverrides } : {}),
+            ...(ent.configDigest ? { configDigest: ent.configDigest } : {}),
+            artifactPath: hasEntArtifact ? `/spoke/v1/artifacts/${ent.desiredDigest}` : null,
+            migrationMode: entMigMode,
+            reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
+            releaseSignature: entRel?.signature ?? null,
+          };
+        } catch (error) {
+          const isRecalled = /recalled/i.test(error.message);
+          return {
+            action: isRecalled ? 'recalled' : 'blocked',
+            reason: error instanceof PromotionBlocked
+              ? `platform_baseline_gate_blocked: ${error.message}`
+              : error.message,
+            entityId: ent.entityId,
+            product: ent.product,
+            archiveDigest: ent.desiredDigest,
+          };
+        }
+      }
+
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     if (entry.failedTargetDigest && entry.failedTargetDigest === desiredDigest) {
@@ -664,6 +987,9 @@ export function createApolloHubServer({
     }
     try {
       const release = await registry.getRelease(desiredDigest);
+      if (entry.businessGate) {
+        await registry.verifyInstallationBusinessGate(installationId, release, { now });
+      }
       let singleStepPlanDigest = null;
       if (release) {
         const rootKind = release.kind ?? 'solution';
@@ -686,10 +1012,14 @@ export function createApolloHubServer({
             if (!stepHasArtifact && !stepOciImage) {
               allStaged = false;
             }
+            const stepEntity = (entry.entities ?? []).find(e => e.product === s.product);
             steps.push({
               ...s,
               ...(stepOciImage ? { ociImage: stepOciImage } : {}),
               ...(stepRel?.evolve_provenance ? { evolve_provenance: stepRel.evolve_provenance } : {}),
+              ...resolveSealedDirectiveFields(s.archiveDigest, stepRel),
+              ...(stepEntity?.configOverrides ? { configOverrides: stepEntity.configOverrides } : {}),
+              ...(stepEntity?.configDigest ? { configDigest: stepEntity.configDigest } : {}),
               artifactPath: stepHasArtifact ? `/spoke/v1/artifacts/${s.archiveDigest}` : null,
               releaseSignature: stepRel?.signature ?? null,
             });
@@ -702,6 +1032,7 @@ export function createApolloHubServer({
             archiveDigest: desiredDigest,
             ...(release.ociImage ? { ociImage: release.ociImage } : {}),
             ...(release.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
+            ...resolveSealedDirectiveFields(desiredDigest, release),
             planDigest: solved.planDigest,
             requiresMaintenanceWindow: planGate.requiresMaintenanceWindow,
             steps,
@@ -730,6 +1061,7 @@ export function createApolloHubServer({
         archiveDigest: desiredDigest,
         ...(relOciImage ? { ociImage: relOciImage } : {}),
         ...(release?.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
+        ...resolveSealedDirectiveFields(desiredDigest, release),
         ...(singleStepPlanDigest ? { planDigest: singleStepPlanDigest } : {}),
         artifactPath: hasArtifact ? `/spoke/v1/artifacts/${desiredDigest}` : null,
         migrationMode: gate.migrationMode ?? defaultMigrationMode(relKind),
@@ -737,6 +1069,13 @@ export function createApolloHubServer({
         releaseSignature: release?.signature ?? null,
       };
     } catch (error) {
+      if (error instanceof PromotionBlocked) {
+        return {
+          action: 'blocked',
+          reason: `platform_baseline_gate_blocked: ${error.message}`,
+          archiveDigest: desiredDigest,
+        };
+      }
       const isRecalled = /recalled/i.test(error.message);
       return {
         action: isRecalled ? 'recalled' : 'blocked',
@@ -815,10 +1154,24 @@ export function createApolloHubServer({
       activeWaves: waves.filter(w => ['pending', 'rolling', 'soaking'].includes(w.state)).length,
       platformBaselines: platformBaselines.length,
     };
+    const lic = evaluateHubLicense(nowFn());
+    const licenseSummary = {
+      enforced: lic.enforced,
+      valid: lic.valid,
+      status: lic.status,
+      readOnly: Boolean(lic.readOnly),
+      inGracePeriod: Boolean(lic.inGracePeriod),
+      recommendedAccess: lic.recommendedAccess ?? (lic.valid ? 'full' : 'deny'),
+      reason: lic.reason ?? null,
+      customer: lic.license?.customer ?? null,
+      edition: lic.license?.edition ?? null,
+      expiresAt: lic.license?.expiresAt ?? null,
+    };
     return {
       version: HUB_VERSION,
       principal,
       storageBackend,
+      license: licenseSummary,
       summary,
       installations,
       releases,
@@ -887,8 +1240,6 @@ export function createApolloHubServer({
       return sendJson(res, 503, { error: 'Artifact directory is not configured on Hub' }, { closeConnection: true });
     }
     mkdirSync(artifactDir, { recursive: true });
-    const finalPath = join(artifactDir, `${digest}.tar.gz`);
-    const existed = existsSync(finalPath);
     const tempPath = join(artifactDir, `.upload-${digest}-${randomUUID()}.tmp`);
     const hasher = createHash('sha256');
     let totalBytes = 0;
@@ -953,10 +1304,15 @@ export function createApolloHubServer({
           actualDigest,
         });
       }
+      const sealedInfo = inspectStagedSealedFile(tempPath);
+      const finalPath = join(artifactDir, `${digest}${sealedInfo.sealed ? '.mdn-sealed' : '.tar.gz'}`);
+      const existed = existsSync(finalPath);
       // If a release with evolve_provenance is already registered for this digest, verify
       // the uploaded tarball's inner manifest does not contradict the registered provenance.
+      // Sealed bundles contain tenant-encrypted ciphertext that Hub cannot unpack; Spoke verifies
+      // inner provenance after unsealing.
       const existingRelease = await registry.getRelease(digest);
-      if (existingRelease?.evolve_provenance) {
+      if (!sealedInfo.sealed && existingRelease?.evolve_provenance) {
         const uploadedAtt = await inspectReleaseArchiveProvenance(tempPath, null);
         assertEvolveProvenanceDigestIntegrity({
           evolveProvenance: existingRelease.evolve_provenance,
@@ -974,6 +1330,11 @@ export function createApolloHubServer({
         archiveDigest: digest,
         size: st.size,
         artifactPath: `/spoke/v1/artifacts/${digest}`,
+        ...(sealedInfo.sealed ? {
+          sealed: true,
+          sealedFormat: sealedInfo.format ?? SEALED_BUNDLE_FORMAT,
+          ...(sealedInfo.plaintextSha256 ? { plaintextSha256: sealedInfo.plaintextSha256 } : {}),
+        } : {}),
       });
     } finally {
       ws.destroy();
@@ -1026,12 +1387,21 @@ export function createApolloHubServer({
       }
 
       if (method === 'GET' && path === '/health') {
+        const lic = evaluateHubLicense(nowFn());
         return sendJson(res, 200, {
           ok: true,
           service: 'mdn-apollo-hub',
           version: HUB_VERSION,
           storageBackend,
           hubId: reconciler.hubId,
+          license: {
+            enforced: lic.enforced,
+            valid: lic.valid,
+            status: lic.status,
+            readOnly: Boolean(lic.readOnly),
+            inGracePeriod: Boolean(lic.inGracePeriod),
+            reason: lic.reason ?? null,
+          },
           now: nowFn().toISOString(),
         });
       }
@@ -1054,6 +1424,13 @@ export function createApolloHubServer({
         const digest = artifactMatch[1];
         const auth = await verifySpokeArtifactRequest(req, digest, registry, nowFn().getTime());
         if (!auth.ok) return sendJson(res, 401, { error: auth.reason });
+        const authorized = await isInstallationAuthorizedForDigest(auth.installationId, digest);
+        if (!authorized) {
+          return sendJson(res, 403, {
+            error: `Forbidden: installation '${auth.installationId}' is not authorized to download artifact ${digest}`,
+            code: 'artifact_forbidden',
+          });
+        }
         const recalls = await registry.listRecalls();
         const recall = recalls.find(r => r.archiveDigest === digest);
         if (recall) return sendJson(res, 409, { error: `Archive ${digest} is recalled (${recall.reason})` });
@@ -1062,9 +1439,17 @@ export function createApolloHubServer({
           return sendJson(res, 409, { error: `Archive ${digest} signed by revoked publisher key ${rel.signature.signature.keyId}` });
         }
         if (normalizedRedirectBaseUrl) {
+          const isSealedRedirect = Boolean(rel?.sealed);
+          const sealedFormat = rel?.sealedMetadata?.format ?? SEALED_BUNDLE_FORMAT;
+          const plaintextSha256 = rel?.sealedMetadata?.plaintextSha256 ?? null;
           res.writeHead(307, {
-            location: `${normalizedRedirectBaseUrl}/${digest}.tar.gz`,
+            location: `${normalizedRedirectBaseUrl}/${digest}${isSealedRedirect ? '.mdn-sealed' : '.tar.gz'}`,
             'x-apollo-archive-sha256': digest,
+            ...(isSealedRedirect ? {
+              'x-apollo-sealed': 'true',
+              'x-apollo-sealed-format': sealedFormat,
+              ...(plaintextSha256 ? { 'x-apollo-plaintext-sha256': plaintextSha256 } : {}),
+            } : {}),
             'cache-control': 'no-store',
           });
           return res.end();
@@ -1073,10 +1458,19 @@ export function createApolloHubServer({
         if (!filePath) return sendJson(res, 404, { error: 'Artifact not found' });
         const verified = await ensureVerifiedArtifact(filePath, digest);
         if (!verified.ok) return sendJson(res, 500, { error: 'Staged artifact integrity failure' });
+        const sealedInfo = inspectStagedSealedFile(filePath);
+        const isSealed = Boolean(sealedInfo.sealed || rel?.sealed || filePath.endsWith('.mdn-sealed'));
+        const sealedFormat = sealedInfo.format ?? rel?.sealedMetadata?.format ?? SEALED_BUNDLE_FORMAT;
+        const plaintextSha256 = sealedInfo.plaintextSha256 ?? rel?.sealedMetadata?.plaintextSha256 ?? null;
         res.writeHead(200, {
-          'content-type': 'application/gzip',
+          'content-type': isSealed ? 'application/vnd.mdn.sealed-bundle+octet-stream' : 'application/gzip',
           'content-length': String(verified.stat.size),
           'x-apollo-archive-sha256': digest,
+          ...(isSealed ? {
+            'x-apollo-sealed': 'true',
+            'x-apollo-sealed-format': sealedFormat,
+            ...(plaintextSha256 ? { 'x-apollo-plaintext-sha256': plaintextSha256 } : {}),
+          } : {}),
           'cache-control': 'no-store',
         });
         const stream = createReadStream(filePath);
@@ -1108,6 +1502,34 @@ export function createApolloHubServer({
           return sendJson(res, 401, { error: 'Unauthorized: invalid bearer token' }, { closeConnection: !req.complete });
         }
 
+        if (method === 'GET' && path === '/api/v1/whoami') {
+          return sendJson(res, 200, principal);
+        }
+        if (method === 'GET' && path === '/api/v1/license') {
+          if (!requirePerm(principal, 'read', res)) return;
+          return sendJson(res, 200, evaluateHubLicense(nowFn()));
+        }
+
+        const hubLicense = evaluateHubLicense(nowFn());
+        if (hubLicense.enforced && !hubLicense.valid) {
+          const isReadMethod = method === 'GET' || method === 'HEAD';
+          if (!(hubLicense.readOnly && isReadMethod)) {
+            await drainRequestBounded(req);
+            return sendJson(
+              res,
+              403,
+              {
+                error: hubLicense.readOnly
+                  ? `License expired (read-only mode): ${hubLicense.reason ?? hubLicense.status}`
+                  : `License enforcement blocked request: ${hubLicense.reason ?? hubLicense.status}`,
+                code: hubLicense.readOnly ? 'license_read_only' : 'license_invalid',
+                licenseStatus: hubLicense.status,
+              },
+              { closeConnection: !req.complete },
+            );
+          }
+        }
+
         // --- Content-Addressed Streaming Artifact Upload (`operate` RBAC) ---
         if (method === 'PUT' && path.startsWith('/api/v1/artifacts/')) {
           if (!authenticator.authorize(principal, 'operate')) {
@@ -1123,9 +1545,6 @@ export function createApolloHubServer({
           return await handleArtifactUpload(req, res, putMatch[1]);
         }
 
-        if (method === 'GET' && path === '/api/v1/whoami') {
-          return sendJson(res, 200, principal);
-        }
         if (method === 'GET' && path === '/api/v1/overview') {
           if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, await buildOverview(principal));
@@ -1140,13 +1559,65 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/installations') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, await registry.registerInstallation(body));
+          if (
+            hubLicense.enforced &&
+            hubLicense.valid &&
+            hubLicense.license?.entitlements &&
+            Object.prototype.hasOwnProperty.call(hubLicense.license.entitlements, 'maxInstallations')
+          ) {
+            const existing = await registry.status();
+            const isUpdate = existing.some(i => i.installationId === body.installationId);
+            if (!isUpdate) {
+              const ent = evaluateEntitlement(hubLicense, 'maxInstallations', existing.length + 1);
+              if (!ent.allowed) {
+                return sendJson(res, 403, {
+                  error: `License entitlement exceeded: maxInstallations=${ent.limit} (current=${existing.length})`,
+                  code: 'license_entitlement_exceeded',
+                  entitlement: ent,
+                });
+              }
+            }
+          }
+          return sendJson(res, 201, await registry.registerInstallation({ ...body, actor: principal.id }));
         }
 
         const instSingle = /^\/api\/v1\/installations\/([^/]+)$/.exec(path);
         if (method === 'GET' && instSingle) {
           if (!requirePerm(principal, 'read', res)) return;
           return sendJson(res, 200, await registry.statusOne(decodeURIComponent(instSingle[1])));
+        }
+        const instEntities = /^\/api\/v1\/installations\/([^/]+)\/entities$/.exec(path);
+        if (instEntities) {
+          const installationId = decodeURIComponent(instEntities[1]);
+          if (method === 'GET') {
+            if (!requirePerm(principal, 'read', res)) return;
+            return sendJson(res, 200, await registry.listEntities(installationId));
+          }
+          if (method === 'POST') {
+            if (!requirePerm(principal, 'operate', res)) return;
+            const body = await readJsonBody(req);
+            return sendJson(res, 201, await registry.upsertEntity(installationId, body, { actor: principal.id }));
+          }
+        }
+        const instEntitySingle = /^\/api\/v1\/installations\/([^/]+)\/entities\/([^/]+)$/.exec(path);
+        if (instEntitySingle) {
+          const installationId = decodeURIComponent(instEntitySingle[1]);
+          const entityId = decodeURIComponent(instEntitySingle[2]);
+          if (method === 'GET') {
+            if (!requirePerm(principal, 'read', res)) return;
+            const ent = await registry.getEntity(installationId, entityId);
+            if (!ent) return sendJson(res, 404, { error: `Unknown entity ${entityId} for installation ${installationId}` });
+            return sendJson(res, 200, ent);
+          }
+          if (method === 'PUT') {
+            if (!requirePerm(principal, 'operate', res)) return;
+            const body = await readJsonBody(req);
+            return sendJson(res, 200, await registry.upsertEntity(installationId, { ...body, entityId }, { actor: principal.id }));
+          }
+          if (method === 'DELETE') {
+            if (!requirePerm(principal, 'operate', res)) return;
+            return sendJson(res, 200, await registry.deleteEntity(installationId, entityId, { actor: principal.id }));
+          }
         }
         const instVerifyConv = /^\/api\/v1\/installations\/([^/]+)\/verify-convergence$/.exec(path);
         if (method === 'POST' && instVerifyConv) {
@@ -1215,12 +1686,12 @@ export function createApolloHubServer({
         if (method === 'POST' && instPause) {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 200, await registry.pause(decodeURIComponent(instPause[1]), body.reason));
+          return sendJson(res, 200, await registry.pause(decodeURIComponent(instPause[1]), body.reason, { actor: principal.id }));
         }
         const instResume = /^\/api\/v1\/installations\/([^/]+)\/resume$/.exec(path);
         if (method === 'POST' && instResume) {
           if (!requirePerm(principal, 'operate', res)) return;
-          return sendJson(res, 200, await registry.resume(decodeURIComponent(instResume[1])));
+          return sendJson(res, 200, await registry.resume(decodeURIComponent(instResume[1]), { actor: principal.id }));
         }
         const instDesired = /^\/api\/v1\/installations\/([^/]+)\/desired$/.exec(path);
         if (method === 'PUT' && instDesired) {
@@ -1232,13 +1703,34 @@ export function createApolloHubServer({
             desiredArchiveDigest: body.desiredArchiveDigest,
             ...(body.expected_candidate_digest !== undefined ? { expected_candidate_digest: body.expected_candidate_digest } : {}),
             ...(body.expectedCandidateDigest !== undefined ? { expectedCandidateDigest: body.expectedCandidateDigest } : {}),
+            actor: principal.id,
           }));
         }
         const instWindow = /^\/api\/v1\/installations\/([^/]+)\/window$/.exec(path);
         if (method === 'PUT' && instWindow) {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 200, await registry.setMaintenanceWindow(decodeURIComponent(instWindow[1]), body.window ?? null));
+          return sendJson(res, 200, await registry.setMaintenanceWindow(decodeURIComponent(instWindow[1]), body.window ?? null, { actor: principal.id }));
+        }
+        const instSuppress = /^\/api\/v1\/installations\/([^/]+)\/suppression-windows$/.exec(path);
+        if (method === 'PUT' && instSuppress) {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, await registry.setSuppressionWindows(
+            decodeURIComponent(instSuppress[1]),
+            body.windows ?? body.suppressionWindows ?? null,
+            { actor: principal.id },
+          ));
+        }
+        const instGate = /^\/api\/v1\/installations\/([^/]+)\/business-gate$/.exec(path);
+        if (method === 'PUT' && instGate) {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, await registry.setBusinessGate(
+            decodeURIComponent(instGate[1]),
+            body.businessGate ?? body.gate ?? null,
+            { actor: principal.id },
+          ));
         }
         const instOverlay = /^\/api\/v1\/installations\/([^/]+)\/overlay$/.exec(path);
         if (method === 'PUT' && instOverlay) {
@@ -1248,6 +1740,7 @@ export function createApolloHubServer({
             installationId: decodeURIComponent(instOverlay[1]),
             overlayDigest: body.overlayDigest ?? null,
             overlayConfigDigest: body.overlayConfigDigest ?? null,
+            actor: principal.id,
           }));
         }
         const instRotateKey = /^\/api\/v1\/installations\/([^/]+)\/rotate-key$/.exec(path);
@@ -1268,12 +1761,12 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/channel-rules') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, await registry.setChannelRule(body));
+          return sendJson(res, 201, await registry.setChannelRule({ ...body, actor: principal.id }));
         }
         const ruleDel = /^\/api\/v1\/channel-rules\/([^/]+)$/.exec(path);
         if (method === 'DELETE' && ruleDel) {
           if (!requirePerm(principal, 'operate', res)) return;
-          return sendJson(res, 200, await registry.deleteChannelRule(decodeURIComponent(ruleDel[1])));
+          return sendJson(res, 200, await registry.deleteChannelRule(decodeURIComponent(ruleDel[1]), { actor: principal.id }));
         }
 
         if (method === 'POST' && path === '/api/v1/reconcile') {
@@ -1293,6 +1786,16 @@ export function createApolloHubServer({
             eval_run_id: url.searchParams.get('eval_run_id') ?? url.searchParams.get('evalRunId') ?? undefined,
           }));
         }
+        const releasePromote = /^\/api\/v1\/releases\/([a-f0-9]{64})\/promote$/.exec(path);
+        if (method === 'POST' && releasePromote) {
+          if (!requirePerm(principal, 'operate', res)) return;
+          const body = await readJsonBody(req);
+          const toChannel = body.toChannel ?? body.channel;
+          return sendJson(res, 200, await registry.promoteReleaseChannel(releasePromote[1], toChannel, {
+            reason: body.reason ?? 'operator_promotion',
+            actor: principal.id,
+          }));
+        }
         if (method === 'POST' && path === '/api/v1/releases') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
@@ -1306,6 +1809,7 @@ export function createApolloHubServer({
           } = body ?? {};
           const candidateArchiveDigest = safeBody.signatureEnvelope?.archiveDigest ?? safeBody.archiveDigest ?? null;
           let verifiedArchiveManifestAttestation = null;
+          let detectedSealed = null;
           if (typeof candidateArchiveDigest === 'string' && sha256Regex.test(candidateArchiveDigest)) {
             const stagedPath = resolveArtifactPath(candidateArchiveDigest);
             if (stagedPath) {
@@ -1313,11 +1817,27 @@ export function createApolloHubServer({
               if (!verified.ok) {
                 return sendJson(res, 500, { error: 'Staged artifact integrity failure' });
               }
-              verifiedArchiveManifestAttestation = await inspectReleaseArchiveProvenance(stagedPath, null);
+              const sealedInfo = inspectStagedSealedFile(stagedPath);
+              if (sealedInfo.sealed) {
+                detectedSealed = {
+                  sealed: true,
+                  sealedMetadata: safeBody.sealedMetadata ?? {
+                    format: sealedInfo.format ?? SEALED_BUNDLE_FORMAT,
+                    ...(sealedInfo.plaintextSha256 ? { plaintextSha256: sealedInfo.plaintextSha256 } : {}),
+                    ...(sealedInfo.bundleId ? { bundleId: sealedInfo.bundleId } : {}),
+                    ...(sealedInfo.customer ? { customer: sealedInfo.customer } : {}),
+                    ...(sealedInfo.tenantId ? { tenantId: sealedInfo.tenantId } : {}),
+                    ...(sealedInfo.publisherKeyId ? { publisherKeyId: sealedInfo.publisherKeyId } : {}),
+                  },
+                };
+              } else {
+                verifiedArchiveManifestAttestation = await inspectReleaseArchiveProvenance(stagedPath, null);
+              }
             }
           }
           return sendJson(res, 201, await registry.registerRelease({
             ...safeBody,
+            ...(detectedSealed ?? {}),
             ...(verifiedArchiveManifestAttestation ? { _verifiedArchiveManifestAttestation: verifiedArchiveManifestAttestation } : {}),
             actor: principal.id,
           }));
@@ -1335,7 +1855,7 @@ export function createApolloHubServer({
         const recallDel = /^\/api\/v1\/recalls\/([a-f0-9]{64})$/.exec(path);
         if (method === 'DELETE' && recallDel) {
           if (!requirePerm(principal, 'recall', res)) return;
-          return sendJson(res, 200, await registry.clearRecall(recallDel[1]));
+          return sendJson(res, 200, await registry.clearRecall(recallDel[1], { actor: principal.id }));
         }
 
         if (method === 'GET' && path === '/api/v1/freezes') {
@@ -1345,12 +1865,12 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/freezes') {
           if (!requirePerm(principal, 'freeze', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, await registry.createFreeze({ ...body, createdBy: principal.id === 'default-admin' ? (body.createdBy ?? principal.id) : principal.id }));
+          return sendJson(res, 201, await registry.createFreeze({ ...body, createdBy: principal.id }));
         }
         const freezeDel = /^\/api\/v1\/freezes\/([^/]+)$/.exec(path);
         if (method === 'DELETE' && freezeDel) {
           if (!requirePerm(principal, 'freeze', res)) return;
-          return sendJson(res, 200, await registry.liftFreeze(decodeURIComponent(freezeDel[1])));
+          return sendJson(res, 200, await registry.liftFreeze(decodeURIComponent(freezeDel[1]), { actor: principal.id }));
         }
 
         if (method === 'GET' && path === '/api/v1/change-requests') {
@@ -1363,22 +1883,26 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/change-requests') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          const requestedBy = principal.id === 'default-admin' ? (body.requestedBy ?? principal.id) : principal.id;
-          return sendJson(res, 201, await registry.createChangeRequest({ ...body, requestedBy }));
+          return sendJson(res, 201, await registry.createChangeRequest({ ...body, requestedBy: principal.id }));
         }
         const crApprove = /^\/api\/v1\/change-requests\/([^/]+)\/approve$/.exec(path);
         if (method === 'POST' && crApprove) {
           if (!requirePerm(principal, 'approve', res)) return;
           const body = await readJsonBody(req);
-          const approver = principal.id === 'default-admin' ? (body.approver ?? principal.id) : principal.id;
-          return sendJson(res, 200, await registry.approveChangeRequest(decodeURIComponent(crApprove[1]), { approver, comment: body.comment ?? null }));
+          return sendJson(res, 200, await registry.approveChangeRequest(decodeURIComponent(crApprove[1]), {
+            approver: principal.id,
+            comment: body.comment ?? null,
+            now: nowFn(),
+          }));
         }
         const crReject = /^\/api\/v1\/change-requests\/([^/]+)\/reject$/.exec(path);
         if (method === 'POST' && crReject) {
           if (!requirePerm(principal, 'approve', res)) return;
           const body = await readJsonBody(req);
-          const approver = principal.id === 'default-admin' ? (body.approver ?? principal.id) : principal.id;
-          return sendJson(res, 200, await registry.rejectChangeRequest(decodeURIComponent(crReject[1]), { approver, reason: body.reason }));
+          return sendJson(res, 200, await registry.rejectChangeRequest(decodeURIComponent(crReject[1]), {
+            approver: principal.id,
+            reason: body.reason,
+          }));
         }
 
         if (method === 'GET' && path === '/api/v1/waves') {
@@ -1388,7 +1912,7 @@ export function createApolloHubServer({
         if (method === 'POST' && path === '/api/v1/waves') {
           if (!requirePerm(principal, 'operate', res)) return;
           const body = await readJsonBody(req);
-          return sendJson(res, 201, await registry.createWave({ ...body, now: body.now ?? nowFn() }));
+          return sendJson(res, 201, await registry.createWave({ ...body, now: body.now ?? nowFn(), actor: principal.id }));
         }
         const waveTick = /^\/api\/v1\/waves\/([^/]+)\/tick$/.exec(path);
         if (method === 'POST' && waveTick) {
@@ -1405,6 +1929,7 @@ export function createApolloHubServer({
           return sendJson(res, 200, await registry.haltWave(decodeURIComponent(waveHalt[1]), body.reason, {
             restoreDesired,
             includeCompleted,
+            actor: principal.id,
           }));
         }
 
@@ -1415,6 +1940,7 @@ export function createApolloHubServer({
             targetProduct: body.targetProduct,
             targetVersion: body.targetVersion ?? '*',
             targetDigest: body.targetDigest ?? null,
+            ...(body.channel !== undefined ? { channel: body.channel } : {}),
           }));
         }
 
@@ -1613,6 +2139,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const publisherKeyFile = flags['publisher-public-key'] ?? process.env.APOLLO_PUBLISHER_PUBLIC_KEY;
   const publisherPublicKeys = publisherKeyFile ? readFileSync(publisherKeyFile, 'utf8') : null;
   const requireSignature = Boolean(flags['require-signature'] || process.env.APOLLO_REQUIRE_SIGNATURE === 'true');
+  const licenseRequired = flags['license-required'] !== undefined
+    ? Boolean(flags['license-required'])
+    : (process.env.APOLLO_LICENSE_REQUIRED === '1' || process.env.APOLLO_LICENSE_REQUIRED === 'true');
+  const licenseFile = flags['license-file'] ?? process.env.APOLLO_LICENSE_FILE ?? null;
+  const licensePublicKeyFile = flags['license-public-key'] ?? process.env.APOLLO_LICENSE_PUBLIC_KEY_FILE ?? null;
   if (!databaseUrl && !dbPath) {
     throw new Error('Apollo Hub requires --database-url / APOLLO_DATABASE_URL (PostgreSQL) or --db / APOLLO_HUB_DB (SQLite)');
   }
@@ -1626,6 +2157,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     principals,
     publisherPublicKeys,
     requireSignature,
+    licenseRequired,
+    licenseFile,
+    licensePublicKeyFile,
     hubId,
     reconcileIntervalMs,
   });
