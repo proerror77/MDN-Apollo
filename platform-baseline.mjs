@@ -624,7 +624,7 @@ export async function executePlatformHotCutover({ plan, steps, onPhase = null })
   if (!plan || !Array.isArray(plan.phases) || plan.phases.length === 0) {
     throw new Error('Hot cutover requires a valid plan with phases');
   }
-  if (!plan.readyToExecute) {
+  if (plan.readyToExecute !== true) {
     const err = new Error('Platform hot cutover blocked: target baseline failed dependency check');
     err.code = 'CUTOVER_PREFLIGHT_BLOCKED';
     err.findings = plan.targetCheck?.findings ?? [];
@@ -634,29 +634,50 @@ export async function executePlatformHotCutover({ plan, steps, onPhase = null })
     throw new Error('steps handler map is required');
   }
 
-  const completed = [];
-  const receipts = [];
-
-  for (const phase of plan.phases) {
-    const handler = steps[phase.id];
-    if (!handler || typeof handler.apply !== 'function') {
-      throw new Error(`Missing step handler for phase ${phase.id}`);
+  // Capture every callback before the first mutation. A later missing step must
+  // not strand a partially applied release outside the compensation path.
+  const seen = new Set();
+  const stages = Array.from(plan.phases, phase => {
+    const id = requireNonEmptyString(phase?.id, 'phase.id');
+    if (seen.has(id)) throw new Error(`Duplicate phase id: ${id}`);
+    seen.add(id);
+    const handler = Object.hasOwn(steps, id) && steps[id];
+    for (const key of ['apply', 'verify', 'rollback']) {
+      if (typeof handler?.[key] !== 'function') throw new Error(`Missing ${key} handler for phase ${id}`);
     }
+    if (handler.preflight != null && typeof handler.preflight !== 'function') {
+      throw new Error(`Invalid preflight handler for phase ${id}`);
+    }
+    return {
+      phase, preflight: handler.preflight?.bind(handler), apply: handler.apply.bind(handler),
+      verify: handler.verify.bind(handler), rollback: handler.rollback.bind(handler),
+    };
+  });
+  if (onPhase !== null && typeof onPhase !== 'function') throw new Error('Invalid onPhase handler');
+
+  const attempted = [];
+  const receipts = [];
+  for (const { phase, preflight, apply, verify, rollback } of stages) {
     const startedAt = new Date().toISOString();
     try {
-      if (typeof handler.preflight === 'function') {
-        const pre = await handler.preflight(phase);
-        if (pre === false || pre?.ok === false) {
+      if (preflight) {
+        const pre = await preflight(phase);
+        if (pre !== true && pre?.ok !== true) {
           throw new Error(pre?.reason || `Preflight failed for ${phase.id}`);
         }
       }
-      const applyResult = await handler.apply(phase);
-      let verifyResult = { ok: true };
-      if (typeof handler.verify === 'function') {
-        verifyResult = await handler.verify(phase, applyResult);
-        if (verifyResult === false || verifyResult?.ok === false) {
-          throw new Error(verifyResult?.reason || `Post-switch verification failed for ${phase.id}`);
-        }
+      // apply may throw after a partial mutation. Enqueue exactly once, and
+      // retain its checkpoint through verification and receipt persistence.
+      const attempt = { phase, rollback, applyResult: null };
+      attempted.push(attempt);
+      const applyResult = await apply(phase);
+      attempt.applyResult = applyResult;
+      if (applyResult === false || applyResult?.ok === false) {
+        throw new Error(applyResult?.reason || `Apply failed for ${phase.id}`);
+      }
+      const verifyResult = await verify(phase, applyResult);
+      if (verifyResult !== true && verifyResult?.ok !== true) {
+        throw new Error(verifyResult?.reason || `Post-switch verification failed for ${phase.id}`);
       }
       const rec = {
         phaseId: phase.id,
@@ -666,22 +687,20 @@ export async function executePlatformHotCutover({ plan, steps, onPhase = null })
         applyResult,
         verifyResult,
       };
-      completed.push({ phase, handler, applyResult });
       receipts.push(rec);
       if (onPhase) await onPhase(rec);
     } catch (cause) {
       const rollbackReceipts = [];
-      // Roll back the failed phase (if it provides rollback) and then previously completed phases in reverse order.
-      const toRollback = [
-        ...(typeof handler.rollback === 'function' ? [{ phase, handler, applyResult: null }] : []),
-        ...[...completed].reverse(),
-      ];
       let rollbackOk = true;
-      for (const item of toRollback) {
-        if (typeof item.handler.rollback !== 'function') continue;
+      for (const item of attempted.reverse()) {
         try {
-          const rbRes = await item.handler.rollback(item.phase, item.applyResult);
-          rollbackReceipts.push({ phaseId: item.phase.id, status: 'rolled_back', result: rbRes ?? null });
+          const result = await item.rollback(item.phase, item.applyResult);
+          // A command acknowledgement is insufficient. The adapter must read
+          // back the previous state and explicitly attest its restoration.
+          if (result?.restored !== true || (result.ok !== undefined && result.ok !== true)) {
+            throw new Error(result?.reason || `Restoration not confirmed for ${item.phase.id}`);
+          }
+          rollbackReceipts.push({ phaseId: item.phase.id, status: 'rolled_back', result });
         } catch (rbErr) {
           rollbackOk = false;
           rollbackReceipts.push({
@@ -693,7 +712,7 @@ export async function executePlatformHotCutover({ plan, steps, onPhase = null })
       }
       return {
         ok: false,
-        status: rollbackOk ? 'rolled_back' : 'rollback_incomplete',
+        status: attempted.length === 0 ? 'preflight_failed' : rollbackOk ? 'rolled_back' : 'rollback_incomplete',
         failedPhaseId: phase.id,
         error: cause instanceof Error ? cause.message : String(cause),
         planDigest: plan.planDigest,
@@ -738,21 +757,40 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
   }
 
   const wf = input.workflowsVerified;
-  if (!wf || typeof wf !== 'object' || !Number.isInteger(wf.total) || wf.total < 1 ||
-      wf.matchedActiveRelease !== wf.total || wf.failed !== 0) {
+  if (!wf || typeof wf !== 'object' || !Number.isSafeInteger(wf.total) || wf.total < 1 ||
+      wf.matchedActiveRelease !== wf.total || wf.failed !== 0 ||
+      (wf.skipped !== undefined && wf.skipped !== 0) ||
+      (expectedBaseline && (!Array.isArray(expectedBaseline.workflows) || wf.total !== expectedBaseline.workflows.length))) {
     throw new Error('workflowsVerified must confirm all published workflows match active release with 0 failures');
   }
 
+  if (expectedBaseline) {
+    const releases = new Map(expectedBaseline.solutions?.map(s => [s.ontology, s.ontologyRelease]));
+    const seen = new Set();
+    for (const workflow of expectedBaseline.workflows) {
+      const key = JSON.stringify([workflow.ontology, workflow.workflowId]);
+      if (seen.has(key) || !releases.has(workflow.ontology) ||
+          releases.get(workflow.ontology) !== workflow.publishedRelease) {
+        throw new Error('workflowsVerified requires distinct workflow pins matching the registered solution releases');
+      }
+      seen.add(key);
+    }
+  }
+
+  const hasMetrics = value => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
   const exec = input.realExecution;
-  if (!exec || typeof exec !== 'object' || !Number.isInteger(exec.executedCount) || exec.executedCount < 1 ||
-      !Number.isInteger(exec.passedCount) || exec.passedCount < 1 || exec.failedCount !== 0 ||
-      !exec.beforeMetrics || !exec.afterMetrics || typeof exec.beforeMetrics !== 'object' || typeof exec.afterMetrics !== 'object') {
-    throw new Error('realExecution requires real executed/passed workflow counts (>0), 0 failures, and beforeMetrics/afterMetrics (health-only acceptance is rejected)');
+  if (!exec || typeof exec !== 'object' || !Number.isSafeInteger(exec.executedCount) || exec.executedCount < 1 ||
+      exec.passedCount !== exec.executedCount || exec.failedCount !== 0 ||
+      (exec.skippedCount !== undefined && exec.skippedCount !== 0) ||
+      !hasMetrics(exec.beforeMetrics) || !hasMetrics(exec.afterMetrics)) {
+    throw new Error('realExecution requires all executions to pass (>0), 0 failures or skips, and beforeMetrics/afterMetrics (health-only acceptance is rejected)');
   }
 
   const cost = input.consumptionAndCost;
-  if (!cost || typeof cost !== 'object' || !Number.isInteger(cost.meteredCalls) || cost.meteredCalls < 1 ||
-      typeof cost.promptTokens !== 'number' || typeof cost.completionTokens !== 'number' ||
+  if (!cost || typeof cost !== 'object' || !Number.isSafeInteger(cost.meteredCalls) || cost.meteredCalls < 1 ||
+      !Number.isSafeInteger(cost.promptTokens) || cost.promptTokens < 0 ||
+      !Number.isSafeInteger(cost.completionTokens) || cost.completionTokens < 0 ||
+      cost.promptTokens + cost.completionTokens === 0 ||
       typeof cost.estimatedUsd !== 'number' || cost.estimatedUsd < 0 || !Number.isFinite(cost.estimatedUsd)) {
     throw new Error('consumptionAndCost requires meteredCalls >= 1, promptTokens, completionTokens, and finite non-negative estimatedUsd');
   }
@@ -765,7 +803,8 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
   }
 
   const rb = input.independentReadback;
-  if (!rb || typeof rb !== 'object' || !Array.isArray(rb.servicesChecked) || rb.servicesChecked.length === 0) {
+  if (!rb || typeof rb !== 'object' || !Array.isArray(rb.servicesChecked) || rb.servicesChecked.length === 0 ||
+      rb.servicesChecked.some(service => typeof service !== 'string' || !service.trim())) {
     throw new Error('independentReadback requires verifiedAt and non-empty servicesChecked');
   }
   const verifiedAt = requireNonEmptyString(rb.verifiedAt, 'independentReadback.verifiedAt');

@@ -2953,6 +2953,8 @@ export class PgFleetRegistry {
     const validated = validateBusinessAcceptance(input, {
       baselineId: existing.baselineId,
       baselineDigest: existing.baselineDigest,
+      workflows: existing.manifest?.workflows,
+      solutions: existing.manifest?.solutions,
     });
     const id = randomUUID();
     await this._withTx(async (client, emitted) => {
@@ -2968,10 +2970,14 @@ export class PgFleetRegistry {
         JSON.stringify(validated),
         actor,
       ]);
-      await client.query(
-        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', updated_at=NOW() WHERE baseline_id=$1`,
-        [baselineId],
+      // Registration can replace a manifest under the same id during validation.
+      // A digest change must roll back the new receipt as well.
+      const updated = await client.query(
+        `UPDATE ${this._t('fleet_platform_baselines')} SET status='accepted', updated_at=NOW()
+         WHERE baseline_id=$1 AND baseline_digest=$2`,
+        [baselineId, validated.baselineDigest],
       );
+      if (updated.rowCount !== 1) throw new Error('Registered baseline changed during acceptance');
       await this._emitEvent(client, emitted, '__platform__', 'platform_acceptance_recorded', {
         acceptanceId: id,
         baselineId: validated.baselineId,

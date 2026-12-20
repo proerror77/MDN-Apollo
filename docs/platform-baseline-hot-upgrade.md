@@ -8,3 +8,30 @@ MDN Apollo governs multi-layer MDN Platform upgrades across Apollo, shared MDN F
 2. **Automated Dependency & Drift Check (`POST /api/v1/platform/baselines/check`, `apollo-platform check`)** — Detects engine/solution `runtimeId` mismatches, stale workflow `publishedRelease` pins, Apollo desired/actual/health drift, Agents dependency drift, schedule pin drift, blocking failed/in-flight workflow runs, index errors, missing role grants, and missing loopback compute `allowLocalHttp` forwarding before cutover.
 3. **Unified Hot-Upgrade Planning & Fail-Closed Cutover (`POST /api/v1/platform/baselines/plan`, `executePlatformHotCutover`)** — Produces deterministic topologically ordered cutover phases (`P0`–`P6`) with a rollback checkpoint preserving prior binaries/engines, pending approvals, and in-flight tasks (`canceledTasksPolicy: "audit_only_no_replay"`). Automatically executes reverse rollback hooks if any post-switch verification fails.
 4. **Business-Level Acceptance (`mdn-platform-acceptance-v1`, `POST /api/v1/platform/baselines/:id/acceptance`)** — Rejects health-only acceptance. Requires verified workflow release alignment, real workflow execution before/after metrics, metered model consumption & cost ledger digest, preserved approvals/no-replay/rollback invariants, and independent live service readback.
+
+## Cutover evidence
+
+Each phase must have a unique ID and an adapter with apply, verify and rollback
+callbacks. The executor checks the complete handler map before any apply.
+An optional preflight and the required verification must return true or
+`{ ok: true }`. An explicit negative apply result also fails the phase.
+
+The rollback callback must be idempotent and independently read back the
+previous state before returning `{ restored: true }`. An acknowledgement alone,
+a missing confirmation or an explicit negative result produces
+`rollback_incomplete`. The executor attempts all earlier compensations in
+reverse order even if one fails. The callback receives the original apply
+result, or null when apply threw before returning. A rejected preflight does
+not register a compensation for the unstarted phase. Failure before the first
+apply returns `preflight_failed`.
+
+## New acceptance records
+
+Both registries compare the claimed coverage count with every workflow in the
+registered manifest. Pins must be distinct and match the listed solution
+releases. This verifies the submitted totals against that manifest. The
+operator must still reconcile it with live inventory and retain independent
+readbacks. Every execution must pass, with zero failures and no skips.
+Metrics must be nonempty, token counts must be nonnegative integers with a
+positive total, and readback service names cannot be blank. Existing receipts
+remain readable without rewriting their stored evidence or digests.
