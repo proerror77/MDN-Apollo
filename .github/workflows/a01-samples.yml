@@ -56,6 +56,11 @@ jobs:
             done
             node "$driver" base "$mib" 100 > "evidence/$mib-repeat-base.json"
           done
+      - name: Verify standalone contract tests on a checkout without a prebuilt Spoke
+        working-directory: head
+        run: |
+          test ! -e spoke-rs/target/debug/apollo-spoke
+          node --test tests/apollo-a01-contracts.test.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

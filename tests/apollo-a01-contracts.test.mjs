@@ -34,6 +34,9 @@ test('A01 signed release, receipt and report reproduce independently and bind th
 
 test('A01 Node and Rust --once read one receipt and send one verifiable heartbeat each', async t => {
   const dir = temporary(t);
+  // This test must work alone, even when the other Rust suites have not started.
+  await promisify(execFile)('cargo', ['build', '--locked', '--manifest-path', 'spoke-rs/Cargo.toml',
+    '--bin', 'apollo-spoke', '--target-dir', 'spoke-rs/target'], { cwd: root });
   const { receiptFile, report } = await generate(target, dir, 1);
   const calls = [];
   const hub = createServer(async (req, res) => {
