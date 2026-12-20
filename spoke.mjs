@@ -22,6 +22,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -41,6 +42,7 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
+import { SEALED_BUNDLE_MAGIC, unsealBundle } from './bundle-crypto.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
 import { extractPreparedRejection, extractPreparedRejectionFromError, isFirstOnboardingHeldReceipt, preparedRecoveryHold, preparedRecoveryProduct, preparedUnlockFence, preparedVerifiedHold, preparedUnlockMarker, recoveryFingerprint, rolloutDiagnostics, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
@@ -135,6 +137,284 @@ function validSha256(value) {
   return typeof value === 'string' && sha256Regex.test(value) ? value : null;
 }
 
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+function extractHotPackageDigest(obj, kind = null) {
+  if (!isPlainObject(obj)) return null;
+  if (kind === 'overlay') return nonEmptyString(obj.overlayDigest);
+  if (kind === 'agent-pack') return nonEmptyString(obj.agentPackDigest);
+  if (kind === 'function') return nonEmptyString(obj.functionDigest);
+  return nonEmptyString(obj.overlayDigest)
+    ?? nonEmptyString(obj.agentPackDigest)
+    ?? nonEmptyString(obj.functionDigest)
+    ?? null;
+}
+
+function resolvePreservedHotPackageDigest(installation, priorOverlayDigest) {
+  if (!isPlainObject(installation)) return null;
+  const ov = nonEmptyString(installation.overlayDigest);
+  const pack = nonEmptyString(installation.agentPackDigest);
+  const fn = nonEmptyString(installation.functionDigest);
+  if (priorOverlayDigest && (priorOverlayDigest === ov || priorOverlayDigest === pack || priorOverlayDigest === fn)) {
+    return priorOverlayDigest;
+  }
+  return ov ?? pack ?? fn ?? null;
+}
+
+export function isSealedBundleBuffer(buf) {
+  if (!buf || buf.length < SEALED_BUNDLE_MAGIC.length) return false;
+  for (let i = 0; i < SEALED_BUNDLE_MAGIC.length; i += 1) {
+    if (buf[i] !== SEALED_BUNDLE_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+export function isSealedBundleFile(filePath) {
+  if (!filePath || !existsSync(filePath)) return false;
+  const fd = openSync(filePath, 'r');
+  try {
+    const magic = Buffer.alloc(SEALED_BUNDLE_MAGIC.length);
+    const bytesRead = readSync(fd, magic, 0, SEALED_BUNDLE_MAGIC.length, 0);
+    if (bytesRead < SEALED_BUNDLE_MAGIC.length) return false;
+    return isSealedBundleBuffer(magic);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function unsealStagedArtifact({
+  sealedPath,
+  workDir,
+  archiveDigest,
+  expectedPlaintextSha256 = null,
+  publisherPublicKeys = null,
+  decryptionPrivateKeyPem = null,
+  decryptionKek = null,
+  decryptionRecipientId = null,
+  expectedCustomer = undefined,
+  expectedProduct = undefined,
+}) {
+  if (!decryptionPrivateKeyPem && (decryptionKek === null || decryptionKek === undefined || decryptionKek === '')) {
+    throw new Error(
+      `Refusing sealed rollout: artifact ${archiveDigest} is sealed (mdn-sealed-bundle-v1) but no Spoke decryption key or KEK is configured`,
+    );
+  }
+  if (!publisherPublicKeys) {
+    throw new Error(
+      `Refusing sealed rollout: publisherPublicKeys is required to verify sealed bundle ${archiveDigest}`,
+    );
+  }
+  const sealedBytes = readFileSync(sealedPath);
+  const unsealed = unsealBundle(sealedBytes, {
+    publisherPublicKeys,
+    ...(decryptionPrivateKeyPem ? { recipientPrivateKeyPem: decryptionPrivateKeyPem } : {}),
+    ...(decryptionKek !== null && decryptionKek !== undefined && decryptionKek !== '' ? { kek: decryptionKek } : {}),
+    ...(decryptionRecipientId ? { recipientId: decryptionRecipientId } : {}),
+    ...(expectedCustomer !== undefined ? { expectedCustomer } : {}),
+    ...(expectedProduct !== undefined ? { expectedProduct } : {}),
+  });
+  const plaintextSha256 = unsealed.envelope.plaintextSha256;
+  if (expectedPlaintextSha256 && plaintextSha256 !== expectedPlaintextSha256) {
+    unsealed.plaintext.fill(0);
+    throw new Error(
+      `Sealed bundle plaintextSha256 mismatch: expected ${expectedPlaintextSha256}, got ${plaintextSha256}`,
+    );
+  }
+  const plaintextPath = join(workDir, `${plaintextSha256}.unsealed.tar.gz`);
+  try {
+    writeFileSync(plaintextPath, unsealed.plaintext, { mode: 0o600 });
+    chmodSync(plaintextPath, 0o600);
+  } finally {
+    unsealed.plaintext.fill(0);
+  }
+  return {
+    archivePath: plaintextPath,
+    adapterDigest: plaintextSha256,
+    plaintextSha256,
+    sealed: true,
+    bundleId: unsealed.envelope.bundleId,
+    recipientId: unsealed.recipientId,
+  };
+}
+
+function getLocalWallClockParts(nowMs, windowConfig) {
+  if (typeof windowConfig.timezone === 'string' && windowConfig.timezone.trim()) {
+    const dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: windowConfig.timezone.trim(),
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    const parts = Object.fromEntries(dtf.formatToParts(new Date(nowMs)).map(p => [p.type, p.value]));
+    const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const localDay = dayMap[parts.weekday];
+    const hour = Number(parts.hour) % 24;
+    const minute = Number(parts.minute);
+    if (localDay !== undefined && Number.isInteger(hour) && Number.isInteger(minute)) {
+      return { localDay, localMinutes: hour * 60 + minute };
+    }
+  }
+  const offset = Number(windowConfig.timezoneOffsetMinutes ?? 0) || 0;
+  const local = new Date(nowMs + offset * 60_000);
+  return {
+    localDay: local.getUTCDay(),
+    localMinutes: local.getUTCHours() * 60 + local.getUTCMinutes(),
+  };
+}
+
+export function isWithinLocalWindow(windowConfig, nowInput = new Date()) {
+  if (!isPlainObject(windowConfig)) return true;
+  const nowMs = nowInput instanceof Date ? nowInput.getTime() : Date.parse(nowInput);
+  if (Number.isNaN(nowMs)) return false;
+
+  // Absolute ISO start/end window (common for ad-hoc suppression/blackout windows)
+  if (windowConfig.startsAt || windowConfig.endsAt) {
+    const startsMs = windowConfig.startsAt ? Date.parse(windowConfig.startsAt) : -Infinity;
+    const endsMs = windowConfig.endsAt ? Date.parse(windowConfig.endsAt) : Infinity;
+    if (Number.isNaN(startsMs) || Number.isNaN(endsMs)) return false;
+    return nowMs >= startsMs && nowMs < endsMs;
+  }
+
+  if (!Array.isArray(windowConfig.daysOfWeek) || windowConfig.daysOfWeek.length === 0) {
+    return true;
+  }
+  const { localDay, localMinutes } = getLocalWallClockParts(nowMs, windowConfig);
+  const startTotal = (Number(windowConfig.startHour) || 0) * 60 + (Number(windowConfig.startMinute) || 0);
+  const endTotal = startTotal + (Number(windowConfig.durationMinutes) || 0);
+  const days = new Set(windowConfig.daysOfWeek.map(Number));
+
+  if (days.has(localDay) && localMinutes >= startTotal && localMinutes < Math.min(endTotal, 1440)) {
+    return true;
+  }
+  if (endTotal > 1440) {
+    const prevDay = (localDay + 6) % 7;
+    const wrappedEnd = endTotal - 1440;
+    if (days.has(prevDay) && localMinutes < wrappedEnd) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateLocalRolloutPolicy({
+  maintenanceWindow = null,
+  suppressionWindows = [],
+  migrationMode = 'maintenance',
+  now = new Date(),
+} = {}) {
+  const suppressions = Array.isArray(suppressionWindows) ? suppressionWindows : [];
+  for (const sw of suppressions) {
+    if (!isPlainObject(sw) || sw.active === false) continue;
+    if (isWithinLocalWindow(sw, now)) {
+      return {
+        allowed: false,
+        reason: `suppressed_by_local_window${sw.name ? `:${sw.name}` : ''}`,
+        window: sw,
+      };
+    }
+  }
+  if (isPlainObject(maintenanceWindow)) {
+    const requiresWindow = migrationMode === 'maintenance' || maintenanceWindow.enforceForAll === true;
+    if (requiresWindow && !isWithinLocalWindow(maintenanceWindow, now)) {
+      return {
+        allowed: false,
+        reason: 'outside_local_maintenance_window',
+        window: maintenanceWindow,
+      };
+    }
+  }
+  return { allowed: true, reason: 'permitted', window: null };
+}
+
+function resolveDesiredStateCachePath(config) {
+  if (typeof config.desiredStateCacheFile === 'string' && config.desiredStateCacheFile.trim()) {
+    return config.desiredStateCacheFile.trim();
+  }
+  if (config.offlineReconcile === true && config.receiptFile) {
+    return `${config.receiptFile}.desired-cache.json`;
+  }
+  return null;
+}
+
+function persistDesiredStateCache(config, { installationId, directive, hbBody = null, cachedAt }) {
+  const cachePath = resolveDesiredStateCachePath(config);
+  if (!cachePath) return;
+  try {
+    const existing = existsSync(cachePath) ? JSON.parse(readFileSync(cachePath, 'utf8')) : {};
+    const maintenanceWindow = directive?.maintenanceWindow
+      ?? hbBody?.maintenanceWindow
+      ?? config.maintenanceWindow
+      ?? existing.maintenanceWindow
+      ?? null;
+    const suppressionWindows = directive?.suppressionWindows
+      ?? hbBody?.suppressionWindows
+      ?? config.suppressionWindows
+      ?? existing.suppressionWindows
+      ?? [];
+    // Keep the last actionable desired directive (apply / apply_plan / rollback) if current tick is noop/blocked
+    // with matching digest, or overwrite when a fresh actionable directive arrives.
+    const isActionable = directive && ['apply', 'apply_plan', 'rollback'].includes(directive.action);
+    const cachedDirective = isActionable
+      ? cloneJson(directive)
+      : (directive?.action === 'noop' && directive?.archiveDigest
+        ? (existing.directive?.archiveDigest === directive.archiveDigest ? existing.directive : cloneJson(directive))
+        : (existing.directive ?? cloneJson(directive)));
+    writeJsonAtomic0600(cachePath, {
+      format: 'mdn-apollo-spoke-desired-cache-v1',
+      installationId,
+      cachedAt,
+      directive: cachedDirective ?? null,
+      lastDirectiveAction: directive?.action ?? null,
+      lastArchiveDigest: directive?.archiveDigest ?? existing.lastArchiveDigest ?? null,
+      maintenanceWindow,
+      suppressionWindows,
+    });
+  } catch {
+    // Non-fatal: cache persistence must never interrupt an online tick.
+  }
+}
+
+function findCachedArchiveFile(archiveCacheDir, digest) {
+  if (!archiveCacheDir || !digest) return null;
+  for (const suffix of ['.mdn-sealed', '.tar.gz']) {
+    const candidate = join(archiveCacheDir, `${digest}${suffix}`);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function findLocalAirgapBundle(localAirgapDir, installationId) {
+  if (!localAirgapDir || !existsSync(localAirgapDir)) return null;
+  const directManifest = join(localAirgapDir, 'bundle-manifest.json');
+  const candidates = existsSync(directManifest)
+    ? [localAirgapDir]
+    : readdirSync(localAirgapDir)
+      .sort()
+      .map(name => join(localAirgapDir, name))
+      .filter(p => existsSync(join(p, 'bundle-manifest.json')));
+
+  for (const dir of candidates) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(dir, 'bundle-manifest.json'), 'utf8'));
+      if (manifest?.format !== 'mdn-apollo-airgap-v1') continue;
+      if (manifest.installationId !== installationId) continue;
+      const sigPath = join(dir, 'release-signature.json');
+      const releaseSignature = existsSync(sigPath) ? JSON.parse(readFileSync(sigPath, 'utf8')) : null;
+      const sealedPath = join(dir, 'archive.mdn-sealed');
+      const tarPath = join(dir, 'archive.tar.gz');
+      const archivePath = existsSync(sealedPath) ? sealedPath : (existsSync(tarPath) ? tarPath : null);
+      if (!archivePath) continue;
+      return { bundleDir: dir, manifest, releaseSignature, archivePath };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function isFoundryRecoveryReceipt(receipt, kind) {
   return kind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' &&
     ['recovery_blocked', 'recovery_required', 'recovered'].includes(receipt.status);
@@ -188,7 +468,7 @@ function buildPersistedReceipt(
   prevReceipt,
   installation,
   activeState,
-  { lastVerifiedAt, healthStatus, checks, blockedReason, failedTargetDigest = undefined },
+  { lastVerifiedAt, healthStatus, checks, blockedReason, failedTargetDigest = undefined, lastResumeGeneration = undefined },
 ) {
   const doc = {
     ...(isPlainObject(prevReceipt) ? cloneJson(prevReceipt) : {}),
@@ -197,6 +477,11 @@ function buildPersistedReceipt(
   doc.solution = activeState.solution;
   doc.solutionVersion = activeState.solutionVersion;
   doc.digest = activeState.archiveDigest ?? null;
+  if (activeState.plaintextSha256) {
+    doc.plaintextSha256 = activeState.plaintextSha256;
+  } else if (activeState.plaintextSha256 === null) {
+    delete doc.plaintextSha256;
+  }
   if (activeState.ociImage) {
     doc.ociImage = activeState.ociImage;
   } else if (activeState.ociImage === null) {
@@ -269,6 +554,11 @@ function buildPersistedReceipt(
   } else if (typeof failedTargetDigest === 'string' && sha256Regex.test(failedTargetDigest)) {
     doc.failedTargetDigest = failedTargetDigest;
   }
+  if (Number.isInteger(lastResumeGeneration) && lastResumeGeneration >= 0) {
+    doc.lastResumeGeneration = lastResumeGeneration;
+  } else if (Number.isInteger(activeState.lastResumeGeneration) && activeState.lastResumeGeneration >= 0) {
+    doc.lastResumeGeneration = activeState.lastResumeGeneration;
+  }
   return doc;
 }
 
@@ -288,6 +578,10 @@ export function readLocalState(config) {
     const custom = config.readState();
     return {
       ...custom,
+      overlayDigest: extractHotPackageDigest(custom) ?? null,
+      lastResumeGeneration: Number.isInteger(custom.lastResumeGeneration) && custom.lastResumeGeneration >= 0
+        ? custom.lastResumeGeneration
+        : 0,
       lastVerifiedAt: custom.lastVerifiedAt !== undefined
         ? custom.lastVerifiedAt
         : (custom.healthStatus === 'healthy' ? undefined : null),
@@ -335,8 +629,13 @@ export function readLocalState(config) {
       ?? null,
     ontologyRelease: receipt.release ?? receipt.installation?.release ?? null,
     projectionFingerprint: receipt.projection ?? receipt.installation?.projection ?? null,
-    overlayDigest: receipt.overlayDigest ?? null,
-    overlayConfigDigest: receipt.overlayConfigDigest ?? null,
+    overlayDigest: extractHotPackageDigest(receipt)
+      ?? extractHotPackageDigest(receipt.installation)
+      ?? null,
+    overlayConfigDigest: nonEmptyString(receipt.overlayConfigDigest)
+      ?? nonEmptyString(receipt.installation?.overlayConfigDigest)
+      ?? null,
+    plaintextSha256: validSha256(receipt.plaintextSha256),
     components: receipt.components ?? null,
     active_candidate_digest: receipt.active_candidate_digest
       ?? receipt.installation?.active_candidate_digest
@@ -362,6 +661,9 @@ export function readLocalState(config) {
     checks: receipt.health?.checks ?? {},
     blockedReason,
     failedTargetDigest: validSha256(receipt.failedTargetDigest),
+    lastResumeGeneration: Number.isInteger(receipt.lastResumeGeneration) && receipt.lastResumeGeneration >= 0
+      ? receipt.lastResumeGeneration
+      : 0,
   };
 }
 
@@ -640,6 +942,19 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
   };
 }
 
+function verifyReleaseAttestationWithKeyring(envelope, publisherPublicKeys) {
+  if (isPlainObject(publisherPublicKeys)) {
+    const keyId = envelope?.signature?.keyId;
+    if (Array.isArray(publisherPublicKeys.revokedKeyIds) && keyId && publisherPublicKeys.revokedKeyIds.includes(keyId)) {
+      return { valid: false, reason: `revoked_key_id:${keyId}` };
+    }
+    if (isPlainObject(publisherPublicKeys.keys)) {
+      return verifyReleaseAttestation(envelope, publisherPublicKeys.keys);
+    }
+  }
+  return verifyReleaseAttestation(envelope, publisherPublicKeys);
+}
+
 function assertStepMatchesReleaseSignature(step, releaseSignature) {
   if (!releaseSignature) return;
   if (step.archiveDigest !== releaseSignature.archiveDigest) {
@@ -730,6 +1045,12 @@ async function pullAndVerifyArtifact({
   privateKeyPem,
   publisherPublicKeys,
   requirePublisherSignature,
+  decryptionPrivateKeyPem = null,
+  decryptionKek = null,
+  decryptionRecipientId = null,
+  expectedCustomer = undefined,
+  expectedProduct = undefined,
+  returnMeta = false,
   workDir,
   archiveCacheDir,
   now,
@@ -752,7 +1073,7 @@ async function pullAndVerifyArtifact({
     if (!publisherPublicKeys) {
       throw new Error('Refusing rollout: publisher signature required but no publisher public keys configured');
     }
-    const sigVerified = verifyReleaseAttestation(releaseSignature, publisherPublicKeys);
+    const sigVerified = verifyReleaseAttestationWithKeyring(releaseSignature, publisherPublicKeys);
     if (!sigVerified.valid) {
       throw new Error(`Refusing rollout: publisher signature invalid (${sigVerified.reason})`);
     }
@@ -773,33 +1094,69 @@ async function pullAndVerifyArtifact({
           ociImage,
         });
       }
-      return '';
+      return returnMeta
+        ? { archivePath: '', adapterDigest: archiveDigest, plaintextSha256: null, sealed: false }
+        : '';
     }
     throw new Error('Refusing rollout: Hub directive missing artifactPath and ociImage');
   }
 
-  const verifyDownloadedProvenance = async (filePath) => {
+  const verifyDownloadedProvenance = async (filePath, plaintextSha256 = null) => {
     const effectiveProv = extractEvolveProvenance(step) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
     if (!effectiveProv) return;
     const archiveManifestAttestation = await inspectReleaseArchiveProvenance(filePath, null);
     assertEvolveProvenanceDigestIntegrity({
       evolveProvenance: effectiveProv,
       archiveDigest,
+      plaintextSha256,
       ociImage: ociImage ?? null,
       archiveManifestAttestation,
     });
   };
 
+  const finalizeStagedFile = async (stagedPath, { sealedHint = false, expectedPlaintextSha256 = null } = {}) => {
+    const isSealed = Boolean(
+      sealedHint ||
+      step?.sealed === true ||
+      isSealedBundleFile(stagedPath) ||
+      (typeof artifactPath === 'string' && artifactPath.endsWith('.mdn-sealed')),
+    );
+    if (isSealed) {
+      const unsealed = unsealStagedArtifact({
+        sealedPath: stagedPath,
+        workDir,
+        archiveDigest,
+        expectedPlaintextSha256: expectedPlaintextSha256 ?? validSha256(step?.plaintextSha256) ?? null,
+        publisherPublicKeys,
+        decryptionPrivateKeyPem,
+        decryptionKek,
+        decryptionRecipientId,
+        expectedCustomer,
+        expectedProduct,
+      });
+      try {
+        await verifyDownloadedProvenance(unsealed.archivePath, unsealed.plaintextSha256);
+      } catch (err) {
+        rmSync(unsealed.archivePath, { force: true });
+        throw err;
+      }
+      return returnMeta ? unsealed : unsealed.archivePath;
+    }
+    await verifyDownloadedProvenance(stagedPath, null);
+    return returnMeta
+      ? { archivePath: stagedPath, adapterDigest: archiveDigest, plaintextSha256: null, sealed: false }
+      : stagedPath;
+  };
+
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
   if (step?.preferVerifiedCache && archiveCacheDir) {
-    const cached = join(archiveCacheDir, `${archiveDigest}.tar.gz`);
-    if (existsSync(cached)) {
+    const cached = findCachedArchiveFile(archiveCacheDir, archiveDigest);
+    if (cached) {
       const cachedSha = await fileSha256(cached);
       if (cachedSha === archiveDigest) {
         copyFileSync(cached, destPath);
         chmodSync(destPath, 0o600);
-        await verifyDownloadedProvenance(destPath);
-        return destPath;
+        return await finalizeStagedFile(destPath, { sealedHint: cached.endsWith('.mdn-sealed') });
       }
     }
   }
@@ -807,6 +1164,8 @@ async function pullAndVerifyArtifact({
   const MAX_REDIRECT_HOPS = 5;
   let currentUrl = `${baseUrl}${artifactPath}`;
   let dlRes = await spokeFetch(currentUrl, { headers, redirect: 'manual' });
+  let dlSealedHeader = dlRes.headers.get('x-apollo-sealed') === 'true';
+  let dlPlaintextHeader = validSha256(dlRes.headers.get('x-apollo-plaintext-sha256'));
   let hops = 0;
   while (dlRes.status >= 300 && dlRes.status < 400) {
     const location = dlRes.headers.get('location');
@@ -831,6 +1190,9 @@ async function pullAndVerifyArtifact({
     hops += 1;
     // Strip ALL x-apollo-* signed headers before following redirect URLs (S3/OSS/CDN).
     dlRes = await spokeFetch(currentUrl, { redirect: 'manual' });
+    if (dlRes.headers.get('x-apollo-sealed') === 'true') dlSealedHeader = true;
+    const hdrPt = validSha256(dlRes.headers.get('x-apollo-plaintext-sha256'));
+    if (hdrPt) dlPlaintextHeader = hdrPt;
   }
   if (!dlRes.ok) {
     const errText = await dlRes.text();
@@ -842,8 +1204,18 @@ async function pullAndVerifyArtifact({
     rmSync(destPath, { force: true });
     throw new Error(`Downloaded archive SHA-256 mismatch: expected ${archiveDigest}, got ${downloadedSha}`);
   }
+  const detectedSealed = Boolean(
+    dlSealedHeader ||
+    step?.sealed === true ||
+    isSealedBundleFile(destPath) ||
+    (typeof artifactPath === 'string' && artifactPath.endsWith('.mdn-sealed')),
+  );
+  let result;
   try {
-    await verifyDownloadedProvenance(destPath);
+    result = await finalizeStagedFile(destPath, {
+      sealedHint: detectedSealed,
+      expectedPlaintextSha256: dlPlaintextHeader ?? validSha256(step?.plaintextSha256) ?? null,
+    });
   } catch (err) {
     rmSync(destPath, { force: true });
     throw err;
@@ -851,15 +1223,17 @@ async function pullAndVerifyArtifact({
 
   if (archiveCacheDir) {
     mkdirSync(archiveCacheDir, { recursive: true, mode: 0o700 });
-    const cached = join(archiveCacheDir, `${archiveDigest}.tar.gz`);
+    // Store the verified delivered container bytes (never persist decrypted plaintext to long-lived cache).
+    const cacheSuffix = detectedSealed ? '.mdn-sealed' : '.tar.gz';
+    const cached = join(archiveCacheDir, `${archiveDigest}${cacheSuffix}`);
     if (!existsSync(cached)) {
-      const tmpCached = join(archiveCacheDir, `.tmp.${archiveDigest}.${process.pid}.${Date.now()}.tar.gz`);
+      const tmpCached = join(archiveCacheDir, `.tmp.${archiveDigest}.${process.pid}.${Date.now()}${cacheSuffix}`);
       copyFileSync(destPath, tmpCached);
       chmodSync(tmpCached, 0o600);
       renameSync(tmpCached, cached);
     }
   }
-  return destPath;
+  return result;
 }
 
 /**
@@ -868,9 +1242,13 @@ async function pullAndVerifyArtifact({
 export function pruneArchiveCache(archiveCacheDir, keepDigests = [], maxCachedArchives = 5) {
   if (!archiveCacheDir || !existsSync(archiveCacheDir)) return [];
   const cap = Math.max(2, Number(maxCachedArchives) || 5);
-  const keep = new Set(keepDigests.filter(Boolean).map(d => `${d}.tar.gz`));
+  const keep = new Set();
+  for (const d of keepDigests.filter(Boolean)) {
+    keep.add(`${d}.tar.gz`);
+    keep.add(`${d}.mdn-sealed`);
+  }
   const files = readdirSync(archiveCacheDir)
-    .filter(name => /^[a-f0-9]{64}\.tar\.gz$/.test(name))
+    .filter(name => /^[a-f0-9]{64}\.(?:tar\.gz|mdn-sealed)$/.test(name))
     .map(name => ({ name, path: join(archiveCacheDir, name), mtimeMs: statSync(join(archiveCacheDir, name)).mtimeMs }))
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   const removed = [];
@@ -970,6 +1348,379 @@ function startRolloutKeepalive({
   };
 }
 
+async function reconcileOfflineFromCache(config, {
+  state,
+  effectiveHealthStatus,
+  effectiveLastVerifiedAt,
+  effectiveChecks,
+  hubError,
+  now,
+}) {
+  const {
+    installationId,
+    customer,
+    target = installationId,
+    adapter,
+    publisherPublicKeys = null,
+    requirePublisherSignature = false,
+    archiveCacheDir = null,
+    decryptionPrivateKeyPem = null,
+    decryptionKek = null,
+    decryptionRecipientId = null,
+    localAirgapDir = null,
+  } = config;
+
+  const cachePath = resolveDesiredStateCachePath(config);
+  let cached = null;
+  if (cachePath && existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+      if (isPlainObject(parsed) && parsed.installationId === installationId) {
+        cached = parsed;
+      }
+    } catch {
+      cached = null;
+    }
+  }
+
+  const airgapCandidate = findLocalAirgapBundle(localAirgapDir, installationId);
+  if (!cached?.directive && !airgapCandidate) {
+    return null;
+  }
+
+  const nowDate = now();
+  const maintenanceWindow = config.maintenanceWindow ?? cached?.maintenanceWindow ?? null;
+  const suppressionWindows = [
+    ...(Array.isArray(cached?.suppressionWindows) ? cached.suppressionWindows : []),
+    ...(Array.isArray(config.suppressionWindows) ? config.suppressionWindows : []),
+  ];
+
+  // Build candidate rollout spec: prefer verified local airgap bundle if present, else cached Hub directive.
+  let source = 'desired_cache';
+  let targetDigest = null;
+  let productKind = 'solution';
+  let productName = state.solution;
+  let productVersion = state.solutionVersion;
+  let solutionName = state.solution;
+  let migrationMode = 'maintenance';
+  let releaseSignature = null;
+  let ociImage = null;
+  let evolveProvenance = null;
+  let sealedHint = false;
+  let expectedPlaintextSha256 = null;
+  let localArchivePath = null;
+
+  if (airgapCandidate) {
+    const { manifest, releaseSignature: agSig, archivePath } = airgapCandidate;
+    // Verify airgap manifest signature fail-closed when publisher keys are configured.
+    if (publisherPublicKeys || requirePublisherSignature) {
+      if (!publisherPublicKeys) {
+        throw new Error('Offline airgap reconciliation requires publisherPublicKeys');
+      }
+      const { signature, ...manifestPayload } = manifest;
+      if (!signature || signature.algorithm !== 'ed25519') {
+        throw new Error('Offline airgap bundle missing Ed25519 manifest signature');
+      }
+      const resolvedKey = typeof publisherPublicKeys === 'string'
+        ? publisherPublicKeys
+        : (isPlainObject(publisherPublicKeys.keys) ? publisherPublicKeys.keys[signature.keyId] : publisherPublicKeys[signature.keyId]);
+      if (!resolvedKey) {
+        throw new Error(`Offline airgap bundle signed by unknown publisher keyId: ${signature.keyId}`);
+      }
+      if (isPlainObject(publisherPublicKeys) && Array.isArray(publisherPublicKeys.revokedKeyIds) && publisherPublicKeys.revokedKeyIds.includes(signature.keyId)) {
+        throw new Error(`Offline airgap bundle signed by revoked publisher keyId: ${signature.keyId}`);
+      }
+      const { createPublicKey, verify: cryptoVerify } = await import('node:crypto');
+      const okSig = cryptoVerify(
+        null,
+        Buffer.from(canonicalJson(manifestPayload), 'utf8'),
+        createPublicKey(resolvedKey),
+        Buffer.from(signature.value, 'base64'),
+      );
+      if (!okSig) {
+        throw new Error('Offline airgap bundle manifest signature verification failed');
+      }
+    }
+    if (
+      manifest.expectedPreviousDigest &&
+      state.archiveDigest !== manifest.expectedPreviousDigest &&
+      state.archiveDigest !== manifest.archiveDigest
+    ) {
+      return {
+        action: 'offline_blocked',
+        offline: true,
+        reason: `expected_previous_digest_mismatch: expected ${manifest.expectedPreviousDigest}, got ${state.archiveDigest ?? 'none'}`,
+        archiveDigest: manifest.archiveDigest,
+        hubError: hubError.message,
+      };
+    }
+    source = 'local_airgap_bundle';
+    targetDigest = manifest.archiveDigest;
+    productKind = manifest.productKind ?? agSig?.kind ?? 'solution';
+    productName = manifest.productName ?? agSig?.solution ?? manifest.solution;
+    productVersion = manifest.solutionVersion ?? agSig?.solutionVersion ?? state.solutionVersion;
+    solutionName = manifest.solution ?? state.solution;
+    migrationMode = manifest.migrationMode ?? agSig?.migration?.mode ?? spokeDefaultMigrationMode(productKind);
+    releaseSignature = agSig;
+    ociImage = manifest.ociImage ?? agSig?.ociImage ?? null;
+    evolveProvenance = manifest.evolve_provenance ?? agSig?.evolve_provenance ?? null;
+    sealedHint = Boolean(manifest.sealed || archivePath.endsWith('.mdn-sealed'));
+    expectedPlaintextSha256 = validSha256(manifest.plaintextSha256);
+    localArchivePath = archivePath;
+  } else {
+    const dir = cached.directive;
+    if (!dir || !validSha256(dir.archiveDigest)) {
+      return {
+        action: 'offline_noop',
+        offline: true,
+        reason: 'no_cached_target_digest',
+        hubError: hubError.message,
+      };
+    }
+    targetDigest = dir.archiveDigest;
+    productKind = dir.kind ?? 'solution';
+    productName = dir.product ?? dir.solution ?? state.solution;
+    productVersion = dir.productVersion ?? dir.solutionVersion ?? state.solutionVersion;
+    solutionName = dir.solution ?? state.solution;
+    migrationMode = dir.migrationMode ?? spokeDefaultMigrationMode(productKind);
+    releaseSignature = dir.releaseSignature ?? null;
+    ociImage = dir.ociImage ?? releaseSignature?.ociImage ?? null;
+    evolveProvenance = extractEvolveProvenance(dir) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
+    sealedHint = Boolean(dir.sealed);
+    expectedPlaintextSha256 = validSha256(dir.plaintextSha256);
+  }
+
+  const isHotSmall = isHotSmallPackageKind(productKind);
+  const currentComparableDigest = isHotSmall ? state.overlayDigest : state.archiveDigest;
+  const hasDigestDrift = Boolean(targetDigest && currentComparableDigest !== targetDigest);
+  const needsSelfHeal = Boolean(
+    targetDigest && (effectiveHealthStatus === 'unhealthy' || effectiveHealthStatus === 'degraded'),
+  );
+
+  if (!hasDigestDrift && !needsSelfHeal) {
+    return {
+      action: 'offline_noop',
+      offline: true,
+      source,
+      reason: 'in_sync',
+      archiveDigest: targetDigest,
+      hubError: hubError.message,
+    };
+  }
+
+  if (state.failedTargetDigest && state.failedTargetDigest === targetDigest) {
+    return {
+      action: 'offline_blocked',
+      offline: true,
+      source,
+      reason: 'circuit_breaker_failed_target_digest',
+      archiveDigest: targetDigest,
+      hubError: hubError.message,
+    };
+  }
+
+  const policy = evaluateLocalRolloutPolicy({
+    maintenanceWindow,
+    suppressionWindows,
+    migrationMode,
+    now: nowDate,
+  });
+  if (!policy.allowed) {
+    return {
+      action: 'offline_deferred',
+      offline: true,
+      source,
+      reason: policy.reason,
+      archiveDigest: targetDigest,
+      hubError: hubError.message,
+    };
+  }
+
+  if (!adapter || !isAbsolute(adapter)) {
+    throw new Error('Offline reconciliation requires an absolute path to rollout adapter');
+  }
+
+  const stepSpec = {
+    product: productName,
+    kind: productKind,
+    toVersion: productVersion,
+    archiveDigest: targetDigest,
+    migrationMode,
+    ociImage,
+    evolve_provenance: evolveProvenance,
+  };
+  if (releaseSignature) {
+    assertStepMatchesReleaseSignature(stepSpec, releaseSignature);
+  }
+  if (publisherPublicKeys || requirePublisherSignature) {
+    if (!releaseSignature) {
+      throw new Error('Offline reconciliation refused: missing publisher Ed25519 release signature');
+    }
+    if (!publisherPublicKeys) {
+      throw new Error('Offline reconciliation refused: publisherPublicKeys not configured');
+    }
+    const sigCheck = verifyReleaseAttestationWithKeyring(releaseSignature, publisherPublicKeys);
+    if (!sigCheck.valid) {
+      throw new Error(`Offline reconciliation refused: publisher signature invalid (${sigCheck.reason})`);
+    }
+    if (sigCheck.archiveDigest !== targetDigest) {
+      throw new Error(`Offline reconciliation refused: release signature digest mismatch`);
+    }
+  }
+
+  const candidateArchive = localArchivePath ?? findCachedArchiveFile(archiveCacheDir, targetDigest);
+  if (!candidateArchive && !ociImage) {
+    return {
+      action: 'offline_blocked',
+      offline: true,
+      source,
+      reason: 'cached_archive_unavailable',
+      archiveDigest: targetDigest,
+      hubError: hubError.message,
+    };
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-offline-'));
+  try {
+    let adapterArchivePath = '';
+    let adapterDigest = targetDigest;
+    let plaintextSha256 = null;
+
+    if (candidateArchive) {
+      const actualSha = await fileSha256(candidateArchive);
+      if (actualSha !== targetDigest) {
+        throw new Error(`Offline cached archive SHA-256 mismatch: expected ${targetDigest}, got ${actualSha}`);
+      }
+      const isSealed = Boolean(sealedHint || isSealedBundleFile(candidateArchive) || candidateArchive.endsWith('.mdn-sealed'));
+      if (isSealed) {
+        const unsealed = unsealStagedArtifact({
+          sealedPath: candidateArchive,
+          workDir,
+          archiveDigest: targetDigest,
+          expectedPlaintextSha256,
+          publisherPublicKeys,
+          decryptionPrivateKeyPem,
+          decryptionKek,
+          decryptionRecipientId,
+          expectedCustomer: customer,
+          expectedProduct: productName,
+        });
+        adapterArchivePath = unsealed.archivePath;
+        adapterDigest = unsealed.adapterDigest;
+        plaintextSha256 = unsealed.plaintextSha256;
+      } else {
+        const stagedCopy = join(workDir, `${targetDigest}.tar.gz`);
+        copyFileSync(candidateArchive, stagedCopy);
+        chmodSync(stagedCopy, 0o600);
+        adapterArchivePath = stagedCopy;
+      }
+      if (evolveProvenance) {
+        const archiveManifestAttestation = await inspectReleaseArchiveProvenance(adapterArchivePath, null);
+        assertEvolveProvenanceDigestIntegrity({
+          evolveProvenance,
+          archiveDigest: targetDigest,
+          plaintextSha256,
+          ociImage,
+          archiveManifestAttestation,
+        });
+      }
+    }
+
+    const out = await runAdapterAsync(
+      adapter,
+      ['apply', target, adapterDigest, adapterArchivePath],
+      buildAdapterEnv({
+        migrationMode,
+        productName,
+        productVersion,
+        productKind,
+        ociImage,
+        evolveProvenance,
+        isRollback: false,
+      }),
+      resolveAdapterTimeoutMs(config),
+    );
+    const receipt = JSON.parse(out);
+    if (receipt.target !== target || (receipt.digest !== adapterDigest && receipt.digest !== targetDigest)) {
+      throw new Error(`Offline adapter receipt mismatch for ${productName}@${productVersion}`);
+    }
+
+    const updatedComponents = isPlainObject(state.components) ? cloneJson(state.components) : {};
+    updatedComponents[productName] = {
+      version: productVersion,
+      archiveDigest: targetDigest,
+      kind: productKind,
+      ...(ociImage ? { ociImage } : {}),
+    };
+    mergeComponentsFromReceipt(updatedComponents, receipt);
+
+    const appliedState = {
+      solution: solutionName,
+      solutionVersion: isHotSmall ? state.solutionVersion : productVersion,
+      archiveDigest: isHotSmall ? (state.archiveDigest ?? targetDigest) : targetDigest,
+      plaintextSha256: isHotSmall ? (state.plaintextSha256 ?? null) : (plaintextSha256 ?? null),
+      ociImage: isHotSmall ? (state.ociImage ?? null) : (ociImage ?? receipt?.installation?.ociImage ?? null),
+      foundryVersion: updatedComponents['mdn-foundry']?.version ?? receipt?.installation?.foundry?.version ?? state.foundryVersion ?? null,
+      ontologyRelease: receipt?.installation?.release ?? state.ontologyRelease ?? null,
+      projectionFingerprint: receipt?.installation?.projection ?? state.projectionFingerprint ?? null,
+      overlayDigest: isHotSmall
+        ? (extractHotPackageDigest(receipt?.installation, productKind) ?? targetDigest)
+        : (resolvePreservedHotPackageDigest(receipt?.installation, state.overlayDigest) ?? state.overlayDigest ?? null),
+      overlayConfigDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null,
+      active_candidate_digest: receipt?.installation?.active_candidate_digest ?? evolveProvenance?.candidate_digest ?? state.active_candidate_digest ?? null,
+      active_proposal_id: receipt?.installation?.active_proposal_id ?? evolveProvenance?.proposal_id ?? state.active_proposal_id ?? null,
+      active_eval_run_id: receipt?.installation?.active_eval_run_id ?? evolveProvenance?.eval_run_id ?? state.active_eval_run_id ?? null,
+      evolve_provenance: evolveProvenance ?? state.evolve_provenance ?? null,
+      components: updatedComponents,
+      lastResumeGeneration: state.lastResumeGeneration ?? 0,
+    };
+
+    const postProbe = await runConfiguredProbes(config, {
+      ...state,
+      archiveDigest: appliedState.archiveDigest,
+      ontologyRelease: appliedState.ontologyRelease,
+      active_candidate_digest: appliedState.active_candidate_digest,
+      lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+    }, now);
+    const probeOk = postProbe ? postProbe.ok : true;
+    const postHealthStatus = probeOk ? 'healthy' : 'unhealthy';
+    const postVerifiedAt = probeOk ? (postProbe?.lastVerifiedAt ?? now().toISOString()) : (effectiveLastVerifiedAt ?? null);
+    const postBlockedReason = probeOk ? null : (postProbe?.blockedReason ?? 'offline_probe_failed');
+    const postChecks = {
+      ...(postProbe?.checks ?? { adapterApplyVerified: true }),
+      offlineReconcile: { source, reason: hasDigestDrift ? 'offline_drift_reconciled' : 'offline_self_heal', at: now().toISOString() },
+    };
+
+    if (config.receiptFile) {
+      const prevRec = existsSync(config.receiptFile) ? JSON.parse(readFileSync(config.receiptFile, 'utf8')) : {};
+      writeJsonAtomic0600(
+        config.receiptFile,
+        buildPersistedReceipt(prevRec, receipt.installation ?? {}, appliedState, {
+          lastVerifiedAt: postVerifiedAt,
+          healthStatus: postHealthStatus,
+          checks: postChecks,
+          blockedReason: postBlockedReason,
+          failedTargetDigest: probeOk ? null : targetDigest,
+          lastResumeGeneration: state.lastResumeGeneration ?? 0,
+        }),
+      );
+    }
+
+    return {
+      action: probeOk ? 'offline_applied' : 'offline_failed',
+      offline: true,
+      source,
+      reason: hasDigestDrift ? 'offline_drift_reconciled' : 'offline_self_heal',
+      archiveDigest: targetDigest,
+      receipt,
+      probe: postProbe,
+      hubError: hubError.message,
+    };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 export async function reconcileOnce(config) {
   const {
     hubUrl,
@@ -982,6 +1733,10 @@ export async function reconcileOnce(config) {
     publisherPublicKeys = null,
     requirePublisherSignature = false,
     rollbackOnFailure = false,
+    allowIrreversibleRollback: configAllowIrreversibleRollback = false,
+    decryptionPrivateKeyPem = null,
+    decryptionKek = null,
+    decryptionRecipientId = null,
     archiveCacheDir = null,
     maxCachedArchives = 5,
     keyId = 'spoke-default',
@@ -1045,6 +1800,7 @@ export async function reconcileOnce(config) {
     solution: state.solution,
     solutionVersion: state.solutionVersion,
     archiveDigest: state.archiveDigest,
+    ociImage: state.ociImage ?? undefined,
     foundryVersion: state.foundryVersion,
     ontologyRelease: state.ontologyRelease,
     projectionFingerprint: state.projectionFingerprint,
@@ -1064,20 +1820,80 @@ export async function reconcileOnce(config) {
     keyId,
   });
 
-  const hbRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(initialReport),
-  });
-  const hbBody = await hbRes.json();
-  if (!hbRes.ok) {
-    throw new Error(`Hub heartbeat failed (${hbRes.status}): ${hbBody.error ?? 'unknown'}`);
+  const offlineAutonomyEnabled = Boolean(
+    config.offlineReconcile === true ||
+    config.desiredStateCacheFile ||
+    config.localAirgapDir,
+  );
+  let hbRes;
+  let hbBody;
+  try {
+    hbRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(initialReport),
+    });
+    hbBody = await hbRes.json();
+    if (!hbRes.ok) {
+      const err = new Error(`Hub heartbeat failed (${hbRes.status}): ${hbBody.error ?? 'unknown'}`);
+      err.statusCode = hbRes.status;
+      throw err;
+    }
+  } catch (hubErr) {
+    const isUnreachableOr5xx = !hubErr.statusCode || hubErr.statusCode >= 500;
+    if (offlineAutonomyEnabled && !recoveryHold && isUnreachableOr5xx) {
+      const offlineResult = await reconcileOfflineFromCache(config, {
+        state,
+        effectiveHealthStatus,
+        effectiveLastVerifiedAt,
+        effectiveChecks,
+        hubError: hubErr,
+        now,
+      });
+      if (offlineResult) return offlineResult;
+    }
+    throw hubErr;
   }
 
   const directive = hbBody.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
+  }
+
+  // Persist last verified Hub directive & local window policy for autonomous offline reconciliation.
+  if (offlineAutonomyEnabled) {
+    persistDesiredStateCache(config, { installationId, directive, hbBody, cachedAt: heartbeatAt });
+  }
+
+  // Hub resume() circuit-breaker unlock protocol: clear local failedTargetDigest whenever Hub advances
+  // `resumeGeneration` past our persisted `lastResumeGeneration` (or explicitly clears our failed target).
+  const dirResumeGen = Number.isInteger(directive.resumeGeneration) && directive.resumeGeneration >= 0
+    ? directive.resumeGeneration
+    : null;
+  const dirClearedFailed = validSha256(directive.clearedFailedTargetDigest);
+  const currentResumeGen = Number.isInteger(state.lastResumeGeneration) && state.lastResumeGeneration >= 0
+    ? state.lastResumeGeneration
+    : 0;
+  const shouldUnlockCircuitBreaker = Boolean(
+    (dirResumeGen !== null && dirResumeGen > currentResumeGen) ||
+    (dirClearedFailed && state.failedTargetDigest && dirClearedFailed === state.failedTargetDigest),
+  );
+  if (shouldUnlockCircuitBreaker) {
+    state.failedTargetDigest = null;
+    state.lastResumeGeneration = Math.max(currentResumeGen, dirResumeGen ?? currentResumeGen);
+    if (config.receiptFile && existsSync(config.receiptFile)) {
+      try {
+        const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+        if (isPlainObject(prevRec)) {
+          delete prevRec.failedTargetDigest;
+          prevRec.lastResumeGeneration = state.lastResumeGeneration;
+          writeJsonAtomic0600(config.receiptFile, prevRec);
+        }
+      } catch {
+        // Non-fatal: in-memory state already cleared for this tick.
+      }
+    }
   }
 
   // Handle Hub-issued `recalled` quarantine directives explicitly (never silently treat as noop).
@@ -1122,6 +1938,7 @@ export async function reconcileOnce(config) {
           solution: state.solution,
           solutionVersion: state.solutionVersion,
           archiveDigest: state.archiveDigest,
+          ociImage: state.ociImage ?? undefined,
           foundryVersion: state.foundryVersion,
           ontologyRelease: state.ontologyRelease,
           projectionFingerprint: state.projectionFingerprint,
@@ -1175,6 +1992,91 @@ export async function reconcileOnce(config) {
     return { action: directive.action ?? 'noop', reason: directive.reason ?? 'none', report: initialReport, directive };
   }
 
+  // Irreversible recall rollback guard: NEVER bypass irreversible_migration_blocked just because
+  // `isRollbackDirective` is true when the running release's migration is marked `reversible: false`,
+  // unless an explicit operator force override is passed.
+  const allowIrreversibleRollback = Boolean(
+    directive.forceIrreversibleRollback === true ||
+    directive.allowIrreversibleRollback === true ||
+    configAllowIrreversibleRollback === true,
+  );
+  const directiveIrreversible =
+    directive.reversible === false ||
+    directive.releaseSignature?.migration?.reversible === false;
+  if (isRollbackDirective && directiveIrreversible && !allowIrreversibleRollback) {
+    const irrevProduct = directive.product ?? directive.solution ?? state.solution ?? 'solution';
+    const irrevBlocked = truncateChars(
+      `irreversible_migration_blocked: refusing recall rollback for irreversible migration (${irrevProduct}); manual/forward remediation or explicit force override required`,
+      480,
+    );
+    const irrevChecks = {
+      ...effectiveChecks,
+      rollback: {
+        enabled: false,
+        status: 'irreversible_rollback_refused',
+        irreversibleProducts: [irrevProduct],
+        reason: 'irreversible_migration_requires_manual_remediation',
+      },
+    };
+    if (config.receiptFile && existsSync(config.receiptFile)) {
+      try {
+        const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+        writeJsonAtomic0600(config.receiptFile, {
+          ...prevRec,
+          health: {
+            ...(isPlainObject(prevRec.health) ? prevRec.health : {}),
+            status: 'unhealthy',
+            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+            checks: irrevChecks,
+          },
+          blockedReason: irrevBlocked,
+          lastResumeGeneration: state.lastResumeGeneration ?? 0,
+        });
+      } catch {
+        // Ignore receipt persistence failure during irreversible rollback refusal
+      }
+    }
+    const irrevTime = advanceClock(now().getTime());
+    const irrevReport = buildFleetReport({
+      installationId,
+      customer,
+      stage,
+      solution: state.solution,
+      solutionVersion: state.solutionVersion,
+      archiveDigest: state.archiveDigest,
+      ociImage: state.ociImage ?? undefined,
+      foundryVersion: state.foundryVersion,
+      ontologyRelease: state.ontologyRelease,
+      projectionFingerprint: state.projectionFingerprint,
+      overlayDigest: state.overlayDigest ?? undefined,
+      overlayConfigDigest: state.overlayConfigDigest ?? undefined,
+      components: state.components ?? undefined,
+      active_candidate_digest: state.active_candidate_digest ?? null,
+      active_proposal_id: state.active_proposal_id ?? null,
+      active_eval_run_id: state.active_eval_run_id ?? null,
+      evolve_provenance: state.evolve_provenance ?? null,
+      healthStatus: 'unhealthy',
+      checks: irrevChecks,
+      blockedReason: irrevBlocked,
+      reportedAt: irrevTime.toISOString(),
+      lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+      privateKeyPem,
+      keyId,
+    });
+    await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(irrevReport),
+    }).catch(() => {});
+    return {
+      action: 'blocked',
+      reason: 'irreversible_migration_blocked',
+      archiveDigest: directive.archiveDigest ?? null,
+      report: irrevReport,
+      directive,
+    };
+  }
+
   // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
   if (!isRollbackDirective && state.failedTargetDigest && directive.archiveDigest && state.failedTargetDigest === directive.archiveDigest) {
     const cbBlocked = truncateChars(
@@ -1191,6 +2093,7 @@ export async function reconcileOnce(config) {
         solution: state.solution,
         solutionVersion: state.solutionVersion,
         archiveDigest: state.archiveDigest,
+        ociImage: state.ociImage ?? undefined,
         foundryVersion: state.foundryVersion,
         ontologyRelease: state.ontologyRelease,
         projectionFingerprint: state.projectionFingerprint,
@@ -1251,6 +2154,8 @@ export async function reconcileOnce(config) {
       archiveDigest: directive.archiveDigest,
       artifactPath: directive.artifactPath ?? null,
       ociImage: directive.ociImage ?? null,
+      sealed: Boolean(directive.sealed),
+      plaintextSha256: validSha256(directive.plaintextSha256),
       migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
       reversible: directive.reversible,
       preferVerifiedCache: isRollbackDirective,
@@ -1277,6 +2182,7 @@ export async function reconcileOnce(config) {
       solution: state.solution,
       solutionVersion: state.solutionVersion,
       archiveDigest: state.archiveDigest,
+      ociImage: state.ociImage ?? undefined,
       foundryVersion: state.foundryVersion,
       ontologyRelease: state.ontologyRelease,
       projectionFingerprint: state.projectionFingerprint,
@@ -1318,7 +2224,7 @@ export async function reconcileOnce(config) {
           ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
           evolve_provenance: rawStepProv ?? sigProv ?? null,
         };
-        const archivePath = await pullAndVerifyArtifact({
+        const staged = await pullAndVerifyArtifact({
           baseUrl,
           installationId,
           step: {
@@ -1328,15 +2234,29 @@ export async function reconcileOnce(config) {
           archiveDigest: normalizedStep.archiveDigest,
           artifactPath: normalizedStep.artifactPath,
           ociImage: normalizedStep.ociImage,
+          sealed: Boolean(normalizedStep.sealed),
+          plaintextSha256: validSha256(normalizedStep.plaintextSha256),
           releaseSignature: normalizedStep.releaseSignature,
           privateKeyPem,
           publisherPublicKeys,
           requirePublisherSignature,
+          decryptionPrivateKeyPem,
+          decryptionKek,
+          decryptionRecipientId,
+          expectedCustomer: customer,
+          expectedProduct: normalizedStep.product,
+          returnMeta: true,
           workDir,
           archiveCacheDir,
           now,
         });
-        stagedSteps.push({ ...normalizedStep, archivePath });
+        stagedSteps.push({
+          ...normalizedStep,
+          archivePath: staged.archivePath,
+          adapterDigest: staged.adapterDigest ?? normalizedStep.archiveDigest,
+          plaintextSha256: staged.plaintextSha256 ?? null,
+          sealed: Boolean(staged.sealed),
+        });
       }
     } catch (pullErr) {
       await stopKeepalive();
@@ -1350,6 +2270,7 @@ export async function reconcileOnce(config) {
           solution: state.solution,
           solutionVersion: state.solutionVersion,
           archiveDigest: state.archiveDigest,
+          ociImage: state.ociImage ?? undefined,
           foundryVersion: state.foundryVersion,
           ontologyRelease: state.ontologyRelease,
           projectionFingerprint: state.projectionFingerprint,
@@ -1415,7 +2336,12 @@ export async function reconcileOnce(config) {
         const activeSol = currentLiveMain?.solution ?? state.solution;
         const activeVer = currentLiveMain?.version ?? state.solutionVersion;
         const activeDigest = currentLiveMain?.archiveDigest ?? state.archiveDigest ?? null;
-        const activeOci = currentLiveMain?.ociImage ?? state.ociImage ?? null;
+        const activePlaintextSha256 = currentLiveMain
+          ? (currentLiveMain.plaintextSha256 ?? null)
+          : (state.plaintextSha256 ?? null);
+        const activeOci = currentLiveMain
+          ? (currentLiveMain.ociImage ?? null)
+          : (state.ociImage ?? null);
         const instObj = isPlainObject(currentLiveMain?.receipt?.installation)
           ? currentLiveMain.receipt.installation
           : (isPlainObject(lastReceipt?.installation) ? lastReceipt.installation : {});
@@ -1430,6 +2356,7 @@ export async function reconcileOnce(config) {
           solution: activeSol,
           solutionVersion: activeVer,
           archiveDigest: activeDigest,
+          plaintextSha256: activePlaintextSha256,
           ociImage: activeOci,
           foundryVersion: activeFoundry,
           ontologyRelease: instObj?.release ?? state.ontologyRelease ?? null,
@@ -1449,6 +2376,7 @@ export async function reconcileOnce(config) {
             ? (currentLiveMain.evolve_provenance ?? null)
             : (currentLiveOverlay?.evolve_provenance ?? state.evolve_provenance ?? null),
           components: activeComponentsObj,
+          lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
         writeJsonAtomic0600(
           config.receiptFile,
@@ -1457,6 +2385,7 @@ export async function reconcileOnce(config) {
             healthStatus: 'unhealthy',
             checks: undefined,
             blockedReason,
+            lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
       } catch {
@@ -1468,15 +2397,23 @@ export async function reconcileOnce(config) {
       for (const step of stagedSteps) {
         const stepKind = step.kind ?? 'solution';
         const mutatesMain = stepMutatesMainSolution(step, directive, state, isHotSmallPackage);
-        const mutatesOverlay = stepKind === 'overlay';
+        const mutatesOverlay = isHotSmallPackageKind(stepKind);
         const hadPriorComponent = Object.prototype.hasOwnProperty.call(updatedComponents, step.product);
         const priorComponent = hadPriorComponent ? cloneJson(updatedComponents[step.product]) : null;
         const priorCompDigest = isPlainObject(priorComponent)
           ? validSha256(priorComponent.archiveDigest ?? priorComponent.digest)
           : null;
+        const stateOverlayDigest = validSha256(state.overlayDigest);
+        const stateOverlayOwnedByOther = Boolean(
+          stateOverlayDigest && Object.entries(updatedComponents).some(
+            ([prod, comp]) => prod !== step.product
+              && isPlainObject(comp)
+              && validSha256(comp.archiveDigest ?? comp.digest) === stateOverlayDigest,
+          ),
+        );
         const priorArchiveDigest = mutatesMain
           ? (priorCompDigest ?? validSha256(state.archiveDigest))
-          : (priorCompDigest ?? (mutatesOverlay ? validSha256(state.overlayDigest) : null));
+          : (priorCompDigest ?? (mutatesOverlay && !stateOverlayOwnedByOther ? stateOverlayDigest : null));
         const priorVersion = (isPlainObject(priorComponent) && typeof priorComponent.version === 'string'
           ? priorComponent.version
           : null)
@@ -1542,9 +2479,10 @@ export async function reconcileOnce(config) {
         };
         touchedSteps.push(stepRecord);
 
+        const stepAdapterDigest = step.adapterDigest ?? step.archiveDigest;
         const out = await runAdapterAsync(
           adapter,
-          ['apply', target, step.archiveDigest, step.archivePath],
+          ['apply', target, stepAdapterDigest, step.archivePath],
           buildAdapterEnv({
             migrationMode: step.migrationMode ?? spokeDefaultMigrationMode(stepKind),
             productName: step.product,
@@ -1557,7 +2495,7 @@ export async function reconcileOnce(config) {
           adapterTimeoutMs,
         );
         const receipt = JSON.parse(out);
-        if (receipt.target !== target || receipt.digest !== step.archiveDigest) {
+        if (receipt.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
         if (stepKind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' && receipt.status !== 'verified') {
@@ -1620,7 +2558,8 @@ export async function reconcileOnce(config) {
             solution: directive.solution ?? state.solution,
             version: step.toVersion,
             archiveDigest: step.archiveDigest,
-            ociImage: stepResolvedOci ?? state.ociImage ?? null,
+            plaintextSha256: step.plaintextSha256 ?? null,
+            ociImage: stepResolvedOci ?? null,
             active_candidate_digest: resolvedStepCandidateDigest,
             active_proposal_id: resolvedStepProposalId,
             active_eval_run_id: resolvedStepEvalRunId,
@@ -1630,8 +2569,11 @@ export async function reconcileOnce(config) {
         }
         if (mutatesOverlay) {
           liveOverlay = {
-            digest: receipt?.installation?.overlayDigest ?? step.archiveDigest,
-            configDigest: receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+            digest: extractHotPackageDigest(receipt?.installation, stepKind) ?? step.archiveDigest,
+            configDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest)
+              ?? liveOverlay?.configDigest
+              ?? state.overlayConfigDigest
+              ?? null,
             active_candidate_digest: resolvedStepCandidateDigest,
             active_proposal_id: resolvedStepProposalId,
             active_eval_run_id: resolvedStepEvalRunId,
@@ -1651,16 +2593,20 @@ export async function reconcileOnce(config) {
       const reportedArchiveDigest = isHotSmallPackage
         ? (state.archiveDigest ?? finalReceipt?.installation?.digest ?? directive.archiveDigest)
         : directive.archiveDigest;
+      const reportedPlaintextSha256 = liveMain
+        ? (liveMain.plaintextSha256 ?? null)
+        : (state.plaintextSha256 ?? null);
       const reportedSolutionVersion = isHotSmallPackage
         ? (state.solutionVersion ?? directive.solutionVersion)
         : directive.solutionVersion;
-      const reportedOciImage = liveMain?.ociImage
-        ?? finalReceipt?.installation?.ociImage
-        ?? state.ociImage
-        ?? null;
-      const reportedOverlayDigest = finalReceipt?.installation?.overlayDigest
-        ?? (directive.kind === 'overlay' ? directive.archiveDigest : state.overlayDigest ?? null);
-      const reportedOverlayConfigDigest = finalReceipt?.installation?.overlayConfigDigest
+      const reportedOciImage = liveMain
+        ? (liveMain.ociImage ?? null)
+        : (finalReceipt?.installation?.ociImage ?? state.ociImage ?? null);
+      const reportedOverlayDigest = liveOverlay?.digest
+        ?? resolvePreservedHotPackageDigest(finalReceipt?.installation, state.overlayDigest)
+        ?? (isHotSmallPackage ? directive.archiveDigest : state.overlayDigest ?? null);
+      const reportedOverlayConfigDigest = liveOverlay?.configDigest
+        ?? nonEmptyString(finalReceipt?.installation?.overlayConfigDigest)
         ?? state.overlayConfigDigest ?? null;
       const mergedComponents = cloneJson(updatedComponents);
       mergeComponentsFromReceipt(mergedComponents, finalReceipt);
@@ -1711,6 +2657,7 @@ export async function reconcileOnce(config) {
         solution: directive.solution,
         solutionVersion: reportedSolutionVersion,
         archiveDigest: reportedArchiveDigest,
+        plaintextSha256: reportedPlaintextSha256,
         ociImage: reportedOciImage,
         foundryVersion: postFoundryVersion,
         ontologyRelease: postOntologyRelease,
@@ -1723,6 +2670,7 @@ export async function reconcileOnce(config) {
         evolve_provenance: reportedEvolveProvenance,
         components: mergedComponents,
         installation: finalReceipt?.installation ?? {},
+        lastResumeGeneration: state.lastResumeGeneration ?? 0,
       };
       allStepsApplied = true;
 
@@ -1736,6 +2684,7 @@ export async function reconcileOnce(config) {
             healthStatus: 'unknown',
             checks: undefined,
             blockedReason: null,
+            lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
       }
@@ -1771,6 +2720,7 @@ export async function reconcileOnce(config) {
             checks: verifiedChecks,
             blockedReason: null,
             failedTargetDigest: null,
+            lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
       }
@@ -1782,6 +2732,7 @@ export async function reconcileOnce(config) {
         solution: appliedState.solution,
         solutionVersion: appliedState.solutionVersion,
         archiveDigest: appliedState.archiveDigest,
+        ociImage: appliedState.ociImage ?? undefined,
         foundryVersion: appliedState.foundryVersion,
         ontologyRelease: appliedState.ontologyRelease,
         projectionFingerprint: appliedState.projectionFingerprint,
@@ -1856,9 +2807,9 @@ export async function reconcileOnce(config) {
           }
 
           const priorArchive = archiveCacheDir && priorDigest
-            ? join(archiveCacheDir, `${priorDigest}.tar.gz`)
+            ? findCachedArchiveFile(archiveCacheDir, priorDigest)
             : null;
-          const priorArchiveExists = Boolean(archiveCacheDir && priorDigest && priorArchive && existsSync(priorArchive));
+          const priorArchiveExists = Boolean(priorArchive && existsSync(priorArchive));
           let hasPriorArchive = false;
           let corruptedArchive = false;
           if (priorArchiveExists) {
@@ -1908,9 +2859,28 @@ export async function reconcileOnce(config) {
           }
 
           try {
+            let rbArchivePath = hasPriorArchive ? priorArchive : '';
+            let rbAdapterDigest = priorDigest;
+            let rbPlaintextSha256 = null;
+            if (hasPriorArchive && (priorArchive.endsWith('.mdn-sealed') || isSealedBundleFile(priorArchive))) {
+              const unsealedPrior = unsealStagedArtifact({
+                sealedPath: priorArchive,
+                workDir,
+                archiveDigest: priorDigest,
+                publisherPublicKeys,
+                decryptionPrivateKeyPem,
+                decryptionKek,
+                decryptionRecipientId,
+                expectedCustomer: customer,
+                expectedProduct: step.product,
+              });
+              rbArchivePath = unsealedPrior.archivePath;
+              rbAdapterDigest = unsealedPrior.adapterDigest;
+              rbPlaintextSha256 = unsealedPrior.plaintextSha256;
+            }
             const rbOut = await runAdapterAsync(
               adapter,
-              ['apply', target, priorDigest, hasPriorArchive ? priorArchive : ''],
+              ['apply', target, rbAdapterDigest, rbArchivePath],
               buildAdapterEnv({
                 migrationMode: rbMigrationMode,
                 productName: step.product,
@@ -1924,7 +2894,7 @@ export async function reconcileOnce(config) {
             );
             const rbReceipt = JSON.parse(rbOut);
             const recovery = isFoundryRecoveryReceipt(rbReceipt, step.priorKind);
-            if (rbReceipt.target !== target || rbReceipt.digest !== priorDigest ||
+            if (rbReceipt.target !== target || (rbReceipt.digest !== rbAdapterDigest && rbReceipt.digest !== priorDigest) ||
                 (rbReceipt.protocol === 'mdn-company-rollout-v1' && rbReceipt.status !== 'verified' && !recovery)) {
               throw new Error(`Rollback adapter receipt mismatch on step ${step.product}@${step.priorVersion ?? priorDigest}`);
             }
@@ -1965,7 +2935,8 @@ export async function reconcileOnce(config) {
                 solution: state.solution,
                 version: step.priorVersion ?? state.solutionVersion,
                 archiveDigest: priorDigest,
-                ociImage: step.priorOciImage ?? rbReceipt?.installation?.ociImage ?? state.ociImage ?? null,
+                plaintextSha256: rbPlaintextSha256 ?? null,
+                ociImage: step.priorOciImage ?? rbReceipt?.installation?.ociImage ?? null,
                 active_candidate_digest: rbCandidateDigest,
                 active_proposal_id: rbProposalId,
                 active_eval_run_id: rbEvalRunId,
@@ -1977,8 +2948,13 @@ export async function reconcileOnce(config) {
               overlayStepReverted = true;
               overlayRollbackReceipt = rbReceipt;
               liveOverlayAfter = {
-                digest: rbReceipt?.installation?.overlayDigest ?? priorDigest ?? state.overlayDigest ?? null,
-                configDigest: rbReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+                digest: extractHotPackageDigest(rbReceipt?.installation, step.priorKind)
+                  ?? priorDigest
+                  ?? state.overlayDigest
+                  ?? null,
+                configDigest: nonEmptyString(rbReceipt?.installation?.overlayConfigDigest)
+                  ?? state.overlayConfigDigest
+                  ?? null,
                 active_candidate_digest: rbCandidateDigest,
                 active_proposal_id: rbProposalId,
                 active_eval_run_id: rbEvalRunId,
@@ -2081,10 +3057,14 @@ export async function reconcileOnce(config) {
       let activeArchiveDigest = liveMainAfter?.archiveDigest
         ?? validSha256(activeMainComp?.archiveDigest ?? activeMainComp?.digest)
         ?? (mainRemainsUpgraded ? lastAppliedMainStep.archiveDigest : state.archiveDigest);
-      let activeOciImage = liveMainAfter?.ociImage
-        ?? (typeof activeMainComp?.ociImage === 'string' ? activeMainComp.ociImage : null)
-        ?? state.ociImage
-        ?? null;
+      let activeOciImage = liveMainAfter
+        ? (liveMainAfter.ociImage ?? null)
+        : ((typeof activeMainComp?.ociImage === 'string' ? activeMainComp.ociImage : null)
+          ?? state.ociImage
+          ?? null);
+      let activePlaintextSha256 = liveMainAfter
+        ? (liveMainAfter.plaintextSha256 ?? null)
+        : (state.plaintextSha256 ?? null);
       const recoveryInstallation = validSha256(foundryRecovery?.installation?.release) &&
         (foundryRecoveryStep
           ? foundryRecoveryStep.mutatesMain && foundryRecovery.status !== 'recovery_required'
@@ -2106,15 +3086,16 @@ export async function reconcileOnce(config) {
 
       const activeOverlayDigest = liveOverlayAfter?.digest
         ?? (overlayRemainsUpgraded
-          ? (lastAppliedOverlayStep.receipt?.installation?.overlayDigest ?? lastAppliedOverlayStep.archiveDigest)
+          ? (extractHotPackageDigest(lastAppliedOverlayStep.receipt?.installation, lastAppliedOverlayStep.kind)
+            ?? lastAppliedOverlayStep.archiveDigest)
           : (overlayStepReverted
-            ? (overlayRollbackReceipt?.installation?.overlayDigest ?? state.overlayDigest ?? null)
+            ? (extractHotPackageDigest(overlayRollbackReceipt?.installation) ?? state.overlayDigest ?? null)
             : (state.overlayDigest ?? null)));
       const activeOverlayConfigDigest = liveOverlayAfter?.configDigest
         ?? (overlayRemainsUpgraded
-          ? (lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
+          ? (nonEmptyString(lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
           : (overlayStepReverted
-            ? (overlayRollbackReceipt?.installation?.overlayConfigDigest ?? state.overlayConfigDigest ?? null)
+            ? (nonEmptyString(overlayRollbackReceipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
             : (state.overlayConfigDigest ?? null)));
 
       const finalStepUnreverted = allStepsApplied
@@ -2201,6 +3182,7 @@ export async function reconcileOnce(config) {
         solution: activeSolution,
         solutionVersion: activeSolutionVersion,
         archiveDigest: activeArchiveDigest,
+        plaintextSha256: activePlaintextSha256,
         ociImage: activeOciImage,
         foundryVersion: activeFoundryVersion,
         ontologyRelease: activeOntologyRelease,
@@ -2213,6 +3195,7 @@ export async function reconcileOnce(config) {
         evolve_provenance: activeEvolveProvenance,
         components: activeComponents,
         installation: activeInstallation,
+        lastResumeGeneration: state.lastResumeGeneration ?? 0,
       };
 
       const failTime = advanceClock(now().getTime());
@@ -2318,6 +3301,7 @@ export async function reconcileOnce(config) {
               checks: failChecks,
               blockedReason: failBlockedReason,
               failedTargetDigest: nextFailedTargetDigest,
+              lastResumeGeneration: state.lastResumeGeneration ?? 0,
             }),
           );
         } catch {
@@ -2332,6 +3316,7 @@ export async function reconcileOnce(config) {
         solution: activeAfterFailure.solution,
         solutionVersion: activeAfterFailure.solutionVersion,
         archiveDigest: activeAfterFailure.archiveDigest,
+        ociImage: activeAfterFailure.ociImage ?? undefined,
         foundryVersion: activeAfterFailure.foundryVersion,
         ontologyRelease: activeAfterFailure.ontologyRelease,
         projectionFingerprint: activeAfterFailure.projectionFingerprint,
@@ -2939,7 +3924,7 @@ async function pollPreparedUnlock(config, state, pending) {
       return result.directive?.action === 'noop' && result.directive.reason === reason &&
         result.directive.archiveDigest === pending.digest && canonicalJson(result.directive.preparedUnlock ?? null) === canonicalJson(pending) &&
         signed?.archiveDigest === pending.digest && signed.solution === state.solution && signed.solutionVersion === state.solutionVersion &&
-        recoveryFingerprint(signed) === pending.signatureSha256 && verifyReleaseAttestation(signed, publisherPublicKeys).valid;
+        recoveryFingerprint(signed) === pending.signatureSha256 && verifyReleaseAttestationWithKeyring(signed, publisherPublicKeys).valid;
     };
     if (!probe?.ok) return { ...blocked('prepared unlock health probe failed'), ...result };
     if (!receipt.preparedUnlockReady) {
@@ -3002,6 +3987,27 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const rollbackOnFailure = cfg.rollbackOnFailure !== undefined
     ? Boolean(cfg.rollbackOnFailure)
     : env.APOLLO_ROLLBACK_ON_FAILURE === 'true';
+  const allowIrreversibleRollback = flags['allow-irreversible-rollback'] !== undefined
+    ? Boolean(flags['allow-irreversible-rollback'])
+    : (cfg.allowIrreversibleRollback !== undefined
+      ? Boolean(cfg.allowIrreversibleRollback)
+      : (env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === 'true' || env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === '1'));
+  const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE ?? null;
+  const decryptionPrivateKeyPem = cfg.decryptionPrivateKeyPem
+    ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : (env.APOLLO_DECRYPTION_PRIVATE_KEY ?? null));
+  const decryptionKek = cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK ?? null;
+  const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID ?? null;
+  const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE ?? undefined;
+  const offlineReconcile = flags['offline-reconcile'] !== undefined
+    ? Boolean(flags['offline-reconcile'])
+    : (cfg.offlineReconcile !== undefined
+      ? Boolean(cfg.offlineReconcile)
+      : (env.APOLLO_OFFLINE_RECONCILE === 'true' || env.APOLLO_OFFLINE_RECONCILE === '1'));
+  const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR ?? undefined;
+  const maintenanceWindow = cfg.maintenanceWindow
+    ?? (env.APOLLO_MAINTENANCE_WINDOW ? JSON.parse(env.APOLLO_MAINTENANCE_WINDOW) : undefined);
+  const suppressionWindows = cfg.suppressionWindows
+    ?? (env.APOLLO_SUPPRESSION_WINDOWS ? JSON.parse(env.APOLLO_SUPPRESSION_WINDOWS) : undefined);
   const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL ?? null;
   const healthProbes = cfg.healthProbes ?? cfg.probes ?? (env.APOLLO_HEALTH_PROBES ? JSON.parse(env.APOLLO_HEALTH_PROBES) : undefined);
   const intervalMs = Math.max(100, Number(flags['interval-ms'] ?? cfg.intervalMs ?? env.APOLLO_POLL_INTERVAL_MS ?? 30000));
@@ -3049,6 +4055,15 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     publisherPublicKeys,
     requirePublisherSignature,
     rollbackOnFailure,
+    allowIrreversibleRollback,
+    ...(decryptionPrivateKeyPem ? { decryptionPrivateKeyPem } : {}),
+    ...(decryptionKek !== null && decryptionKek !== undefined && decryptionKek !== '' ? { decryptionKek } : {}),
+    ...(decryptionRecipientId ? { decryptionRecipientId } : {}),
+    ...(desiredStateCacheFile !== undefined ? { desiredStateCacheFile } : {}),
+    offlineReconcile,
+    ...(localAirgapDir !== undefined ? { localAirgapDir } : {}),
+    ...(maintenanceWindow !== undefined ? { maintenanceWindow } : {}),
+    ...(suppressionWindows !== undefined ? { suppressionWindows } : {}),
     ...(healthUrl ? { healthUrl } : {}),
     ...(healthProbes !== undefined ? { healthProbes } : {}),
     intervalMs,

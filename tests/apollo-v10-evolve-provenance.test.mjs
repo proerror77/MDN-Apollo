@@ -588,25 +588,29 @@ test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (Node & Rust) + F
           active_eval_run_id: foundryState.active_eval_run_id,
         }));
       }
-      if (req.method === 'GET' && req.url === '/ontology/services/installed_solution_views') {
+      if (req.method === 'POST' && req.url === '/ontology/services/installed_solution_views') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ views: foundryState.installedSolutionViews }));
+        return res.end(JSON.stringify({ items: foundryState.installedSolutionViews }));
       }
-      if (req.method === 'GET' && req.url === '/ontology/services/applied_components') {
+      if (req.method === 'POST' && req.url === '/ontology/services/list_applied_components') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ components: foundryState.appliedComponents }));
+        return res.end(JSON.stringify({ items: foundryState.appliedComponents }));
       }
-      if (req.method === 'POST' && req.url === '/ontology/services/install_solution') {
+      if (req.method === 'POST' && req.url === '/ontology/services/install_solution_package') {
         foundryState.installCalls.push(body);
-        foundryState.ontologyRelease = body.ontologyRelease || `${body.solution}-${body.solutionVersion}`;
-        foundryState.definitionDigest = body.definitionDigest || sha(`def-${body.solutionVersion}`);
-        foundryState.active_candidate_digest = body.candidate_digest ?? body.evolve_provenance?.candidate_digest ?? null;
-        foundryState.active_proposal_id = body.proposal_id ?? body.evolve_provenance?.proposal_id ?? null;
-        foundryState.active_eval_run_id = body.eval_run_id ?? body.evolve_provenance?.eval_run_id ?? null;
+        const pkg = body.package || body;
+        foundryState.ontologyRelease = pkg.ontologyRelease || `${pkg.solution}-${pkg.solutionVersion}`;
+        foundryState.definitionDigest = pkg.definitionDigest || sha(`def-${pkg.solutionVersion}`);
+        foundryState.active_candidate_digest =
+          pkg.candidate_digest ?? pkg.evolve_provenance?.candidate_digest ?? req.headers['x-apollo-evolve-candidate-digest'] ?? null;
+        foundryState.active_proposal_id =
+          pkg.proposal_id ?? pkg.evolve_provenance?.proposal_id ?? req.headers['x-apollo-evolve-proposal-id'] ?? null;
+        foundryState.active_eval_run_id =
+          pkg.eval_run_id ?? pkg.evolve_provenance?.eval_run_id ?? req.headers['x-apollo-evolve-eval-run-id'] ?? null;
         foundryState.installedSolutionViews = [{
-          solution: body.solution,
-          solutionVersion: body.solutionVersion,
-          archiveDigest: body.archiveDigest,
+          solution: pkg.solution,
+          solutionVersion: pkg.solutionVersion,
+          archiveDigest: pkg.archiveDigest || body.archiveDigest,
           definitionDigest: foundryState.definitionDigest,
           ontologyRelease: foundryState.ontologyRelease,
           active_candidate_digest: foundryState.active_candidate_digest,
@@ -658,7 +662,7 @@ test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (Node & Rust) + F
     solutionVersion: '2.0.0',
     ontologyRelease: 'MDNCompany-2.0.0',
     definitionDigest: sha('def-2.0.0'),
-    operation: 'install_solution',
+    operation: 'install_solution_package',
   }));
   const v1Tar = join(dir, 'mdn-company-2.0.0.tar.gz');
   const v1Sha = createTarGz(v1Src, v1Tar);
@@ -671,7 +675,7 @@ test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (Node & Rust) + F
     solutionVersion: '2.1.0',
     ontologyRelease: 'MDNCompany-2.1.0',
     definitionDigest: sha('def-2.1.0'),
-    operation: 'install_solution',
+    operation: 'install_solution_package',
   }));
   const v2Tar = join(dir, 'mdn-company-2.1.0.tar.gz');
   const v2Sha = createTarGz(v2Src, v2Tar);
@@ -1011,7 +1015,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
     solutionVersion: '1.9.0',
     ontologyRelease: 'MDNCompany-1.9.0',
     definitionDigest: sha('def-1.9.0'),
-    operation: 'install_solution',
+    operation: 'install_solution_package',
   }));
   const v0Tar = join(dir, 'mdn-company-1.9.0.tar.gz');
   const v0Sha = createTarGz(v0Src, v0Tar);

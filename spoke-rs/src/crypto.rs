@@ -64,6 +64,24 @@ pub fn extract_oci_image_digest(s: &str) -> Option<&str> {
     }
 }
 
+fn pick_provenance_field<'a>(
+    obj: &'a Map<String, Value>,
+    snake_key: &str,
+    camel_key: &str,
+    label: &str,
+) -> Result<Option<&'a Value>, String> {
+    let snake = obj.get(snake_key);
+    let camel = obj.get(camel_key);
+    if let (Some(sv), Some(cv)) = (snake, camel) {
+        if sv != cv {
+            return Err(format!(
+                "Conflicting {label} fields: both {snake_key} and {camel_key} were provided with different values"
+            ));
+        }
+    }
+    Ok(snake.or(camel))
+}
+
 pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
     let obj = val
         .as_object()
@@ -72,37 +90,43 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
         if !matches!(
             key.as_str(),
             "candidate_digest"
+                | "candidateDigest"
                 | "proposal_id"
+                | "proposalId"
                 | "eval_run_id"
+                | "evalRunId"
                 | "holdout_eval_run_id"
+                | "holdoutEvalRunId"
                 | "agent_version_id"
+                | "agentVersionId"
                 | "delivery_mode"
+                | "deliveryMode"
         ) {
             return Err(format!("Unknown evolve_provenance field: {key}"));
         }
     }
-    let candidate_digest = obj
-        .get("candidate_digest")
-        .and_then(Value::as_str)
-        .filter(|s| is_sha256_hex(s))
-        .ok_or_else(|| "Invalid evolve_provenance.candidate_digest".to_string())?;
-    let proposal_id = obj
-        .get("proposal_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_valid_id(s))
-        .ok_or_else(|| "Invalid evolve_provenance.proposal_id".to_string())?;
-    let eval_run_id = obj
-        .get("eval_run_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_valid_id(s))
-        .ok_or_else(|| "Invalid evolve_provenance.eval_run_id".to_string())?;
-    let delivery_mode = obj
-        .get("delivery_mode")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "artifact_backed" | "behavior_config_only"))
-        .ok_or_else(|| "Invalid evolve_provenance.delivery_mode".to_string())?;
+    let candidate_digest =
+        pick_provenance_field(obj, "candidate_digest", "candidateDigest", "candidate_digest")?
+            .and_then(Value::as_str)
+            .filter(|s| is_sha256_hex(s))
+            .ok_or_else(|| "Invalid evolve_provenance.candidate_digest".to_string())?;
+    let proposal_id =
+        pick_provenance_field(obj, "proposal_id", "proposalId", "proposal_id")?
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_id(s))
+            .ok_or_else(|| "Invalid evolve_provenance.proposal_id".to_string())?;
+    let eval_run_id =
+        pick_provenance_field(obj, "eval_run_id", "evalRunId", "eval_run_id")?
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_id(s))
+            .ok_or_else(|| "Invalid evolve_provenance.eval_run_id".to_string())?;
+    let delivery_mode =
+        pick_provenance_field(obj, "delivery_mode", "deliveryMode", "delivery_mode")?
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "artifact_backed" | "behavior_config_only"))
+            .ok_or_else(|| "Invalid evolve_provenance.delivery_mode".to_string())?;
 
     let mut out = Map::new();
     out.insert(
@@ -117,7 +141,14 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
         "eval_run_id".to_string(),
         Value::String(eval_run_id.to_string()),
     );
-    if let Some(h_val) = obj.get("holdout_eval_run_id").filter(|v| !v.is_null()) {
+    if let Some(h_val) = pick_provenance_field(
+        obj,
+        "holdout_eval_run_id",
+        "holdoutEvalRunId",
+        "holdout_eval_run_id",
+    )?
+    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
         let h_str = h_val
             .as_str()
             .map(str::trim)
@@ -131,7 +162,14 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
             Value::String(h_str.to_string()),
         );
     }
-    if let Some(av_val) = obj.get("agent_version_id").filter(|v| !v.is_null()) {
+    if let Some(av_val) = pick_provenance_field(
+        obj,
+        "agent_version_id",
+        "agentVersionId",
+        "agent_version_id",
+    )?
+    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
         let av_str = av_val
             .as_str()
             .map(str::trim)
@@ -150,6 +188,34 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
         Value::String(delivery_mode.to_string()),
     );
     Ok(Value::Object(out))
+}
+
+pub fn extract_evolve_provenance(obj: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let aliases = [
+        "evolve_provenance",
+        "evolveProvenance",
+        "candidate_provenance",
+        "candidateProvenance",
+    ];
+    let mut found: Option<Value> = None;
+    let mut found_key: Option<&str> = None;
+    for key in aliases {
+        let Some(raw) = obj.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let normalized = validate_evolve_provenance(raw)?;
+        if let Some(ref prev) = found {
+            if canonical_json(prev) != canonical_json(&normalized) {
+                return Err(format!(
+                    "Conflicting Evolve provenance fields ({} vs {key})",
+                    found_key.unwrap_or("unknown")
+                ));
+            }
+        }
+        found = Some(normalized);
+        found_key = Some(key);
+    }
+    Ok(found)
 }
 
 pub fn format_millis_utc(ms: i64) -> String {
@@ -356,6 +422,7 @@ pub struct FleetReportInput {
     pub solution: String,
     pub solution_version: String,
     pub archive_digest: Option<String>,
+    pub oci_image: Option<String>,
     pub foundry_version: Option<String>,
     pub ontology_release: Option<String>,
     pub projection_fingerprint: Option<String>,
@@ -396,6 +463,11 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
     if let Some(ref d) = input.archive_digest {
         if !is_sha256_hex(d) {
             return Err("Invalid actual.archiveDigest".to_string());
+        }
+    }
+    if let Some(ref oci) = input.oci_image {
+        if !is_valid_oci_image(oci) {
+            return Err("Invalid actual.ociImage".to_string());
         }
     }
     if let Some(ref d) = input.overlay_digest {
@@ -484,6 +556,9 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
+    if let Some(ref oci) = input.oci_image {
+        actual.insert("ociImage".to_string(), Value::String(oci.clone()));
+    }
     if let Some(ref ov) = input.overlay_digest {
         actual.insert("overlayDigest".to_string(), Value::String(ov.clone()));
     }
@@ -546,15 +621,38 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
 #[serde(untagged)]
 pub enum PublisherKeys {
     SinglePem(String),
+    Structured {
+        keys: BTreeMap<String, String>,
+        #[serde(default, rename = "revokedKeyIds")]
+        revoked_key_ids: Vec<String>,
+    },
     Keyring(BTreeMap<String, String>),
 }
 
 impl PublisherKeys {
-    pub fn resolve_key(&self, key_id: &str) -> Option<&str> {
+    pub fn resolve_key_checked(&self, key_id: &str) -> Result<&str, String> {
         match self {
-            Self::SinglePem(pem) => Some(pem.as_str()),
-            Self::Keyring(map) => map.get(key_id).map(String::as_str),
+            Self::SinglePem(pem) => Ok(pem.as_str()),
+            Self::Structured {
+                keys,
+                revoked_key_ids,
+            } => {
+                if revoked_key_ids.iter().any(|r| r == key_id) {
+                    return Err(format!("revoked_key_id:{key_id}"));
+                }
+                keys.get(key_id)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("unknown_key_id:{key_id}"))
+            }
+            Self::Keyring(map) => map
+                .get(key_id)
+                .map(String::as_str)
+                .ok_or_else(|| format!("unknown_key_id:{key_id}")),
         }
+    }
+
+    pub fn resolve_key(&self, key_id: &str) -> Option<&str> {
+        self.resolve_key_checked(key_id).ok()
     }
 }
 
@@ -577,6 +675,8 @@ pub struct RolloutStepSpec {
     pub oci_image: Option<String>,
     pub evolve_provenance: Option<Value>,
     pub release_signature: Option<Value>,
+    pub sealed: bool,
+    pub plaintext_sha256: Option<String>,
 }
 
 pub fn verify_release_attestation(
@@ -660,9 +760,7 @@ pub fn verify_release_attestation(
         .and_then(Value::as_str)
         .ok_or_else(|| "Invalid release signature block".to_string())?;
 
-    let Some(pub_pem) = publisher_keys.resolve_key(key_id) else {
-        return Err(format!("unknown_key_id:{key_id}"));
-    };
+    let pub_pem = publisher_keys.resolve_key_checked(key_id)?;
 
     let mut payload_map = obj.clone();
     payload_map.remove("signature");

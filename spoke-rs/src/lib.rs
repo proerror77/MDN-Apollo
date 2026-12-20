@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bundle_crypto;
 pub mod config;
 pub mod crypto;
 pub mod prepared;
@@ -17,7 +18,9 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use crate::config::{load_spoke_runtime_config, parse_flags, prune_archive_cache};
+    use crate::config::{
+        load_spoke_runtime_config, parse_flags, prune_archive_cache, read_local_state,
+    };
     use crate::crypto::{
         assert_step_matches_release_signature, build_fleet_report, canonical_json,
         default_migration_mode, is_valid_oci_image, sha256_hex, sign_artifact_headers,
@@ -89,6 +92,7 @@ mod tests {
             solution: "eigos".to_string(),
             solution_version: "1.2.0".to_string(),
             archive_digest: Some(digest.clone()),
+            oci_image: None,
             foundry_version: Some("0.12.0".to_string()),
             ontology_release: Some("rel-1".to_string()),
             projection_fingerprint: None,
@@ -180,6 +184,8 @@ mod tests {
             oci_image: Some(oci),
             evolve_provenance: None,
             release_signature: Some(envelope.clone()),
+            sealed: false,
+            plaintext_sha256: None,
         };
         assert_step_matches_release_signature(&valid_step, &envelope).unwrap();
 
@@ -296,6 +302,8 @@ mod tests {
             oci_image: None,
             evolve_provenance: Some(prov.clone()),
             release_signature: Some(envelope.clone()),
+            sealed: false,
+            plaintext_sha256: None,
         };
         assert_step_matches_release_signature(&valid_step, &envelope).unwrap();
 
@@ -318,6 +326,7 @@ mod tests {
             solution: "MDNCompany".to_string(),
             solution_version: "2.0.0".to_string(),
             archive_digest: Some(digest.clone()),
+            oci_image: None,
             foundry_version: None,
             ontology_release: Some("MDNCompany-2.0.0".to_string()),
             projection_fingerprint: None,
@@ -435,6 +444,8 @@ mod tests {
             checks: json!({}),
             blocked_reason: Some("foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED".into()),
             failed_target_digest: Some(sha_a.clone()),
+            last_resume_generation: 0,
+            plaintext_sha256: None,
         };
         let fo_receipt = json!({
             "solution": PREPARED_RECOVERY_PRODUCT,
@@ -504,5 +515,302 @@ mod tests {
         drop(guard);
         let guard2 = lock_prepared_receipt(&receipt, uid).expect("re-acquire after release succeeds");
         drop(guard2);
+    }
+
+    #[test]
+    fn read_local_state_reads_hot_package_digests_with_priority() {
+        let dir = tempdir().unwrap();
+        let (priv_pem, _) = deterministic_keypair(11);
+        let key_path = dir.path().join("spoke.pem");
+        fs::write(&key_path, &priv_pem).unwrap();
+
+        let d_base = "a".repeat(64);
+        let d_ov = "b".repeat(64);
+        let d_pack = "c".repeat(64);
+        let d_fn = "d".repeat(64);
+
+        let make_cfg = |receipt_path: std::path::PathBuf| {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "APOLLO_HUB_URL".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+            );
+            env.insert("APOLLO_INSTALLATION_ID".to_string(), "inst-rs".to_string());
+            env.insert("APOLLO_CUSTOMER".to_string(), "acme".to_string());
+            env.insert(
+                "APOLLO_SPOKE_PRIVATE_KEY".to_string(),
+                key_path.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "APOLLO_RECEIPT_FILE".to_string(),
+                receipt_path.to_string_lossy().into_owned(),
+            );
+            load_spoke_runtime_config(&BTreeMap::new(), &env).unwrap()
+        };
+
+        // 1. Receipt with only agentPackDigest (e.g. direct mdn-rollout installation.json)
+        let pack_only = dir.path().join("pack-only.json");
+        fs::write(
+            &pack_only,
+            serde_json::to_string(&json!({
+                "solution": "mdn-agents",
+                "solutionVersion": "0.1.0",
+                "digest": d_base,
+                "agentPackDigest": d_pack
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_state(&make_cfg(pack_only))
+                .unwrap()
+                .overlay_digest
+                .as_deref(),
+            Some(d_pack.as_str())
+        );
+
+        // 2. Receipt with only functionDigest
+        let fn_only = dir.path().join("fn-only.json");
+        fs::write(
+            &fn_only,
+            serde_json::to_string(&json!({
+                "solution": "eigos",
+                "solutionVersion": "0.2.0",
+                "digest": d_base,
+                "functionDigest": d_fn
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_state(&make_cfg(fn_only))
+                .unwrap()
+                .overlay_digest
+                .as_deref(),
+            Some(d_fn.as_str())
+        );
+
+        // 3. Receipt with overlayDigest + agentPackDigest + functionDigest prefers overlayDigest
+        let all_fields = dir.path().join("all-fields.json");
+        fs::write(
+            &all_fields,
+            serde_json::to_string(&json!({
+                "solution": "mdn-agents",
+                "solutionVersion": "0.1.0",
+                "digest": d_base,
+                "overlayDigest": d_ov,
+                "agentPackDigest": d_pack,
+                "functionDigest": d_fn
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_state(&make_cfg(all_fields))
+                .unwrap()
+                .overlay_digest
+                .as_deref(),
+            Some(d_ov.as_str())
+        );
+    }
+
+    #[test]
+    fn evolve_provenance_camel_case_and_conflict_rejection() {
+        let digest = "a".repeat(64);
+        let other_digest = "b".repeat(64);
+
+        let camel = json!({
+            "candidateDigest": digest,
+            "proposalId": "prop-1",
+            "evalRunId": "eval-1",
+            "holdoutEvalRunId": "holdout-1",
+            "agentVersionId": "agent-v1",
+            "deliveryMode": "artifact_backed",
+        });
+        let norm = validate_evolve_provenance(&camel).expect("camelCase accepted");
+        assert_eq!(norm["candidate_digest"], digest);
+        assert_eq!(norm["proposal_id"], "prop-1");
+        assert_eq!(norm["eval_run_id"], "eval-1");
+        assert_eq!(norm["holdout_eval_run_id"], "holdout-1");
+        assert_eq!(norm["agent_version_id"], "agent-v1");
+        assert_eq!(norm["delivery_mode"], "artifact_backed");
+
+        // Conflicting snake_case and camelCase MUST fail closed
+        let conflict = json!({
+            "candidate_digest": digest,
+            "candidateDigest": other_digest,
+            "proposal_id": "prop-1",
+            "eval_run_id": "eval-1",
+            "delivery_mode": "artifact_backed",
+        });
+        assert!(validate_evolve_provenance(&conflict).is_err());
+
+        // Matching snake_case and camelCase succeeds
+        let matching = json!({
+            "candidate_digest": digest,
+            "candidateDigest": digest,
+            "proposal_id": "prop-1",
+            "evalRunId": "eval-1",
+            "deliveryMode": "behavior_config_only",
+        });
+        let norm2 = validate_evolve_provenance(&matching).expect("matching aliases accepted");
+        assert_eq!(norm2["delivery_mode"], "behavior_config_only");
+    }
+
+    #[test]
+    fn prepared_successor_scope_and_predecessor_validation() {
+        use crate::prepared::{
+            recovery_fingerprint, require_predecessor_signature, validate_prepared_forward,
+            validate_prepared_recovery, validate_prepared_unlock, PREPARED_RECOVERY_PRODUCT,
+        };
+
+        let now = 1_800_000_000_000_i64;
+        let exp = "2027-01-15T08:01:00.000Z";
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+        let sha_e = "e".repeat(64);
+        let sha_f = "f".repeat(64);
+        let sha_1 = "1".repeat(64);
+        let sha_2 = "2".repeat(64);
+        let sha_3 = "3".repeat(64);
+
+        let req_id = "11111111-1111-4111-8111-111111111111";
+        let prep_id = "22222222-2222-4222-8222-222222222222";
+        let anchor_id = "33333333-3333-4333-8333-333333333333";
+        let unlock_id = "44444444-4444-4444-8444-444444444444";
+        let static_id = "55555555-5555-4555-8555-555555555555";
+        let scenario_id = "66666666-6666-4666-8666-666666666666";
+
+        let successor = json!({
+            "previousDigest": sha_1,
+            "previousSignatureSha256": sha_2,
+            "evaluationPlanDigest": sha_3,
+            "staticEvaluationId": static_id,
+            "scenarioEvaluationId": scenario_id,
+            "previousVersion": "1.0.0",
+            "version": "1.1.0",
+        });
+
+        let fwd_req = json!({
+            "requestId": req_id,
+            "approvalName": "First onboarding successor",
+            "customer": "mdn",
+            "stage": "production",
+            "anchorInstallationId": anchor_id,
+            "installationId": "mdn-company-local",
+            "target": "mdn-company-local",
+            "digest": sha_a,
+            "receiptSha256": sha_b,
+            "baselineRelease": sha_c,
+            "firstOnboarding": true,
+            "successor": successor,
+            "prepared": {
+                "installationId": prep_id,
+                "release": sha_d,
+                "bundleDigest": sha_e,
+            },
+            "signatureSha256": sha_f,
+            "expiresAt": exp,
+        });
+        let ok_fwd = validate_prepared_forward(&fwd_req, now).expect("valid successor forward");
+        assert_eq!(ok_fwd["successor"]["version"], "1.1.0");
+
+        // Ordinary recovery rejects successor
+        assert!(validate_prepared_recovery(&fwd_req, now, false).is_err());
+
+        // Non-firstOnboarding rejects successor
+        let mut no_fo = fwd_req.clone();
+        no_fo["firstOnboarding"] = json!(false);
+        assert!(validate_prepared_forward(&no_fo, now).is_err());
+
+        // Downgrade/same version rejected
+        let mut bad_ver = fwd_req.clone();
+        bad_ver["successor"]["version"] = json!("1.0.0");
+        assert!(validate_prepared_forward(&bad_ver, now).is_err());
+
+        // Identical static/scenario evaluation IDs rejected
+        let mut same_eval = fwd_req.clone();
+        same_eval["successor"]["scenarioEvaluationId"] = json!(static_id);
+        assert!(validate_prepared_forward(&same_eval, now).is_err());
+
+        // Extra key in successor rejected
+        let mut extra_key = fwd_req.clone();
+        extra_key["successor"]["extra"] = json!("nope");
+        assert!(validate_prepared_forward(&extra_key, now).is_err());
+
+        // Unlock with successor succeeds when forward scope present
+        let mut unlock_req = fwd_req.clone();
+        unlock_req["recoveryId"] = json!(req_id);
+        unlock_req["requestId"] = json!(unlock_id);
+        unlock_req["installationSha256"] = json!(sha_a);
+        assert!(validate_prepared_unlock(&unlock_req, now).is_ok());
+
+        // Predecessor signature verification
+        let prev_sig = json!({
+            "format": RELEASE_SIGNATURE_FORMAT,
+            "solution": PREPARED_RECOVERY_PRODUCT,
+            "solutionVersion": "1.0.0",
+            "kind": "solution",
+            "archiveDigest": sha_1,
+            "dependencies": {},
+            "signedAt": "2026-12-09T00:00:00.000Z",
+        });
+        let prev_sig_fp = recovery_fingerprint(&prev_sig);
+        let mut succ_with_fp = successor.clone();
+        succ_with_fp["previousSignatureSha256"] = json!(prev_sig_fp);
+        require_predecessor_signature(&succ_with_fp, &prev_sig).expect("matching predecessor sig");
+
+        let mut wrong_ver_sig = prev_sig.clone();
+        wrong_ver_sig["solutionVersion"] = json!("0.9.0");
+        assert!(require_predecessor_signature(&succ_with_fp, &wrong_ver_sig).is_err());
+    }
+
+    #[test]
+    fn fleet_report_includes_actual_oci_image_and_structured_revoked_keys_rejected() {
+        let (priv_pem, pub_pem) = deterministic_keypair(55);
+        let digest = "a".repeat(64);
+        let oci = format!("ghcr.io/mdn/eigos@sha256:{}", "b".repeat(64));
+
+        let report = build_fleet_report(&FleetReportInput {
+            installation_id: "inst-oci".to_string(),
+            customer: "acme".to_string(),
+            stage: "production".to_string(),
+            solution: "eigos".to_string(),
+            solution_version: "1.0.0".to_string(),
+            archive_digest: Some(digest.clone()),
+            oci_image: Some(oci.clone()),
+            foundry_version: None,
+            ontology_release: None,
+            projection_fingerprint: None,
+            pipeline_digests: serde_json::Map::new(),
+            overlay_digest: None,
+            overlay_config_digest: None,
+            components: None,
+            active_candidate_digest: None,
+            active_proposal_id: None,
+            active_eval_run_id: None,
+            evolve_provenance: None,
+            health_status: "healthy".to_string(),
+            checks: json!({}),
+            blocked_reason: None,
+            reported_at: "2026-12-10T00:00:00.000Z".to_string(),
+            last_verified_at: Some("2026-12-10T00:00:00.000Z".to_string()),
+            private_key_pem: priv_pem.clone(),
+            key_id: "spoke-default".to_string(),
+        })
+        .expect("build report with ociImage");
+        assert_eq!(report["actual"]["ociImage"], oci);
+
+        // Structured keyring with revokedKeyIds rejects revoked key
+        let mut keys = BTreeMap::new();
+        keys.insert("revoked-key".to_string(), pub_pem);
+        let structured = PublisherKeys::Structured {
+            keys,
+            revoked_key_ids: vec!["revoked-key".to_string()],
+        };
+        let err = structured.resolve_key_checked("revoked-key").unwrap_err();
+        assert!(err.contains("revoked_key_id"));
     }
 }
