@@ -414,6 +414,91 @@ pub fn sign_artifact_headers(
     ])
 }
 
+pub fn sign_request_headers(
+    installation_id: &str,
+    raw_body: &[u8],
+    private_key_pem: &str,
+    timestamp_iso: &str,
+) -> Result<[(String, String); 3], String> {
+    let body_digest = sha256_hex(raw_body);
+    sign_artifact_headers(installation_id, &body_digest, private_key_pem, timestamp_iso)
+}
+
+pub fn validate_health_metrics(raw: &Value) -> Result<Option<Value>, String> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "Invalid health.metrics: expected JSON object".to_string())?;
+    let mut out = Map::new();
+    for (key, val) in obj {
+        if !matches!(
+            key.as_str(),
+            "errorRate"
+                | "latencyP95Ms"
+                | "latencyP99Ms"
+                | "throughputRps"
+                | "memoryMb"
+                | "cpuPct"
+                | "custom"
+        ) {
+            return Err(format!("Invalid health.metrics field: {key}"));
+        }
+        if val.is_null() {
+            continue;
+        }
+        if key == "custom" {
+            let custom_obj = val
+                .as_object()
+                .ok_or_else(|| "Invalid health.metrics.custom: expected object".to_string())?;
+            if custom_obj.len() > 32 {
+                return Err(
+                    "Invalid health.metrics.custom: maximum 32 custom metrics allowed".to_string(),
+                );
+            }
+            let mut custom_out = Map::new();
+            for (ck, cv) in custom_obj {
+                if ck.trim().is_empty() || ck.len() > 64 {
+                    return Err(format!("Invalid health.metrics.custom key: {ck}"));
+                }
+                let Some(_num) = cv.as_f64().filter(|n| n.is_finite()) else {
+                    return Err(format!(
+                        "Invalid health.metrics.custom.{ck}: expected finite number"
+                    ));
+                };
+                custom_out.insert(ck.clone(), cv.clone());
+            }
+            if !custom_out.is_empty() {
+                out.insert("custom".to_string(), Value::Object(custom_out));
+            }
+            continue;
+        }
+        let Some(num) = val.as_f64().filter(|n| n.is_finite()) else {
+            return Err(format!(
+                "Invalid health.metrics.{key}: expected finite number"
+            ));
+        };
+        if key == "errorRate" {
+            if !(0.0..=1.0).contains(&num) {
+                return Err(
+                    "Invalid health.metrics.errorRate: expected number between 0 and 1".to_string(),
+                );
+            }
+        } else if num < 0.0 {
+            return Err(format!(
+                "Invalid health.metrics.{key}: expected non-negative number"
+            ));
+        }
+        out.insert(key.clone(), val.clone());
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(out)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FleetReportInput {
     pub installation_id: String,
@@ -429,6 +514,9 @@ pub struct FleetReportInput {
     pub pipeline_digests: Map<String, Value>,
     pub overlay_digest: Option<String>,
     pub overlay_config_digest: Option<String>,
+    pub config_digest: Option<String>,
+    pub secret_digests: Option<Value>,
+    pub entities: Option<Value>,
     pub components: Option<Value>,
     pub active_candidate_digest: Option<String>,
     pub active_proposal_id: Option<String>,
@@ -436,6 +524,7 @@ pub struct FleetReportInput {
     pub evolve_provenance: Option<Value>,
     pub health_status: String,
     pub checks: Value,
+    pub metrics: Option<Value>,
     pub blocked_reason: Option<String>,
     pub reported_at: String,
     pub last_verified_at: Option<String>,
@@ -480,6 +569,62 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
             return Err("Invalid actual.overlayConfigDigest".to_string());
         }
     }
+    if let Some(ref d) = input.config_digest {
+        if !is_sha256_hex(d) {
+            return Err("Invalid actual.configDigest".to_string());
+        }
+    }
+    if let Some(ref sd) = input.secret_digests {
+        if !sd.is_null() {
+            let sd_obj = sd
+                .as_object()
+                .ok_or_else(|| "Invalid actual.secretDigests".to_string())?;
+            for (sk, sv) in sd_obj {
+                if sk.trim().is_empty()
+                    || sk.len() > 128
+                    || !sv.as_str().is_some_and(is_sha256_hex)
+                {
+                    return Err(format!("Invalid actual.secretDigests.{sk}"));
+                }
+            }
+        }
+    }
+    if let Some(ref ents) = input.entities {
+        if !ents.is_null() {
+            let ents_obj = ents
+                .as_object()
+                .ok_or_else(|| "Invalid actual.entities".to_string())?;
+            for (eid, ent_val) in ents_obj {
+                if !is_valid_id(eid) {
+                    return Err(format!("Invalid actual.entities.{eid}"));
+                }
+                let ent_obj = ent_val
+                    .as_object()
+                    .ok_or_else(|| format!("Invalid actual.entities.{eid}"))?;
+                for field in ["archiveDigest", "configDigest", "effectiveConfigDigest"] {
+                    if let Some(v) = ent_obj.get(field) {
+                        if !v.is_null() && !v.as_str().is_some_and(is_sha256_hex) {
+                            return Err(format!("Invalid actual.entities.{eid}.{field}"));
+                        }
+                    }
+                }
+                if let Some(sd) = ent_obj.get("secretDigests") {
+                    if !sd.is_null() {
+                        let sd_obj = sd
+                            .as_object()
+                            .ok_or_else(|| format!("Invalid actual.entities.{eid}.secretDigests"))?;
+                        for (sk, sv) in sd_obj {
+                            if sk.trim().is_empty() || !sv.as_str().is_some_and(is_sha256_hex) {
+                                return Err(format!(
+                                    "Invalid actual.entities.{eid}.secretDigests.{sk}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(ref d) = input.active_candidate_digest {
         if !is_sha256_hex(d) {
             return Err("Invalid actual.active_candidate_digest".to_string());
@@ -497,6 +642,10 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
     }
     let validated_prov = match input.evolve_provenance.as_ref() {
         Some(v) if !v.is_null() => Some(validate_evolve_provenance(v)?),
+        _ => None,
+    };
+    let validated_metrics = match input.metrics.as_ref() {
+        Some(v) if !v.is_null() => validate_health_metrics(v)?,
         _ => None,
     };
     if !matches!(
@@ -565,6 +714,19 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
     if let Some(ref ovc) = input.overlay_config_digest {
         actual.insert("overlayConfigDigest".to_string(), Value::String(ovc.clone()));
     }
+    if let Some(ref cd) = input.config_digest {
+        actual.insert("configDigest".to_string(), Value::String(cd.clone()));
+    }
+    if let Some(ref sd) = input.secret_digests {
+        if !sd.is_null() {
+            actual.insert("secretDigests".to_string(), sd.clone());
+        }
+    }
+    if let Some(ref ents) = input.entities {
+        if !ents.is_null() {
+            actual.insert("entities".to_string(), ents.clone());
+        }
+    }
     if let Some(ref comps) = input.components {
         if !comps.is_null() {
             actual.insert("components".to_string(), comps.clone());
@@ -583,6 +745,21 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
         actual.insert("evolve_provenance".to_string(), prov);
     }
 
+    let mut health = Map::new();
+    health.insert("status".to_string(), Value::String(input.health_status.clone()));
+    health.insert(
+        "lastVerifiedAt".to_string(),
+        input
+            .last_verified_at
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    health.insert("checks".to_string(), input.checks.clone());
+    if let Some(metrics_val) = validated_metrics {
+        health.insert("metrics".to_string(), metrics_val);
+    }
+
     let payload = json!({
         "format": FLEET_REPORT_FORMAT,
         "installationId": input.installation_id,
@@ -590,11 +767,7 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
         "stage": input.stage,
         "reportedAt": input.reported_at,
         "actual": Value::Object(actual),
-        "health": {
-            "status": input.health_status,
-            "lastVerifiedAt": input.last_verified_at,
-            "checks": input.checks,
-        },
+        "health": Value::Object(health),
         "blockedReason": input.blocked_reason,
     });
 
