@@ -1819,8 +1819,8 @@ export class PgFleetRegistry {
              last_heartbeat_at = $4,
              last_heartbeat_at_ms = $5,
              last_audit_event_at_ms = COALESCE($6, last_audit_event_at_ms),
-             failed_target_digest = $7,
-             cleared_failed_target_digest = CASE WHEN $7 IS NOT NULL THEN NULL ELSE cleared_failed_target_digest END,
+             failed_target_digest = $7::text,
+             cleared_failed_target_digest = CASE WHEN $7::text IS NOT NULL THEN NULL ELSE cleared_failed_target_digest END,
              updated_at = NOW()
          WHERE installation_id = $8`,
         [
