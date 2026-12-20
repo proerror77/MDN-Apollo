@@ -80,3 +80,22 @@ Run `node --test tests/deploy.test.mjs tests/apollo-v10-infrastructure.test.mjs`
 The CLI fixtures are synthetic. They exercise retries, mismatches, redaction
 and local recovery without accessing cloud accounts. These probes do not
 purchase resources, change network configuration or issue scheduling requests.
+
+## Shared journal boundaries
+
+When creating the first cloud deployment plan or accepting the first signed
+VM operation, Apollo pins all three stage assignments in the same SQLite
+transaction. Each alias belongs to one solution and stage. The provider,
+account, resource kind and immutable resource ID identify one resource across
+configurations, even if the alias changes. This reserves production before
+the first development rollout. Reusing a production alias or its resource
+under a development policy is rejected. All operators of these resources
+must use the same trusted journal. Separate databases cannot coordinate
+ownership or locks.
+
+A failed resource check under the target lock before dispatch leaves a
+planned deployment unchanged. For example, a stopped development VM can be
+started using the signed lifecycle procedure, then the deployment plan can
+be retried. A failed post-dispatch check remains uncertain and requires
+reconciliation. Legacy deployments without a cloud mapping continue to use
+their original configuration and must use fresh aliases to enroll.

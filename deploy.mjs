@@ -8,6 +8,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
+import { enrollTargets, ensureBindingTable, requireBinding } from './infrastructure/bindings.mjs';
 import { probeResource, validateTargets } from './infrastructure/providers.mjs';
 import { FleetRegistry } from './fleet.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
@@ -62,14 +63,13 @@ db.exec(`PRAGMA busy_timeout=5000;
  state TEXT NOT NULL, receipt TEXT, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
  CREATE UNIQUE INDEX IF NOT EXISTS target_busy ON deployment(target)
  WHERE state IN ('applying','uncertain','verifying');
- CREATE TABLE IF NOT EXISTS deployment_binding (
- target TEXT PRIMARY KEY, spec TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS deployment_event (
  seq INTEGER PRIMARY KEY,id TEXT NOT NULL,state TEXT NOT NULL,at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
  CREATE TRIGGER IF NOT EXISTS deployment_created AFTER INSERT ON deployment BEGIN
  INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;
  CREATE TRIGGER IF NOT EXISTS deployment_changed AFTER UPDATE OF state ON deployment BEGIN
  INSERT INTO deployment_event(id,state) VALUES(new.id,new.state); END;`);
+ensureBindingTable(db);
 const one = (sql, ...params) => db.prepare(sql).get(...params);
 const latest = (solution, stage, target) => one(
   "SELECT * FROM deployment WHERE solution=? AND stage=? AND target=? AND state='verified' ORDER BY rowid DESC LIMIT 1",
@@ -126,18 +126,8 @@ async function autoPauseFleetOnFailure(stage, error) {
     await registry.close();
   }
 }
-// An alias is a fixed routing boundary. Reassignments require a new alias.
-// Check even on a legacy configuration to prevent dropping the cloud gate.
-function requireBinding(target, enroll = false) {
-  const spec = infrastructure?.[target];
-  const binding = one('SELECT spec FROM deployment_binding WHERE target=?', target);
-  if (binding) {
-    if (binding.spec !== JSON.stringify(spec)) throw Error('Infrastructure binding changed');
-  } else if (spec) {
-    if (!enroll || one("SELECT id FROM deployment WHERE target=?", target))
-      throw Error('Infrastructure target requires a fresh alias');
-    db.prepare('INSERT INTO deployment_binding VALUES (?,?)').run(target, JSON.stringify(spec));
-  }
+function checkBinding(target) {
+  requireBinding(db, config, stages[targets.indexOf(target)], infrastructure?.[target]);
 }
 function requireSettledVM(target) {
   if (one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vm_lifecycle'") &&
@@ -149,7 +139,7 @@ function cloudObservation(target) {
   return infrastructure && probeResource(infrastructure[target], { adapter: config.adapter, target });
 }
 function probe(target) {
-  requireBinding(target);
+  checkBinding(target);
   return cloudObservation(target);
 }
 function qualifyLocal(stage, digest) {
@@ -160,13 +150,14 @@ function qualifyLocal(stage, digest) {
   if (index) {
     const prior = latest(config.solution, stages[index-1], targets[index-1]);
     if (prior?.digest !== digest) throw Error('Previous stage must verify this exact archive first');
-    requireBinding(prior.target);
+    checkBinding(prior.target);
   }
 }
 function plan(stage, archive, digest, observation) {
   qualifyLocal(stage, digest);
   const target = config.targets[stage];
-  requireBinding(target, true);
+  if (infrastructure) enrollTargets(db, config);
+  else checkBinding(target);
   const previous = latest(config.solution, stage, target)?.id ?? null;
   const id = randomUUID();
   db.prepare(`INSERT INTO deployment(id,solution,stage,target,archive,digest,config,previous,state)
@@ -181,7 +172,7 @@ function transition(row, from, to, receipt = null) {
 async function execute(id) {
   const row = one('SELECT * FROM deployment WHERE id=? AND solution=?', id, config.solution);
   if (!row || row.config !== configHash) throw Error('Plan or controller configuration mismatch');
-  requireBinding(row.target);
+  checkBinding(row.target);
   if (!infrastructure && row.state === 'verified' && command !== 'recover') return JSON.parse(row.receipt);
   const lock = new DatabaseSync(config.database + '.' + row.target + '.lock');
   try {
@@ -201,6 +192,9 @@ async function execute(id) {
 class AdapterFailure extends Error {}
 function inspect(row, operation) {
   probe(row.target);
+  return dispatchAndObserve(row, operation);
+}
+function dispatchAndObserve(row, operation) {
   let receipt;
   try {
     receipt = inspectAdapter(row, operation);
@@ -232,6 +226,9 @@ async function run(row) {
     qualifyLocal(row.stage, row.digest);
     await checkFleetGate(row.stage, row.digest);
   }
+  // The shared lock is held. A failed preflight has not dispatched a write.
+  // Keep planned rows restartable and interrupted rows in their original state.
+  probe(row.target);
   const busy = apply ? 'applying' : 'verifying';
   transaction(() => {
     if (apply) {
@@ -248,7 +245,7 @@ async function run(row) {
     let receipt;
     if (recovering) {
       try {
-        receipt = inspect(expected, 'verify');
+        receipt = dispatchAndObserve(expected, 'verify');
       } catch (verifyError) {
         if (verifyError instanceof AdapterFailure && config.reconcileOnRecover !== false && existsSync(expected.archive) && await checksum(expected.archive) === expected.digest) {
           if (expected === row) {
@@ -266,7 +263,7 @@ async function run(row) {
           if (!prior[key] || receipt.installation[key] !== prior[key]) throw Error('Restored installation differs: ' + key);
       }
     } else {
-      receipt = inspect(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
+      receipt = dispatchAndObserve(expected, apply && previous?.digest !== row.digest ? 'apply' : 'verify');
     }
     transition(row,busy,recovering ? 'recovered' : 'verified',JSON.stringify(receipt));
     return receipt;

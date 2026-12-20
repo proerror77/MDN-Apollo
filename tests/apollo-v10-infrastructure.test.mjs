@@ -155,6 +155,8 @@ test('built-in alias transport must match cloud instance IP or cluster API addre
   assert.throws(() => plan('dev', 'one'), /SSH target mismatch/);
   stub('ssh', 'hostname 192.0.2.5');
   assert.equal(plan('dev', 'one').infrastructure.transport, 'ssh');
+  // The independent Kubernetes test uses its own inventory and journal.
+  config.database = path('kube.sqlite');
   config.adapter = path('mdn-kubernetes');
   config.targets = { ...config.targets, dev: 'pre', staging: 'dev' };
   json('config', config);
@@ -163,5 +165,5 @@ test('built-in alias transport must match cloud instance IP or cluster API addre
   assert.throws(() => plan('dev', 'two'), /Kubernetes target mismatch/);
   stub('kubectl', 'https://192.0.2.2');
   assert.equal(plan('dev', 'two').infrastructure.transport, 'kubernetes');
-  assert.equal(cli('history').length, 2);
+  assert.equal(cli('history').length, 1);
 });

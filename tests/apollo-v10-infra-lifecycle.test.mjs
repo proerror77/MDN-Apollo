@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { ensureBindingTable, enrollTargets } from '../infrastructure/bindings.mjs';
 import { canonicalJson } from '../fleet-report.mjs';
 
 // This fixture has no host CLI in PATH, no cloud credentials and no fallback.
@@ -70,7 +71,24 @@ else {
     save('plan', { ...envelope, digest });
     save('approval', { digest, approver:'operator', signature });
   }
-  return { run, state, calls, approve, config, save };
+  function deploy(command, ...args) {
+    config.adapter = path('adapter');
+    writeFileSync(config.adapter, '#!' + process.execPath + '\n' + `
+const [operation,target,digest]=process.argv.slice(2);
+require('node:fs').appendFileSync('calls', JSON.stringify(['adapter',operation])+'\\n');
+console.log(JSON.stringify({target,digest,installation:{release:'synthetic'}}));
+`,{mode:0o700});
+    save('config', config);
+    if (command === 'plan') {
+      writeFileSync(path('archive'), 'release');
+      args = ['dev','archive',createHash('sha256').update('release').digest('hex')];
+    }
+    const result = spawnSync(process.execPath, [join(process.cwd(),'deploy.mjs'),command,'config',...args],
+      { cwd:dir,env:{PATH:dir,HOME:dir},encoding:'utf8',timeout:30000 });
+    if (result.status !== 0) throw Error(result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  return { run, state, calls, approve, config, save, deploy };
 }
 
 test('disabled, unowned, production and shared targets invoke no commands', t => {
@@ -189,18 +207,69 @@ test('shared deployment lock, unresolved deployment, legacy and immutable alias 
     run('stop','apply',1);
     lock.exec('ROLLBACK');
     db.exec(`CREATE TABLE deployment (target TEXT, state TEXT);
-      INSERT INTO deployment VALUES ('vm-dev','applying');
-      CREATE TABLE deployment_binding(target TEXT PRIMARY KEY, spec TEXT NOT NULL)`);
+      INSERT INTO deployment VALUES ('vm-dev','applying');`);
+    ensureBindingTable(db);
     for (const value of ['applying','uncertain','verifying']) {
       db.prepare('UPDATE deployment SET state=?').run(value);
       assert.match(run('stop','apply',1),/Unresolved software/);
     }
     db.exec("UPDATE deployment SET state='verified'");
     assert.match(run('stop','apply',1), /legacy/);
-    db.prepare('INSERT INTO deployment_binding VALUES(?,?)').run('vm-dev', '{}');
+    db.exec("DELETE FROM deployment; BEGIN IMMEDIATE");
+    enrollTargets(db, config);
+    db.exec("COMMIT; UPDATE deployment_binding SET spec='{}' WHERE target='vm-dev'");
     assert.match(run('stop','apply',1), /binding changed/);
     assert(calls().every(args=>args[2]==='describe'));
-    db.prepare('UPDATE deployment_binding SET spec=?').run(JSON.stringify(config.infrastructure['vm-dev']));
+    db.prepare("UPDATE deployment_binding SET spec=? WHERE target='vm-dev'").run(JSON.stringify(config.infrastructure['vm-dev']));
     assert.equal(run('stop','apply').state,'verified');
   } finally { lock.close(); db.close(); }
+});
+
+test('stopped after plan keeps deployment planned and permits signed restart before retry', t => {
+  const { state, calls, run, approve, deploy } = setup(t);
+  state('RUNNING');
+  const plan = deploy('plan');
+  state('TERMINATED');
+  assert.throws(() => deploy('apply', plan.id), /not running/);
+  assert.deepEqual(deploy('history').map(r => r.state), ['planned']);
+  assert(!calls().some(args => args[0] === 'adapter'));
+  approve(run('start'));
+  assert.equal(run('start','apply').state, 'verified');
+  assert.equal(deploy('apply', plan.id).digest, plan.digest);
+  assert.deepEqual(calls().filter(args => args[0] === 'adapter'), [['adapter','apply']]);
+});
+
+test('production identity stays reserved across solutions, alias swaps and new aliases', t => {
+  const { state, calls, run, approve, deploy, config } = setup(t);
+  state('RUNNING');
+  const { targets, infrastructure, lifecycle } = config;
+  deploy('plan');
+  config.solution = 'other';
+  assert.throws(() => deploy('plan'), /binding changed/);
+  config.solution = 'sample';
+  targets.production = 'vm-dev';
+  targets.dev = 'vm-prod';
+  lifecycle['vm-prod'] = lifecycle['vm-dev'];
+  state('Running', infrastructure['vm-prod']);
+  approve(run('stop'));
+  assert.match(run('stop','apply',1), /binding changed/);
+  targets.dev = 'fresh';
+  infrastructure.fresh = infrastructure['vm-prod'];
+  delete infrastructure['vm-prod'];
+  lifecycle.fresh = lifecycle['vm-dev'];
+  approve(run('stop'));
+  assert.match(run('stop','apply',1), /already bound/);
+  assert(calls().every(args => ['GetCallerIdentity','DescribeInstances'].includes(args[1]) || args[2] === 'describe'));
+});
+
+test('VM enrollment prevents the same resource entering deployment under a second alias', t => {
+  const { state, run, approve, deploy, config } = setup(t);
+  state('RUNNING');
+  approve(run('start'));
+  assert.equal(run('start','apply').state,'unchanged');
+  config.targets.dev = 'duplicate';
+  config.infrastructure.duplicate = config.infrastructure['vm-dev'];
+  delete config.infrastructure['vm-dev'];
+  assert.throws(() => deploy('plan'), /already bound/);
+  assert.deepEqual(deploy('history'), []);
 });

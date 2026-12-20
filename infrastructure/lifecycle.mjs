@@ -7,6 +7,7 @@ import { isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson } from '../fleet-report.mjs';
+import { ensureBindingTable, enrollTargets } from './bindings.mjs';
 import { observeResource, validateSpec } from './providers.mjs';
 
 const ttl = 300_000;
@@ -116,17 +117,12 @@ async function execute(config, scope, envelope, approval, reconcile) {
       const status = observe(scope);
       check(status === plan.state || status === scope.desired, 'VM state drift');
       db.exec('BEGIN IMMEDIATE');
-      db.exec('CREATE TABLE IF NOT EXISTS deployment_binding (target TEXT PRIMARY KEY, spec TEXT NOT NULL)');
-      const pinned = db.prepare('SELECT spec FROM deployment_binding WHERE target=?').get(scope.target);
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment'").get()) {
         check(!db.prepare("SELECT 1 FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')")
           .get(scope.target), 'Unresolved software deployment');
-        check(pinned || !db.prepare('SELECT 1 FROM deployment WHERE target=?').get(scope.target),
-          'Unbound legacy deployment target');
       }
-      const spec = JSON.stringify(scope.spec);
-      if (pinned) check(pinned.spec === spec, 'Infrastructure binding changed');
-      else db.prepare('INSERT INTO deployment_binding(target,spec) VALUES(?,?)').run(scope.target, spec);
+      ensureBindingTable(db);
+      enrollTargets(db, config);
       authorize(scope, key, envelope, approval);
       // Commit before dispatch so a crash cannot silently re-arm the same approval.
       db.prepare('INSERT INTO vm_lifecycle(digest,target,plan,approval,state) VALUES(?,?,?,?,?)')
