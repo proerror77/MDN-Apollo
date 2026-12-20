@@ -1,0 +1,64 @@
+name: Apollo A01 distribution samples
+on:
+  pull_request:
+    paths:
+      - 'tests/apollo-a01-*'
+      - '.github/workflows/a01-samples.yml'
+permissions:
+  contents: read
+jobs:
+  signed-samples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: head
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+      - name: Prepare both revisions
+        shell: bash
+        run: |
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C head rev-parse HEAD)" = "$HEAD_SHA"
+          for revision in base head; do
+            (cd "$revision" && npm ci --ignore-scripts --no-audit --no-fund)
+          done
+      - name: Measure five alternating pairs and repeat the baseline
+        shell: bash
+        run: |
+          mkdir evidence
+          lscpu --json > evidence/cpu.json
+          jq -n --arg base "$BASE_SHA" --arg head "$HEAD_SHA" --arg node "$(node -v)" \
+            --arg kernel "$(uname -srmo)" --arg image "$ImageVersion" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{base:$base,head:$head,node:$node,kernel:$kernel,image:$image,run:$run,attempt:$attempt}' > evidence/environment.json
+          driver=head/tests/apollo-a01-bench.mjs
+          for mib in 1 100; do
+            for pair in 1 2 3 4 5; do
+              order=(base head)
+              if (( pair % 2 == 0 )); then order=(head base); fi
+              for revision in "${order[@]}"; do
+                echo "$mib MiB pair $pair $revision"
+                node "$driver" "$revision" "$mib" 100 > "evidence/$mib-pair-$pair-$revision.json"
+              done
+            done
+            node "$driver" base "$mib" 100 > "evidence/$mib-repeat-base.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: a01-samples-${{ github.run_attempt }}
+          path: evidence/*.json
+          if-no-files-found: error
