@@ -489,9 +489,12 @@ export function evaluateCanarySlo({
   now = new Date(),
   evaluatedAt: evaluatedAtInput = null,
 }) {
+  const validatedProm = prometheusMetrics !== null && prometheusMetrics !== undefined
+    ? validateHealthMetrics(prometheusMetrics)
+    : null;
   const effectiveCanarySamples = [...(canarySamples ?? [])];
-  if (prometheusMetrics && typeof prometheusMetrics === 'object') {
-    effectiveCanarySamples.push(prometheusMetrics);
+  if (validatedProm) {
+    effectiveCanarySamples.push(validatedProm);
   }
   const canary = aggregateMetricsSamples(effectiveCanarySamples);
   const baseline = aggregateMetricsSamples(baselineSamples ?? []);
@@ -510,7 +513,7 @@ export function evaluateCanarySlo({
       baselineSampleCount: baseline.sampleCount,
       canary,
       baseline,
-      ...(prometheusMetrics ? { prometheusMetrics } : {}),
+      ...(validatedProm ? { prometheusMetrics: validatedProm } : {}),
       checks: [],
       breaches: [],
       breachDetails: [],
@@ -634,6 +637,27 @@ export function evaluateCanarySlo({
     );
   }
 
+  if (checks.length === 0) {
+    return {
+      verdict: 'insufficient_data',
+      status: 'insufficient_samples',
+      reason: 'no_slo_checks_evaluated',
+      passed: false,
+      breached: false,
+      ready: false,
+      sampleCount: canary.sampleCount,
+      minSampleCount,
+      baselineSampleCount: baseline.sampleCount,
+      canary,
+      baseline,
+      ...(validatedProm ? { prometheusMetrics: validatedProm } : {}),
+      checks: [],
+      breaches: [],
+      breachDetails: [],
+      evaluatedAt,
+    };
+  }
+
   const breached = breaches.length > 0;
   return {
     verdict: breached ? 'breach' : 'pass',
@@ -646,7 +670,7 @@ export function evaluateCanarySlo({
     baselineSampleCount: baseline.sampleCount,
     canary,
     baseline,
-    ...(prometheusMetrics ? { prometheusMetrics } : {}),
+    ...(validatedProm ? { prometheusMetrics: validatedProm } : {}),
     checks,
     breaches,
     breachDetails: breaches.map(b => b.detail),

@@ -11,7 +11,7 @@ import { PgFleetRegistry } from '../pg-fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { ApolloReconciler } from '../reconciler.mjs';
 import { FLEET_REPORT_FORMAT, signFleetReport } from '../fleet-report.mjs';
-import { validateHealthMetrics, validateSloPolicy } from '../canary-slo.mjs';
+import { evaluateCanarySlo, validateHealthMetrics, validateSloPolicy } from '../canary-slo.mjs';
 import {
   computeEffectiveConfigDigest,
   decryptSecretAtRest,
@@ -1163,8 +1163,9 @@ test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock P
     await pgHub.close();
   });
 
-  // Verify migrated secret resolves & decrypts over live PG17 Hub with X25519 envelope!
-  const resolveBody = JSON.stringify({ entityId: 'svc-1' });
+  // Verify migrated secret resolves & decrypts over live PG17 Hub with X25519 envelope
+  // (including omitted optional version in secretRefs!).
+  const resolveBody = JSON.stringify({ entityId: 'svc-1', secretRefs: [{ name: 'JWT_SIGNING_KEY' }] });
   const pgResolve = await apiFetch(pgBase, null, '/spoke/v1/secrets/resolve', {
     method: 'POST',
     body: resolveBody,
@@ -1211,4 +1212,223 @@ test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock P
   assert.equal(pgPlan.body.gates.allowed, false);
   const pgAudit = await pgHub.registry.verifyAuditChain({ full: true });
   assert.equal(pgAudit.valid, true);
+});
+
+// =============================================================================
+// Verifier Regressions (#134): (1) omitted secretRef version, (2) HTTP gate/clock
+// spoof & invalid now 400, (3) 0-check SLO insufficient_data + tick prometheusMetrics
+// validation, (4) secret name colon rejection + digest-only convergence (no infinite
+// apply_config loop), (5) reconnect self-heal for offline_secret_drift_requires_hub
+// =============================================================================
+test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clock hardening, 0-check SLO, secret regex & convergence, offline secret drift heal)', async t => {
+  // (3a) evaluateCanarySlo MUST return insufficient_data when 0 checks evaluated
+  const zeroCheckUnrelated = evaluateCanarySlo({
+    policy: { maxErrorRate: 0.05, minSampleCount: 1 },
+    canarySamples: [{ cpuPct: 15 }],
+    baselineSamples: [],
+  });
+  assert.equal(zeroCheckUnrelated.verdict, 'insufficient_data');
+  assert.equal(zeroCheckUnrelated.passed, false);
+  assert.equal(zeroCheckUnrelated.checks.length, 0);
+
+  const zeroCheckNoBaseline = evaluateCanarySlo({
+    policy: { maxLatencyP95Ratio: 1.5, minSampleCount: 1 },
+    canarySamples: [{ latencyP95Ms: 120 }],
+    baselineSamples: [],
+  });
+  assert.equal(zeroCheckNoBaseline.verdict, 'insufficient_data');
+  assert.equal(zeroCheckNoBaseline.passed, false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-v13-reg134-'));
+  const vaultKek = randomBytes(32).toString('hex');
+  const token = 'tok-reg134-12345678';
+  let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
+  const hub = createApolloHubServer({
+    dbPath: join(dir, 'hub.sqlite'),
+    operatorToken: token,
+    vaultKek,
+    nowFn: () => new Date(fakeNowMs),
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const ed = makeEd25519KeyPair();
+  const x = makeX25519KeyPair();
+  const d1 = sha('reg134-v1');
+  const d2 = sha('reg134-v2');
+  hub.registry.registerRelease({ archiveDigest: d1, solution: 'edge', solutionVersion: '1.0.0', channel: 'release' });
+  hub.registry.registerRelease({ archiveDigest: d2, solution: 'edge', solutionVersion: '2.0.0', channel: 'release' });
+  hub.registry.registerInstallation({
+    installationId: 'inst-reg',
+    customer: 'acme',
+    stage: 'production',
+    channel: 'release',
+    desiredSolution: 'edge',
+    desiredSolutionVersion: '1.0.0',
+    desiredArchiveDigest: d1,
+    publicKeyPem: ed.pub,
+    encryptionPublicKeyPem: x.pub,
+  });
+  const ent0 = hub.registry.upsertEntity('inst-reg', {
+    entityId: 'edge-svc',
+    product: 'edge',
+    desiredDigest: d1,
+    configOverrides: { mode: 'fast' },
+  });
+
+  // (4a) Secret names containing ':' MUST be rejected (aligned with Node & Rust Spokes)
+  const badColonSecret = await apiFetch(baseUrl, token, '/api/v1/installations/inst-reg/entities/edge-svc/secrets', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'db:password', value: 'val' }),
+  });
+  assert.equal(badColonSecret.status, 400);
+
+  const secVal = 'reg134-secret-token-value';
+  hub.registry.putSecret('inst-reg', 'edge-svc', { name: 'EDGE_TOKEN', value: secVal });
+  const ent1 = hub.registry.upsertEntity('inst-reg', {
+    entityId: 'edge-svc',
+    product: 'edge',
+    desiredDigest: d1,
+    configOverrides: { mode: 'fast' },
+    secretRefs: [{ name: 'EDGE_TOKEN', version: 1 }],
+  });
+
+  // (1) POST /spoke/v1/secrets/resolve with omitted optional version in secretRefs MUST succeed (200)
+  // while wrong explicit version MUST still return 403 secret_forbidden!
+  const omitVerBody = JSON.stringify({ entityId: 'edge-svc', secretRefs: [{ name: 'EDGE_TOKEN' }] });
+  const omitVerRes = await apiFetch(baseUrl, null, '/spoke/v1/secrets/resolve', {
+    method: 'POST',
+    body: omitVerBody,
+    headers: signSpokeBodyHeaders('inst-reg', omitVerBody, ed.priv, new Date(fakeNowMs).toISOString()),
+  });
+  assert.equal(omitVerRes.status, 200);
+  const unsealed = unsealSecretEnvelope({
+    envelope: omitVerRes.body.envelope,
+    privateKeyPem: x.priv,
+    expectedInstallationId: 'inst-reg',
+    expectedEntityId: 'edge-svc',
+    expectedSecretDigests: omitVerRes.body.secretDigests,
+  });
+  assert.equal(unsealed.secrets[0].value, secVal);
+
+  const wrongVerBody = JSON.stringify({ entityId: 'edge-svc', secretRefs: [{ name: 'EDGE_TOKEN', version: 99 }] });
+  const wrongVerRes = await apiFetch(baseUrl, null, '/spoke/v1/secrets/resolve', {
+    method: 'POST',
+    body: wrongVerBody,
+    headers: signSpokeBodyHeaders('inst-reg', wrongVerBody, ed.priv, new Date(fakeNowMs).toISOString()),
+  });
+  assert.equal(wrongVerRes.status, 403);
+  assert.equal(wrongVerRes.body.code, 'secret_forbidden');
+
+  // (2) PUT .../entities/:entityId/config MUST ignore enforceGates:false & spoofed body.now,
+  // and POST .../reconcile-plan MUST reject invalid body.now with HTTP 400!
+  await apiFetch(baseUrl, token, '/api/v1/installations/inst-reg/suppression-windows', {
+    method: 'PUT',
+    body: JSON.stringify({ windows: [{ startsAt: '2026-12-20T11:00:00Z', endsAt: '2026-12-20T13:00:00Z', reason: 'no_changes' }] }),
+  });
+  const bypassAttempt = await apiFetch(baseUrl, token, '/api/v1/installations/inst-reg/entities/edge-svc/config', {
+    method: 'PUT',
+    body: JSON.stringify({
+      configOverrides: { mode: 'bypassed' },
+      enforceGates: false,
+      now: '2020-01-01T00:00:00Z',
+    }),
+  });
+  assert.equal(bypassAttempt.status, 400);
+  assert.match(bypassAttempt.body.error, /suppression window/i);
+
+  const badPlanNow = await apiFetch(baseUrl, token, '/api/v1/installations/inst-reg/reconcile-plan', {
+    method: 'POST',
+    body: JSON.stringify({ now: 'not-a-valid-date' }),
+  });
+  assert.equal(badPlanNow.status, 400);
+
+  // Clear suppression window for heartbeat convergence & self-heal checks
+  await apiFetch(baseUrl, token, '/api/v1/installations/inst-reg/suppression-windows', {
+    method: 'PUT',
+    body: JSON.stringify({ windows: null }),
+  });
+
+  // (3b) POST /api/v1/waves/:id/tick MUST validate caller-supplied prometheusMetrics (400 on invalid)
+  const waveRes = await apiFetch(baseUrl, token, '/api/v1/waves', {
+    method: 'POST',
+    body: JSON.stringify({
+      solution: 'edge',
+      archiveDigest: d2,
+      batchSizes: [1],
+      soakSeconds: 10,
+      sloPolicy: { maxErrorRate: 0.05, minSampleCount: 1 },
+    }),
+  });
+  assert.equal(waveRes.status, 201);
+  const badPromTick = await apiFetch(baseUrl, token, `/api/v1/waves/${waveRes.body.id}/tick`, {
+    method: 'POST',
+    body: JSON.stringify({ prometheusMetrics: { errorRate: 5.0 } }),
+  });
+  assert.equal(badPromTick.status, 400);
+  await apiFetch(baseUrl, token, `/api/v1/waves/${waveRes.body.id}/halt`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: 'cleanup_after_bad_prom_check' }),
+  });
+
+  // (4b) Heartbeat with matching configDigest + secretDigests (OMITTING effectiveConfigDigest) MUST converge to noop!
+  const hbLegacyConverged = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-reg',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: {
+        solution: 'edge',
+        solutionVersion: '1.0.0',
+        archiveDigest: d1,
+        entities: {
+          'edge-svc': {
+            archiveDigest: d1,
+            configDigest: ent1.configDigest,
+            secretDigests: { EDGE_TOKEN: sha(secVal) },
+          },
+        },
+      },
+      health: { status: 'healthy', lastVerifiedAt: new Date(fakeNowMs).toISOString() },
+    }, ed.priv)),
+  });
+  assert.equal(hbLegacyConverged.status, 200);
+  assert.equal(hbLegacyConverged.body.directive.action, 'noop');
+  assert.equal(hbLegacyConverged.body.directive.reason, 'in_sync');
+
+  // (5) Reconnect self-heal: Spoke reports healthStatus='degraded' + blockedReason='offline_secret_drift_requires_hub'
+  // (even with cached effectiveConfigDigest still matching!) -> Hub MUST emit apply_config so Spoke re-fetches missing secrets!
+  fakeNowMs += 2000;
+  const hbOfflineDrift = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(signSpokeReport({
+      installationId: 'inst-reg',
+      reportedAt: new Date(fakeNowMs).toISOString(),
+      actual: {
+        solution: 'edge',
+        solutionVersion: '1.0.0',
+        archiveDigest: d1,
+        entities: {
+          'edge-svc': {
+            archiveDigest: d1,
+            configDigest: ent1.configDigest,
+            secretDigests: { EDGE_TOKEN: sha(secVal) },
+            effectiveConfigDigest: ent1.effectiveConfigDigest,
+            status: 'secret_drift',
+          },
+        },
+      },
+      health: { status: 'degraded', lastVerifiedAt: new Date(fakeNowMs).toISOString() },
+      blockedReason: 'offline_secret_drift_requires_hub',
+    }, ed.priv)),
+  });
+  assert.equal(hbOfflineDrift.status, 200);
+  assert.equal(hbOfflineDrift.body.directive.action, 'apply_config');
+  assert.equal(hbOfflineDrift.body.directive.entityId, 'edge-svc');
+  assert.equal(hbOfflineDrift.body.directive.secretsResolvePath, '/spoke/v1/secrets/resolve');
+  assert.ok(ent0);
 });

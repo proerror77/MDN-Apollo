@@ -2091,7 +2091,7 @@ export class PgFleetRegistry {
             { code: 'secret_forbidden', statusCode: 403 },
           );
         }
-        if (bound.version !== null && bound.version !== undefined && reqRef.version !== null && reqRef.version !== bound.version) {
+        if (bound.version !== null && bound.version !== undefined && reqRef.version !== null && reqRef.version !== undefined && reqRef.version !== bound.version) {
           throw new SecretVaultError(
             `Secret ${reqRef.name} version ${reqRef.version} does not match bound version ${bound.version}`,
             { code: 'secret_forbidden', statusCode: 403 },

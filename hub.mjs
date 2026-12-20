@@ -11,13 +11,14 @@ import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApolloAuthenticator, isNamedApprovalActor } from './auth.mjs';
 import { SEALED_BUNDLE_FORMAT, SEALED_BUNDLE_MAGIC } from './bundle-crypto.mjs';
-import { queryPrometheusMetrics } from './canary-slo.mjs';
+import { queryPrometheusMetrics, validateHealthMetrics } from './canary-slo.mjs';
 import {
   assertEvolveProvenanceDigestIntegrity,
   inspectReleaseArchiveProvenance,
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
-import { ADDON_PRODUCT_KINDS } from './fleet-store.mjs';
+import { canonicalJson } from './fleet-report.mjs';
+import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp } from './fleet-store.mjs';
 import { FleetRegistry } from './fleet.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
@@ -871,7 +872,10 @@ export function createApolloHubServer({
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
     if (actualDigest === desiredDigest) {
-      if (entry.healthStatus === 'unhealthy' || entry.blockedReason) {
+      const isOfflineSecretDriftHeal =
+        entry.healthStatus !== 'unhealthy' &&
+        entry.blockedReason === 'offline_secret_drift_requires_hub';
+      if (entry.healthStatus === 'unhealthy' || (entry.blockedReason && !isOfflineSecretDriftHeal)) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
       // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
@@ -963,11 +967,20 @@ export function createApolloHubServer({
         const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
         const desiredEffectiveDigest = ent.effectiveConfigDigest ?? ent.configDigest ?? null;
         const hasSecrets = (ent.secretRefs?.length ?? 0) > 0;
-        const configDrifted = Boolean(
+        const secretDriftHeal = Boolean(
+          hasSecrets && (
+            actualEnt?.status === 'secret_drift' ||
+            (isOfflineSecretDriftHeal && actualEnt?.status !== 'in_sync')
+          ),
+        );
+        const configDrifted = secretDriftHeal || Boolean(
           desiredEffectiveDigest && (
             actualEntEffectiveDigest !== null
               ? actualEntEffectiveDigest !== desiredEffectiveDigest
-              : (hasSecrets || actualEntConfigDigest !== ent.configDigest)
+              : (
+                Boolean(ent.configDigest && actualEntConfigDigest !== ent.configDigest) ||
+                (hasSecrets && canonicalJson(actualEntSecretDigests ?? {}) !== canonicalJson(ent.secretDigests ?? {}))
+              )
           ),
         );
 
@@ -1081,6 +1094,9 @@ export function createApolloHubServer({
         }
       }
 
+      if (isOfflineSecretDriftHeal) {
+        return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
+      }
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     if (entry.failedTargetDigest && entry.failedTargetDigest === desiredDigest) {
@@ -1752,7 +1768,7 @@ export function createApolloHubServer({
             return sendJson(res, 200, await registry.upsertEntity(installationId, { ...body, entityId }, {
               actor: principal.id,
               enforceGates: Boolean(body.enforceGates),
-              now: body.now ? new Date(Date.parse(body.now)) : nowFn(),
+              now: nowFn(),
             }));
           }
           if (method === 'DELETE') {
@@ -1822,8 +1838,8 @@ export function createApolloHubServer({
             body,
             {
               actor: principal.id,
-              enforceGates: body.enforceGates !== false,
-              now: body.now ? new Date(Date.parse(body.now)) : nowFn(),
+              enforceGates: true,
+              now: nowFn(),
             },
           ));
         }
@@ -1831,10 +1847,12 @@ export function createApolloHubServer({
         if (method === 'POST' && instReconcilePlan) {
           if (!requirePerm(principal, 'read', res)) return;
           const body = await readJsonBody(req);
+          const planNowIso = optionalIsoTimestamp(body.now, 'now');
+          const planNow = planNowIso ? new Date(Date.parse(planNowIso)) : nowFn();
           try {
             return sendJson(res, 200, await registry.computeJointReconcilePlan(decodeURIComponent(instReconcilePlan[1]), {
               targets: body.targets ?? null,
-              now: body.now ? new Date(Date.parse(body.now)) : nowFn(),
+              now: planNow,
             }));
           } catch (error) {
             if (/no valid|conflict|unsatisfiable|cannot satisfy/i.test(error.message)) {
@@ -2169,7 +2187,9 @@ export function createApolloHubServer({
           if (!requirePerm(principal, 'operate', res)) return;
           const waveId = decodeURIComponent(waveTick[1]);
           const body = await readJsonBody(req);
-          let prometheusMetrics = body.prometheusMetrics ?? null;
+          let prometheusMetrics = body.prometheusMetrics !== undefined && body.prometheusMetrics !== null
+            ? validateHealthMetrics(body.prometheusMetrics)
+            : null;
           if (!prometheusMetrics) {
             const wave = await registry.getWave(waveId);
             if (wave?.sloPolicy?.prometheusUrl && wave?.sloPolicy?.promqlQueries) {
