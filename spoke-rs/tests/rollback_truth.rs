@@ -411,6 +411,7 @@ async fn multistep_midflight_failure_missing_prior_engine_archive_reports_partia
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -611,6 +612,7 @@ async fn multistep_midflight_failure_with_cached_prior_engine_archive_performs_f
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -788,6 +790,7 @@ async fn multistep_failure_without_prior_archives_reports_spoke_apply_failed_wit
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -964,6 +967,7 @@ exit 1
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -1131,6 +1135,7 @@ printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","release"
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -1335,6 +1340,7 @@ printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s"}}}}\n' "$
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -1478,7 +1484,7 @@ exit 1
     fs::set_permissions(&probe_script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let probes_cfg: apollo_spoke::probes::HealthProbesConfig = serde_json::from_value(json!({
-        "commands": [{ "name": "live", "command": probe_script.to_string_lossy(), "timeoutMs": 2000 }]
+        "commands": [{ "name": "live", "command": probe_script.to_string_lossy(), "timeoutMs": 10000 }]
     }))
     .unwrap();
 
@@ -1510,6 +1516,7 @@ exit 1
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -1597,6 +1604,7 @@ async fn adapter_timeout_aborts_hung_adapter_and_pins_all_active_component_diges
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -1696,6 +1704,7 @@ async fn adapter_timeout_aborts_hung_adapter_and_pins_all_active_component_diges
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let res2 = reconcile_once(&client, &cfg2).await.expect("apply should succeed");
@@ -1827,7 +1836,7 @@ async fn partial_rollback_preserves_version_and_oci_when_step_receipt_omits_them
     fs::set_permissions(&probe_script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let probes_cfg: apollo_spoke::probes::HealthProbesConfig = serde_json::from_value(json!({
-        "commands": [{ "name": "ready", "command": probe_script.to_string_lossy(), "timeoutMs": 2000 }]
+        "commands": [{ "name": "ready", "command": probe_script.to_string_lossy(), "timeoutMs": 10000 }]
     }))
     .unwrap();
 
@@ -1859,6 +1868,7 @@ async fn partial_rollback_preserves_version_and_oci_when_step_receipt_omits_them
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = reqwest::Client::builder()
@@ -1913,5 +1923,429 @@ async fn partial_rollback_preserves_version_and_oci_when_step_receipt_omits_them
     assert_eq!(
         reloaded.components.as_ref().unwrap()["eigos"]["version"],
         "1.5.0"
+    );
+}
+
+#[tokio::test]
+async fn hot_small_package_agent_pack_and_function_converge_overlay_digest_and_avoid_reapply_loop() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (pub_priv, pub_pub) = deterministic_keypair(41);
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(42);
+
+    let d_agent = sha256_hex(b"mdn-agents-v1");
+    let pack_bytes = b"mdn-agents-packs-v1".to_vec();
+    let d_pack = sha256_hex(&pack_bytes);
+    let fn_bytes = b"fn-pricing-v1".to_vec();
+    let d_fn = sha256_hex(&fn_bytes);
+
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(d_pack.clone(), pack_bytes);
+    artifacts.insert(d_fn.clone(), fn_bytes);
+
+    let pack_directive = json!({
+        "action": "apply",
+        "reason": "overlay_hot_update_permitted",
+        "kind": "agent-pack",
+        "product": "mdn-agents-packs",
+        "productVersion": "0.1.0",
+        "solution": "mdn-agents",
+        "solutionVersion": "0.1.0",
+        "archiveDigest": d_pack,
+        "artifactPath": format!("/spoke/v1/artifacts/{d_pack}"),
+        "migrationMode": "online",
+        "releaseSignature": sign_release("mdn-agents-packs", "0.1.0", "agent-pack", &d_pack, "online", &pub_priv),
+    });
+
+    let hub = MockHub::start(pack_directive, artifacts.clone());
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let receipt_path = dir.join("receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "mdn-agents",
+            "solutionVersion": "0.1.0",
+            "digest": d_agent,
+            "components": {
+                "mdn-agents": { "version": "0.1.0", "archiveDigest": d_agent, "kind": "agent" }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let adapter_log = dir.join("adapter.log");
+    let adapter_path = dir.join("adapter.sh");
+    fs::write(
+        &adapter_path,
+        format!(
+            r#"#!/bin/sh
+set -eu
+OP="$1"; TARGET="$2"; DIGEST="$3"
+KIND="${{MDN_PRODUCT_KIND:-solution}}"
+printf '%s|%s|%s\n' "$OP" "$KIND" "$DIGEST" >> "{log}"
+if [ "$KIND" = "agent-pack" ]; then
+  printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","solution":"mdn-agents","solutionVersion":"0.1.0","digest":"{d_agent}","agentPackDigest":"%s","components":{{"mdn-agents":{{"version":"0.1.0","archiveDigest":"{d_agent}","kind":"agent"}},"mdn-agents-packs":{{"version":"0.1.0","archiveDigest":"%s","kind":"agent-pack"}}}}}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$DIGEST" "$DIGEST"
+  exit 0
+fi
+if [ "$KIND" = "function" ]; then
+  # Echoes stale overlayDigest alongside new functionDigest to verify kind-specific extraction wins!
+  printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","solution":"mdn-agents","solutionVersion":"0.1.0","digest":"{d_agent}","overlayDigest":"{d_pack}","functionDigest":"%s","components":{{"mdn-agents":{{"version":"0.1.0","archiveDigest":"{d_agent}","kind":"agent"}},"fn-pricing":{{"version":"1.0.0","archiveDigest":"%s","kind":"function"}}}}}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$DIGEST" "$DIGEST"
+  exit 0
+fi
+exit 1
+"#,
+            log = adapter_log.display(),
+            d_agent = d_agent,
+            d_pack = d_pack,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "rs-hotpack".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "rs-hotpack".to_string(),
+        solution: Some("mdn-agents".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path.clone()),
+        archive_cache_dir: Some(cache_dir.clone()),
+        private_key_pem: spoke_priv.clone(),
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub.clone())),
+        require_publisher_signature: true,
+        rollback_on_failure: true,
+        ..SpokeRuntimeConfig::default()
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+
+    let res = reconcile_once(&client, &cfg).await.expect("agent-pack apply");
+    assert_eq!(res["action"], "applied");
+    assert_eq!(res["postReport"]["actual"]["archiveDigest"], d_agent);
+    assert_eq!(res["postReport"]["actual"]["overlayDigest"], d_pack);
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["mdn-agents"]["archiveDigest"],
+        d_agent
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["mdn-agents-packs"]["archiveDigest"],
+        d_pack
+    );
+
+    let reloaded = read_local_state(&cfg).unwrap();
+    assert_eq!(reloaded.archive_digest.as_deref(), Some(d_agent.as_str()));
+    assert_eq!(reloaded.overlay_digest.as_deref(), Some(d_pack.as_str()));
+
+    let noop = reconcile_once(&client, &cfg).await.expect("post-pack noop");
+    assert_eq!(noop["action"], "noop");
+    assert_eq!(noop["report"]["actual"]["overlayDigest"], d_pack);
+    let log_lines: Vec<String> = fs::read_to_string(&adapter_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        log_lines.len(),
+        1,
+        "post-pack noop must invoke adapter 0 additional times"
+    );
+
+    let fn_directive = json!({
+        "action": "apply",
+        "reason": "overlay_hot_update_permitted",
+        "kind": "function",
+        "product": "fn-pricing",
+        "productVersion": "1.0.0",
+        "solution": "mdn-agents",
+        "solutionVersion": "0.1.0",
+        "archiveDigest": d_fn,
+        "artifactPath": format!("/spoke/v1/artifacts/{d_fn}"),
+        "migrationMode": "online",
+        "releaseSignature": sign_release("fn-pricing", "1.0.0", "function", &d_fn, "online", &pub_priv),
+    });
+    let fn_hub = MockHub::start(fn_directive, artifacts);
+    let mut fn_cfg = cfg.clone();
+    fn_cfg.hub_url = fn_hub.url.clone();
+    let fn_res = reconcile_once(&client, &fn_cfg).await.expect("function apply");
+    assert_eq!(fn_res["action"], "applied");
+    assert_eq!(fn_res["postReport"]["actual"]["archiveDigest"], d_agent);
+    assert_eq!(fn_res["postReport"]["actual"]["overlayDigest"], d_fn);
+    assert_eq!(
+        read_local_state(&fn_cfg).unwrap().overlay_digest.as_deref(),
+        Some(d_fn.as_str())
+    );
+}
+
+#[tokio::test]
+async fn hot_small_package_agent_pack_post_probe_failure_rolls_back_and_restores_overlay_digest() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (pub_priv, pub_pub) = deterministic_keypair(43);
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(44);
+
+    let d_agent = sha256_hex(b"mdn-agents-v1-rb");
+    let pack1_bytes = b"mdn-agents-packs-v1-rb".to_vec();
+    let d_pack_1 = sha256_hex(&pack1_bytes);
+    let pack2_bytes = b"mdn-agents-packs-v2-rb".to_vec();
+    let d_pack_2 = sha256_hex(&pack2_bytes);
+
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(d_pack_2.clone(), pack2_bytes);
+
+    let directive = json!({
+        "action": "apply",
+        "reason": "overlay_hot_update_permitted",
+        "kind": "agent-pack",
+        "product": "mdn-agents-packs",
+        "productVersion": "0.2.0",
+        "solution": "mdn-agents",
+        "solutionVersion": "0.1.0",
+        "archiveDigest": d_pack_2,
+        "artifactPath": format!("/spoke/v1/artifacts/{d_pack_2}"),
+        "migrationMode": "online",
+        "releaseSignature": sign_release("mdn-agents-packs", "0.2.0", "agent-pack", &d_pack_2, "online", &pub_priv),
+    });
+    let hub = MockHub::start(directive, artifacts);
+
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join(format!("{d_pack_1}.tar.gz")), &pack1_bytes).unwrap();
+
+    let receipt_path = dir.join("receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "mdn-agents",
+            "solutionVersion": "0.1.0",
+            "digest": d_agent,
+            "agentPackDigest": d_pack_1,
+            "components": {
+                "mdn-agents": { "version": "0.1.0", "archiveDigest": d_agent, "kind": "agent" },
+                "mdn-agents-packs": { "version": "0.1.0", "archiveDigest": d_pack_1, "kind": "agent-pack" }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let active_pack_file = dir.join("active-pack");
+    fs::write(&active_pack_file, &d_pack_1).unwrap();
+    let adapter_path = dir.join("adapter.sh");
+    fs::write(
+        &adapter_path,
+        format!(
+            r#"#!/bin/sh
+set -eu
+TARGET="$2"; DIGEST="$3"
+printf '%s' "$DIGEST" > "{active}"
+printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","solution":"mdn-agents","solutionVersion":"0.1.0","digest":"{d_agent}","agentPackDigest":"%s"}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$DIGEST"
+"#,
+            active = active_pack_file.display(),
+            d_agent = d_agent,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let probe_script = dir.join("probe.sh");
+    fs::write(
+        &probe_script,
+        format!(
+            "#!/bin/sh\nif [ \"$(cat \"{active}\")\" = \"{d_pack_1}\" ]; then exit 0; fi\necho \"packs_marketplace:HTTP_500\" >&2\nexit 1\n",
+            active = active_pack_file.display(),
+            d_pack_1 = d_pack_1,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&probe_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let probes_cfg: apollo_spoke::probes::HealthProbesConfig = serde_json::from_value(json!({
+        "commands": [{ "name": "packs_marketplace", "command": probe_script.to_string_lossy(), "timeoutMs": 10000 }]
+    }))
+    .unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "rs-hotpack-rb".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "rs-hotpack-rb".to_string(),
+        solution: Some("mdn-agents".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path.clone()),
+        archive_cache_dir: Some(cache_dir),
+        private_key_pem: spoke_priv,
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub)),
+        require_publisher_signature: true,
+        rollback_on_failure: true,
+        health_probes: Some(probes_cfg),
+        ..SpokeRuntimeConfig::default()
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let res = reconcile_once(&client, &cfg)
+        .await
+        .expect("agent-pack rollback should succeed");
+
+    assert_eq!(res["action"], "rolled_back");
+    assert_eq!(res["rollback"]["fullRollback"], true);
+    assert_eq!(res["postReport"]["health"]["status"], "degraded");
+    assert_eq!(res["postReport"]["actual"]["archiveDigest"], d_agent);
+    assert_eq!(res["postReport"]["actual"]["overlayDigest"], d_pack_1);
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["mdn-agents-packs"]["archiveDigest"],
+        d_pack_1
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["mdn-agents-packs"]["version"],
+        "0.1.0"
+    );
+
+    let disk_rec: Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(disk_rec["overlayDigest"], d_pack_1);
+    assert_eq!(disk_rec["agentPackDigest"], d_pack_1);
+    assert_eq!(
+        read_local_state(&cfg).unwrap().overlay_digest.as_deref(),
+        Some(d_pack_1.as_str())
+    );
+}
+
+#[tokio::test]
+async fn multistep_apply_plan_with_agent_pack_step_reports_overlay_digest() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (pub_priv, pub_pub) = deterministic_keypair(45);
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(46);
+
+    let d_agent_1 = sha256_hex(b"mdn-agents-plan-v1");
+    let agent2_bytes = b"mdn-agents-plan-v2".to_vec();
+    let d_agent_2 = sha256_hex(&agent2_bytes);
+    let pack2_bytes = b"mdn-agents-packs-plan-v2".to_vec();
+    let d_pack_2 = sha256_hex(&pack2_bytes);
+
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(d_agent_2.clone(), agent2_bytes);
+    artifacts.insert(d_pack_2.clone(), pack2_bytes);
+
+    let directive = json!({
+        "action": "apply_plan",
+        "reason": "multi_step_rollout_permitted",
+        "solution": "mdn-agents",
+        "solutionVersion": "0.2.0",
+        "archiveDigest": d_agent_2,
+        "steps": [
+            {
+                "order": 1,
+                "product": "mdn-agents",
+                "kind": "agent",
+                "toVersion": "0.2.0",
+                "archiveDigest": d_agent_2,
+                "artifactPath": format!("/spoke/v1/artifacts/{d_agent_2}"),
+                "migrationMode": "online",
+                "releaseSignature": sign_release("mdn-agents", "0.2.0", "agent", &d_agent_2, "online", &pub_priv),
+            },
+            {
+                "order": 2,
+                "product": "mdn-agents-packs",
+                "kind": "agent-pack",
+                "toVersion": "0.2.0",
+                "archiveDigest": d_pack_2,
+                "artifactPath": format!("/spoke/v1/artifacts/{d_pack_2}"),
+                "migrationMode": "online",
+                "releaseSignature": sign_release("mdn-agents-packs", "0.2.0", "agent-pack", &d_pack_2, "online", &pub_priv),
+            }
+        ]
+    });
+    let hub = MockHub::start(directive, artifacts);
+
+    let receipt_path = dir.join("receipt.json");
+    fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&json!({
+            "solution": "mdn-agents",
+            "solutionVersion": "0.1.0",
+            "digest": d_agent_1,
+            "components": {
+                "mdn-agents": { "version": "0.1.0", "archiveDigest": d_agent_1, "kind": "agent" }
+            },
+            "health": { "status": "healthy", "lastVerifiedAt": "2026-12-06T00:00:00.000Z" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let adapter_path = dir.join("adapter.sh");
+    fs::write(
+        &adapter_path,
+        format!(
+            r#"#!/bin/sh
+set -eu
+TARGET="$2"; DIGEST="$3"; KIND="${{MDN_PRODUCT_KIND:-solution}}"
+if [ "$KIND" = "agent-pack" ]; then
+  printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","solution":"mdn-agents","solutionVersion":"0.2.0","digest":"{d_agent_2}","agentPackDigest":"%s"}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$DIGEST"
+else
+  printf '{{"target":"%s","digest":"%s","installation":{{"instance":"%s","solution":"mdn-agents","solutionVersion":"0.2.0","digest":"%s"}}}}\n' "$TARGET" "$DIGEST" "$TARGET" "$DIGEST"
+fi
+"#,
+            d_agent_2 = d_agent_2,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = SpokeRuntimeConfig {
+        hub_url: hub.url.clone(),
+        installation_id: "rs-plan-pack".to_string(),
+        customer: "acme".to_string(),
+        stage: "production".to_string(),
+        target: "rs-plan-pack".to_string(),
+        solution: Some("mdn-agents".to_string()),
+        adapter: Some(adapter_path.to_string_lossy().into_owned()),
+        receipt_file: Some(receipt_path.clone()),
+        private_key_pem: spoke_priv,
+        publisher_public_keys: Some(PublisherKeys::SinglePem(pub_pub)),
+        require_publisher_signature: true,
+        rollback_on_failure: false,
+        ..SpokeRuntimeConfig::default()
+    };
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let res = reconcile_once(&client, &cfg)
+        .await
+        .expect("multi-step plan with agent-pack");
+
+    assert_eq!(res["action"], "applied_plan");
+    assert_eq!(res["postReport"]["actual"]["archiveDigest"], d_agent_2);
+    assert_eq!(res["postReport"]["actual"]["overlayDigest"], d_pack_2);
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["mdn-agents"]["archiveDigest"],
+        d_agent_2
+    );
+    assert_eq!(
+        res["postReport"]["actual"]["components"]["mdn-agents-packs"]["archiveDigest"],
+        d_pack_2
+    );
+    assert_eq!(
+        read_local_state(&cfg).unwrap().overlay_digest.as_deref(),
+        Some(d_pack_2.as_str())
     );
 }

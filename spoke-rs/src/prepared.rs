@@ -18,7 +18,7 @@ use crate::config::{read_local_state, LocalState, SpokeRuntimeConfig, VerifiedTi
 use crate::crypto::{
     canonical_json, format_millis_utc, is_sha256_hex, RolloutStepSpec,
 };
-use crate::probes::{run_configured_probes, HealthProbesConfig};
+use crate::probes::{kill_child_process_group, run_configured_probes, HealthProbesConfig};
 use crate::reconcile::{
     build_persisted_receipt, build_state_heartbeat, pull_and_verify_artifact, spoke_post_json,
     write_json_atomic_0600, PullArtifactParams, TempWorkDir,
@@ -162,7 +162,9 @@ pub fn validate_prepared_recovery(
     let Some(obj) = input.as_object() else {
         return Err("Invalid or expired prepared recovery request".into());
     };
-    if !allow_first_onboarding && obj.contains_key("firstOnboarding") {
+    if !allow_first_onboarding
+        && (obj.contains_key("firstOnboarding") || obj.contains_key("successor"))
+    {
         return Err("Invalid or expired prepared recovery request".into());
     }
     let request_id = obj.get("requestId").and_then(Value::as_str).unwrap_or("");
@@ -226,6 +228,92 @@ pub fn validate_prepared_recovery(
     }))
 }
 
+fn parse_strict_successor_version(s: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = s.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_part = |part: &str| -> Option<u64> {
+        if part == "0" {
+            return Some(0);
+        }
+        if part.is_empty()
+            || part.len() > 9
+            || part.as_bytes()[0] == b'0'
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    Some((parse_part(major)?, parse_part(minor)?, parse_part(patch)?))
+}
+
+fn successor_scope(input: &Value, request: &Value) -> Result<Option<Value>, String> {
+    let Some(s_val) = input.get("successor") else {
+        return Ok(None);
+    };
+    let Some(s) = s_val.as_object() else {
+        return Err("Invalid signed prepared successor scope".into());
+    };
+    let first_onboarding = input.get("firstOnboarding") == Some(&Value::Bool(true));
+    let prev_digest = s.get("previousDigest").and_then(Value::as_str).unwrap_or("");
+    let prev_sig_sha = s
+        .get("previousSignatureSha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let eval_plan_digest = s
+        .get("evaluationPlanDigest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let static_eval_id = s
+        .get("staticEvaluationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let scenario_eval_id = s
+        .get("scenarioEvaluationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let prev_ver_str = s
+        .get("previousVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ver_str = s.get("version").and_then(Value::as_str).unwrap_or("");
+    let prev_ver = parse_strict_successor_version(prev_ver_str);
+    let ver = parse_strict_successor_version(ver_str);
+
+    if !first_onboarding
+        || s.len() != 7
+        || ![prev_digest, prev_sig_sha, eval_plan_digest]
+            .iter()
+            .all(|x| is_sha256_hex(x))
+        || ![static_eval_id, scenario_eval_id]
+            .iter()
+            .all(|x| is_uuid(x))
+        || prev_ver.is_none()
+        || ver.is_none()
+        || ver <= prev_ver
+        || static_eval_id == scenario_eval_id
+        || prev_digest == request["digest"].as_str().unwrap_or("")
+        || prev_sig_sha == request["signatureSha256"].as_str().unwrap_or("")
+    {
+        return Err("Invalid signed prepared successor scope".into());
+    }
+
+    Ok(Some(json!({
+        "previousDigest": prev_digest,
+        "previousSignatureSha256": prev_sig_sha,
+        "evaluationPlanDigest": eval_plan_digest,
+        "staticEvaluationId": static_eval_id,
+        "scenarioEvaluationId": scenario_eval_id,
+        "previousVersion": prev_ver_str,
+        "version": ver_str,
+    })))
+}
+
 fn validate_prepared_scope(input: &Value, request: &Value) -> Result<Map<String, Value>, String> {
     let Some(obj) = input.as_object() else {
         return Err("Invalid named prepared forward scope".into());
@@ -251,10 +339,14 @@ fn validate_prepared_scope(input: &Value, request: &Value) -> Result<Map<String,
     {
         return Err("Invalid named prepared forward scope".into());
     }
+    let successor = successor_scope(input, request)?;
     let mut out = Map::new();
     out.insert("anchorInstallationId".into(), Value::String(anchor.into()));
     out.insert("customer".into(), Value::String(customer.into()));
     out.insert("stage".into(), Value::String(stage.into()));
+    if let Some(succ) = successor {
+        out.insert("successor".into(), succ);
+    }
     if first_onboarding == Some(true) {
         out.insert("firstOnboarding".into(), Value::Bool(true));
     }
@@ -293,7 +385,11 @@ pub fn validate_prepared_unlock(input: &Value, now_ms: i64) -> Result<Value, Str
         .and_then(Value::as_str)
         .unwrap_or("");
     let req_id = request["requestId"].as_str().unwrap_or("");
-    if !is_uuid(recovery_id) || recovery_id == req_id || !is_sha256_hex(inst_sha) {
+    if (!has_scope && obj.contains_key("successor"))
+        || !is_uuid(recovery_id)
+        || recovery_id == req_id
+        || !is_sha256_hex(inst_sha)
+    {
         return Err("Invalid prepared unlock binding".into());
     }
     let scope = if has_scope {
@@ -315,7 +411,7 @@ pub fn validate_prepared_unlock(input: &Value, now_ms: i64) -> Result<Value, Str
     Ok(request)
 }
 
-fn historical_now_ms(input: &Value) -> i64 {
+pub(crate) fn historical_now_ms(input: &Value) -> i64 {
     let now_ms = Utc::now().timestamp_millis();
     match parse_expires_ms(input) {
         Some(exp) => now_ms.min(exp - 1),
@@ -729,6 +825,8 @@ async fn run_prepared_adapter(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some((env_key, env_val)) = prepared_env {
         cmd.env(env_key, env_val);
     }
@@ -756,7 +854,9 @@ async fn run_prepared_adapter(
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(res) => res.map_err(|e| format!("Failed waiting on adapter '{adapter}': {e}"))?,
         Err(_) => {
+            kill_child_process_group(&child);
             let _ = child.kill().await;
+            let _ = child.wait().await;
             stdout_task.abort();
             stderr_task.abort();
             return Err(format!("Command timed out after {}ms", timeout.as_millis()));
@@ -815,6 +915,87 @@ fn open_prepared_command(
         base_url,
         approval_token,
     ))
+}
+
+pub fn require_predecessor_signature(successor: &Value, signature: &Value) -> Result<(), String> {
+    let has_deps = signature
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let has_oci = signature
+        .get("ociImage")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+    let has_evolve = signature
+        .get("evolve_provenance")
+        .is_some_and(|v| !v.is_null());
+    if signature["solution"].as_str() != Some(PREPARED_RECOVERY_PRODUCT)
+        || signature["kind"].as_str() != Some("solution")
+        || signature["solutionVersion"].as_str() != successor["previousVersion"].as_str()
+        || signature["archiveDigest"].as_str() != successor["previousDigest"].as_str()
+        || recovery_fingerprint(signature)
+            != successor["previousSignatureSha256"].as_str().unwrap_or("")
+        || has_oci
+        || has_evolve
+        || has_deps
+    {
+        return Err("Original signed predecessor identity mismatch".into());
+    }
+    Ok(())
+}
+
+pub async fn verify_predecessor_bytes(
+    successor: &Value,
+    signature: &Value,
+    client: &reqwest::Client,
+    base_url: &str,
+    config: &SpokeRuntimeConfig,
+    work_dir: &Path,
+) -> Result<(), String> {
+    require_predecessor_signature(successor, signature)?;
+    let prev_digest = successor["previousDigest"]
+        .as_str()
+        .ok_or("Missing predecessor previousDigest")?;
+    let prev_version = successor["previousVersion"]
+        .as_str()
+        .ok_or("Missing predecessor previousVersion")?;
+    let migration_mode = signature["migration"]["mode"]
+        .as_str()
+        .unwrap_or("maintenance");
+    let step = RolloutStepSpec {
+        order: 1,
+        product: PREPARED_RECOVERY_PRODUCT.to_string(),
+        kind: "solution".to_string(),
+        to_version: prev_version.to_string(),
+        archive_digest: prev_digest.to_string(),
+        artifact_path: Some(format!("/spoke/v1/artifacts/{prev_digest}")),
+        migration_mode: migration_mode.to_string(),
+        reversible: signature["migration"]["reversible"].as_bool(),
+        oci_image: None,
+        evolve_provenance: None,
+        release_signature: Some(signature.clone()),
+        sealed: false,
+        plaintext_sha256: None,
+    };
+    pull_and_verify_artifact(PullArtifactParams {
+        client,
+        base_url,
+        installation_id: &config.installation_id,
+        step: &step,
+        private_key_pem: &config.private_key_pem,
+        publisher_public_keys: config.publisher_public_keys.as_ref(),
+        require_publisher_signature: true,
+        prefer_verified_cache: false,
+        is_rollback: false,
+        work_dir,
+        archive_cache_dir: None,
+        decryption_private_key_pem: config.decryption_private_key_pem.as_deref(),
+        decryption_kek: config.decryption_kek.as_deref(),
+        decryption_recipient_id: config.decryption_recipient_id.as_deref(),
+        expected_customer: Some(&config.customer),
+    })
+    .await?
+    .ok_or("Prepared recovery missing predecessor archive artifact")?;
+    Ok(())
 }
 
 fn closed_prepared_recovery_audit(audit: &Value, marker: &Value) -> bool {
@@ -914,10 +1095,20 @@ pub async fn recover_prepared_once(
     } else {
         old.ontology_release.as_deref() == request["baselineRelease"].as_str()
     };
+    let expected_failed_digest = request
+        .get("successor")
+        .and_then(|s| s.get("previousDigest"))
+        .and_then(Value::as_str)
+        .or_else(|| request["digest"].as_str());
+    let expected_interrupted_sig = request
+        .get("successor")
+        .and_then(|s| s.get("previousSignatureSha256"))
+        .and_then(Value::as_str)
+        .or_else(|| request["signatureSha256"].as_str());
     let held_sha = hex::encode(Sha256::digest(&held_bytes));
     let interrupted_sig = held_receipt["health"]["checks"].get("interruptedPreparedSignature");
     let interrupted_sig_mismatch = (!forward || interrupted_sig.is_some_and(|v| !v.is_null()))
-        && interrupted_sig.and_then(Value::as_str) != request["signatureSha256"].as_str();
+        && interrupted_sig.and_then(Value::as_str) != expected_interrupted_sig;
     let held_anchor = held_receipt["installation"].get("anchorInstallationId");
     let anchor_mismatch = forward
         && held_anchor.is_some_and(|v| !v.is_null())
@@ -925,7 +1116,7 @@ pub async fn recover_prepared_once(
 
     if held_sha != request["receiptSha256"].as_str().unwrap_or("")
         || held_receipt["blockedReason"].as_str() != Some(PREPARED_RECOVERY_HOLD)
-        || held_receipt["failedTargetDigest"].as_str() != request["digest"].as_str()
+        || held_receipt["failedTargetDigest"].as_str() != expected_failed_digest
         || interrupted_sig_mismatch
         || anchor_mismatch
         || old.solution != PREPARED_RECOVERY_PRODUCT
@@ -955,6 +1146,7 @@ pub async fn recover_prepared_once(
         let approved_customer = resp["customer"].as_str().unwrap_or("");
         let approved_first_onboarding = resp["firstOnboarding"].as_bool().unwrap_or(false);
         let release_sig = &resp["releaseSignature"];
+        let previous_sig = &resp["previousSignature"];
         let has_deps = release_sig
             .get("dependencies")
             .and_then(Value::as_object)
@@ -981,10 +1173,20 @@ pub async fn recover_prepared_once(
         {
             return Err("Hub did not authorize the exact signed prepared recovery".into());
         }
-        Ok::<(String, Value), String>((actor.to_string(), release_sig.clone()))
+        if let Some(succ) = request.get("successor").filter(|v| !v.is_null()) {
+            require_predecessor_signature(succ, previous_sig)?;
+            if release_sig["solutionVersion"].as_str() != succ["version"].as_str() {
+                return Err("Wrong successor version".into());
+            }
+        }
+        Ok::<(String, Value, Value), String>((
+            actor.to_string(),
+            release_sig.clone(),
+            previous_sig.clone(),
+        ))
     };
 
-    let (actor, release_signature) = authorize().await?;
+    let (actor, release_signature, previous_signature) = authorize().await?;
     let held_b64 = STANDARD.encode(&held_bytes);
     let prior = if forward && audit_path.exists() {
         Some(read_prepared_json(&audit_path, expected_uid)?)
@@ -1081,10 +1283,12 @@ pub async fn recover_prepared_once(
         oci_image: None,
         evolve_provenance: None,
         release_signature: Some(release_signature.clone()),
+        sealed: false,
+        plaintext_sha256: None,
     };
 
     let outcome: Result<Value, String> = async {
-        let archive_path = pull_and_verify_artifact(PullArtifactParams {
+        let staged_artifact = pull_and_verify_artifact(PullArtifactParams {
             client,
             base_url: &base_url,
             installation_id: &config.installation_id,
@@ -1093,11 +1297,29 @@ pub async fn recover_prepared_once(
             publisher_public_keys: config.publisher_public_keys.as_ref(),
             require_publisher_signature: true,
             prefer_verified_cache: false,
+            is_rollback: false,
             work_dir: &work_dir.path,
             archive_cache_dir: None,
+            decryption_private_key_pem: config.decryption_private_key_pem.as_deref(),
+            decryption_kek: config.decryption_kek.as_deref(),
+            decryption_recipient_id: config.decryption_recipient_id.as_deref(),
+            expected_customer: Some(&config.customer),
         })
         .await?
         .ok_or("Prepared recovery missing archive artifact")?;
+        let archive_path = staged_artifact.path;
+
+        if let Some(succ) = request.get("successor").filter(|v| !v.is_null()) {
+            verify_predecessor_bytes(
+                succ,
+                &previous_signature,
+                client,
+                &base_url,
+                config,
+                &work_dir.path,
+            )
+            .await?;
+        }
 
         let check_now = Utc::now().timestamp_millis();
         if forward {
@@ -1112,14 +1334,42 @@ pub async fn recover_prepared_once(
 
         let prepared_env = if !readback_only {
             if forward {
+                let req_json = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+                if let Some(succ) = request.get("successor").filter(|v| !v.is_null()) {
+                    let proof = run_prepared_adapter(
+                        &adapter,
+                        "preflight",
+                        &config.target,
+                        digest,
+                        &archive_path,
+                        migration_mode,
+                        solution_version,
+                        Some(("MDN_PREPARED_FORWARD", req_json.clone())),
+                        config.adapter_timeout_ms,
+                    )
+                    .await?;
+                    if proof["protocol"].as_str() != Some("mdn-company-rollout-v1")
+                        || proof["target"].as_str() != Some(config.target.as_str())
+                        || proof["digest"].as_str() != Some(digest)
+                        || proof["status"].as_str() != Some("ready")
+                        || canonical_json(proof.get("successor").unwrap_or(&Value::Null))
+                            != canonical_json(succ)
+                        || canonical_json(proof.get("recovery").unwrap_or(&Value::Null))
+                            != canonical_json(&request["prepared"])
+                    {
+                        return Err("Prepared successor evaluation preflight did not match".into());
+                    }
+                    validate_prepared_forward(&request, Utc::now().timestamp_millis())?;
+                    authorize().await?;
+                    if fs::read(&receipt_path).map_err(|e| e.to_string())? != held_bytes {
+                        return Err("Held receipt changed after successor preflight".into());
+                    }
+                }
                 let mut applying = started.clone();
                 applying.insert("status".into(), json!("apply_started"));
                 write_json_atomic_0600_fsync(&audit_path, &Value::Object(applying))?;
                 apply_started = true;
-                Some((
-                    "MDN_PREPARED_FORWARD",
-                    serde_json::to_string(&request).map_err(|e| e.to_string())?,
-                ))
+                Some(("MDN_PREPARED_FORWARD", req_json))
             } else {
                 Some((
                     "MDN_PREPARED_RECOVERY",
@@ -1241,6 +1491,9 @@ pub async fn recover_prepared_once(
         marker_map.insert("id".into(), json!(req_id));
         marker_map.insert("applied".into(), json!(true));
         marker_map.insert("signatureSha256".into(), request["signatureSha256"].clone());
+        if let Some(succ) = request.get("successor").filter(|v| !v.is_null()) {
+            marker_map.insert("successorSha256".into(), json!(recovery_fingerprint(succ)));
+        }
         if forward {
             marker_map.insert(
                 "anchorInstallationId".into(),
@@ -1432,10 +1685,16 @@ pub async fn unlock_prepared_once(
         .as_bool()
         .unwrap_or(false);
     let req_fo = request["firstOnboarding"].as_bool().unwrap_or(false);
+    let rec_succ = recovery["request"].get("successor").unwrap_or(&Value::Null);
+    let req_succ = request.get("successor").unwrap_or(&Value::Null);
+    let successor_mismatch = canonical_json(rec_succ) != canonical_json(req_succ)
+        || (!req_succ.is_null()
+            && marker["successorSha256"].as_str() != Some(recovery_fingerprint(req_succ).as_str()));
     if !closed_prepared_recovery_audit(&recovery, marker)
         || recovery["request"]["requestId"].as_str() != Some(recovery_id)
         || !same_core_fields
         || canonical_json(&recovery["request"]["prepared"]) != canonical_json(&request["prepared"])
+        || successor_mismatch
         || recovery["request"]["anchorInstallationId"] != marker["anchorInstallationId"]
         || request["anchorInstallationId"] != marker["anchorInstallationId"]
         || rec_fo != marker_fo
@@ -1488,6 +1747,26 @@ pub async fn unlock_prepared_once(
     }
 
     let work_dir = TempWorkDir::create()?;
+    if let Some(succ) = request.get("successor").filter(|v| !v.is_null()) {
+        let prev_digest = succ["previousDigest"].as_str().unwrap_or("");
+        let previous = releases
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|item| item["archiveDigest"].as_str() == Some(prev_digest))
+            })
+            .filter(|item| item["recalled"] != Value::Bool(true))
+            .ok_or("Original signed predecessor unavailable")?;
+        verify_predecessor_bytes(
+            succ,
+            &previous["signature"],
+            client,
+            &base_url,
+            config,
+            &work_dir.path,
+        )
+        .await?;
+    }
     let migration_mode = signature["migration"]["mode"]
         .as_str()
         .unwrap_or("maintenance");
@@ -1503,6 +1782,8 @@ pub async fn unlock_prepared_once(
         oci_image: None,
         evolve_provenance: None,
         release_signature: Some(signature.clone()),
+        sealed: false,
+        plaintext_sha256: None,
     };
     let archive_path = pull_and_verify_artifact(PullArtifactParams {
         client,
@@ -1513,11 +1794,17 @@ pub async fn unlock_prepared_once(
         publisher_public_keys: config.publisher_public_keys.as_ref(),
         require_publisher_signature: true,
         prefer_verified_cache: false,
+        is_rollback: false,
         work_dir: &work_dir.path,
         archive_cache_dir: None,
+        decryption_private_key_pem: config.decryption_private_key_pem.as_deref(),
+        decryption_kek: config.decryption_kek.as_deref(),
+        decryption_recipient_id: config.decryption_recipient_id.as_deref(),
+        expected_customer: Some(&config.customer),
     })
     .await?
-    .ok_or("Prepared unlock missing archive artifact")?;
+    .ok_or("Prepared unlock missing archive artifact")?
+    .path;
 
     let verified = run_prepared_adapter(
         &adapter,

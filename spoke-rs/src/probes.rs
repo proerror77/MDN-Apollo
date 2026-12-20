@@ -3,9 +3,24 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::config::{LocalState, SpokeRuntimeConfig};
+
+#[cfg(unix)]
+pub(crate) fn kill_child_process_group(child: &tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        if let Ok(raw_pid) = i32::try_from(pid) {
+            if let Some(pgid) = rustix::process::Pid::from_raw(raw_pid) {
+                let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_child_process_group(_child: &tokio::process::Child) {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,9 +294,46 @@ pub async fn run_configured_probes(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => {
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(err) => {
+                let err_msg = err.to_string();
+                checks.insert(
+                    name.clone(),
+                    json!({
+                        "ok": false,
+                        "kind": "command",
+                        "error": err_msg,
+                    }),
+                );
+                failures.push(format!("{name}:{err_msg}"));
+                continue;
+            }
+        };
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
                 checks.insert(
                     name,
                     json!({
@@ -290,10 +342,12 @@ pub async fn run_configured_probes(
                     }),
                 );
             }
-            Ok(Ok(out)) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Ok(Ok(status)) => {
+                let _ = stdout_task.await;
+                let stderr_bytes = stderr_task.await.unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
                 let err_msg = if stderr.is_empty() {
-                    format!("Command exited with status {}", out.status)
+                    format!("Command exited with status {status}")
                 } else {
                     stderr
                 };
@@ -308,6 +362,8 @@ pub async fn run_configured_probes(
                 failures.push(format!("{name}:{err_msg}"));
             }
             Ok(Err(err)) => {
+                stdout_task.abort();
+                stderr_task.abort();
                 let err_msg = err.to_string();
                 checks.insert(
                     name.clone(),
@@ -320,6 +376,11 @@ pub async fn run_configured_probes(
                 failures.push(format!("{name}:{err_msg}"));
             }
             Err(_) => {
+                kill_child_process_group(&child);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
                 let err_msg = format!("Command probe timed out after {timeout_ms}ms");
                 checks.insert(
                     name.clone(),

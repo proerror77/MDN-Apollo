@@ -95,6 +95,17 @@ struct RawSpokeFileConfig {
     #[serde(default)]
     last_verified_at: Option<Option<String>>,
     blocked_reason: Option<String>,
+    allow_irreversible_rollback: Option<bool>,
+    desired_state_cache_file: Option<String>,
+    offline_reconcile: Option<bool>,
+    local_airgap_dir: Option<String>,
+    maintenance_window: Option<Value>,
+    #[serde(default)]
+    suppression_windows: Vec<Value>,
+    decryption_key_file: Option<String>,
+    decryption_private_key_pem: Option<String>,
+    decryption_kek: Option<String>,
+    decryption_recipient_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,14 +154,65 @@ pub struct SpokeRuntimeConfig {
     pub health_status_override: Option<String>,
     pub last_verified_at_override: Option<Option<String>>,
     pub blocked_reason_override: Option<String>,
+    pub allow_irreversible_rollback: bool,
+    pub desired_state_cache_file: Option<PathBuf>,
+    pub offline_reconcile: bool,
+    pub local_airgap_dir: Option<PathBuf>,
+    pub maintenance_window: Option<Value>,
+    pub suppression_windows: Vec<Value>,
+    pub decryption_private_key_pem: Option<String>,
+    pub decryption_kek: Option<String>,
+    pub decryption_recipient_id: Option<String>,
+}
+
+impl Default for SpokeRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            hub_url: String::new(),
+            installation_id: String::new(),
+            customer: String::new(),
+            stage: "production".to_string(),
+            target: String::new(),
+            solution: None,
+            adapter: None,
+            receipt_file: None,
+            release_file: None,
+            archive_cache_dir: None,
+            max_cached_archives: 5,
+            private_key_pem: String::new(),
+            key_id: "spoke-default".to_string(),
+            publisher_public_keys: None,
+            require_publisher_signature: false,
+            rollback_on_failure: false,
+            health_url: None,
+            health_probes: None,
+            interval_ms: 30_000,
+            heartbeat_keepalive_ms: 15_000,
+            adapter_timeout_ms: 300_000,
+            shutdown_grace_ms: 30_000,
+            verbose: false,
+            daemon: false,
+            health_status_override: None,
+            last_verified_at_override: None,
+            blocked_reason_override: None,
+            allow_irreversible_rollback: false,
+            desired_state_cache_file: None,
+            offline_reconcile: false,
+            local_airgap_dir: None,
+            maintenance_window: None,
+            suppression_windows: Vec::new(),
+            decryption_private_key_pem: None,
+            decryption_kek: None,
+            decryption_recipient_id: None,
+        }
+    }
 }
 
 fn parse_publisher_keys_str(raw: &str) -> Result<PublisherKeys, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
-        let map: BTreeMap<String, String> = serde_json::from_str(trimmed)
-            .map_err(|e| format!("Invalid publisher keyring JSON: {e}"))?;
-        Ok(PublisherKeys::Keyring(map))
+        serde_json::from_str::<PublisherKeys>(trimmed)
+            .map_err(|e| format!("Invalid publisher keyring JSON: {e}"))
     } else {
         Ok(PublisherKeys::SinglePem(raw.to_string()))
     }
@@ -349,6 +411,90 @@ pub fn load_spoke_runtime_config(
             || env_non_empty("APOLLO_DAEMON").as_deref() == Some("true")
     };
 
+    let allow_irreversible_rollback = flags
+        .get("allow-irreversible-rollback")
+        .is_some_and(FlagValue::is_truthy)
+        || raw_cfg.allow_irreversible_rollback.unwrap_or(false)
+        || env_non_empty("APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK")
+            .is_some_and(|v| v == "true" || v == "1");
+
+    let desired_state_cache_file = flags
+        .get("desired-state-cache")
+        .and_then(FlagValue::as_str)
+        .map(String::from)
+        .or(raw_cfg.desired_state_cache_file)
+        .or_else(|| env_non_empty("APOLLO_DESIRED_STATE_CACHE"))
+        .map(PathBuf::from);
+
+    let local_airgap_dir = flags
+        .get("local-airgap-dir")
+        .and_then(FlagValue::as_str)
+        .map(String::from)
+        .or(raw_cfg.local_airgap_dir)
+        .or_else(|| env_non_empty("APOLLO_LOCAL_AIRGAP_DIR"))
+        .map(PathBuf::from);
+
+    let offline_reconcile = flags
+        .get("offline-reconcile")
+        .map(FlagValue::is_truthy)
+        .or(raw_cfg.offline_reconcile)
+        .or_else(|| {
+            env_non_empty("APOLLO_OFFLINE_RECONCILE").map(|v| v == "true" || v == "1")
+        })
+        .unwrap_or_else(|| desired_state_cache_file.is_some() || local_airgap_dir.is_some());
+
+    let maintenance_window = match raw_cfg.maintenance_window {
+        Some(v) => Some(v),
+        None => match env_non_empty("APOLLO_MAINTENANCE_WINDOW") {
+            Some(raw_json) => Some(
+                serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("Invalid APOLLO_MAINTENANCE_WINDOW JSON: {e}"))?,
+            ),
+            None => None,
+        },
+    };
+
+    let suppression_windows = if !raw_cfg.suppression_windows.is_empty() {
+        raw_cfg.suppression_windows
+    } else if let Some(raw_json) = env_non_empty("APOLLO_SUPPRESSION_WINDOWS") {
+        serde_json::from_str(&raw_json)
+            .map_err(|e| format!("Invalid APOLLO_SUPPRESSION_WINDOWS JSON: {e}"))?
+    } else {
+        Vec::new()
+    };
+
+    let decryption_key_file = flags
+        .get("decryption-key-file")
+        .and_then(FlagValue::as_str)
+        .map(String::from)
+        .or(raw_cfg.decryption_key_file)
+        .or_else(|| env_non_empty("APOLLO_DECRYPTION_KEY_FILE"));
+    let decryption_private_key_pem = match raw_cfg
+        .decryption_private_key_pem
+        .or_else(|| env_non_empty("APOLLO_DECRYPTION_PRIVATE_KEY_PEM"))
+    {
+        Some(pem) => Some(pem),
+        None => match decryption_key_file {
+            Some(path) => Some(
+                fs::read_to_string(&path)
+                    .map_err(|e| format!("Failed to read decryption key '{path}': {e}"))?,
+            ),
+            None => None,
+        },
+    };
+    let decryption_kek = flags
+        .get("decryption-kek")
+        .and_then(FlagValue::as_str)
+        .map(String::from)
+        .or(raw_cfg.decryption_kek)
+        .or_else(|| env_non_empty("APOLLO_DECRYPTION_KEK"));
+    let decryption_recipient_id = flags
+        .get("decryption-recipient-id")
+        .and_then(FlagValue::as_str)
+        .map(String::from)
+        .or(raw_cfg.decryption_recipient_id)
+        .or_else(|| env_non_empty("APOLLO_DECRYPTION_RECIPIENT_ID"));
+
     let (Some(hub_url), Some(installation_id), Some(customer), Some(private_key_pem)) =
         (hub_url, installation_id, customer, private_key_pem)
     else {
@@ -386,6 +532,15 @@ pub fn load_spoke_runtime_config(
         health_status_override: raw_cfg.health_status,
         last_verified_at_override: raw_cfg.last_verified_at,
         blocked_reason_override: raw_cfg.blocked_reason,
+        allow_irreversible_rollback,
+        desired_state_cache_file,
+        offline_reconcile,
+        local_airgap_dir,
+        maintenance_window,
+        suppression_windows,
+        decryption_private_key_pem,
+        decryption_kek,
+        decryption_recipient_id,
     })
 }
 
@@ -413,6 +568,8 @@ pub struct LocalState {
     pub checks: Value,
     pub blocked_reason: Option<String>,
     pub failed_target_digest: Option<String>,
+    pub last_resume_generation: u64,
+    pub plaintext_sha256: Option<String>,
 }
 
 fn read_json_object_if_exists(path: Option<&Path>) -> Result<Map<String, Value>, String> {
@@ -431,6 +588,42 @@ fn read_json_object_if_exists(path: Option<&Path>) -> Result<Map<String, Value>,
 
 fn get_opt_str(map: &Map<String, Value>, key: &str) -> Option<String> {
     map.get(key).and_then(Value::as_str).map(String::from)
+}
+
+pub fn get_non_empty_str(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+}
+
+pub fn extract_hot_package_digest(map: &Map<String, Value>, kind: Option<&str>) -> Option<String> {
+    match kind {
+        Some("overlay") => get_non_empty_str(map, "overlayDigest"),
+        Some("agent-pack") => get_non_empty_str(map, "agentPackDigest"),
+        Some("function") => get_non_empty_str(map, "functionDigest"),
+        _ => get_non_empty_str(map, "overlayDigest")
+            .or_else(|| get_non_empty_str(map, "agentPackDigest"))
+            .or_else(|| get_non_empty_str(map, "functionDigest")),
+    }
+}
+
+pub fn resolve_preserved_hot_package_digest(
+    installation: &Map<String, Value>,
+    prior_overlay_digest: Option<&str>,
+) -> Option<String> {
+    let ov = get_non_empty_str(installation, "overlayDigest");
+    let pack = get_non_empty_str(installation, "agentPackDigest");
+    let func = get_non_empty_str(installation, "functionDigest");
+    if let Some(prior) = prior_overlay_digest.filter(|s| !s.trim().is_empty()) {
+        if ov.as_deref() == Some(prior)
+            || pack.as_deref() == Some(prior)
+            || func.as_deref() == Some(prior)
+        {
+            return Some(prior.to_string());
+        }
+    }
+    ov.or(pack).or(func)
 }
 
 pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, String> {
@@ -534,8 +727,10 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         .cloned()
         .unwrap_or_default();
 
-    let overlay_digest = get_opt_str(&receipt, "overlayDigest");
-    let overlay_config_digest = get_opt_str(&receipt, "overlayConfigDigest");
+    let overlay_digest = extract_hot_package_digest(&receipt, None)
+        .or_else(|| installation_sub.and_then(|inst| extract_hot_package_digest(inst, None)));
+    let overlay_config_digest = get_non_empty_str(&receipt, "overlayConfigDigest")
+        .or_else(|| installation_sub.and_then(|inst| get_non_empty_str(inst, "overlayConfigDigest")));
     let components = receipt
         .get("components")
         .filter(|v| !v.is_null())
@@ -569,6 +764,12 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
 
     let failed_target_digest = get_opt_str(&receipt, "failedTargetDigest")
         .filter(|s| is_sha256_hex(s));
+    let last_resume_generation = receipt
+        .get("lastResumeGeneration")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let plaintext_sha256 = get_opt_str(&receipt, "plaintextSha256")
+        .filter(|s| is_sha256_hex(s));
 
     Ok(LocalState {
         solution,
@@ -591,6 +792,8 @@ pub fn read_local_state(config: &SpokeRuntimeConfig) -> Result<LocalState, Strin
         checks,
         blocked_reason,
         failed_target_digest,
+        last_resume_generation,
+        plaintext_sha256,
     })
 }
 

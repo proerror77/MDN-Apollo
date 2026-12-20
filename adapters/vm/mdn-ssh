@@ -1,14 +1,79 @@
 #!/usr/bin/env bash
 set -euo pipefail
-op=$1 target=$2 digest=$3 archive=$4
+op=$1 target=$2 digest=$3 archive=${4:-}
 remote_helper=${MDN_REMOTE_ROLLOUT:-/usr/local/sbin/mdn-rollout}
 migration_mode=${MDN_MIGRATION_MODE:-maintenance}
 product_kind=${MDN_PRODUCT_KIND:-solution}
 [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]]
 [[ $migration_mode == maintenance || $migration_mode == online ]]
 [[ $product_kind == solution || $product_kind == engine || $product_kind == agent || $product_kind == overlay || $product_kind == function || $product_kind == agent-pack || $product_kind == bundle ]]
+[[ $remote_helper =~ ^/[a-zA-Z0-9._/-]+$ && $remote_helper != *..* ]]
+
+shell_quote() {
+  local s=$1
+  printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+env_args=()
+append_env() {
+  local k=$1 v=$2
+  env_args+=("${k}=$(shell_quote "$v")")
+}
+
+if [[ -n ${MDN_OCI_IMAGE:-} ]]; then
+  [[ $MDN_OCI_IMAGE =~ ^[^[:space:]@\'\"\\\$\`\;\&\|\<\>\(\)]+@sha256:[a-f0-9]{64}$ ]]
+  append_env MDN_OCI_IMAGE "$MDN_OCI_IMAGE"
+fi
+if [[ -n ${MDN_PRODUCT_NAME:-} ]]; then
+  [[ $MDN_PRODUCT_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$ ]]
+  append_env MDN_PRODUCT_NAME "$MDN_PRODUCT_NAME"
+fi
+if [[ -n ${MDN_PRODUCT_VERSION:-} ]]; then
+  [[ $MDN_PRODUCT_VERSION =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,127}$ ]]
+  append_env MDN_PRODUCT_VERSION "$MDN_PRODUCT_VERSION"
+fi
+if [[ -n ${MDN_ROLLBACK:-} ]]; then
+  [[ $MDN_ROLLBACK =~ ^(true|false|1|0)$ ]]
+  append_env MDN_ROLLBACK "$MDN_ROLLBACK"
+fi
+if [[ -n ${MDN_EVOLVE_CANDIDATE_DIGEST:-} ]]; then
+  [[ $MDN_EVOLVE_CANDIDATE_DIGEST =~ ^[a-f0-9]{64}$ ]]
+  append_env MDN_EVOLVE_CANDIDATE_DIGEST "$MDN_EVOLVE_CANDIDATE_DIGEST"
+fi
+if [[ -n ${MDN_EVOLVE_PROPOSAL_ID:-} ]]; then
+  [[ $MDN_EVOLVE_PROPOSAL_ID =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$ ]]
+  append_env MDN_EVOLVE_PROPOSAL_ID "$MDN_EVOLVE_PROPOSAL_ID"
+fi
+if [[ -n ${MDN_EVOLVE_EVAL_RUN_ID:-} ]]; then
+  [[ $MDN_EVOLVE_EVAL_RUN_ID =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$ ]]
+  append_env MDN_EVOLVE_EVAL_RUN_ID "$MDN_EVOLVE_EVAL_RUN_ID"
+fi
+if [[ -n ${MDN_EVOLVE_DELIVERY_MODE:-} ]]; then
+  [[ $MDN_EVOLVE_DELIVERY_MODE == artifact_backed || $MDN_EVOLVE_DELIVERY_MODE == behavior_config_only ]]
+  append_env MDN_EVOLVE_DELIVERY_MODE "$MDN_EVOLVE_DELIVERY_MODE"
+fi
+if [[ -n ${MDN_EVOLVE_PROVENANCE_JSON:-} ]]; then
+  [[ ${#MDN_EVOLVE_PROVENANCE_JSON} -le 4096 ]]
+  [[ ! $MDN_EVOLVE_PROVENANCE_JSON =~ [[:cntrl:]] ]]
+  append_env MDN_EVOLVE_PROVENANCE_JSON "$MDN_EVOLVE_PROVENANCE_JSON"
+fi
+
+remote_cmd=(sudo -n)
+if (( ${#env_args[@]} > 0 )); then
+  remote_cmd+=(env "${env_args[@]}")
+fi
+remote_cmd+=("$remote_helper" "$op" "$target" "$digest" "$migration_mode" "$product_kind")
+
 case $op in
-  apply) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" apply "$target" "$digest" "$migration_mode" "$product_kind" < "$archive" ;;
-  verify) exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" verify "$target" "$digest" "$migration_mode" "$product_kind" </dev/null ;;
+  apply)
+    if [[ -n $archive ]]; then
+      exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" "${remote_cmd[@]}" < "$archive"
+    else
+      exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" "${remote_cmd[@]}" </dev/null
+    fi
+    ;;
+  verify)
+    exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" "${remote_cmd[@]}" </dev/null
+    ;;
   *) exit 2 ;;
 esac
