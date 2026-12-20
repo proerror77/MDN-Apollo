@@ -1549,7 +1549,6 @@ async fn offline_reconcile_heals_both_archive_and_entity_config_drift_together()
     let tar_bytes = make_tar_gz(dir, &[("app.bin", b"release-v3")]);
     let tar_digest = sha256_hex(&tar_bytes);
     let rel_sig = sign_release("eigos", "3.0.0", &tar_digest, &pub_priv, "pub-1");
-    let adapter = write_echo_adapter(dir);
 
     let cache_dir = dir.join("archives");
     fs::create_dir_all(&cache_dir).unwrap();
@@ -1614,13 +1613,39 @@ async fn offline_reconcile_heals_both_archive_and_entity_config_drift_together()
         json_resp(503, json!({ "error": "hub_offline" }))
     }));
 
+    // Verify offline adapter sees pre-healed config.json AND MDN_CONFIG_DIR/MDN_ENTITY_ID/MDN_CONFIG_DIGEST
+    let env_capture_path = dir.join("offline-adapter-env.json");
+    let custom_adapter = dir.join("verify-offline-adapter.sh");
+    fs::write(
+        &custom_adapter,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+target=$2
+digest=$3
+test -n "${{MDN_CONFIG_DIR:-}}"
+test "${{MDN_ENTITY_ID:-}}" = "eigos"
+test "${{MDN_CONFIG_DIGEST:-}}" = "{cfg_digest}"
+test -f "${{MDN_CONFIG_DIR}}/eigos/config.json"
+printf '{{"configDir":"%s","entityId":"%s","configDigest":"%s","configExisted":true}}\n' \
+  "${{MDN_CONFIG_DIR}}" "${{MDN_ENTITY_ID}}" "${{MDN_CONFIG_DIGEST}}" > "{capture}"
+printf '{{"target":"%s","digest":"%s","installation":{{"solution":"eigos","solutionVersion":"3.0.0","digest":"%s"}}}}\n' \
+  "$target" "$digest" "$digest"
+"#,
+            cfg_digest = cfg_digest,
+            capture = env_capture_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&custom_adapter, fs::Permissions::from_mode(0o755)).unwrap();
+
     let cfg = SpokeRuntimeConfig {
         hub_url: dead_hub.url.clone(),
         installation_id: installation_id.to_string(),
         customer: "acme".to_string(),
         target: installation_id.to_string(),
         solution: Some("eigos".to_string()),
-        adapter: Some(adapter.to_string_lossy().into_owned()),
+        adapter: Some(custom_adapter.to_string_lossy().into_owned()),
         receipt_file: Some(receipt_path.clone()),
         archive_cache_dir: Some(cache_dir),
         desired_state_cache_file: Some(cache_path),
@@ -1639,6 +1664,11 @@ async fn offline_reconcile_heals_both_archive_and_entity_config_drift_together()
     assert_eq!(res["action"], "offline_applied");
     assert_eq!(res["offline"], true);
     assert_eq!(res["healedEntities"], json!(["eigos"]));
+    let captured_env: Value =
+        serde_json::from_str(&fs::read_to_string(&env_capture_path).unwrap()).unwrap();
+    assert_eq!(captured_env["entityId"], "eigos");
+    assert_eq!(captured_env["configDigest"], cfg_digest);
+    assert_eq!(captured_env["configExisted"], true);
 
     let cfg_path = config_dir.join("eigos/config.json");
     let cfg_bytes = fs::read(&cfg_path).unwrap();

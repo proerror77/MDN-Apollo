@@ -360,17 +360,25 @@ function resolveSecretMountPath(secretsDir, entityId, secret) {
   validateSafeEntityId(entityId);
   validateSafeSecretName(secret.name);
   const root = resolve(secretsDir);
+  const entityRoot = resolveSafeChildPath(root, entityId);
   const mountPath = nonEmptyString(secret.mountPath);
   if (!mountPath) {
-    return resolveSafeChildPath(root, entityId, secret.name);
+    return resolveSafeChildPath(entityRoot, secret.name);
   }
-  if (mountPath.includes('\0')) {
+  if (mountPath.includes('\0') || mountPath.includes('\\')) {
+    throw new Error(`Refusing path traversal in mountPath for secret ${secret.name}`);
+  }
+  const rawParts = mountPath.split('/');
+  if (rawParts.some(p => p === '..' || p === '.')) {
     throw new Error(`Refusing path traversal in mountPath for secret ${secret.name}`);
   }
   const candidate = isAbsolute(mountPath)
     ? resolve(mountPath)
-    : resolve(root, entityId, mountPath);
-  assertNoSymlinkInsideRoot(root, candidate);
+    : resolve(entityRoot, mountPath);
+  assertNoSymlinkInsideRoot(entityRoot, candidate);
+  if (basename(candidate) === '.secret-digests.json') {
+    throw new Error(`Refusing mountPath overwriting .secret-digests.json for secret ${secret.name}`);
+  }
   return candidate;
 }
 
@@ -1506,6 +1514,7 @@ export function parsePrometheusMetrics(text) {
   let errorRequestsFromTotal = 0;
   let explicitErrorRequests = 0;
   let sawErrorCounter = false;
+  let sawStatusLabel = false;
 
   const lineRegex = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s+\S+)?$/;
   for (const rawLine of text.split(/\r?\n/)) {
@@ -1528,8 +1537,13 @@ export function parsePrometheusMetrics(text) {
     } else if (name === 'http_requests_total' || name === 'apollo_requests_total') {
       if (value >= 0) {
         totalRequests += value;
+        const hasStatus = labels.status !== undefined || labels.code !== undefined;
+        const hasOutcome = labels.outcome !== undefined || labels.result !== undefined;
+        if (hasStatus || hasOutcome) {
+          sawStatusLabel = true;
+        }
         const st = labels.status ?? labels.code ?? '';
-        const outcome = labels.outcome ?? labels.result ?? '';
+        const outcome = (labels.outcome ?? labels.result ?? '').toLowerCase();
         if (/^5/.test(st) || st.toLowerCase() === '5xx' || outcome === 'error' || outcome === 'failure') {
           errorRequestsFromTotal += value;
         }
@@ -1562,8 +1576,10 @@ export function parsePrometheusMetrics(text) {
     }
   }
 
-  if (out.errorRate === undefined && totalRequests > 0) {
-    const errCount = errorRequestsFromTotal > 0 ? errorRequestsFromTotal : (sawErrorCounter ? explicitErrorRequests : 0);
+  if (out.errorRate === undefined && totalRequests > 0 && (sawStatusLabel || sawErrorCounter)) {
+    const errCount = errorRequestsFromTotal > 0
+      ? errorRequestsFromTotal
+      : (sawErrorCounter ? explicitErrorRequests : 0);
     out.errorRate = Math.min(1, Math.max(0, Math.round((errCount / totalRequests) * 1_000_000) / 1_000_000));
   }
   if (Object.keys(custom).length > 0) {
@@ -2387,6 +2403,7 @@ function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir }) {
         recordedFiles = null;
       }
 
+      const entitySecretsRoot = resolveSafeChildPath(secretsRoot, eid);
       for (const [secName, expDigest] of Object.entries(expectedSecDigests)) {
         if (!SAFE_SECRET_NAME_REGEX.test(secName)) continue;
         let secPath;
@@ -2394,9 +2411,9 @@ function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir }) {
           const recordedRel = recordedFiles && nonEmptyString(recordedFiles[secName]);
           if (recordedRel) {
             secPath = resolve(secretsRoot, recordedRel);
-            assertNoSymlinkInsideRoot(secretsRoot, secPath);
+            assertNoSymlinkInsideRoot(entitySecretsRoot, secPath);
           } else {
-            secPath = resolveSafeChildPath(secretsRoot, eid, secName);
+            secPath = resolveSafeChildPath(entitySecretsRoot, secName);
           }
         } catch {
           secretDrift.push({

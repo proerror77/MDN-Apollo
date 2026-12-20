@@ -557,16 +557,20 @@ fn resolve_secret_mount_path(
                 ));
             }
             if mp_path.is_absolute() {
+                let entity_canon = root_canon.join(entity_id);
+                let entity_raw = secrets_dir.join(entity_id);
                 let stripped = mp_path
-                    .strip_prefix(&root_canon)
-                    .or_else(|_| mp_path.strip_prefix(secrets_dir))
+                    .strip_prefix(&entity_canon)
+                    .or_else(|_| mp_path.strip_prefix(&entity_raw))
                     .map_err(|_| {
                         format!(
-                            "Refusing path traversal outside secretsDir for secret {}",
+                            "Refusing path traversal outside entity secrets directory for secret {}",
                             secret.name
                         )
                     })?;
-                check_relative_components_safe(stripped)?
+                let mut parts = vec![entity_id.to_string()];
+                parts.extend(check_relative_components_safe(stripped)?);
+                parts
             } else {
                 let mut parts = vec![entity_id.to_string()];
                 parts.extend(check_relative_components_safe(mp_path)?);
@@ -574,8 +578,11 @@ fn resolve_secret_mount_path(
             }
         }
     };
-    if rel_parts.last().map(String::as_str) == Some(".secret-digests.json") {
-        return Err("Refusing secret overwriting .secret-digests.json".to_string());
+    if rel_parts.len() < 2
+        || rel_parts[0] != entity_id
+        || rel_parts.last().map(String::as_str) == Some(".secret-digests.json")
+    {
+        return Err("Refusing secret path outside entity directory or overwriting .secret-digests.json".to_string());
     }
     let (abs_path, rel_path) = ensure_safe_path_under_root(&root_canon, &rel_parts, create_parents)?;
     Ok((abs_path, rel_path.to_string_lossy().into_owned()))
@@ -763,27 +770,19 @@ fn extract_directive_entity_specs(
         );
     };
 
-    if let Some(entities_arr) = directive_obj.get("entities").and_then(Value::as_array) {
-        for item in entities_arr {
-            if let Some(obj) = item.as_object() {
-                upsert(obj);
-            }
-        }
-    } else if let Some(entities_obj) = directive_obj.get("entities").and_then(Value::as_object) {
-        for (eid, item) in entities_obj {
-            if let Some(obj) = item.as_object() {
-                let mut cloned = obj.clone();
-                if !cloned.contains_key("entityId") {
-                    cloned.insert("entityId".to_string(), Value::String(eid.clone()));
-                }
-                upsert(&cloned);
-            }
-        }
-    }
+    let has_entity_list = directive_obj
+        .get("entities")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || directive_obj
+            .get("entities")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
 
     let action = directive_obj.get("action").and_then(Value::as_str).unwrap_or("");
-    let top_has_config_or_secret = action == "apply_config"
-        || directive_obj.get("configOverrides").is_some_and(|v| !v.is_null())
+    let top_has_explicit_config_or_secret = directive_obj
+        .get("configOverrides")
+        .is_some_and(|v| !v.is_null())
         || directive_obj
             .get("configDigest")
             .and_then(Value::as_str)
@@ -798,7 +797,7 @@ fn extract_directive_entity_specs(
             .and_then(Value::as_str)
             .is_some_and(is_sha256_hex);
 
-    if top_has_config_or_secret {
+    if top_has_explicit_config_or_secret || (action == "apply_config" && !has_entity_list) {
         let mut top_map = Map::new();
         let eid = get_non_empty_str(directive_obj, "entityId")
             .or_else(|| get_non_empty_str(directive_obj, "product"))
@@ -842,6 +841,24 @@ fn extract_directive_entity_specs(
             .unwrap_or_else(|| "online".to_string());
         top_map.insert("migrationMode".to_string(), Value::String(mig));
         upsert(&top_map);
+    }
+
+    if let Some(entities_arr) = directive_obj.get("entities").and_then(Value::as_array) {
+        for item in entities_arr {
+            if let Some(obj) = item.as_object() {
+                upsert(obj);
+            }
+        }
+    } else if let Some(entities_obj) = directive_obj.get("entities").and_then(Value::as_object) {
+        for (eid, item) in entities_obj {
+            if let Some(obj) = item.as_object() {
+                let mut cloned = obj.clone();
+                if !cloned.contains_key("entityId") {
+                    cloned.insert("entityId".to_string(), Value::String(eid.clone()));
+                }
+                upsert(&cloned);
+            }
+        }
     }
 
     order
@@ -1133,7 +1150,17 @@ fn inspect_offline_entity_drift(
                             .as_ref()
                             .and_then(|f| get_non_empty_str(f, &sec_name))
                         {
-                            Some(rec_rel) => check_relative_components_safe(Path::new(&rec_rel)),
+                            Some(rec_rel) => check_relative_components_safe(Path::new(&rec_rel))
+                                .and_then(|parts| {
+                                    if parts.len() < 2
+                                        || parts[0] != *eid
+                                        || parts.last().map(String::as_str) == Some(".secret-digests.json")
+                                    {
+                                        Err("Refusing cross-entity recorded secret path".to_string())
+                                    } else {
+                                        Ok(parts)
+                                    }
+                                }),
                             None => Ok(vec![eid.clone(), sec_name.clone()]),
                         };
                         rel_parts_res.and_then(|parts| {
@@ -1859,6 +1886,10 @@ struct AdapterExecOptions<'a> {
     oci_image: Option<&'a str>,
     evolve_provenance: Option<&'a Value>,
     is_rollback: bool,
+    config_dir: Option<&'a Path>,
+    secrets_dir: Option<&'a Path>,
+    entity_id: Option<&'a str>,
+    config_digest: Option<&'a str>,
     timeout_ms: u64,
 }
 
@@ -1930,6 +1961,26 @@ async fn run_adapter_async(opts: AdapterExecOptions<'_>) -> Result<Value, String
         cmd.env("MDN_ROLLBACK", "true");
     } else {
         cmd.env_remove("MDN_ROLLBACK");
+    }
+    if let Some(cfg_dir) = opts.config_dir {
+        cmd.env("MDN_CONFIG_DIR", cfg_dir);
+    } else {
+        cmd.env_remove("MDN_CONFIG_DIR");
+    }
+    if let Some(sec_dir) = opts.secrets_dir {
+        cmd.env("MDN_SECRETS_DIR", sec_dir);
+    } else {
+        cmd.env_remove("MDN_SECRETS_DIR");
+    }
+    if let Some(eid) = opts.entity_id.filter(|s| !s.trim().is_empty()) {
+        cmd.env("MDN_ENTITY_ID", eid);
+    } else {
+        cmd.env_remove("MDN_ENTITY_ID");
+    }
+    if let Some(cd) = opts.config_digest.filter(|s| is_sha256_hex(s)) {
+        cmd.env("MDN_CONFIG_DIGEST", cd);
+    } else {
+        cmd.env_remove("MDN_CONFIG_DIGEST");
     }
 
     let timeout_ms = if opts.timeout_ms == 0 {
@@ -3696,7 +3747,10 @@ async fn reconcile_offline(
         Vec::new()
     };
 
+    let only_secret_drift_blocked = effective_health_status == "degraded"
+        && state.blocked_reason.as_deref() == Some("offline_secret_drift_requires_hub");
     let state_is_healthy = effective_health_status == "healthy"
+        || only_secret_drift_blocked
         || (effective_health_status == "unknown"
             && config.health_probes.is_none()
             && config.health_url.is_none()
@@ -4035,6 +4089,35 @@ async fn reconcile_offline(
         staged_steps.push((step.clone(), staged));
     }
 
+    // Heal any drifted cached entity configs BEFORE invoking the adapter so the adapter
+    // observes canonical configs and fails closed before mutating binaries if config healing fails.
+    let mut healed_entity_ids: Vec<String> = Vec::new();
+    let mut next_config_digest = state.config_digest.clone();
+    let mut next_entities = state.entities.clone();
+    if !drifted_configs.is_empty() {
+        if let Some(cfg_dir) = config_dir.as_deref() {
+            let (healed, updated_ents) =
+                heal_drifted_entity_configs(cfg_dir, &drifted_configs, &secret_drift, state)?;
+            healed_entity_ids = healed.iter().map(|(id, _, _)| id.clone()).collect();
+            let primary_id = if updated_ents.contains_key(&directive_solution) {
+                Some(directive_solution.clone())
+            } else {
+                healed_entity_ids.first().cloned()
+            };
+            if let Some(cd) = primary_id
+                .as_deref()
+                .and_then(|pid| updated_ents.get(pid))
+                .and_then(|e| e.get("configDigest"))
+                .and_then(Value::as_str)
+            {
+                next_config_digest = Some(cd.to_string());
+            }
+            if !updated_ents.is_empty() {
+                next_entities = Some(Value::Object(updated_ents));
+            }
+        }
+    }
+
     let mut updated_components = state
         .components
         .as_ref()
@@ -4074,6 +4157,14 @@ async fn reconcile_offline(
             .as_ref()
             .and_then(|s| s.plaintext_sha256.as_deref())
             .unwrap_or(&step.archive_digest);
+        let step_config_digest = next_entities
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|ents| ents.get(&step.product))
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("configDigest"))
+            .and_then(Value::as_str)
+            .or(next_config_digest.as_deref());
         let receipt = run_adapter_async(AdapterExecOptions {
             adapter,
             target: &config.target,
@@ -4086,6 +4177,10 @@ async fn reconcile_offline(
             oci_image: step.oci_image.as_deref(),
             evolve_provenance: effective_step_prov.as_ref(),
             is_rollback: is_rollback_directive,
+            config_dir: config_dir.as_deref(),
+            secrets_dir: secrets_dir.as_deref(),
+            entity_id: Some(&step.product),
+            config_digest: step_config_digest,
             timeout_ms: config.adapter_timeout_ms,
         })
         .await?;
@@ -4324,33 +4419,6 @@ async fn reconcile_offline(
         .and_then(Value::as_str)
         .map(String::from)
         .or_else(|| state.foundry_version.clone());
-
-    let mut healed_entity_ids: Vec<String> = Vec::new();
-    let mut next_config_digest = state.config_digest.clone();
-    let mut next_entities = state.entities.clone();
-    if !drifted_configs.is_empty() {
-        if let Some(cfg_dir) = config_dir.as_deref() {
-            let (healed, updated_ents) =
-                heal_drifted_entity_configs(cfg_dir, &drifted_configs, &secret_drift, state)?;
-            healed_entity_ids = healed.iter().map(|(id, _, _)| id.clone()).collect();
-            let primary_id = if updated_ents.contains_key(&directive_solution) {
-                Some(directive_solution.clone())
-            } else {
-                healed_entity_ids.first().cloned()
-            };
-            if let Some(cd) = primary_id
-                .as_deref()
-                .and_then(|pid| updated_ents.get(pid))
-                .and_then(|e| e.get("configDigest"))
-                .and_then(Value::as_str)
-            {
-                next_config_digest = Some(cd.to_string());
-            }
-            if !updated_ents.is_empty() {
-                next_entities = Some(Value::Object(updated_ents));
-            }
-        }
-    }
 
     let next_state = LocalState {
         solution: directive_solution.clone(),
@@ -5702,7 +5770,92 @@ pub async fn reconcile_once(
         let _ = write_json_atomic_0600(receipt_path, &rec_val);
     };
 
+    let config_dir_opt = resolve_config_dir(config);
+    let secrets_dir_opt = resolve_secrets_dir(config);
+    let directive_entity_specs = extract_directive_entity_specs(directive_obj, Some(&state));
+    let mut applied_config_digest = state.config_digest.clone();
+    let mut applied_secret_digests = state.secret_digests.clone();
+    let mut applied_entities_map = state
+        .entities
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut materialized_entity_ids: Vec<String> = Vec::new();
+    let primary_directive_entity_id = get_non_empty_str(directive_obj, "entityId")
+        .or_else(|| get_non_empty_str(directive_obj, "product"))
+        .or_else(|| get_non_empty_str(directive_obj, "solution"))
+        .unwrap_or_else(|| directive_solution.clone());
+
     let rollout_outcome: Result<Value, RolloutFailure> = async {
+        // Resolve & materialize any entity configs/secrets attached to the directive BEFORE
+        // invoking the adapter, so decryption/verification failures fail closed without mutating binaries.
+        if !directive_entity_specs.is_empty() && !is_rollback_directive {
+            let resolve_path = get_non_empty_str(directive_obj, "secretsResolvePath")
+                .unwrap_or_else(|| "/spoke/v1/secrets/resolve".to_string());
+            let mut primary_mat: Option<MaterializedEntityResult> = None;
+            for ent_spec in &directive_entity_specs {
+                let has_work = ent_spec.config_overrides.as_ref().is_some_and(|v| !v.is_null())
+                    || ent_spec.secret_refs.as_ref().is_some_and(|a| !a.is_empty())
+                    || ent_spec.secret_digests.as_ref().is_some_and(|m| !m.is_empty());
+                if !has_work {
+                    continue;
+                }
+                let res_ent = resolve_and_materialize_entity(
+                    client,
+                    &base_url,
+                    config,
+                    ent_spec,
+                    &resolve_path,
+                    &clock,
+                )
+                .await
+                .map_err(RolloutFailure::from)?;
+                let mut ent_entry = applied_entities_map
+                    .get(&res_ent.entity_id)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(ref p) = res_ent.product {
+                    ent_entry.insert("product".to_string(), Value::String(p.clone()));
+                }
+                if let Some(ref k) = res_ent.kind {
+                    ent_entry.insert("kind".to_string(), Value::String(k.clone()));
+                }
+                if let Some(ad) = res_ent.archive_digest.as_deref().filter(|s| is_sha256_hex(s)) {
+                    ent_entry.insert("archiveDigest".to_string(), Value::String(ad.to_string()));
+                }
+                if let Some(ref cd) = res_ent.config_digest {
+                    ent_entry.insert("configDigest".to_string(), Value::String(cd.clone()));
+                }
+                if let Some(ref sd) = res_ent.secret_digests {
+                    if let Some(sd_val) = btree_to_secret_digests_value(sd) {
+                        ent_entry.insert("secretDigests".to_string(), sd_val);
+                    }
+                }
+                if let Some(ref ecd) = res_ent.effective_config_digest {
+                    ent_entry.insert(
+                        "effectiveConfigDigest".to_string(),
+                        Value::String(ecd.clone()),
+                    );
+                }
+                ent_entry.insert("status".to_string(), Value::String("converged".to_string()));
+                materialized_entity_ids.push(res_ent.entity_id.clone());
+                applied_entities_map.insert(res_ent.entity_id.clone(), Value::Object(ent_entry));
+                if res_ent.entity_id == primary_directive_entity_id || primary_mat.is_none() {
+                    primary_mat = Some(res_ent);
+                }
+            }
+            if let Some(pm) = primary_mat {
+                if let Some(cd) = pm.config_digest {
+                    applied_config_digest = Some(cd);
+                }
+                if let Some(sd_val) = pm.secret_digests.as_ref().and_then(btree_to_secret_digests_value) {
+                    applied_secret_digests = Some(sd_val);
+                }
+            }
+        }
+
         for (step, staged_artifact) in &staged_steps {
             let mutates_main = step_mutates_main_solution(
                 step,
@@ -5888,6 +6041,19 @@ pub async fn reconcile_once(
                 .as_ref()
                 .and_then(|s| s.plaintext_sha256.as_deref())
                 .unwrap_or(&step.archive_digest);
+            let step_entity_id = if applied_entities_map.contains_key(&step.product) {
+                step.product.as_str()
+            } else if !step.product.trim().is_empty() {
+                step.product.as_str()
+            } else {
+                primary_directive_entity_id.as_str()
+            };
+            let step_config_digest = applied_entities_map
+                .get(step_entity_id)
+                .and_then(Value::as_object)
+                .and_then(|e| e.get("configDigest"))
+                .and_then(Value::as_str)
+                .or(applied_config_digest.as_deref());
             let receipt = run_adapter_async(AdapterExecOptions {
                 adapter,
                 target: &config.target,
@@ -5900,6 +6066,10 @@ pub async fn reconcile_once(
                 oci_image: step.oci_image.as_deref(),
                 evolve_provenance: effective_step_prov.as_ref(),
                 is_rollback: is_rollback_directive,
+                config_dir: config_dir_opt.as_deref(),
+                secrets_dir: secrets_dir_opt.as_deref(),
+                entity_id: Some(step_entity_id),
+                config_digest: step_config_digest,
                 timeout_ms: config.adapter_timeout_ms,
             })
             .await
@@ -6297,91 +6467,20 @@ pub async fn reconcile_once(
                 .or_else(|| directive_obj.get("evolve_provenance").filter(|v| v.is_object()).cloned())
         };
 
-        let directive_entity_specs = extract_directive_entity_specs(directive_obj, Some(&state));
-        let mut applied_config_digest = state.config_digest.clone();
-        let mut applied_secret_digests = state.secret_digests.clone();
-        let mut applied_entities_map = state
-            .entities
-            .as_ref()
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if !directive_entity_specs.is_empty() && !is_rollback_directive {
-            let resolve_path = get_non_empty_str(directive_obj, "secretsResolvePath")
-                .unwrap_or_else(|| "/spoke/v1/secrets/resolve".to_string());
-            let primary_entity_id = get_non_empty_str(directive_obj, "entityId")
-                .or_else(|| get_non_empty_str(directive_obj, "product"))
-                .or_else(|| get_non_empty_str(directive_obj, "solution"))
-                .unwrap_or_else(|| directive_solution.clone());
-            let mut primary_mat: Option<MaterializedEntityResult> = None;
-            for ent_spec in &directive_entity_specs {
-                let has_work = ent_spec.config_overrides.as_ref().is_some_and(|v| !v.is_null())
-                    || ent_spec.secret_refs.as_ref().is_some_and(|a| !a.is_empty())
-                    || ent_spec.secret_digests.as_ref().is_some_and(|m| !m.is_empty());
-                if !has_work {
-                    continue;
-                }
-                let res_ent = resolve_and_materialize_entity(
-                    client,
-                    &base_url,
-                    config,
-                    ent_spec,
-                    &resolve_path,
-                    &clock,
-                )
-                .await
-                .map_err(RolloutFailure::from)?;
-                let mut ent_entry = applied_entities_map
-                    .get(&res_ent.entity_id)
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(ref p) = res_ent.product {
-                    ent_entry.insert("product".to_string(), Value::String(p.clone()));
-                }
-                if let Some(ref k) = res_ent.kind {
-                    ent_entry.insert("kind".to_string(), Value::String(k.clone()));
-                }
-                let ent_archive = res_ent
-                    .archive_digest
-                    .clone()
-                    .or_else(|| Some(reported_archive_digest.clone()));
-                if let Some(ad) = ent_archive.filter(|s| is_sha256_hex(s)) {
-                    ent_entry.insert("archiveDigest".to_string(), Value::String(ad));
-                }
-                if let Some(ref cd) = res_ent.config_digest {
-                    ent_entry.insert("configDigest".to_string(), Value::String(cd.clone()));
-                }
-                if let Some(ref sd) = res_ent.secret_digests {
-                    if let Some(sd_val) = btree_to_secret_digests_value(sd) {
-                        ent_entry.insert("secretDigests".to_string(), sd_val);
-                    }
-                }
-                if let Some(ref ecd) = res_ent.effective_config_digest {
-                    ent_entry.insert(
-                        "effectiveConfigDigest".to_string(),
-                        Value::String(ecd.clone()),
+        for eid in &materialized_entity_ids {
+            if let Some(ent_obj) = applied_entities_map.get_mut(eid).and_then(Value::as_object_mut) {
+                if !ent_obj.contains_key("archiveDigest") && is_sha256_hex(&reported_archive_digest) {
+                    ent_obj.insert(
+                        "archiveDigest".to_string(),
+                        Value::String(reported_archive_digest.clone()),
                     );
-                }
-                ent_entry.insert("status".to_string(), Value::String("converged".to_string()));
-                applied_entities_map.insert(res_ent.entity_id.clone(), Value::Object(ent_entry));
-                if res_ent.entity_id == primary_entity_id || primary_mat.is_none() {
-                    primary_mat = Some(res_ent);
-                }
-            }
-            if let Some(pm) = primary_mat {
-                if let Some(cd) = pm.config_digest {
-                    applied_config_digest = Some(cd);
-                }
-                if let Some(sd_val) = pm.secret_digests.as_ref().and_then(btree_to_secret_digests_value) {
-                    applied_secret_digests = Some(sd_val);
                 }
             }
         }
         let applied_entities_val = if applied_entities_map.is_empty() {
             None
         } else {
-            Some(Value::Object(applied_entities_map))
+            Some(Value::Object(applied_entities_map.clone()))
         };
 
         let next_state = LocalState {
@@ -6395,8 +6494,8 @@ pub async fn reconcile_once(
             pipeline_digests: state.pipeline_digests.clone(),
             overlay_digest: reported_overlay_digest,
             overlay_config_digest: reported_overlay_config_digest,
-            config_digest: applied_config_digest,
-            secret_digests: applied_secret_digests,
+            config_digest: applied_config_digest.clone(),
+            secret_digests: applied_secret_digests.clone(),
             entities: applied_entities_val,
             components: Some(Value::Object(merged_components.clone())),
             active_candidate_digest: reported_active_candidate_digest.clone(),
@@ -6818,6 +6917,10 @@ pub async fn reconcile_once(
                             oci_image: step.prior_oci_image.as_deref(),
                             evolve_provenance: step.prior_evolve_provenance.as_ref(),
                             is_rollback: true,
+                            config_dir: config_dir_opt.as_deref(),
+                            secrets_dir: secrets_dir_opt.as_deref(),
+                            entity_id: Some(&step.product),
+                            config_digest: state.config_digest.as_deref(),
                             timeout_ms: config.adapter_timeout_ms,
                         })
                         .await
@@ -7608,9 +7711,13 @@ pub async fn reconcile_once(
                 pipeline_digests: state.pipeline_digests.clone(),
                 overlay_digest: active_overlay_digest,
                 overlay_config_digest: active_overlay_config_digest,
-                config_digest: state.config_digest.clone(),
-                secret_digests: state.secret_digests.clone(),
-                entities: state.entities.clone(),
+                config_digest: applied_config_digest.clone(),
+                secret_digests: applied_secret_digests.clone(),
+                entities: if applied_entities_map.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(applied_entities_map.clone()))
+                },
                 components: active_components,
                 active_candidate_digest,
                 active_proposal_id,

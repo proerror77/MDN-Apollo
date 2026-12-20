@@ -324,6 +324,11 @@ apollo_custom_pending_jobs 9
   assert.equal(promParsed.memoryMb, 128);
   assert.equal(promParsed.cpuPct, 18.2);
   assert.equal(promParsed.custom.pending_jobs, 9);
+
+  // Unlabeled http_requests_total must NOT fabricate errorRate: 0
+  const promUnlabeled = parsePrometheusMetrics('http_requests_total 100\nhttp_requests_per_second 42\n');
+  assert.equal(promUnlabeled.errorRate, undefined);
+  assert.equal(promUnlabeled.throughputRps, 42);
 });
 
 // =============================================================================
@@ -376,6 +381,18 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
         'process_cpu_percent 24.5',
         'apollo_custom_active_workers 12',
       ].join('\n'));
+    }
+    if (req.url === '/health-fail') {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, status: 'unhealthy' }));
+    }
+    if (req.url === '/metrics-prom-unlabeled') {
+      res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' });
+      return res.end('http_requests_total 100\nhttp_requests_per_second 42\n');
+    }
+    if (req.url === '/metrics-prom-outcome') {
+      res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' });
+      return res.end('http_requests_total{outcome="ok"} 90\nhttp_requests_total{outcome="error"} 10\n');
     }
     res.writeHead(404);
     res.end();
@@ -471,6 +488,22 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
     assert.equal(repProm.health.metrics.memoryMb, 256);
     assert.equal(repProm.health.metrics.cpuPct, 24.5);
     assert.equal(repProm.health.metrics.custom.active_workers, 12);
+
+    // (c2) Unlabeled http_requests_total must NOT clobber measured HTTP probe errorRate!
+    const repUnlabeled = await runScenario(mode, 'prom-unlabeled', {
+      healthUrl: `http://127.0.0.1:${appPort}/health-fail`,
+      metricsUrl: `http://127.0.0.1:${appPort}/metrics-prom-unlabeled`,
+    });
+    assert.equal(repUnlabeled.health.status, 'unhealthy');
+    assert.equal(repUnlabeled.health.metrics.errorRate, 1, `${mode}: unlabeled http_requests_total must preserve probe errorRate=1`);
+    assert.equal(repUnlabeled.health.metrics.throughputRps, 42);
+
+    // (c3) outcome="error" label ratio recognized in BOTH Node & Rust
+    const repOutcome = await runScenario(mode, 'prom-outcome', {
+      healthUrl: `http://127.0.0.1:${appPort}/health-plain`,
+      metricsUrl: `http://127.0.0.1:${appPort}/metrics-prom-outcome`,
+    });
+    assert.equal(repOutcome.health.metrics.errorRate, 0.1, `${mode}: outcome="error" ratio must yield 0.1`);
 
     // (d) Standalone metricsUrl without health probes keeps health.status === 'unknown'
     const recStandalone = join(dir, `${mode}-standalone-receipt.json`);
@@ -794,31 +827,43 @@ test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail
     assert.equal(heartbeats[1].health.status, 'unhealthy');
     assert.match(heartbeats[1].blockedReason, /config_apply_failed/);
 
-    // (d) Reject path traversal in mountPath
-    resolveHandler = (instId, reqBody) => {
-      const sealed = sealSecretEnvelope({
-        installationId: instId,
-        entityId: 'acme-app',
-        secrets: [
-          { name: 'db_password', version: 1, value: dbSecretPlain, mountPath: '../../../pwned.txt' },
-          { name: 'api_token', version: 2, value: apiTokenPlain },
-        ],
-        recipientId: 'spoke-x25519-01',
-        recipientPublicKeyPem: reqBody.recipientPublicKeyPem,
-      });
-      return {
-        format: 'mdn-apollo-secret-envelope-v1',
-        installationId: instId,
-        entityId: 'acme-app',
-        effectiveConfigDigest: expectedEffectiveDigest,
-        secretDigests: sealed.secretDigests,
-        envelope: sealed.envelope,
+    // (d) Reject path traversal, cross-entity escape (relative & absolute), and .secret-digests.json overwrite
+    const badMountCases = [
+      { tag: 'traversal', mountPath: '../../../pwned.txt' },
+      { tag: 'cross-rel', mountPath: '../other-entity/pwned.key' },
+      { tag: 'cross-abs', mountPath: (runDir) => join(runDir, 'secrets', 'other-entity', 'pwned.key') },
+      { tag: 'overwrite-meta', mountPath: '.secret-digests.json' },
+    ];
+    for (const c of badMountCases) {
+      const caseRunDir = join(dir, `${mode}-${c.tag}`);
+      const mp = typeof c.mountPath === 'function' ? c.mountPath(caseRunDir) : c.mountPath;
+      resolveHandler = (instId, reqBody) => {
+        const sealed = sealSecretEnvelope({
+          installationId: instId,
+          entityId: 'acme-app',
+          secrets: [
+            { name: 'db_password', version: 1, value: dbSecretPlain, mountPath: mp },
+            { name: 'api_token', version: 2, value: apiTokenPlain },
+          ],
+          recipientId: 'spoke-x25519-01',
+          recipientPublicKeyPem: reqBody.recipientPublicKeyPem,
+        });
+        return {
+          format: 'mdn-apollo-secret-envelope-v1',
+          installationId: instId,
+          entityId: 'acme-app',
+          effectiveConfigDigest: expectedEffectiveDigest,
+          secretDigests: sealed.secretDigests,
+          envelope: sealed.envelope,
+        };
       };
-    };
-    await assert.rejects(
-      () => execMode(mode, 'traversal', { decryptionPrivateKeyPem: x25519Pair.privateKeyPem }),
-      (err) => /traversal|outside|mountPath|invalid/i.test(`${err.message} ${err.stderr ?? ''}`),
-    );
+      await assert.rejects(
+        () => execMode(mode, c.tag, { decryptionPrivateKeyPem: x25519Pair.privateKeyPem }),
+        (err) => /traversal|outside|mountPath|invalid|secret-digests/i.test(`${err.message} ${err.stderr ?? ''}`),
+        `${mode}: must reject unsafe mountPath (${c.tag})`,
+      );
+      assert.equal(existsSync(join(caseRunDir, 'secrets', 'other-entity', 'pwned.key')), false);
+    }
     assert.equal(existsSync(join(dir, 'pwned.txt')), false, 'Traversal file must never be written');
   }
 
@@ -912,7 +957,6 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
           ok: true,
           directive: {
             action: 'apply_config',
-            entityId: 'ent-api',
             product: 'acme-app',
             kind: 'solution',
             entities: [
@@ -920,6 +964,7 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
                 entityId: 'ent-api',
                 product: 'acme-api',
                 kind: 'solution',
+                migrationMode: 'maintenance',
                 configOverrides: apiCfg,
                 configDigest: apiCfgDigest,
                 secretRefs: [{ name: 'db_password', version: 1 }],
@@ -930,6 +975,7 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
                 entityId: 'ent-worker',
                 product: 'acme-worker',
                 kind: 'agent-pack',
+                migrationMode: 'online',
                 configOverrides: workerCfg,
                 configDigest: workerCfgDigest,
                 effectiveConfigDigest: workerEffDigest,
@@ -1034,13 +1080,20 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
     const cacheText1 = readFileSync(cachePath, 'utf8');
     assert.equal(cacheText1.includes(secretVal), false, `${mode}: desiredStateCacheFile must never contain secret plaintext`);
 
-    // Tick 2 (online converged noop): desiredStateCacheFile MUST preserve cached entities
+    // Tick 2 (online converged noop): desiredStateCacheFile MUST preserve ONLY the real entities (no phantom entity!)
+    // AND preserve explicit per-entity migrationMode ('maintenance' on ent-api).
     hubMode = 'noop';
     hbCount = 0;
     const t2 = await runTick();
     assert.equal(t2.action, 'noop');
     const cacheAfterNoop = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.deepEqual(
+      Object.keys(cacheAfterNoop.entities).sort(),
+      ['ent-api', 'ent-worker'],
+      `${mode}: must NOT inject phantom top-level entity when directive.entities[] is non-empty`,
+    );
     assert.equal(cacheAfterNoop.entities['ent-api'].configDigest, apiCfgDigest);
+    assert.equal(cacheAfterNoop.entities['ent-api'].migrationMode, 'maintenance');
     assert.equal(cacheAfterNoop.entities['ent-worker'].configDigest, workerCfgDigest);
 
     // Tick 3 (offline, intact): offline_noop
@@ -1053,7 +1106,21 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
     writeFileSync(join(configDir, 'ent-api', 'config.json'), '{"tampered":true}');
     rmSync(join(configDir, 'ent-worker', 'config.json'));
 
-    // Tick 4 (offline, active suppression window): deferred, files stay tampered/deleted
+    // Tick 4a (offline, outside maintenanceWindow with enforceForAll=false): MUST STILL DEFER because
+    // ent-api preserved migrationMode='maintenance'!
+    const otherDay = (new Date().getUTCDay() + 3) % 7;
+    const t4mw = await runTick({
+      maintenanceWindow: {
+        daysOfWeek: [otherDay],
+        startHour: 2,
+        durationMinutes: 60,
+        enforceForAll: false,
+      },
+    });
+    assert.equal(t4mw.action, 'offline_deferred', `${mode}: ent-api migrationMode=maintenance must defer outside maintenanceWindow`);
+    assert.equal(existsSync(join(configDir, 'ent-worker', 'config.json')), false);
+
+    // Tick 4b (offline, active suppression window): deferred, files stay tampered/deleted
     const t4 = await runTick({
       suppressionWindows: [{
         name: 'blackout-freeze',
@@ -1075,15 +1142,39 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
     assert.equal(statSync(join(configDir, 'ent-api', 'config.json')).mode & 0o777, 0o600);
     assert.equal(statSync(join(configDir, 'ent-worker', 'config.json')).mode & 0o777, 0o600);
 
-    // Tick 6 (offline, tamper secret file): reports secretDrift truthfully, never fabricates secret!
+    // Seed a converged cached binary directive + sentinel adapter to verify Tick 6 & Tick 7 secretDrift
+    // NEVER spuriously triggers binary archive re-apply when archive is already in sync!
+    const curReceipt = JSON.parse(readFileSync(recPath, 'utf8'));
+    const curCache = JSON.parse(readFileSync(cachePath, 'utf8'));
+    curCache.directive = {
+      action: 'apply',
+      solution: 'acme-app',
+      product: 'acme-app',
+      kind: 'solution',
+      solutionVersion: '1.0.0',
+      productVersion: '1.0.0',
+      archiveDigest: curReceipt.digest,
+      migrationMode: 'online',
+    };
+    writeFileSync(cachePath, JSON.stringify(curCache, null, 2), { mode: 0o600 });
+    const sentinelMarker = join(runDir, 'spurious-adapter-invoked');
+    const sentinelAdapter = join(runDir, 'sentinel-adapter.sh');
+    writeFileSync(sentinelAdapter, `#!/usr/bin/env bash\ntouch "${sentinelMarker}"\nexit 1\n`, { mode: 0o755 });
+    chmodSync(sentinelAdapter, 0o755);
+
+    // Tick 6 & Tick 7 (offline, tampered secret file across TWO consecutive ticks):
+    // must report secretDrift truthfully and NEVER trigger a spurious binary rollout!
     writeFileSync(join(secretsDir, 'ent-api', 'db_password'), 'corrupted-secret-bytes');
-    const t6 = await runTick();
-    assert.equal(t6.action, 'offline_blocked');
-    assert.equal(t6.reason, 'offline_secret_drift_requires_hub');
-    assert.ok(Array.isArray(t6.secretDrift) && t6.secretDrift.length === 1);
-    assert.equal(t6.secretDrift[0].entityId, 'ent-api');
-    assert.equal(t6.secretDrift[0].secretName, 'db_password');
-    assert.equal(readFileSync(join(secretsDir, 'ent-api', 'db_password'), 'utf8'), 'corrupted-secret-bytes');
+    for (const tickNum of [6, 7]) {
+      const tSec = await runTick({ adapter: sentinelAdapter });
+      assert.equal(tSec.action, 'offline_blocked', `${mode} tick ${tickNum} must stay offline_blocked on secretDrift`);
+      assert.equal(tSec.reason, 'offline_secret_drift_requires_hub');
+      assert.ok(Array.isArray(tSec.secretDrift) && tSec.secretDrift.length === 1);
+      assert.equal(tSec.secretDrift[0].entityId, 'ent-api');
+      assert.equal(tSec.secretDrift[0].secretName, 'db_password');
+      assert.equal(readFileSync(join(secretsDir, 'ent-api', 'db_password'), 'utf8'), 'corrupted-secret-bytes');
+      assert.equal(existsSync(sentinelMarker), false, `${mode} tick ${tickNum}: secretDrift must NOT trigger binary re-apply`);
+    }
   }
 });
 
@@ -1142,29 +1233,6 @@ test('v1.3 (5): Combined binary apply + config/secret materialization + safe ada
   const secretPlain = 'COMBINED_APPLY_SECRET_777';
   const secretDigest = sha256Hex(secretPlain);
   const effDigest = computeEffectiveConfigDigest(combinedCfg, { api_key: secretDigest });
-
-  const envCapturePath = join(dir, 'adapter-env-capture.json');
-  const adapterPath = join(dir, 'mock-adapter.mjs');
-  writeFileSync(adapterPath, `#!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-const [op, target, digest] = process.argv.slice(2);
-const cfgDir = process.env.MDN_CONFIG_DIR;
-const secDir = process.env.MDN_SECRETS_DIR;
-const eid = process.env.MDN_ENTITY_ID;
-writeFileSync(${JSON.stringify(envCapturePath)}, JSON.stringify({
-  op, target, digest,
-  MDN_CONFIG_DIR: cfgDir,
-  MDN_SECRETS_DIR: secDir,
-  MDN_ENTITY_ID: eid,
-  MDN_CONFIG_DIGEST: process.env.MDN_CONFIG_DIGEST,
-  envContainsSecretPlain: Object.values(process.env).some(v => String(v).includes(${JSON.stringify(secretPlain)})),
-  configExistsBeforeAdapter: Boolean(cfgDir && eid && existsSync(join(cfgDir, eid, 'config.json'))),
-  secretExistsBeforeAdapter: Boolean(secDir && eid && existsSync(join(secDir, eid, 'api_key'))),
-}));
-console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app', solutionVersion: '2.0.0' } }));
-`, { mode: 0o755 });
-  chmodSync(adapterPath, 0o755);
 
   const heartbeats = [];
   hubSrv = createServer(async (req, res) => {
@@ -1228,38 +1296,131 @@ console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app
   });
   const hubPort = await listenServer(hubSrv);
 
-  const recPath = join(dir, 'receipt.json');
-  const configDir = join(dir, 'config');
-  const secretsDir = join(dir, 'secrets');
-  createBaseReceipt(recPath);
+  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin}`);
 
-  const out = await reconcileOnce({
-    hubUrl: `http://127.0.0.1:${hubPort}`,
-    installationId: 'inst-combined',
-    customer: 'acme',
-    stage: 'production',
-    solution: 'acme-app',
-    adapter: adapterPath,
-    receiptFile: recPath,
-    configDir,
-    secretsDir,
-    privateKeyPem: spokeKeys.priv,
-    decryptionPrivateKeyPem: x25519Pair.privateKeyPem,
-  });
+  for (const mode of modes) {
+    const modeDir = join(dir, mode);
+    mkdirSync(modeDir, { recursive: true });
+    const recPath = join(modeDir, 'receipt.json');
+    const configDir = join(modeDir, 'config');
+    const secretsDir = join(modeDir, 'secrets');
+    const modeCapturePath = join(modeDir, 'adapter-env-capture.json');
+    const modeAdapterPath = join(modeDir, 'mock-adapter.mjs');
+    writeFileSync(modeAdapterPath, `#!/usr/bin/env node
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [op, target, digest] = process.argv.slice(2);
+const cfgDir = process.env.MDN_CONFIG_DIR;
+const secDir = process.env.MDN_SECRETS_DIR;
+const eid = process.env.MDN_ENTITY_ID;
+writeFileSync(${JSON.stringify(modeCapturePath)}, JSON.stringify({
+  op, target, digest,
+  MDN_CONFIG_DIR: cfgDir,
+  MDN_SECRETS_DIR: secDir,
+  MDN_ENTITY_ID: eid,
+  MDN_CONFIG_DIGEST: process.env.MDN_CONFIG_DIGEST,
+  envContainsSecretPlain: Object.values(process.env).some(v => String(v).includes(${JSON.stringify(secretPlain)})),
+  configExistsBeforeAdapter: Boolean(cfgDir && eid && existsSync(join(cfgDir, eid, 'config.json'))),
+  secretExistsBeforeAdapter: Boolean(secDir && eid && existsSync(join(secDir, eid, 'api_key'))),
+}));
+console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app', solutionVersion: '2.0.0' } }));
+`, { mode: 0o755 });
+    chmodSync(modeAdapterPath, 0o755);
 
-  assert.equal(out.action, 'applied');
-  const captured = JSON.parse(readFileSync(envCapturePath, 'utf8'));
-  assert.equal(captured.MDN_CONFIG_DIR, configDir);
-  assert.equal(captured.MDN_SECRETS_DIR, secretsDir);
-  assert.equal(captured.MDN_ENTITY_ID, 'acme-app');
-  assert.equal(captured.MDN_CONFIG_DIGEST, combinedCfgDigest);
-  assert.equal(captured.envContainsSecretPlain, false, 'Secret plaintext must NEVER be passed via process.env');
-  assert.equal(captured.configExistsBeforeAdapter, true);
-  assert.equal(captured.secretExistsBeforeAdapter, true);
+    // (a) Fail-closed ordering check: combined `apply` WITHOUT decryption key MUST fail BEFORE invoking adapter!
+    createBaseReceipt(recPath);
+    heartbeats.length = 0;
+    if (mode === 'node') {
+      await assert.rejects(
+        () => reconcileOnce({
+          hubUrl: `http://127.0.0.1:${hubPort}`,
+          installationId: 'inst-combined',
+          customer: 'acme',
+          stage: 'production',
+          solution: 'acme-app',
+          adapter: modeAdapterPath,
+          receiptFile: recPath,
+          configDir,
+          secretsDir,
+          privateKeyPem: spokeKeys.priv,
+        }),
+        /decryption key|KEK/i,
+      );
+    } else {
+      const noKeyCfg = join(modeDir, 'spoke-nokey.json');
+      writeFileSync(noKeyCfg, JSON.stringify({
+        hubUrl: `http://127.0.0.1:${hubPort}`,
+        installationId: 'inst-combined',
+        customer: 'acme',
+        stage: 'production',
+        solution: 'acme-app',
+        adapter: modeAdapterPath,
+        receiptFile: recPath,
+        configDir,
+        secretsDir,
+        privateKeyFile: keyFile,
+      }, null, 2), { mode: 0o600 });
+      await assert.rejects(
+        () => execFileAsync(rustSpokeBin, ['--config', noKeyCfg, '--once']),
+        (err) => /decryption|KEK/i.test(`${err.message} ${err.stderr ?? ''}`),
+      );
+    }
+    assert.equal(existsSync(modeCapturePath), false, `${mode}: adapter MUST NOT be invoked if secret resolution fails`);
 
-  assert.equal(heartbeats.length, 2);
-  assert.equal(heartbeats[1].actual.archiveDigest, archiveDigest);
-  assert.equal(heartbeats[1].actual.configDigest, combinedCfgDigest);
-  assert.deepEqual(heartbeats[1].actual.secretDigests, { api_key: secretDigest });
-  assert.equal(heartbeats[1].actual.entities['acme-app'].effectiveConfigDigest, effDigest);
+    // (b) Authorized combined `apply` materializes config & secret BEFORE adapter and forwards safe MDN_* env vars!
+    createBaseReceipt(recPath);
+    heartbeats.length = 0;
+    let out;
+    if (mode === 'node') {
+      out = await reconcileOnce({
+        hubUrl: `http://127.0.0.1:${hubPort}`,
+        installationId: 'inst-combined',
+        customer: 'acme',
+        stage: 'production',
+        solution: 'acme-app',
+        adapter: modeAdapterPath,
+        receiptFile: recPath,
+        configDir,
+        secretsDir,
+        privateKeyPem: spokeKeys.priv,
+        decryptionPrivateKeyPem: x25519Pair.privateKeyPem,
+      });
+    } else {
+      const decFile = join(modeDir, 'dec.pem');
+      writeFileSync(decFile, x25519Pair.privateKeyPem, { mode: 0o600 });
+      const okCfg = join(modeDir, 'spoke-ok.json');
+      writeFileSync(okCfg, JSON.stringify({
+        hubUrl: `http://127.0.0.1:${hubPort}`,
+        installationId: 'inst-combined',
+        customer: 'acme',
+        stage: 'production',
+        solution: 'acme-app',
+        adapter: modeAdapterPath,
+        receiptFile: recPath,
+        configDir,
+        secretsDir,
+        privateKeyFile: keyFile,
+        decryptionKeyFile: decFile,
+      }, null, 2), { mode: 0o600 });
+      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', okCfg, '--once']);
+      out = JSON.parse(stdout);
+    }
+
+    assert.equal(out.action, 'applied', `${mode}: combined apply must succeed`);
+    const captured = JSON.parse(readFileSync(modeCapturePath, 'utf8'));
+    assert.equal(captured.MDN_CONFIG_DIR, configDir, `${mode}: MDN_CONFIG_DIR mismatch`);
+    assert.equal(captured.MDN_SECRETS_DIR, secretsDir, `${mode}: MDN_SECRETS_DIR mismatch`);
+    assert.equal(captured.MDN_ENTITY_ID, 'acme-app', `${mode}: MDN_ENTITY_ID mismatch`);
+    assert.equal(captured.MDN_CONFIG_DIGEST, combinedCfgDigest, `${mode}: MDN_CONFIG_DIGEST mismatch`);
+    assert.equal(captured.envContainsSecretPlain, false, `${mode}: Secret plaintext must NEVER be passed via process.env`);
+    assert.equal(captured.configExistsBeforeAdapter, true, `${mode}: config.json must exist before adapter runs`);
+    assert.equal(captured.secretExistsBeforeAdapter, true, `${mode}: secret file must exist before adapter runs`);
+
+    assert.equal(heartbeats.length, 2);
+    assert.equal(heartbeats[1].actual.archiveDigest, archiveDigest);
+    assert.equal(heartbeats[1].actual.configDigest, combinedCfgDigest);
+    assert.deepEqual(heartbeats[1].actual.secretDigests, { api_key: secretDigest });
+    assert.equal(heartbeats[1].actual.entities['acme-app'].effectiveConfigDigest, effDigest);
+  }
 });

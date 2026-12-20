@@ -341,19 +341,28 @@ pub fn parse_prometheus_metrics(text: &str) -> Map<String, Value> {
             "error_rate" if (0.0..=1.0).contains(&val) => {
                 set_with_prio(&mut direct_error_rate, 1, val);
             }
-            "http_requests_errors_total" if val >= 0.0 => {
+            "http_requests_errors_total" | "apollo_requests_errors_total" if val >= 0.0 => {
                 errors_counter_sum += val;
                 saw_errors_counter = true;
             }
-            "http_requests_total" if val >= 0.0 => {
+            "http_requests_total" | "apollo_requests_total" if val >= 0.0 => {
                 req_total_sum += val;
                 saw_req_total = true;
-                if let Some(st) = labels.get("status").or_else(|| labels.get("code")) {
+                let st_opt = labels.get("status").or_else(|| labels.get("code"));
+                let out_opt = labels.get("outcome").or_else(|| labels.get("result"));
+                if st_opt.is_some() || out_opt.is_some() {
                     saw_status_label = true;
+                }
+                let is_5xx = st_opt.is_some_and(|st| {
                     let low = st.to_ascii_lowercase();
-                    if low == "5xx" || low.starts_with('5') {
-                        req_5xx_sum += val;
-                    }
+                    low == "5xx" || low.starts_with('5')
+                });
+                let is_err_outcome = out_opt.is_some_and(|o| {
+                    let low = o.to_ascii_lowercase();
+                    low == "error" || low == "failure"
+                });
+                if is_5xx || is_err_outcome {
+                    req_5xx_sum += val;
                 }
             }
             "apollo_latency_p95_ms" if val >= 0.0 => {
