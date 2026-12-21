@@ -38,6 +38,7 @@ fn deterministic_keypair(seed_byte: u8) -> (String, String) {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_release_full(
     solution: &str,
     solution_version: &str,

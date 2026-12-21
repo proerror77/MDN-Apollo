@@ -363,6 +363,7 @@ impl MockHttpServer {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn captured(&self) -> Vec<(String, String, BTreeMap<String, String>, Vec<u8>)> {
         self.requests
             .lock()

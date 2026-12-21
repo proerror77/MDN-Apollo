@@ -953,7 +953,7 @@ async fn resolve_and_materialize_entity(
     let needs_secrets = has_secret_refs || has_secret_digests;
 
     let mut materialized_config_digest = entity.config_digest.clone();
-    if let Some(ref overrides) = entity.config_overrides.as_ref().filter(|v| !v.is_null()) {
+    if let Some(overrides) = entity.config_overrides.as_ref().filter(|v| !v.is_null()) {
         let config_dir = resolve_config_dir(config).ok_or_else(|| {
             format!(
                 "Cannot materialize config for entity \"{entity_id}\": configDir or receiptFile must be configured"
@@ -3542,12 +3542,14 @@ async fn locate_local_verified_artifact(
     Ok(Some(staged))
 }
 
+type HealedEntityConfigs = (Vec<(String, String, String)>, Map<String, Value>);
+
 fn heal_drifted_entity_configs(
     config_dir: &Path,
     drifted_configs: &[DriftedConfigItem],
     secret_drift: &[Value],
     state: &LocalState,
-) -> Result<(Vec<(String, String, String)>, Map<String, Value>), String> {
+) -> Result<HealedEntityConfigs, String> {
     let mut healed = Vec::new();
     let mut next_entities = state
         .entities
@@ -5261,7 +5263,7 @@ pub async fn reconcile_once(
                     Value::String(ecd.clone()),
                 );
             }
-            if let Some(ref sd) = next_secret_digests.as_ref().and_then(Value::as_object) {
+            if let Some(sd) = next_secret_digests.as_ref().and_then(Value::as_object) {
                 cfg_check.insert("secretCount".to_string(), json!(sd.len()));
             }
             cfg_check.insert("appliedAt".to_string(), Value::String(post_time.clone()));
@@ -6038,12 +6040,10 @@ pub async fn reconcile_once(
             let prior_archive_digest = if mutates_main {
                 prior_comp_digest.or_else(|| valid_sha256_opt(state.archive_digest.as_deref()))
             } else {
-                prior_comp_digest.or_else(|| {
-                    if mutates_overlay && !state_overlay_owned_by_other {
-                        state_overlay_digest
-                    } else {
-                        None
-                    }
+                prior_comp_digest.or(if mutates_overlay && !state_overlay_owned_by_other {
+                    state_overlay_digest
+                } else {
+                    None
                 })
             };
             let prior_oci_image = prior_comp_obj
@@ -6190,9 +6190,9 @@ pub async fn reconcile_once(
                 .as_ref()
                 .and_then(|s| s.plaintext_sha256.as_deref())
                 .unwrap_or(&step.archive_digest);
-            let step_entity_id = if applied_entities_map.contains_key(&step.product) {
-                step.product.as_str()
-            } else if !step.product.trim().is_empty() {
+            let step_entity_id = if applied_entities_map.contains_key(&step.product)
+                || !step.product.trim().is_empty()
+            {
                 step.product.as_str()
             } else {
                 primary_directive_entity_id.as_str()
