@@ -46,12 +46,15 @@ const DEFAULT_ROLLING_ORDER = ['indexer', 'worker', 'gateway', 'mcp', 'engine', 
 export const DEFAULT_CONTROL_PLANE_ENDPOINTS = {
   health: '/health',
   installedSolutionViews: '/ontology/services/installed_solution_views',
-  appliedComponents: '/ontology/services/applied_components',
-  installSolution: '/ontology/services/install_solution',
-  activateCandidateBundle: '/ontology/services/activate_candidate_bundle',
+  listAppliedComponents: '/ontology/services/list_applied_components',
+  appliedComponents: '/ontology/services/list_applied_components',
+  installSolutionPackage: '/ontology/services/install_solution_package',
+  installSolution: '/ontology/services/install_solution_package',
+  prepareSolutionUpgrade: '/ontology/services/prepare_solution_upgrade',
+  activateSolutionUpgrade: '/ontology/services/activate_solution_upgrade',
   evaluateBundleGate: '/ontology/services/evaluate_bundle_gate',
   applyComponent: '/ontology/services/apply_component',
-  publishOntology: '/ontology/services/publish_ontology',
+  getBundleDeliveryProvenance: '/ontology/services/get_bundle_delivery_provenance',
 };
 
 function isPlainObject(value) {
@@ -257,8 +260,14 @@ export function isFoundryEngineDir(dir) {
   if (manifest && (manifest.kind === 'engine' || manifest.engine === true || manifest.implementationDigest || manifest.engineDigest || manifest.product === 'mdn-foundry' || manifest.solution === 'mdn-foundry' || /^mdn-foundry-engine-/.test(Object.keys(manifest.artifacts ?? {})[0] ?? ''))) {
     return true;
   }
+  const implJson = readJsonIfExists(join(root, 'implementation.json'))
+    ?? readJsonIfExists(join(root, 'dist/engine/implementation.json'));
+  if (implJson && typeof (implJson.digest ?? implJson.implementationDigest) === 'string' &&
+      SHA256_REGEX.test(String(implJson.digest ?? implJson.implementationDigest).trim())) {
+    return true;
+  }
   const pkg = readJsonIfExists(join(root, 'package.json'));
-  if (pkg && typeof pkg.name === 'string' && /^(?:@mdn\/)?mdn-foundry(?:-engine)?$/.test(pkg.name)) {
+  if (pkg && typeof pkg.name === 'string' && /^(?:@mdn-foundry\/engine|(?:@mdn\/)?mdn-foundry(?:-engine)?)$/.test(pkg.name)) {
     return true;
   }
   return false;
@@ -269,7 +278,7 @@ export function isFoundryEngineDir(dir) {
  * Supports:
  * - Standard `MDN-Foundry` release archives (`mdn-foundry-engine-<version>.tgz` + `manifest.json`)
  * - `release-descriptor.json` (`kind: "engine"`)
- * - Pre-built engine directories (`package.json` / `manifest.json`)
+ * - Pre-built engine directories (`package.json` / `implementation.json` / `manifest.json`)
  */
 export function parseFoundryEngineDescriptor(releaseDir) {
   assertNoSymlinksRecursive(releaseDir, 'mdn-foundry engine directory');
@@ -278,9 +287,19 @@ export function parseFoundryEngineDescriptor(releaseDir) {
   const manifest = readJsonIfExists(join(root, 'manifest.json'));
   const relDesc = readJsonIfExists(join(root, 'release-descriptor.json'));
   const pkg = readJsonIfExists(join(root, 'package.json'));
+  let engineRoot = root;
+  if (typeof manifest?.engineSubdir === 'string' && manifest.engineSubdir.trim()) {
+    engineRoot = resolveSafeRelativePath(root, manifest.engineSubdir.trim(), 'manifest.engineSubdir');
+    if (!existsSync(engineRoot) || !statSync(engineRoot).isDirectory()) {
+      throw new Error(`manifest.engineSubdir does not exist: ${manifest.engineSubdir}`);
+    }
+  }
+  const implJson = readJsonIfExists(join(root, 'implementation.json'))
+    ?? (engineRoot !== root ? readJsonIfExists(join(engineRoot, 'implementation.json')) : null)
+    ?? readJsonIfExists(join(root, 'dist/engine/implementation.json'));
 
-  if (!manifest && !relDesc && !pkg) {
-    throw new Error(`Missing manifest.json, release-descriptor.json, or package.json in Foundry engine directory ${root}`);
+  if (!manifest && !relDesc && !pkg && !implJson) {
+    throw new Error(`Missing manifest.json, release-descriptor.json, implementation.json, or package.json in Foundry engine directory ${root}`);
   }
   if (relDesc && relDesc.kind && relDesc.kind !== 'engine') {
     throw new Error(`Unsupported release-descriptor.json kind for Foundry engine adapter: ${relDesc.kind}`);
@@ -298,6 +317,7 @@ export function parseFoundryEngineDescriptor(releaseDir) {
     manifest?.version ??
     manifest?.engineVersion ??
     pkg?.version ??
+    implJson?.version ??
     '',
   ).trim();
   if (!version) {
@@ -305,10 +325,14 @@ export function parseFoundryEngineDescriptor(releaseDir) {
   }
 
   const implementationDigest = String(
+    manifest?.engineCoreDigest ??
     manifest?.implementationDigest ??
+    relDesc?.engineCoreDigest ??
     relDesc?.implementationDigest ??
     manifest?.engineDigest ??
     relDesc?.engineDigest ??
+    implJson?.digest ??
+    implJson?.implementationDigest ??
     '',
   ).trim() || null;
 
@@ -316,25 +340,19 @@ export function parseFoundryEngineDescriptor(releaseDir) {
     ? manifest.migration.command.map(String)
     : (Array.isArray(relDesc?.migration?.command) ? relDesc.migration.command.map(String) : null);
 
-  let engineRoot = root;
-  if (typeof manifest?.engineSubdir === 'string' && manifest.engineSubdir.trim()) {
-    engineRoot = resolveSafeRelativePath(root, manifest.engineSubdir.trim(), 'manifest.engineSubdir');
-    if (!existsSync(engineRoot) || !statSync(engineRoot).isDirectory()) {
-      throw new Error(`manifest.engineSubdir does not exist: ${manifest.engineSubdir}`);
-    }
-  }
-
   return {
     kind: 'engine',
     product,
     version,
     gitRevision: manifest?.source ?? relDesc?.gitRevision ?? null,
+    engineCoreDigest: implementationDigest,
     implementationDigest,
     treeDigest: computeDirectoryDigest(engineRoot),
     engineRoot,
     defaultMigrationMode: relDesc?.migration?.mode ?? manifest?.migration?.mode ?? 'online',
     migrationCommand,
     manifest,
+    implementationJson: implJson,
     releaseDescriptor: relDesc,
   };
 }
@@ -376,20 +394,24 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
 
   const solution = String(
     descriptor.solution ??
+    descriptor.product ??
     descriptor.solutionId ??
     descriptor.packageId ??
     descriptor.componentId ??
     descriptor.ontologyId ??
+    descriptor.package?.solutionId ??
+    descriptor.package?.name ??
     descriptor.name ??
     '',
   ).trim();
   if (!solution) {
-    throw new Error(`Foundry package ${descriptorFile} requires solution / solutionId / packageId`);
+    throw new Error(`Foundry package ${descriptorFile} requires solution / product / solutionId / packageId`);
   }
 
   const solutionVersion = String(
     descriptor.solutionVersion ??
     descriptor.version ??
+    descriptor.package?.version ??
     descriptor.ontologyRelease ??
     '',
   ).trim();
@@ -398,18 +420,27 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
   }
 
   let operation = descriptor.operation ? String(descriptor.operation).trim() : null;
+  if (operation === 'install_solution') operation = 'install_solution_package';
   if (!operation) {
-    if (descriptor.candidateBundleId || descriptor.bundleId || descriptor.candidateBundle) {
-      operation = 'activate_candidate_bundle';
+    if (descriptor.upgrade === true) {
+      operation = 'prepare_solution_upgrade';
+    } else if (descriptor.installationId && (descriptor.bundleDigest || descriptor.candidateBundleDigest || descriptor.bundleId || descriptor.candidateBundleId)) {
+      operation = 'activate_solution_upgrade';
+    } else if (descriptor.bundleDigest || descriptor.candidateBundleDigest || descriptor.candidateBundleId || descriptor.bundleId || descriptor.candidateBundle) {
+      operation = 'upgrade_solution_package';
     } else if (kind === 'overlay' || kind === 'function') {
       operation = 'apply_component';
-    } else if (descriptor.ontologyDefinition || descriptor.definitions) {
-      operation = 'publish_ontology';
     } else {
-      operation = 'install_solution';
+      operation = 'install_solution_package';
     }
   }
-  const validOps = new Set(['install_solution', 'activate_candidate_bundle', 'apply_component', 'publish_ontology']);
+  const validOps = new Set([
+    'install_solution_package',
+    'prepare_solution_upgrade',
+    'activate_solution_upgrade',
+    'upgrade_solution_package',
+    'apply_component',
+  ]);
   if (!validOps.has(operation)) {
     throw new Error(`Unsupported Foundry ontology operation: ${operation}`);
   }
@@ -423,16 +454,50 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
     payload = descriptor;
   }
 
+  const solutionPackage = isPlainObject(descriptor.package)
+    ? descriptor.package
+    : (isPlainObject(payload?.package) ? payload.package : null);
+  const solutionOverlay = isPlainObject(descriptor.overlay) && kind === 'solution'
+    ? descriptor.overlay
+    : (isPlainObject(payload?.overlay) && kind === 'solution' ? payload.overlay : null);
+  const componentManifest = isPlainObject(descriptor.manifest)
+    ? descriptor.manifest
+    : (isPlainObject(payload?.manifest)
+      ? payload.manifest
+      : ((kind === 'overlay' || kind === 'function') ? payload : null));
+  const wasmFile = typeof descriptor.wasmFile === 'string' && descriptor.wasmFile.trim()
+    ? descriptor.wasmFile.trim()
+    : (typeof componentManifest?.wasmFile === 'string' && componentManifest.wasmFile.trim()
+      ? componentManifest.wasmFile.trim()
+      : null);
+  const wasmBase64 = typeof descriptor.wasmBase64 === 'string' && descriptor.wasmBase64.trim()
+    ? descriptor.wasmBase64.trim()
+    : (typeof payload?.wasmBase64 === 'string' && payload.wasmBase64.trim() ? payload.wasmBase64.trim() : null);
+
   const definitionDigest = descriptor.definitionDigest
     ? String(descriptor.definitionDigest).trim()
     : (descriptor.ontology?.digest ? String(descriptor.ontology.digest).trim() : null);
-  const overlayDigest = descriptor.overlayDigest ? String(descriptor.overlayDigest).trim() : null;
+  const overlayDigest = descriptor.overlayDigest
+    ? String(descriptor.overlayDigest).trim()
+    : (kind === 'overlay' && descriptor.packageDigest ? String(descriptor.packageDigest).trim() : null);
   const overlayConfigDigest = descriptor.overlayConfigDigest ? String(descriptor.overlayConfigDigest).trim() : null;
   const ontologyRelease = descriptor.ontologyRelease
     ? String(descriptor.ontologyRelease).trim()
     : (descriptor.ontology?.release ?? descriptor.ontology?.version ?? null);
-  const bundleId = descriptor.candidateBundleId ?? descriptor.bundleId ?? null;
-  const componentId = descriptor.componentId ?? (kind === 'overlay' || kind === 'function' ? solution : null);
+  const bundleDigest = descriptor.bundleDigest
+    ?? descriptor.candidateBundleDigest
+    ?? descriptor.candidateBundleId
+    ?? descriptor.bundleId
+    ?? null;
+  const installationId = descriptor.installationId ?? payload?.installationId ?? null;
+  const requiredPolicies = Array.isArray(descriptor.requiredPolicies)
+    ? descriptor.requiredPolicies
+    : (Array.isArray(payload?.requiredPolicies) ? payload.requiredPolicies : null);
+  const evaluationEvidenceIds = Array.isArray(descriptor.evaluationEvidenceIds)
+    ? descriptor.evaluationEvidenceIds
+    : (Array.isArray(payload?.evaluationEvidenceIds) ? payload.evaluationEvidenceIds : null);
+  const expectedBundleDigest = descriptor.expectedBundleDigest ?? payload?.expectedBundleDigest ?? null;
+  const componentId = descriptor.componentId ?? descriptor.product ?? (kind === 'overlay' || kind === 'function' ? solution : null);
   const targetInstance = descriptor.instance ?? descriptor.targetInstance ?? null;
   const evolveProvenance = extractFoundryEvolveProvenance(descriptor);
   const explicitCandidateDigest = (() => {
@@ -454,7 +519,17 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
     solution,
     solutionVersion,
     operation,
-    bundleId: bundleId ? String(bundleId).trim() : null,
+    bundleDigest: bundleDigest ? String(bundleDigest).trim() : null,
+    bundleId: bundleDigest ? String(bundleDigest).trim() : null,
+    installationId: installationId ? String(installationId).trim() : null,
+    requiredPolicies,
+    evaluationEvidenceIds,
+    expectedBundleDigest: expectedBundleDigest ? String(expectedBundleDigest).trim() : null,
+    solutionPackage,
+    solutionOverlay,
+    componentManifest,
+    wasmFile,
+    wasmBase64,
     componentId: componentId ? String(componentId).trim() : null,
     targetInstance: targetInstance ? String(targetInstance).trim() : null,
     ontologyRelease: ontologyRelease ? String(ontologyRelease).trim() : null,
@@ -540,10 +615,22 @@ export function loadFoundryTargetConfig({
     throw new Error(`Invalid engineDirMode: ${engineDirMode} (expected release or symlink)`);
   }
 
+  const rawEndpoints = isPlainObject(raw.endpoints) ? raw.endpoints : {};
   const endpoints = {
     ...DEFAULT_CONTROL_PLANE_ENDPOINTS,
-    ...(isPlainObject(raw.endpoints) ? raw.endpoints : {}),
+    ...rawEndpoints,
   };
+  // Keep alias keys synchronized when either canonical or alias key is overridden in config.
+  if (rawEndpoints.listAppliedComponents && !rawEndpoints.appliedComponents) {
+    endpoints.appliedComponents = rawEndpoints.listAppliedComponents;
+  } else if (rawEndpoints.appliedComponents && !rawEndpoints.listAppliedComponents) {
+    endpoints.listAppliedComponents = rawEndpoints.appliedComponents;
+  }
+  if (rawEndpoints.installSolutionPackage && !rawEndpoints.installSolution) {
+    endpoints.installSolution = rawEndpoints.installSolutionPackage;
+  } else if (rawEndpoints.installSolution && !rawEndpoints.installSolutionPackage) {
+    endpoints.installSolutionPackage = rawEndpoints.installSolution;
+  }
   for (const [k, v] of Object.entries(endpoints)) {
     endpoints[k] = validateEndpointPath(v, `endpoints.${k}`);
   }
@@ -750,11 +837,14 @@ export function extractFoundryHealthFields(payload) {
       ok: false,
       status: 'invalid',
       foundryVersion: null,
+      engineCoreDigest: null,
       ontologyRelease: null,
       definitionDigest: null,
       implementationDigest: null,
+      ontologyRuntimeIds: null,
       overlayDigest: null,
       overlayConfigDigest: null,
+      appliedComponents: null,
       activeCandidateDigest: null,
       activeProposalId: null,
       activeEvalRunId: null,
@@ -765,18 +855,32 @@ export function extractFoundryHealthFields(payload) {
   const healthProv = isPlainObject(payload.evolve_provenance)
     ? payload.evolve_provenance
     : (isPlainObject(payload.evolveProvenance) ? payload.evolveProvenance : null);
+  const engineCoreDigest =
+    payload.engineCoreDigest ??
+    payload.foundry?.engineCoreDigest ??
+    payload.engineDigest ??
+    null;
+  const implementationDigest =
+    payload.implementationDigest ??
+    payload.foundry?.implementationDigest ??
+    engineCoreDigest ??
+    null;
   return {
     ok,
     status,
     foundryVersion: payload.foundryVersion ?? payload.engineVersion ?? payload.version ?? payload.foundry?.version ?? null,
+    engineCoreDigest,
     ontologyRelease: payload.ontologyRelease ?? payload.release ?? payload.ontology?.release ?? payload.ontology?.version ?? null,
     definitionDigest: payload.definitionDigest ?? payload.ontology?.definitionDigest ?? payload.ontology?.digest ?? null,
-    implementationDigest: payload.implementationDigest ?? payload.engineDigest ?? payload.foundry?.implementationDigest ?? null,
+    implementationDigest,
+    ontologyRuntimeIds: isPlainObject(payload.ontologyRuntimeIds) ? payload.ontologyRuntimeIds : null,
     overlayDigest: payload.overlayDigest ?? payload.overlay?.digest ?? null,
     overlayConfigDigest: payload.overlayConfigDigest ?? payload.overlay?.configDigest ?? null,
+    appliedComponents: Array.isArray(payload.appliedComponents) ? payload.appliedComponents : null,
     activeCandidateDigest:
       payload.active_candidate_digest ??
       payload.activeCandidateDigest ??
+      payload.activeBundleDigest ??
       healthProv?.candidate_digest ??
       healthProv?.candidateDigest ??
       payload.candidate_digest ??
@@ -809,6 +913,7 @@ export async function pollFoundryHealth(healthUrl, {
   authHeader = 'authorization',
   timeoutMs = 30_000,
   pollIntervalMs = 200,
+  expectedEngineCoreDigest = null,
   expectedImplementationDigest = null,
   expectedDefinitionDigest = null,
   expectedOntologyRelease = null,
@@ -831,10 +936,15 @@ export async function pollFoundryHealth(healthUrl, {
         lastError = `HTTP ${res.status}: ${res.text.slice(0, 200)}`;
       } else {
         const fields = extractFoundryHealthFields(res.json);
+        // For Solution-bound Foundry instances, `/health` exposes `engineCoreDigest` (engine digest)
+        // distinct from `implementationDigest` (= primaryRuntimeId). Match against `engineCoreDigest`
+        // when present, falling back to `implementationDigest` for un-bound or older instances.
+        const effectiveEngineDigest = fields.engineCoreDigest ?? fields.implementationDigest;
+        const wantEngineDigest = expectedEngineCoreDigest ?? expectedImplementationDigest;
         if (!fields.ok) {
           lastError = `unhealthy status=${fields.status}`;
-        } else if (expectedImplementationDigest && fields.implementationDigest !== expectedImplementationDigest) {
-          lastError = `implementationDigest mismatch: expected ${expectedImplementationDigest}, got ${fields.implementationDigest ?? 'null'}`;
+        } else if (wantEngineDigest && effectiveEngineDigest !== wantEngineDigest) {
+          lastError = `engineCoreDigest/implementationDigest mismatch: expected ${wantEngineDigest}, got ${effectiveEngineDigest ?? 'null'}`;
         } else if (expectedDefinitionDigest && fields.definitionDigest !== expectedDefinitionDigest) {
           lastError = `definitionDigest mismatch: expected ${expectedDefinitionDigest}, got ${fields.definitionDigest ?? 'null'}`;
         } else if (expectedOntologyRelease && fields.ontologyRelease !== expectedOntologyRelease) {

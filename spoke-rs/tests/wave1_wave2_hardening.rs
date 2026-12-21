@@ -342,6 +342,7 @@ async fn redirect_307_strips_apollo_auth_headers_in_rust_spoke() {
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = build_spoke_http_client().unwrap();
@@ -455,6 +456,7 @@ async fn irreversible_step_refuses_rollback_and_circuit_breaker_blocks_retry_in_
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = build_spoke_http_client().unwrap();
@@ -554,6 +556,7 @@ async fn pull_sha256_error_reports_signed_blocked_reason_heartbeat_in_rust_spoke
         health_status_override: None,
         last_verified_at_override: None,
         blocked_reason_override: None,
+        ..SpokeRuntimeConfig::default()
     };
 
     let client = build_spoke_http_client().unwrap();

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApolloHubServer } from '../hub.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
-import { reconcileOnce } from '../spoke.mjs';
+import { readLocalState, reconcileOnce } from '../spoke.mjs';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 
@@ -191,4 +191,81 @@ console.log(JSON.stringify({ target, digest, installation }));
   const lines = readFileSync(logFile, 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^apply\|overlay\|online\|overlay-acme\|/);
+
+  // 2. Hot-update WASM Function (`kind: 'function'`) via /overlay — adapter omits top-level functionDigest,
+  //    yet Spoke MUST converge `actual.overlayDigest === dFunc`, Hub `drift === 'in_sync'`, and next poll `noop`!
+  const fnSet = await opFetch('/api/v1/installations/cust-hot/overlay', {
+    method: 'PUT',
+    body: JSON.stringify({ overlayDigest: dFunc }),
+  });
+  assert.equal(fnSet.status, 200);
+  assert.equal(fnSet.body.drift, 'overlay_outdated');
+
+  fakeNowMs += 5_000;
+  const fnApply = await reconcileOnce({
+    hubUrl,
+    installationId: 'cust-hot',
+    customer: 'acme',
+    stage: 'prod',
+    adapter,
+    receiptFile,
+    archiveCacheDir: cacheDir,
+    privateKeyPem: spokePriv,
+    publisherPublicKeys: pubPub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(fnApply.action, 'applied');
+  assert.equal(fnApply.directive.kind, 'function');
+  assert.equal(fnApply.directive.migrationMode, 'online');
+
+  const afterFn = (await opFetch('/api/v1/installations')).body[0];
+  assert.equal(afterFn.drift, 'in_sync');
+  assert.equal(afterFn.actual.archiveDigest, dBase);
+  assert.equal(afterFn.actual.overlayDigest, dFunc);
+  assert.equal(afterFn.actual.components['fn-pricing'].archiveDigest, dFunc);
+  assert.equal(afterFn.actual.components['eigos'].version, '0.2.0');
+
+  // Subsequent heartbeat must return noop with ZERO additional adapter invocations!
+  fakeNowMs += 5_000;
+  const fnNoop = await reconcileOnce({
+    hubUrl,
+    installationId: 'cust-hot',
+    customer: 'acme',
+    stage: 'prod',
+    adapter,
+    receiptFile,
+    archiveCacheDir: cacheDir,
+    privateKeyPem: spokePriv,
+    publisherPublicKeys: pubPub,
+    requirePublisherSignature: true,
+    now: nowFn,
+  });
+  assert.equal(fnNoop.action, 'noop');
+  assert.equal(fnNoop.reason, 'in_sync');
+  assert.equal(fnNoop.report.actual.overlayDigest, dFunc);
+
+  const linesAfterFn = readFileSync(logFile, 'utf8').trim().split('\n');
+  assert.equal(linesAfterFn.length, 2, 'Subsequent heartbeat after function hot-apply must not re-invoke adapter');
+  assert.match(linesAfterFn[1], /^apply\|function\|online\|fn-pricing\|/);
+
+  // 3. Restart convergence: readLocalState MUST read agentPackDigest / functionDigest when overlayDigest is absent.
+  const packOnlyReceipt = join(dir, 'pack-only-receipt.json');
+  const dPackRestart = sha('restart-agent-pack');
+  writeFileSync(packOnlyReceipt, JSON.stringify({
+    solution: 'mdn-agents',
+    solutionVersion: '0.1.0',
+    digest: dBase,
+    agentPackDigest: dPackRestart,
+  }));
+  assert.equal(readLocalState({ receiptFile: packOnlyReceipt }).overlayDigest, dPackRestart);
+
+  const fnOnlyReceipt = join(dir, 'fn-only-receipt.json');
+  writeFileSync(fnOnlyReceipt, JSON.stringify({
+    solution: 'eigos',
+    solutionVersion: '0.2.0',
+    digest: dBase,
+    functionDigest: dFunc,
+  }));
+  assert.equal(readLocalState({ receiptFile: fnOnlyReceipt }).overlayDigest, dFunc);
 });

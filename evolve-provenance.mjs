@@ -321,8 +321,12 @@ function inspectTarArchiveManifestSync(archivePath) {
       .split(/\r?\n/)
       .map(l => l.trim())
       .filter(Boolean);
-  } catch {
-    return null;
+  } catch (err) {
+    throw makeError(
+      `Failed to inspect manifest entry "${matchedEntry}" inside release archive: ${err.message}`,
+      400,
+      'invalid_archive',
+    );
   }
   if (verboseLines.length !== 1 || !verboseLines[0].startsWith('-')) {
     throw makeError(
@@ -332,10 +336,19 @@ function inspectTarArchiveManifestSync(archivePath) {
     );
   }
 
-  const contentBuf = execFileSync('tar', ['-xzOf', archivePath, matchedEntry], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: MAX_MANIFEST_BYTES + 1024,
-  });
+  let contentBuf;
+  try {
+    contentBuf = execFileSync('tar', ['-xzOf', archivePath, matchedEntry], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: MAX_MANIFEST_BYTES + 1024,
+    });
+  } catch (err) {
+    throw makeError(
+      `Failed to read release manifest "${matchedEntry}" (corrupt archive or exceeds 1 MiB limit): ${err.message}`,
+      400,
+      'invalid_archive',
+    );
+  }
   if (contentBuf.length > MAX_MANIFEST_BYTES) {
     throw makeError(`Release manifest "${matchedEntry}" exceeds 1 MiB limit`, 400, 'invalid_archive');
   }
@@ -415,9 +428,43 @@ export async function inspectReleaseArchiveProvenance(archivePath, expectedArchi
  *        (`archiveManifestAttestation`).
  *    Otherwise fails closed with HTTP 409 (`code: 'candidate_digest_mismatch'`).
  */
+export function extractFoundryBundleDeliveryProvenance(response) {
+  if (!isPlainObject(response)) {
+    throw makeError('Invalid Foundry bundle delivery provenance response: expected JSON object', 400, 'invalid_evolve_provenance');
+  }
+  const evolveProvenance = extractEvolveProvenance(response);
+  if (!evolveProvenance) {
+    throw makeError('Foundry bundle delivery provenance response missing evolve_provenance', 400, 'invalid_evolve_provenance');
+  }
+  const declaredDigests = [
+    response.candidate_digest,
+    response.candidateDigest,
+    response.bundle_digest,
+    response.bundleDigest,
+  ].filter(v => v !== undefined && v !== null && v !== '');
+  for (const d of declaredDigests) {
+    if (typeof d !== 'string' || !SHA256_REGEX.test(d)) {
+      throw makeError('Invalid candidate/bundle digest in Foundry delivery provenance response', 400, 'invalid_evolve_provenance');
+    }
+    if (d !== evolveProvenance.candidate_digest) {
+      throw makeError(
+        `Conflicting digest in Foundry delivery provenance (${d} vs evolve_provenance.candidate_digest ${evolveProvenance.candidate_digest})`,
+        409,
+        'candidate_digest_mismatch',
+      );
+    }
+  }
+  return {
+    candidate_digest: evolveProvenance.candidate_digest,
+    evolve_provenance: evolveProvenance,
+    bundle_provenance: isPlainObject(response.bundle_provenance) ? response.bundle_provenance : null,
+  };
+}
+
 export function assertEvolveProvenanceDigestIntegrity({
   evolveProvenance,
   archiveDigest,
+  plaintextSha256 = null,
   ociImage = null,
   archiveManifestAttestation = null,
   callerManifest = null,
@@ -475,11 +522,12 @@ export function assertEvolveProvenanceDigestIntegrity({
 
   if (prov.delivery_mode === 'artifact_backed') {
     const matchesArchiveDigest = Boolean(archiveDigest && prov.candidate_digest === archiveDigest);
+    const matchesPlaintextDigest = Boolean(plaintextSha256 && prov.candidate_digest === plaintextSha256);
     const ociDigest = extractOciImageDigest(ociImage);
     const matchesOciDigest = Boolean(ociDigest && prov.candidate_digest === ociDigest);
-    if (!matchesArchiveDigest && !matchesOciDigest && !matchedArchiveManifestDigest) {
+    if (!matchesArchiveDigest && !matchesPlaintextDigest && !matchesOciDigest && !matchedArchiveManifestDigest) {
       throw makeError(
-        `Fail-closed digest integrity violation: artifact_backed evolve_provenance.candidate_digest (${prov.candidate_digest}) does not match signed archiveDigest (${archiveDigest ?? 'null'})${ociDigest ? `, ociImage digest (${ociDigest})` : ''}, or any attested candidate digest inside the verified release archive`,
+        `Fail-closed digest integrity violation: artifact_backed evolve_provenance.candidate_digest (${prov.candidate_digest}) does not match signed archiveDigest (${archiveDigest ?? 'null'})${plaintextSha256 ? `, plaintextSha256 (${plaintextSha256})` : ''}${ociDigest ? `, ociImage digest (${ociDigest})` : ''}, or any attested candidate digest inside the verified release archive`,
         409,
         'candidate_digest_mismatch',
       );
