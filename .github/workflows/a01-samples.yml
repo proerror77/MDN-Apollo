@@ -1,0 +1,85 @@
+name: Apollo A01 distribution samples
+on:
+  pull_request:
+    paths:
+      - 'tests/apollo-a01-*'
+      - '.github/workflows/a01-samples.yml'
+permissions:
+  contents: read
+jobs:
+  signed-samples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: head
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.3
+      - name: Prepare both revisions
+        shell: bash
+        run: |
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C head rev-parse HEAD)" = "$HEAD_SHA"
+          for revision in base head; do
+            (cd "$revision" && npm ci --ignore-scripts --no-audit --no-fund)
+          done
+      - name: Check baseline stability with fresh and reused source bytes
+        shell: bash
+        run: |
+          mkdir evidence
+          lscpu --json > evidence/cpu.json
+          jq -n --arg base "$BASE_SHA" --arg head "$HEAD_SHA" --arg node "$(node -v)" \
+            --arg kernel "$(uname -srmo)" --arg image "$ImageVersion" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{base:$base,head:$head,node:$node,kernel:$kernel,image:$image,run:$run,attempt:$attempt}' > evidence/environment.json
+          cpu=$(awk '/^Cpus_allowed_list:/ {n=split($2,a,/[-,]/);print a[n]}' /proc/self/status)
+          echo "CPU=$cpu" >> "$GITHUB_ENV"
+          node head/tests/apollo-a01-calibrate.mjs selftest
+          taskset -c "$cpu" node head/tests/apollo-a01-calibrate.mjs allocation evidence
+      - name: Calibrate both sizes on the pinned baseline
+        shell: bash
+        run: taskset -c "$CPU" node head/tests/apollo-a01-calibrate.mjs aa evidence
+      - name: Compare pinned revisions with the same calibrated driver
+        id: comparison
+        shell: bash
+        run: taskset -c "$CPU" node head/tests/apollo-a01-calibrate.mjs bc evidence
+      - name: Retain the legacy mixed-cache comparison as a separate diagnostic
+        if: ${{ !cancelled() && (steps.comparison.outcome == 'success' || steps.comparison.outcome == 'failure') }}
+        shell: bash
+        run: |
+          driver=head/tests/apollo-a01-bench.mjs
+          for mib in 1 100; do
+            for pair in 1 2 3 4 5; do
+              order=(base head)
+              if (( pair % 2 == 0 )); then order=(head base); fi
+              for revision in "${order[@]}"; do
+                echo "$mib MiB pair $pair $revision"
+                node "$driver" "$revision" "$mib" 100 > "evidence/$mib-pair-$pair-$revision.json"
+              done
+            done
+            node "$driver" base "$mib" 100 > "evidence/$mib-repeat-base.json"
+          done
+      - name: Verify standalone contract tests on a checkout without a prebuilt Spoke
+        if: ${{ !cancelled() }}
+        working-directory: head
+        run: |
+          test ! -e spoke-rs/target/debug/apollo-spoke
+          node --test tests/apollo-a01-contracts.test.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: a01-samples-${{ github.run_attempt }}
+          path: evidence/*.json
+          if-no-files-found: error
