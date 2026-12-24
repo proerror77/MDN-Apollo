@@ -217,4 +217,75 @@ test('P1-02 / P1-03: Apollo guarded upgrade forwards evaluationGuard on prepare 
     }),
     /effectivePolicyDigest mismatch/,
   );
+
+  // 5. P1 regression: prepare_solution_upgrade (without autoActivate) preserves active v1 state
+  //    and subsequent verify without archive rejects the unactivated prepared v2 digest.
+  activeDefDigest = sha('forge-def-v1');
+  activeRelease = 'rel-v1';
+  activatedPolicyDigest = effectivePolicyDigest;
+  const prepEnv = {
+    ...env,
+    MDN_FOUNDRY_BASE_DIR: join(workDir, 'base-prep'),
+    MDN_FOUNDRY_STATE_DIR: join(workDir, 'state-prep'),
+  };
+  mkdirSync(prepEnv.MDN_FOUNDRY_STATE_DIR, { recursive: true });
+  const v1Digest = sha('forge-archive-v1');
+  writeFileSync(join(prepEnv.MDN_FOUNDRY_STATE_DIR, 'installation.json'), JSON.stringify({
+    instance: 'forge-prod',
+    storage: 'foundry',
+    solution: 'forge-delivery',
+    solutionVersion: '1.0.0',
+    digest: v1Digest,
+    release: 'rel-v1',
+    ontologyRelease: 'rel-v1',
+    components: {
+      'forge-delivery': { kind: 'solution', version: '1.0.0', archiveDigest: v1Digest },
+    },
+  }));
+  const prepDir = join(workDir, 'prep-only');
+  mkdirSync(prepDir, { recursive: true });
+  writeFileSync(join(prepDir, 'solution-package.json'), JSON.stringify({
+    kind: 'solution',
+    solution: 'forge-delivery',
+    solutionVersion: '2.0.0',
+    operation: 'prepare_solution_upgrade',
+    upgradeMode: 'guarded',
+    definitionDigest: defDigestV2,
+    ontologyRelease: 'rel-v2',
+    package: { format: 'mdn-solution-package-v1' },
+    overlay: { format: 'mdn-solution-overlay-v1' },
+    requiredPolicies: ['delivery_signoff'],
+    evaluationPlanDigest: planDigest,
+    evaluationPolicyDigest: evalPolicyDigest,
+    evaluationSuites: [{ id: suiteId, revision: 1, trialDigest }],
+  }));
+  const prepTar = join(workDir, 'prep.tar.gz');
+  const prepDigest = createTarGz(prepDir, prepTar);
+
+  const prepReceipt = await runFoundryOntologyRollout({
+    op: 'apply',
+    target: 'forge-prod',
+    digest: prepDigest,
+    archivePath: prepTar,
+    productKind: 'solution',
+    env: prepEnv,
+  });
+  assert.equal(prepReceipt.installation.solutionVersion, '1.0.0', 'prepare-only must keep active v1 solutionVersion');
+  assert.equal(prepReceipt.installation.digest, v1Digest, 'prepare-only must keep active v1 digest');
+  assert.equal(prepReceipt.installation.components['forge-delivery']?.archiveDigest, v1Digest);
+  assert.equal(prepReceipt.installation.preparedInstallation?.solutionVersion, '2.0.0');
+  assert.equal(prepReceipt.installation.preparedInstallation?.archiveDigest, prepDigest);
+  assert.equal(prepReceipt.installation.preparedInstallation?.bundleDigest, bundleDigest);
+
+  await assert.rejects(
+    () => runFoundryOntologyRollout({
+      op: 'verify',
+      target: 'forge-prod',
+      digest: prepDigest,
+      productKind: 'solution',
+      env: prepEnv,
+    }),
+    /does not reflect expected solution digest/,
+    'verify without archive must reject unactivated prepared v2 digest',
+  );
 });
