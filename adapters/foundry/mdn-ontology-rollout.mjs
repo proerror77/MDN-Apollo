@@ -370,7 +370,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
       }
       : {}),
   };
-  const buildSolutionPackageBody = () => {
+  const buildSolutionPackageBody = ({ includeEvaluationGuard = false } = {}) => {
     const basePkg = pkg.solutionPackage ?? pkg.payload ?? {};
     // Never inject unknown keys into a real sealed `mdn-solution-package-v1` (strict Zod schema on Foundry);
     // carry evolve_provenance in HTTP headers for strict Foundry packages, and also inside non-strict descriptors.
@@ -388,9 +388,17 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
           }
           : {}),
       };
+    const guardPayload = includeEvaluationGuard && pkg.evaluationGuard
+      ? {
+        evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
+        evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
+        evaluationSuites: pkg.evaluationGuard.evaluationSuites,
+      }
+      : {};
     return {
       package: pkgPayload,
       overlay: pkg.solutionOverlay ?? {},
+      ...guardPayload,
     };
   };
   let applyResponse;
@@ -404,14 +412,35 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
   ) {
     let installationId = pkg.installationId ?? null;
     let bundleDigest = pkg.bundleDigest ?? pkg.candidateDigest ?? null;
-
-    if (
+    const isGuardedUpgrade = pkg.upgradeMode === 'guarded';
+    const shouldPrepare =
       pkg.operation === 'prepare_solution_upgrade' ||
       pkg.operation === 'upgrade_solution_package' ||
-      (!installationId && pkg.solutionPackage && pkg.solutionOverlay)
-    ) {
+      (!installationId && pkg.solutionPackage && pkg.solutionOverlay);
+    const shouldActivate =
+      pkg.operation === 'activate_solution_upgrade' ||
+      pkg.operation === 'upgrade_solution_package' ||
+      pkg.raw?.autoActivate === true;
+
+    if (shouldPrepare && isGuardedUpgrade && !pkg.evaluationGuard) {
+      throw new Error(
+        `Foundry guarded upgrade on ${inst.name} requires evaluationPlanDigest, evaluationPolicyDigest, and evaluationSuites in prepare_solution_upgrade`,
+      );
+    }
+    if (shouldActivate && isGuardedUpgrade && (!pkg.evaluationEvidenceIds || pkg.evaluationEvidenceIds.length === 0)) {
+      throw new Error(
+        `Foundry guarded upgrade activation on ${inst.name} requires evaluationEvidenceIds`,
+      );
+    }
+    if (shouldActivate && !isGuardedUpgrade && pkg.evaluationEvidenceIds && pkg.evaluationEvidenceIds.length > 0) {
+      throw new Error(
+        `Foundry standard upgrade activation on ${inst.name} cannot submit evaluationEvidenceIds without a guarded evaluation plan`,
+      );
+    }
+
+    if (shouldPrepare) {
       const prepUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.prepareSolutionUpgrade);
-      const prepBody = buildSolutionPackageBody();
+      const prepBody = buildSolutionPackageBody({ includeEvaluationGuard: true });
       const prepRes = await foundryHttpJson(prepUrl, {
         method: 'POST',
         authToken,
@@ -436,6 +465,7 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
       applyResponse = prepRes;
     }
 
+    let gateEffectivePolicyDigest = pkg.expectedEffectivePolicyDigest ?? null;
     if (bundleDigest && pkg.raw?.skipGateEvaluation !== true) {
       const gateUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.evaluateBundleGate);
       const gateBody = {
@@ -469,13 +499,16 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
       if (gateRes.json.evolve_provenance !== undefined && gateRes.json.evolve_provenance !== null) {
         validateFoundryEvolveProvenance(gateRes.json.evolve_provenance);
       }
+      if (typeof gateRes.json.effectivePolicyDigest === 'string' && SHA256_REGEX.test(gateRes.json.effectivePolicyDigest)) {
+        if (pkg.expectedEffectivePolicyDigest && gateRes.json.effectivePolicyDigest !== pkg.expectedEffectivePolicyDigest) {
+          throw new Error(
+            `Foundry gate effectivePolicyDigest mismatch on ${inst.name}: expected ${pkg.expectedEffectivePolicyDigest}, got ${gateRes.json.effectivePolicyDigest}`,
+          );
+        }
+        gateEffectivePolicyDigest = gateRes.json.effectivePolicyDigest;
+      }
       gateResult = gateRes.json;
     }
-
-    const shouldActivate =
-      pkg.operation === 'activate_solution_upgrade' ||
-      pkg.operation === 'upgrade_solution_package' ||
-      pkg.raw?.autoActivate === true;
 
     if (shouldActivate) {
       if (!installationId) {
@@ -485,6 +518,8 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
       const actBody = {
         installationId,
         ...(pkg.evaluationEvidenceIds ? { evaluationEvidenceIds: pkg.evaluationEvidenceIds } : {}),
+        ...(pkg.requiredPolicies ? { requiredPolicies: pkg.requiredPolicies } : {}),
+        ...(gateEffectivePolicyDigest ? { expectedEffectivePolicyDigest: gateEffectivePolicyDigest } : {}),
       };
       applyResponse = await foundryHttpJson(actUrl, {
         method: 'POST',
@@ -494,6 +529,17 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
         timeoutMs: config.healthTimeoutMs,
         body: actBody,
       });
+      if (
+        applyResponse?.ok &&
+        gateEffectivePolicyDigest &&
+        typeof applyResponse.json?.effectivePolicyDigest === 'string' &&
+        SHA256_REGEX.test(applyResponse.json.effectivePolicyDigest) &&
+        applyResponse.json.effectivePolicyDigest !== gateEffectivePolicyDigest
+      ) {
+        throw new Error(
+          `Foundry activation effectivePolicyDigest mismatch on ${inst.name}: preflight=${gateEffectivePolicyDigest}, activated=${applyResponse.json.effectivePolicyDigest}`,
+        );
+      }
     }
   } else if (pkg.operation === 'apply_component') {
     const compUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.applyComponent);
@@ -548,38 +594,47 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
 
   // 4. Live post-apply readback: /health + POST installed_solution_views + POST list_applied_components
   //    Never fabricate active_candidate_digest; require genuine live readback match!
+  const isPrepareOnly = pkg.operation === 'prepare_solution_upgrade' && pkg.raw?.autoActivate !== true;
   const postHealth = await pollFoundryHealth(healthUrl, {
     authToken,
     authHeader,
     timeoutMs: config.healthTimeoutMs,
     pollIntervalMs: config.healthPollIntervalMs,
-    expectedDefinitionDigest: pkg.definitionDigest,
-    expectedOntologyRelease: pkg.ontologyRelease,
-    expectedCandidateDigest: evolveProvenance?.candidate_digest ?? null,
+    expectedDefinitionDigest: isPrepareOnly ? null : pkg.definitionDigest,
+    expectedOntologyRelease: isPrepareOnly ? null : pkg.ontologyRelease,
+    expectedCandidateDigest: isPrepareOnly ? null : (evolveProvenance?.candidate_digest ?? null),
     requireCandidateDigestMatch: false,
   });
   const postViews = await fetchControlPlaneViews(inst, config);
 
-  const hasLiveCheckData =
-    postViews.viewsAvailable ||
-    postViews.componentsAvailable ||
-    Boolean(pkg.definitionDigest || pkg.overlayDigest || pkg.ontologyRelease || evolveProvenance?.candidate_digest);
+  if (isPrepareOnly) {
+    if (!prepareResult?.installation?.id || !prepareResult?.bundleDigest) {
+      throw new Error(
+        `Post-prepare readback on ${inst.name} did not confirm prepared installation and bundleDigest for ${pkg.solution}@${pkg.solutionVersion}`,
+      );
+    }
+  } else {
+    const hasLiveCheckData =
+      postViews.viewsAvailable ||
+      postViews.componentsAvailable ||
+      Boolean(pkg.definitionDigest || pkg.overlayDigest || pkg.ontologyRelease || evolveProvenance?.candidate_digest);
 
-  if (
-    hasLiveCheckData &&
-    !matchesInstalledState({
-      pkg,
-      digest,
-      health: postHealth,
-      views: postViews.installedSolutionViews,
-      appliedComponents: postViews.appliedComponents,
-      evolveProvenance,
-      requireLiveCandidateDigest: Boolean(evolveProvenance),
-    })
-  ) {
-    throw new Error(
-      `Post-apply live readback on ${inst.name} did not confirm ${pkg.kind} ${pkg.solution}@${pkg.solutionVersion} (${digest.slice(0, 12)})`,
-    );
+    if (
+      hasLiveCheckData &&
+      !matchesInstalledState({
+        pkg,
+        digest,
+        health: postHealth,
+        views: postViews.installedSolutionViews,
+        appliedComponents: postViews.appliedComponents,
+        evolveProvenance,
+        requireLiveCandidateDigest: Boolean(evolveProvenance),
+      })
+    ) {
+      throw new Error(
+        `Post-apply live readback on ${inst.name} did not confirm ${pkg.kind} ${pkg.solution}@${pkg.solutionVersion} (${digest.slice(0, 12)})`,
+      );
+    }
   }
 
   return {
@@ -714,6 +769,13 @@ function buildOntologyReceipt({
     };
   }
 
+  const liveEffectivePolicyDigest =
+    primary?.applyResult?.effectivePolicyDigest ??
+    primary?.gateResult?.effectivePolicyDigest ??
+    pkg?.expectedEffectivePolicyDigest ??
+    previousState?.effectivePolicyDigest ??
+    null;
+
   const installation = {
     ...(previousState && typeof previousState === 'object' ? previousState : {}),
     instance: target,
@@ -727,6 +789,15 @@ function buildOntologyReceipt({
     ontologyRelease: liveOntologyRelease,
     projection: liveDefinitionDigest,
     definitionDigest: liveDefinitionDigest,
+    ...(pkg?.upgradeMode ? { upgradeMode: pkg.upgradeMode } : {}),
+    ...(pkg?.evaluationGuard
+      ? {
+        evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
+        evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
+      }
+      : {}),
+    ...(pkg?.evaluationEvidenceIds ? { evaluationEvidenceIds: pkg.evaluationEvidenceIds } : {}),
+    ...(liveEffectivePolicyDigest ? { effectivePolicyDigest: liveEffectivePolicyDigest } : {}),
     bindings: liveImplementationDigest ?? previousState?.bindings ?? null,
     ...(liveImplementationDigest ? { implementationDigest: liveImplementationDigest } : {}),
     runtime: 'foundry-http',
