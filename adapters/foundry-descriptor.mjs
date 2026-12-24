@@ -21,7 +21,9 @@ import { assertNoSymlinksRecursive, resolveSafeRelativePath } from './agents-des
 import { resolveLaunchdDomain, validateLaunchdLabel } from './launchd/launchd-helper.mjs';
 
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_ID_REGEX = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
+const VALID_UPGRADE_MODES = new Set(['standard', 'guarded']);
 const EVOLVE_DELIVERY_MODES = new Set(['artifact_backed', 'behavior_config_only']);
 const ALLOWED_EVOLVE_KEYS = new Set([
   'candidate_digest',
@@ -124,6 +126,118 @@ export function validateFoundryEvolveProvenance(raw) {
     ...(agentVersionId ? { agent_version_id: agentVersionId } : {}),
     delivery_mode: deliveryMode,
   };
+}
+
+function validateEvaluationSuitePin(raw, idx, label) {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid ${label}.evaluationSuites[${idx}]: expected object`);
+  }
+  const allowedKeys = new Set(['id', 'revision', 'trialDigest', 'set']);
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Unknown key "${key}" in ${label}.evaluationSuites[${idx}]`);
+    }
+  }
+  if (typeof raw.id !== 'string' || !UUID_REGEX.test(raw.id.trim())) {
+    throw new Error(`Invalid ${label}.evaluationSuites[${idx}].id: expected UUID`);
+  }
+  if (!Number.isInteger(raw.revision) || raw.revision <= 0) {
+    throw new Error(`Invalid ${label}.evaluationSuites[${idx}].revision: expected positive integer`);
+  }
+  if (typeof raw.trialDigest !== 'string' || !SHA256_REGEX.test(raw.trialDigest.trim())) {
+    throw new Error(`Invalid ${label}.evaluationSuites[${idx}].trialDigest: expected 64-hex SHA-256`);
+  }
+  let normalizedSet;
+  if (raw.set !== undefined) {
+    if (!isPlainObject(raw.set)) {
+      throw new Error(`Invalid ${label}.evaluationSuites[${idx}].set: expected object`);
+    }
+    const allowedSetKeys = new Set(['id', 'revision', 'digest']);
+    for (const key of Object.keys(raw.set)) {
+      if (!allowedSetKeys.has(key)) {
+        throw new Error(`Unknown key "${key}" in ${label}.evaluationSuites[${idx}].set`);
+      }
+    }
+    if (typeof raw.set.id !== 'string' || !UUID_REGEX.test(raw.set.id.trim())) {
+      throw new Error(`Invalid ${label}.evaluationSuites[${idx}].set.id: expected UUID`);
+    }
+    if (!Number.isInteger(raw.set.revision) || raw.set.revision <= 0) {
+      throw new Error(`Invalid ${label}.evaluationSuites[${idx}].set.revision: expected positive integer`);
+    }
+    if (typeof raw.set.digest !== 'string' || !SHA256_REGEX.test(raw.set.digest.trim())) {
+      throw new Error(`Invalid ${label}.evaluationSuites[${idx}].set.digest: expected 64-hex SHA-256`);
+    }
+    normalizedSet = {
+      id: raw.set.id.trim(),
+      revision: raw.set.revision,
+      digest: raw.set.digest.trim(),
+    };
+  }
+  return {
+    id: raw.id.trim(),
+    revision: raw.revision,
+    trialDigest: raw.trialDigest.trim(),
+    ...(normalizedSet ? { set: normalizedSet } : {}),
+  };
+}
+
+/**
+ * Parses and strictly validates Foundry's SolutionEvaluationGuard fields
+ * (`evaluationPlanDigest`, `evaluationPolicyDigest`, `evaluationSuites`) from a package descriptor.
+ */
+export function parseFoundryEvaluationGuard(descriptor, payload = null, label = 'descriptor') {
+  const nested = isPlainObject(descriptor?.evaluationGuard)
+    ? descriptor.evaluationGuard
+    : (isPlainObject(payload?.evaluationGuard) ? payload.evaluationGuard : null);
+  const evaluationPlanDigest =
+    descriptor?.evaluationPlanDigest ?? nested?.evaluationPlanDigest ?? payload?.evaluationPlanDigest;
+  const evaluationPolicyDigest =
+    descriptor?.evaluationPolicyDigest ?? nested?.evaluationPolicyDigest ?? payload?.evaluationPolicyDigest;
+  const evaluationSuites =
+    descriptor?.evaluationSuites ?? nested?.evaluationSuites ?? payload?.evaluationSuites;
+
+  const hasAny =
+    evaluationPlanDigest !== undefined ||
+    evaluationPolicyDigest !== undefined ||
+    evaluationSuites !== undefined;
+  if (!hasAny) return null;
+
+  if (typeof evaluationPlanDigest !== 'string' || !SHA256_REGEX.test(evaluationPlanDigest.trim())) {
+    throw new Error(`Invalid ${label}.evaluationPlanDigest: expected 64-hex SHA-256`);
+  }
+  if (typeof evaluationPolicyDigest !== 'string' || !SHA256_REGEX.test(evaluationPolicyDigest.trim())) {
+    throw new Error(`Invalid ${label}.evaluationPolicyDigest: expected 64-hex SHA-256`);
+  }
+  if (!Array.isArray(evaluationSuites) || evaluationSuites.length < 1 || evaluationSuites.length > 8) {
+    throw new Error(`Invalid ${label}.evaluationSuites: expected 1..8 suite pins`);
+  }
+  const normalizedSuites = evaluationSuites.map((suite, idx) => validateEvaluationSuitePin(suite, idx, label));
+  const ids = new Set(normalizedSuites.map(s => s.id));
+  if (ids.size !== normalizedSuites.length) {
+    throw new Error(`Invalid ${label}.evaluationSuites: suite IDs must be distinct`);
+  }
+  return {
+    evaluationPlanDigest: evaluationPlanDigest.trim(),
+    evaluationPolicyDigest: evaluationPolicyDigest.trim(),
+    evaluationSuites: normalizedSuites,
+  };
+}
+
+export function validateEvaluationEvidenceIds(raw, label = 'evaluationEvidenceIds') {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 8) {
+    throw new Error(`Invalid ${label}: expected 1..8 UUIDs`);
+  }
+  const normalized = raw.map((id, idx) => {
+    if (typeof id !== 'string' || !UUID_REGEX.test(id.trim())) {
+      throw new Error(`Invalid ${label}[${idx}]: expected UUID`);
+    }
+    return id.trim();
+  });
+  if (new Set(normalized).size !== normalized.length) {
+    throw new Error(`Invalid ${label}: evaluation evidence IDs must be distinct`);
+  }
+  return normalized;
 }
 
 export function extractFoundryEvolveProvenance(obj) {
@@ -493,9 +607,44 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
   const requiredPolicies = Array.isArray(descriptor.requiredPolicies)
     ? descriptor.requiredPolicies
     : (Array.isArray(payload?.requiredPolicies) ? payload.requiredPolicies : null);
-  const evaluationEvidenceIds = Array.isArray(descriptor.evaluationEvidenceIds)
-    ? descriptor.evaluationEvidenceIds
-    : (Array.isArray(payload?.evaluationEvidenceIds) ? payload.evaluationEvidenceIds : null);
+  const rawEvidenceIds = descriptor.evaluationEvidenceIds ?? payload?.evaluationEvidenceIds ?? null;
+  const evaluationEvidenceIds = rawEvidenceIds !== null
+    ? validateEvaluationEvidenceIds(rawEvidenceIds, `${descriptorFile}.evaluationEvidenceIds`)
+    : null;
+  const evaluationGuard = parseFoundryEvaluationGuard(descriptor, payload, descriptorFile);
+  const rawUpgradeMode = descriptor.upgradeMode ?? payload?.upgradeMode ?? null;
+  let upgradeMode = null;
+  if (rawUpgradeMode !== null && rawUpgradeMode !== undefined && rawUpgradeMode !== '') {
+    upgradeMode = String(rawUpgradeMode).trim();
+    if (!VALID_UPGRADE_MODES.has(upgradeMode)) {
+      throw new Error(`Unsupported upgradeMode "${upgradeMode}" in ${descriptorFile} (expected standard or guarded)`);
+    }
+  } else {
+    upgradeMode = (evaluationGuard || evaluationEvidenceIds) ? 'guarded' : 'standard';
+  }
+  if (upgradeMode === 'standard' && (evaluationGuard || evaluationEvidenceIds)) {
+    throw new Error(
+      `Conflicting upgradeMode="standard" in ${descriptorFile}: cannot supply evaluationGuard or evaluationEvidenceIds in standard mode`,
+    );
+  }
+  if (
+    upgradeMode === 'guarded' &&
+    (operation === 'prepare_solution_upgrade' || operation === 'upgrade_solution_package') &&
+    !evaluationGuard
+  ) {
+    throw new Error(
+      `Guarded upgrade in ${descriptorFile} requires evaluationPlanDigest, evaluationPolicyDigest, and evaluationSuites during ${operation}`,
+    );
+  }
+  const rawExpectedPolicyDigest =
+    descriptor.expectedEffectivePolicyDigest ?? payload?.expectedEffectivePolicyDigest ?? null;
+  let expectedEffectivePolicyDigest = null;
+  if (rawExpectedPolicyDigest !== null && rawExpectedPolicyDigest !== undefined && rawExpectedPolicyDigest !== '') {
+    if (typeof rawExpectedPolicyDigest !== 'string' || !SHA256_REGEX.test(rawExpectedPolicyDigest.trim())) {
+      throw new Error(`Invalid expectedEffectivePolicyDigest in ${descriptorFile}: expected 64-hex SHA-256`);
+    }
+    expectedEffectivePolicyDigest = rawExpectedPolicyDigest.trim();
+  }
   const expectedBundleDigest = descriptor.expectedBundleDigest ?? payload?.expectedBundleDigest ?? null;
   const componentId = descriptor.componentId ?? descriptor.product ?? (kind === 'overlay' || kind === 'function' ? solution : null);
   const targetInstance = descriptor.instance ?? descriptor.targetInstance ?? null;
@@ -522,7 +671,10 @@ export function parseFoundryOntologyPackage(packageDir, { defaultKind = 'solutio
     bundleDigest: bundleDigest ? String(bundleDigest).trim() : null,
     bundleId: bundleDigest ? String(bundleDigest).trim() : null,
     installationId: installationId ? String(installationId).trim() : null,
+    upgradeMode,
+    evaluationGuard,
     requiredPolicies,
+    expectedEffectivePolicyDigest,
     evaluationEvidenceIds,
     expectedBundleDigest: expectedBundleDigest ? String(expectedBundleDigest).trim() : null,
     solutionPackage,
