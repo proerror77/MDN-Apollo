@@ -726,6 +726,11 @@ function buildOntologyReceipt({
     ?? matchedFuncComp?.archiveDigest
     ?? (productKind === 'function' ? digest : previousState?.functionDigest ?? null);
 
+  const isPrepareOnly =
+    op === 'apply'
+    && pkg?.operation === 'prepare_solution_upgrade'
+    && pkg?.raw?.autoActivate !== true;
+
   const components = {
     ...(previousState?.components && typeof previousState.components === 'object' ? previousState.components : {}),
   };
@@ -737,7 +742,7 @@ function buildOntologyReceipt({
       ...(liveImplementationDigest ? { implementationDigest: liveImplementationDigest } : {}),
     };
   }
-  if (pkg) {
+  if (pkg && !isPrepareOnly) {
     components[pkg.solution] = {
       kind: pkg.kind,
       version: pkg.solutionVersion,
@@ -776,28 +781,62 @@ function buildOntologyReceipt({
     previousState?.effectivePolicyDigest ??
     null;
 
+  const preparedInstallation = isPrepareOnly
+    ? {
+      solution: pkg.solution,
+      solutionVersion: pkg.solutionVersion,
+      archiveDigest: digest,
+      installationId: primary?.prepareResult?.installation?.id ?? null,
+      bundleDigest: primary?.prepareResult?.bundleDigest ?? null,
+      preparedRelease: primary?.prepareResult?.preparedRelease ?? pkg.ontologyRelease ?? null,
+      ...(pkg.upgradeMode ? { upgradeMode: pkg.upgradeMode } : {}),
+      ...(pkg.evaluationGuard
+        ? {
+          evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
+          evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
+        }
+        : {}),
+      ...(liveEffectivePolicyDigest ? { effectivePolicyDigest: liveEffectivePolicyDigest } : {}),
+      preparedAt: new Date().toISOString(),
+    }
+    : null;
+
+  const activeSolutionVersion = isPrepareOnly
+    ? (liveViews[0]?.solutionVersion ?? liveViews[0]?.version ?? previousState?.solutionVersion ?? '0.0.0')
+    : isMainSolution
+      ? (pkg?.solutionVersion ?? previousState?.solutionVersion ?? '0.0.0')
+      : (previousState?.solutionVersion ?? pkg?.solutionVersion ?? '0.0.0');
+  const activeDigest = isPrepareOnly
+    ? (previousState?.digest ?? liveViews[0]?.archiveDigest ?? liveViews[0]?.digest ?? null)
+    : isMainSolution
+      ? digest
+      : (previousState?.digest ?? digest);
+
   const installation = {
     ...(previousState && typeof previousState === 'object' ? previousState : {}),
     instance: target,
     storage: 'foundry',
-    solution: isMainSolution ? (pkg?.solution ?? previousState?.solution ?? target) : (previousState?.solution ?? pkg?.solution ?? target),
-    solutionVersion: isMainSolution
-      ? (pkg?.solutionVersion ?? previousState?.solutionVersion ?? '0.0.0')
-      : (previousState?.solutionVersion ?? pkg?.solutionVersion ?? '0.0.0'),
-    digest: isMainSolution ? digest : (previousState?.digest ?? digest),
+    solution: isPrepareOnly
+      ? (previousState?.solution ?? liveViews[0]?.solution ?? pkg?.solution ?? target)
+      : isMainSolution
+        ? (pkg?.solution ?? previousState?.solution ?? target)
+        : (previousState?.solution ?? pkg?.solution ?? target),
+    solutionVersion: activeSolutionVersion,
+    digest: activeDigest,
     release: liveOntologyRelease,
     ontologyRelease: liveOntologyRelease,
     projection: liveDefinitionDigest,
     definitionDigest: liveDefinitionDigest,
-    ...(pkg?.upgradeMode ? { upgradeMode: pkg.upgradeMode } : {}),
-    ...(pkg?.evaluationGuard
+    ...(preparedInstallation ? { preparedInstallation } : {}),
+    ...(!isPrepareOnly && pkg?.upgradeMode ? { upgradeMode: pkg.upgradeMode } : {}),
+    ...(!isPrepareOnly && pkg?.evaluationGuard
       ? {
         evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
         evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
       }
       : {}),
-    ...(pkg?.evaluationEvidenceIds ? { evaluationEvidenceIds: pkg.evaluationEvidenceIds } : {}),
-    ...(liveEffectivePolicyDigest ? { effectivePolicyDigest: liveEffectivePolicyDigest } : {}),
+    ...(!isPrepareOnly && pkg?.evaluationEvidenceIds ? { evaluationEvidenceIds: pkg.evaluationEvidenceIds } : {}),
+    ...(!isPrepareOnly && liveEffectivePolicyDigest ? { effectivePolicyDigest: liveEffectivePolicyDigest } : {}),
     bindings: liveImplementationDigest ?? previousState?.bindings ?? null,
     ...(liveImplementationDigest ? { implementationDigest: liveImplementationDigest } : {}),
     runtime: 'foundry-http',
@@ -831,6 +870,9 @@ function buildOntologyReceipt({
   };
   if (!effectiveEvolveProvenance) {
     delete installation.evolve_provenance;
+  }
+  if (!isPrepareOnly && op === 'apply') {
+    delete installation.preparedInstallation;
   }
 
   return {
