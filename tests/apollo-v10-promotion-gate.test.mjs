@@ -223,6 +223,8 @@ for (const backend of ['sqlite', 'pg']) {
       for (const change of [
         a => { delete a.realExecution.runs[0].consumerReceiptDigest; },
         a => { a.realExecution.runs[0] = null; },
+        a => { delete a.realExecution.runs[1].ontology; },
+        a => { delete a.realExecution.runs[1].workflowId; },
         a => { delete a.realExecution.runs; delete a.realExecution.afterMetrics; },
         a => { a.realExecution.runs[0].workflowId = ' a '; delete a.realExecution.afterMetrics; },
         a => { a.baselineDigest = sha('other'); a.realExecution.runs.pop(); delete a.realExecution.afterMetrics; },
@@ -254,6 +256,9 @@ for (const backend of ['sqlite', 'pg']) {
         a => { a.realExecution.runs.pop(); delete a.realExecution.runs[0].consumerReceiptDigest; },
         a => { a.realExecution.runs[1].workflowId = 'a'; delete a.realExecution.afterMetrics; },
         a => { a.realExecution.runs[1].workflowId = 'other'; delete a.realExecution.runs[1].generation; },
+        a => { a.realExecution.runs[1].workflowId = ' a '; delete a.realExecution.runs[1].ontology; },
+        a => { a.realExecution.runs[1].workflowId = 'unknown'; delete a.realExecution.runs[1].ontology; },
+        a => { a.realExecution.runs[1].generation = '4'; delete a.realExecution.runs[1].workflowId; },
         a => { a.realExecution.runs[1].publishedRevision = 3; delete a.realExecution.runs[1].generation; },
         a => { a.realExecution.runs[1].publishedRelease = sha('other'); delete a.realExecution.runs[1].publishedRevision; },
         a => { a.realExecution.runs[1].generation = '4'; delete a.realExecution.runs[1].publishedRelease; },
@@ -287,6 +292,48 @@ for (const backend of ['sqlite', 'pg']) {
       assert.equal(await latest(), current.id);
       await submit(complete);
       assert.equal((await promote()).channel, 'release');
+      assert.equal((await registry.verifyAuditChain()).valid, true);
+    });
+
+  test(backend + ': partial identities can only account for distinct compatible workflows',
+    { skip: backend === 'pg' && !url }, async t => {
+      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+      const cross = validatePlatformBaseline({
+        ...baseline,
+        solutions: [...baseline.solutions, { ...baseline.solutions[0], ontology: 'Other', solutionId: 'other' }],
+        workflows: [...baseline.workflows, { ...baseline.workflows[0], ontology: 'Other', name: 'other-a' }],
+      });
+      await registry.registerPlatformBaseline(cross);
+      let clock = Date.now() - 60_000;
+      const submit = async pins => {
+        const report = evidence(new Date(++clock).toISOString());
+        report.baselineDigest = cross.baselineDigest;
+        report.workflowsVerified.total = report.workflowsVerified.matchedActiveRelease = 3;
+        report.realExecution.executedCount = report.realExecution.passedCount = pins.length;
+        report.realExecution.runs = pins.map((pin, i) => ({ ...pin, runId: String(i), consumerReceiptDigest: sha(String(i)) }));
+        return registry.recordPlatformAcceptance(baselineId, report);
+      };
+      const latest = async () => (await registry.getPlatformBaseline(baselineId)).latestAcceptanceId;
+      const green = await submit(cross.workflows);
+      const demo = { ontology: 'Demo' }, other = { ontology: 'Other' }, a = { workflowId: 'a' };
+      for (const pins of [
+        [demo, a, other], // Demo/b needs the first row, so Demo/a must take the second.
+        [a, demo, a], // Both ontologies publish a workflow named a.
+        [{}, {}, {}],
+        [...cross.workflows, a], // A possible retry is not evidence of a missing pin.
+      ]) {
+        await assert.rejects(submit(pins), /run\./);
+        assert.equal(await latest(), green.id);
+      }
+      for (const pins of [
+        [demo, other, other], // Both Demo workflows need the same single row.
+        [a, a, other],
+        [...cross.workflows, { publishedRevision: 3 }], // Contradictory extra run.
+      ]) {
+        await assert.rejects(submit(pins), /run\./);
+        assert.equal(await latest(), null, JSON.stringify(pins));
+        await submit(cross.workflows);
+      }
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
 

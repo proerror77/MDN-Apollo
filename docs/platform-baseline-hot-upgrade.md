@@ -73,7 +73,10 @@ even when a version field, metric or receipt is missing. A duplicate cannot
 stand in for an omitted workflow. Repeating a workflow is allowed when all
 pins are covered. A malformed version field alone rejects the report without
 revoking the prior receipt. Any other valid version field that contradicts
-the registered pin still revokes it.
+the registered pin still revokes it. If part of an identity is missing,
+Apollo rejects the report and checks which workflows its known fields could
+represent. The prior receipt is revoked if a row has no compatible pin or if
+the rows cannot cover all workflows with a separate row for each.
 Each manifest has a single current receipt across scopes. Submit only formal
 observations here and keep partial sampling outside the acceptance endpoint.
 A malformed counter alone or a report for another digest does not invalidate

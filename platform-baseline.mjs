@@ -788,6 +788,66 @@ function readRunPin(run) {
   };
 }
 
+// Assign each missing workflow one compatible row. When a group is full,
+// search for an earlier assignment we can move, without recursive backtracking.
+function assignPartialRun(workflow) {
+  const queue = [workflow];
+  const predecessor = new Map();
+  for (let current of queue) {
+    let group = current.options.find(g => g.assigned.size < g.count);
+    if (group) {
+      while (group) {
+        const previous = current.group;
+        previous?.assigned.delete(current);
+        group.assigned.add(current);
+        current.group = group;
+        group = previous;
+        current = predecessor.get(group);
+      }
+      return true;
+    }
+    for (const option of current.options) {
+      if (predecessor.has(option)) continue;
+      predecessor.set(option, current);
+      for (const assigned of option.assigned) queue.push(assigned);
+    }
+  }
+  return false;
+}
+
+function partialRunsCoverMissing(pins, expected, covered) {
+  // Group equal partial pins by their known fields and values. Each workflow
+  // has at most one option per subset of the five fields, even for many retries.
+  const projections = new Map();
+  const key = (fields, pin) => JSON.stringify(fields.map(field => pin[field]));
+  const unmatched = new Set();
+  for (const pin of pins) {
+    const fields = Object.keys(pin).filter(field => pin[field] !== null);
+    const shape = fields.join(',');
+    if (!projections.has(shape)) projections.set(shape, { fields, groups: new Map() });
+    const { groups } = projections.get(shape);
+    const values = key(fields, pin);
+    if (!groups.has(values)) groups.set(values, { count: 0, assigned: new Set() });
+    const group = groups.get(values);
+    group.count++;
+    unmatched.add(group);
+  }
+  // Reserve broader groups for workflows with fewer alternatives.
+  const specificFirst = [...projections.values()].sort((a, b) => b.fields.length - a.fields.length);
+  for (const [id, workflow] of expected) {
+    const options = [];
+    for (const { fields, groups } of specificFirst) {
+      const group = groups.get(key(fields, workflow));
+      if (!group) continue;
+      unmatched.delete(group);
+      options.push(group);
+    }
+    if (!covered.has(id) && !assignPartialRun({ options, group: null })) return false;
+  }
+  // Even a surplus run must be a possible retry of a registered workflow.
+  return unmatched.size === 0;
+}
+
 // Check explicit coverage independently of metrics, receipt validation and
 // other fields that can cause an earlier validation error.
 function hasRunCoverageGap(exec, workflows) {
@@ -798,12 +858,11 @@ function hasRunCoverageGap(exec, workflows) {
   const expected = new Map(workflows.map(w => [identity(w), w]));
   if (runs.length < expected.size) return true;
   const covered = new Set();
-  let unknown = 0;
+  const partial = [];
   for (const run of runs) {
     const pin = readRunPin(run);
     if (!pin.ontology || !pin.workflowId) {
-      // Only an unknown identity could stand for another missing workflow.
-      unknown++;
+      partial.push(pin);
       continue;
     }
     const key = identity(pin);
@@ -814,7 +873,8 @@ function hasRunCoverageGap(exec, workflows) {
     }
     covered.add(key);
   }
-  return covered.size + unknown < expected.size;
+  if (covered.size + partial.length < expected.size) return true;
+  return partial.length > 0 && !partialRunsCoverMissing(partial, expected, covered);
 }
 
 /**
