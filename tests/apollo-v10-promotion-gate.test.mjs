@@ -192,6 +192,74 @@ for (const backend of ['sqlite', 'pg']) {
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
 
+  test(backend + ': incomplete formal observations revoke promotion until a newer complete readback',
+    { skip: backend === 'pg' && !url }, async t => {
+      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+      await prepare(registry);
+      let clock = Date.now() - 60_000;
+      const fresh = () => evidence(new Date(++clock).toISOString());
+      const latest = async () => (await registry.getPlatformBaseline(baselineId)).latestAcceptanceId;
+      const promote = async () => registry.promoteReleaseChannel(release.archiveDigest, 'release');
+      const submit = async report => registry.recordPlatformAcceptance(baselineId, report);
+
+      const first = await submit(fresh());
+      for (const patch of [
+        { baselineId: 'other' }, { baselineDigest: sha('other') }, { format: 'unrecognized' },
+      ]) {
+        const report = fresh();
+        report.realExecution.executedCount = report.realExecution.passedCount = 0;
+        await assert.rejects(submit({ ...report, ...patch }), /does not match|Unsupported/);
+        assert.equal(await latest(), first.id);
+      }
+      for (const badCount of [-1, '0', null, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+        const report = fresh();
+        report.workflowsVerified.total = report.workflowsVerified.matchedActiveRelease = badCount;
+        report.realExecution.executedCount = report.realExecution.passedCount = badCount;
+        await assert.rejects(submit(report), /workflowsVerified/);
+        assert.equal(await latest(), first.id);
+      }
+
+      // A failed audit write must roll back both the revocation and its watermark.
+      const interrupted = fresh();
+      interrupted.realExecution.executedCount = interrupted.realExecution.passedCount = 0;
+      const audit = t.mock.method(registry, '_emitEvent', () => { throw new Error('audit unavailable'); });
+      await assert.rejects(submit(interrupted), /audit unavailable/);
+      audit.mock.restore();
+      assert.equal(await latest(), first.id);
+      let current = await submit(evidence(interrupted.independentReadback.verifiedAt));
+
+      for (const change of [
+        a => { a.workflowsVerified.total = a.workflowsVerified.matchedActiveRelease = 1; },
+        a => { a.workflowsVerified.total = a.workflowsVerified.matchedActiveRelease = 0; },
+        a => { a.realExecution.executedCount = a.realExecution.passedCount = 0; a.realExecution.runs = []; },
+        a => { a.realExecution.executedCount = a.realExecution.passedCount = 1; a.realExecution.runs.pop(); },
+        a => { a.realExecution.runs[1].workflowId = 'a'; },
+        a => { a.realExecution.runs.pop(); },
+        a => { a.scope = 'separate'; a.realExecution.executedCount = 0; delete a.realExecution.runs; },
+      ]) {
+        const report = fresh();
+        change(report);
+        await assert.rejects(submit(report), /workflowsVerified|realExecution/, String(change));
+        assert.equal(await latest(), null, String(change));
+        const event = (await registry.listEvents({ installationId: '__platform__' }))[0];
+        assert.equal(event.kind, 'platform_acceptance_invalidated');
+        assert.equal(event.detail.invalidatedAcceptanceId, current.id);
+        assert.equal(event.detail.watermarkMs, clock);
+        await assert.rejects(submit(evidence(report.independentReadback.verifiedAt)), /verifiedAt must be newer/);
+        await assert.rejects(promote(), /Missing baseline/);
+        current = await submit(fresh());
+        assert.equal(await latest(), current.id);
+      }
+
+      // Repeated runs of a pin are allowed when every pin was exercised.
+      const complete = fresh();
+      complete.realExecution.executedCount = complete.realExecution.passedCount = 3;
+      complete.realExecution.runs.push({ ...complete.realExecution.runs[0], runId: 'again', consumerReceiptDigest: sha('again') });
+      await submit(complete);
+      assert.equal((await promote()).channel, 'release');
+      assert.equal((await registry.verifyAuditChain()).valid, true);
+    });
+
   test(backend + ': invalid, zero, or negative verifiedAt on failure advances watermark to registry clock and blocks delayed green',
     { skip: backend === 'pg' && !url }, async t => {
       let clockMs = Date.parse('2026-12-26T12:00:00.000Z');

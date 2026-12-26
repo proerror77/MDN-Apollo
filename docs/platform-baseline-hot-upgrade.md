@@ -65,7 +65,15 @@ and digests. See tests/apollo-v10-promotion-gate.test.mjs for both stores.
 
 For the same baseline ID and digest, an operator report of failed or skipped
 work, incomplete pass counts, or violated invariants invalidates the current
-receipt. The API still rejects the negative submission. The invalidation
+receipt. The same applies to zero executions, fewer verified workflows or
+executions than registered pins, and an explicit run list with missing or
+mismatched coverage. Repeating a workflow is allowed when all pins are covered.
+Each manifest has a single current receipt across scopes. Submit only formal
+observations here and keep partial sampling outside the acceptance endpoint.
+A malformed counter alone or a report for another digest does not invalidate
+the current receipt.
+
+The API still rejects the negative submission. The invalidation
 and its audit event commit together before the error is returned. A fresh
 passing receipt is required to promote again. Use latestAcceptanceId in
 baseline detail or latestAcceptance in the list to identify the current

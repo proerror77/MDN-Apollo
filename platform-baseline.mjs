@@ -768,6 +768,18 @@ export async function executePlatformHotCutover({ plan, steps, onPhase = null })
   };
 }
 
+// Coverage shortfalls are negative observations even if all reported work
+// passed. A missing or malformed counter alone is not such an observation.
+class IncompleteWorkflowCoverage extends Error {}
+
+function belowCount(value, expected) {
+  return Number.isSafeInteger(value) && value >= 0 && value < expected;
+}
+
+function workflowPin(w) {
+  return JSON.stringify([w.ontology, w.workflowId, w.publishedRelease, w.publishedRevision, w.generation]);
+}
+
 /**
  * Validates business-level production acceptance evidence.
  * Explicitly rejects health-only acceptance: requires real workflow execution metrics,
@@ -813,10 +825,21 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
   const hasMetrics = value => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
   const exec = input.realExecution;
   if (!exec || typeof exec !== 'object' || !Number.isSafeInteger(exec.executedCount) || exec.executedCount < 1 ||
+      (expectedBaseline && exec.executedCount < expectedBaseline.workflows.length) ||
       exec.passedCount !== exec.executedCount || exec.failedCount !== 0 ||
       (exec.skippedCount !== undefined && exec.skippedCount !== 0) ||
       !hasMetrics(exec.beforeMetrics) || !hasMetrics(exec.afterMetrics)) {
-    throw new Error('realExecution requires all executions to pass (>0), 0 failures or skips, and beforeMetrics/afterMetrics (health-only acceptance is rejected)');
+    throw new Error('realExecution requires all executions to pass (>0), at least one per registered workflow, 0 failures or skips, and beforeMetrics/afterMetrics (health-only acceptance is rejected)');
+  }
+
+  const runs = exec.runs === undefined ? undefined : normalizeRuns(exec.runs);
+  if (expectedBaseline && runs) {
+    const expected = new Set(expectedBaseline.workflows.map(workflowPin));
+    const covered = new Set(runs.map(workflowPin));
+    if (runs.length !== exec.executedCount || covered.size !== expected.size ||
+        runs.some(run => !expected.has(workflowPin(run)))) {
+      throw new IncompleteWorkflowCoverage('realExecution.runs must cover every workflow pin and match executedCount');
+    }
   }
 
   const cost = input.consumptionAndCost;
@@ -864,7 +887,7 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
       failedCount: exec.failedCount,
       beforeMetrics: exec.beforeMetrics,
       afterMetrics: exec.afterMetrics,
-      ...(exec.runs === undefined ? {} : { runs: normalizeRuns(exec.runs) }),
+      ...(runs === undefined ? {} : { runs }),
     },
     consumptionAndCost: {
       meteredCalls: cost.meteredCalls,
@@ -907,10 +930,13 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.
     const exec = input?.realExecution;
     const inv = input?.invariantsPreserved;
     const positive = n => Number.isSafeInteger(n) && n > 0;
-    const negative = positive(wf?.failed) || positive(wf?.skipped) ||
+    const required = Math.max(1, manifest.workflows.length);
+    const negative = error instanceof IncompleteWorkflowCoverage ||
+      belowCount(wf?.total, required) || belowCount(exec?.executedCount, required) ||
+      positive(wf?.failed) || positive(wf?.skipped) ||
       positive(exec?.failedCount) || positive(exec?.skippedCount) ||
-      (positive(exec?.executedCount) && Number.isSafeInteger(exec.passedCount) && exec.passedCount < exec.executedCount) ||
-      (positive(wf?.total) && Number.isSafeInteger(wf.matchedActiveRelease) && wf.matchedActiveRelease < wf.total) ||
+      (positive(exec?.executedCount) && belowCount(exec.passedCount, exec.executedCount)) ||
+      (positive(wf?.total) && belowCount(wf.matchedActiveRelease, wf.total)) ||
       inv?.approvalsPreserved === false || inv?.canceledTasksNotReplayed === false || inv?.rollbackVerified === false;
     if (!negative || (input.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
         input.baselineId?.trim?.() !== manifest.baselineId || input.baselineDigest?.trim?.() !== manifest.baselineDigest) {
@@ -1007,11 +1033,8 @@ export function assertPromotionEvidence({ businessGate, baseline, acceptance, re
       new Set(runs.map(r => r.consumerReceiptDigest)).size !== executedCount) {
     throw new Error('Each execution requires a distinct run and consumer receipt');
   }
-  const key = w => JSON.stringify([w.ontology, w.workflowId, w.publishedRelease, w.publishedRevision, w.generation]);
-  const expected = new Set(manifest.workflows.map(key));
-  const covered = new Set(runs.map(key));
-  if (covered.size !== expected.size || runs.some(r => !expected.has(key(r)) ||
-      !Number.isSafeInteger(r.publishedRevision) || r.publishedRevision < 1 || !/^[1-9]\d*$/.test(r.generation))) {
+  if (runs.some(r => !Number.isSafeInteger(r.publishedRevision) || r.publishedRevision < 1 ||
+      !/^[1-9]\d*$/.test(r.generation))) {
     throw new Error('Incomplete or mismatched workflow execution coverage');
   }
   return true;
