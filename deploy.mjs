@@ -4,7 +4,7 @@
 // pause, recall, channel, and compatibility checks.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, realpathSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { basename, isAbsolute } from 'node:path';
@@ -206,8 +206,18 @@ function registration(stage, digest) {
       return { solution: config.solution, stage, target, infrastructure: observation };
     }
     if (!registered) throw Error('Cloud target is not registered');
-    const ssh = ['mdn-ssh', 'eigos-ssh'].includes(basename(config.adapter));
-    const receipt = inspect({ target, digest, archive: '' }, ssh ? 'attest' : 'verify');
+    const adapterNames = new Set([basename(config.adapter)]);
+    try { adapterNames.add(basename(realpathSync(config.adapter))); } catch {}
+    const attestOnly = [
+      'mdn-ssh',
+      'eigos-ssh',
+      'mdn-ontology-rollout.mjs',
+      'mdn-foundry-rollout.mjs',
+      'mdn-company-rollout.mjs',
+      'mdn-rollout',
+      'eigos-rollout',
+    ].some(item => adapterNames.has(item));
+    const receipt = inspect({ target, digest, archive: '' }, attestOnly ? 'attest' : 'verify');
     const release = receipt.installation.release;
     if (typeof release !== 'string' || !release.trim()) throw Error('Missing installation release');
     return { solution: config.solution, stage, target, digest, installation: { release },

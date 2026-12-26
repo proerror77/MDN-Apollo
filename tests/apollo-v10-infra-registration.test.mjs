@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const digest = 'd'.repeat(64);
 const uid = '9007199254740993123';
@@ -175,4 +179,99 @@ test('custom verify uses no archive and cannot hold the registration lock indefi
   json('stall', true);
   assert.throws(() => cli('attest', 'production', digest), /verification timed out/);
   cli('register', 'production');
+});
+
+test('direct bundled mdn-ontology-rollout.mjs routes to read-only POST attest and never mutates installation.json', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-registration-foundry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = file => join(dir, file);
+  const digestA = 'a'.repeat(64);
+  const digestB = 'b'.repeat(64);
+  const requests = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      requests.push([req.method, req.url, Buffer.concat(chunks).toString('utf8')]);
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/health') {
+        if (req.method !== 'GET') return res.writeHead(405).end();
+        return res.end(JSON.stringify({ status: 'ok', ontologyRelease: 'release-live-b' }));
+      }
+      if (req.url === '/ontology/services/installed_solution_views') {
+        if (req.method !== 'POST') return res.writeHead(405).end();
+        return res.end(JSON.stringify({
+          views: [{ solution: 'demo', archiveDigest: digestB, ontologyRelease: 'release-live-b' }],
+        }));
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+
+  writeFileSync(path('gcloud'), `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(JSON.stringify(instance))});\n`, { mode: 0o700 });
+  const cachedState = JSON.stringify({ digest: digestA, release: 'release-cached-a' });
+  writeFileSync(path('installation.json'), cachedState);
+  writeFileSync(path('foundry-target.json'), JSON.stringify({
+    target: 'prod',
+    stateDir: dir,
+    serviceManager: 'none',
+    controlPlaneUrl: `http://127.0.0.1:${server.address().port}`,
+  }));
+
+  const runDeploy = async (cfg, command, ...args) => {
+    writeFileSync(path('config.json'), JSON.stringify(cfg));
+    const { stdout } = await execFileAsync(process.execPath, ['deploy.mjs', command, path('config.json'), ...args], {
+      env: {
+        PATH: `${dir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+        MDN_FOUNDRY_CONFIG: path('foundry-target.json'),
+      },
+      encoding: 'utf8',
+    });
+    return JSON.parse(stdout);
+  };
+
+  const baseConfig = {
+    solution: 'demo',
+    database: path('deploy.sqlite'),
+    adapter: resolve('adapters/foundry/mdn-ontology-rollout.mjs'),
+    targets: { production: 'prod' },
+    infrastructure: {
+      prod: { provider: 'gcp', kind: 'vm', account: 'demo-sales', location: 'us-central1-a', resourceId: 'sales', uid },
+    },
+  };
+
+  const reg = await runDeploy(baseConfig, 'register', 'production');
+  assert.equal(reg.target, 'prod');
+  const journal = readFileSync(baseConfig.database);
+
+  // Cached digest A != live POST view digest B: MUST fail closed and leave installation.json byte-for-byte unchanged.
+  await assert.rejects(
+    runDeploy(baseConfig, 'attest', 'production', digestA),
+    /Read-only adapter verification failed/,
+  );
+  assert.equal(readFileSync(path('installation.json'), 'utf8'), cachedState);
+
+  // Matching live POST view digest B: MUST succeed read-only and leave installation.json byte-for-byte unchanged.
+  const attested = await runDeploy(baseConfig, 'attest', 'production', digestB);
+  assert.equal(attested.digest, digestB);
+  assert.equal(attested.installation.release, 'release-live-b');
+  assert.equal(readFileSync(path('installation.json'), 'utf8'), cachedState);
+  assert.deepEqual(readFileSync(baseConfig.database), journal);
+  assert.deepEqual(requests, [
+    ['POST', '/ontology/services/installed_solution_views', '{}'],
+    ['GET', '/health', ''],
+    ['POST', '/ontology/services/installed_solution_views', '{}'],
+    ['GET', '/health', ''],
+  ]);
+
+  // Symlinked alias to mdn-ontology-rollout.mjs also routes strictly through read-only attest.
+  const symlinkAdapter = path('symlink-ontology-adapter');
+  symlinkSync(resolve('adapters/foundry/mdn-ontology-rollout.mjs'), symlinkAdapter);
+  const symConfig = { ...baseConfig, database: path('sym.sqlite'), adapter: symlinkAdapter };
+  await runDeploy(symConfig, 'register', 'production');
+  await assert.rejects(runDeploy(symConfig, 'attest', 'production', digestA), /Read-only adapter verification failed/);
+  assert.equal((await runDeploy(symConfig, 'attest', 'production', digestB)).installation.release, 'release-live-b');
+  assert.equal(readFileSync(path('installation.json'), 'utf8'), cachedState);
 });

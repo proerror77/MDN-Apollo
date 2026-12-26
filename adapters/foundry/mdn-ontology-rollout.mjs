@@ -1336,16 +1336,26 @@ export async function verifyCandidateDeliveryConvergence({
 // Never read previous installation state here. A cached archive and a healthy
 // gateway can refer to different releases. Only the live view can bind them.
 async function attestSolution(target, digest, solution, configPath) {
-  const config = loadFoundryTargetConfig({ configPath, target });
-  if (!configPath || config.target !== target || !SHA256_REGEX.test(digest) ||
+  const effectiveConfigPath = configPath || process.env.MDN_FOUNDRY_CONFIG || null;
+  if (!effectiveConfigPath || !SHA256_REGEX.test(digest) ||
+      (process.env.MDN_PRODUCT_KIND ?? 'solution') !== 'solution' ||
       !solution || !/^[a-z][a-z0-9-]{0,62}$/.test(solution))
+    throw Error('Invalid solution attestation request');
+  const config = loadFoundryTargetConfig({ configPath: effectiveConfigPath, target });
+  if (config.target !== target)
     throw Error('Invalid solution attestation request');
   let release;
   for (const inst of selectTargetInstances(config, { env: {} })) {
-    const options = { method: 'GET', authHeader: config.authHeader,
+    const auth = { authHeader: config.authHeader,
       authToken: inst.authToken ?? config.authToken, timeoutMs: config.healthTimeoutMs };
-    const views = await foundryHttpJson(joinUrlPath(inst.controlPlaneUrl, config.endpoints.installedSolutionViews), options);
-    const health = await foundryHttpJson(inst.healthUrl, options);
+    const views = await foundryHttpJson(
+      joinUrlPath(inst.controlPlaneUrl, config.endpoints.installedSolutionViews),
+      { ...auth, method: 'POST', body: {} },
+    );
+    const health = await foundryHttpJson(
+      inst.healthUrl || joinUrlPath(inst.controlPlaneUrl, config.endpoints.health),
+      { ...auth, method: 'GET' },
+    );
     const matches = extractList(views.json, ['views', 'solutions', 'installedSolutionViews', 'items', 'data'])
       .filter(v => (v?.solution ?? v?.solutionId) === solution);
     const view = matches[0];

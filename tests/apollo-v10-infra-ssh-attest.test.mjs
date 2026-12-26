@@ -16,13 +16,23 @@ test('SSH attestation uses live solution evidence and leaves stale installation 
   const release = 'release-active';
   const view = { solution: 'demo', archiveDigest: digest, ontologyRelease: release };
   let views = [view];
-  const methods = [];
+  const requests = [];
   const server = createServer((req, res) => {
-    methods.push(req.method);
-    res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/health') return res.end(JSON.stringify({ status: 'ok', ontologyRelease: release }));
-    if (req.url === '/ontology/services/installed_solution_views') return res.end(JSON.stringify({ views }));
-    res.writeHead(404).end();
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      requests.push([req.method, req.url, Buffer.concat(chunks).toString('utf8')]);
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/health') {
+        if (req.method !== 'GET') return res.writeHead(405).end();
+        return res.end(JSON.stringify({ status: 'ok', ontologyRelease: release }));
+      }
+      if (req.url === '/ontology/services/installed_solution_views') {
+        if (req.method !== 'POST') return res.writeHead(405).end();
+        return res.end(JSON.stringify({ views }));
+      }
+      res.writeHead(404).end();
+    });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -41,8 +51,11 @@ test('SSH attestation uses live solution evidence and leaves stale installation 
     [{ ...view, ontologyRelease: 'old' }], [{ ...view, solution: 'other' }]]) {
     await assert.rejects(attest, /does not confirm archive and release/);
   }
-  assert.equal(methods.length, 12);
-  assert.ok(methods.every(method => method === 'GET'));
+  assert.equal(requests.length, 12);
+  for (let i = 0; i < requests.length; i += 2) {
+    assert.deepEqual(requests[i], ['POST', '/ontology/services/installed_solution_views', '{}']);
+    assert.deepEqual(requests[i + 1], ['GET', '/health', '']);
+  }
   views = [view];
   // A configured resident verifier must never fall through to the HTTP view.
   writeFileSync(path('resident-attest.json'), '{}');
@@ -53,7 +66,7 @@ test('SSH attestation uses live solution evidence and leaves stale installation 
   writeFileSync(path('deployment-target'), 'prod');
   env.MDN_PRODUCT_KIND = 'engine';
   await assert.rejects(attest);
-  assert.equal(methods.length, 12);
+  assert.equal(requests.length, 12);
   delete env.MDN_PRODUCT_KIND;
   env.MDN_REMOTE_ROLLOUT = path('legacy');
   writeFileSync(path('legacy'), '#!/bin/bash\nset -euo pipefail\nop=$1 target=$2 digest=$3\ntouch "$MDN_BASE_DIR"\n', { mode: 0o700 });
