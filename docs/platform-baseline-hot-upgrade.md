@@ -49,8 +49,9 @@ deleting its rule.
 
 Add p95Ms to both realExecution metric objects and a realExecution.runs
 array with one entry per execution. Each entry contains ontology, workflowId,
-publishedRelease, publishedRevision, generation (positive decimal string),
-runId and consumerReceiptDigest (SHA-256). Cover every published pin.
+publishedRelease, publishedRevision (positive safe integer), generation
+(positive decimal string), runId and consumerReceiptDigest (SHA-256).
+Cover every published pin.
 Run IDs and consumption receipt digests must each be unique. The trusted
 operator must independently collect and retain the underlying evidence.
 Apollo validates reported fields and bindings without fetching external
@@ -67,8 +68,12 @@ For the same baseline ID and digest, an operator report of failed or skipped
 work, incomplete pass counts, or violated invariants invalidates the current
 receipt. The same applies to zero executions, fewer verified workflows or
 executions than registered pins, and an explicit run list with missing or
-mismatched coverage. A missing metric or receipt cannot mask a coverage
-shortfall. Repeating a workflow is allowed when all pins are covered.
+mismatched coverage. Apollo checks each distinct ontology and workflow ID
+even when a version field, metric or receipt is missing. A duplicate cannot
+stand in for an omitted workflow. Repeating a workflow is allowed when all
+pins are covered. A malformed version field alone rejects the report without
+revoking the prior receipt. Any other valid version field that contradicts
+the registered pin still revokes it.
 Each manifest has a single current receipt across scopes. Submit only formal
 observations here and keep partial sampling outside the acceptance endpoint.
 A malformed counter alone or a report for another digest does not invalidate

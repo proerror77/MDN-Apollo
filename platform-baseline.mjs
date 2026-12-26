@@ -772,13 +772,19 @@ function belowCount(value, expected) {
   return Number.isSafeInteger(value) && value >= 0 && value < expected;
 }
 
-function normalizeRunPin(r) {
+// Keep the facts we can validate even when another field is malformed.
+// A null value is unknown to the coverage check and rejected by normalizeRuns.
+function readRunPin(run) {
+  const text = value => typeof value === 'string' ? value.trim() || null : null;
+  const release = text(run?.publishedRelease);
+  const revision = run?.publishedRevision;
+  const generation = text(run?.generation);
   return {
-    ontology: requireNonEmptyString(r?.ontology, 'run.ontology'),
-    workflowId: requireNonEmptyString(r.workflowId, 'run.workflowId'),
-    publishedRelease: requireSha256(r.publishedRelease, 'run.publishedRelease'),
-    publishedRevision: r.publishedRevision,
-    generation: requireNonEmptyString(r.generation, 'run.generation'),
+    ontology: text(run?.ontology),
+    workflowId: text(run?.workflowId),
+    publishedRelease: SHA256_RE.test(release) ? release : null,
+    publishedRevision: Number.isSafeInteger(revision) && revision > 0 ? revision : null,
+    generation: /^[1-9]\d*$/.test(generation) ? generation : null,
   };
 }
 
@@ -788,22 +794,24 @@ function hasRunCoverageGap(exec, workflows) {
   if (!Array.isArray(exec?.runs)) return false;
   const { runs, executedCount } = exec;
   if (Number.isSafeInteger(executedCount) && executedCount >= 0 && runs.length !== executedCount) return true;
-  const pin = w => JSON.stringify([w.ontology, w.workflowId, w.publishedRelease, w.publishedRevision, w.generation]);
-  const expected = new Set(workflows.map(pin));
+  const identity = w => JSON.stringify([w.ontology, w.workflowId]);
+  const expected = new Map(workflows.map(w => [identity(w), w]));
   if (runs.length < expected.size) return true;
   const covered = new Set();
   let unknown = 0;
   for (const run of runs) {
-    let key;
-    try {
-      key = pin(normalizeRunPin(run));
-    } catch {
-      // A malformed pin alone is not proof of failure. It can account for at
-      // most one missing workflow, and normalizeRuns still rejects the report.
+    const pin = readRunPin(run);
+    if (!pin.ontology || !pin.workflowId) {
+      // Only an unknown identity could stand for another missing workflow.
       unknown++;
       continue;
     }
-    if (!expected.has(key)) return true;
+    const key = identity(pin);
+    const workflow = expected.get(key);
+    if (!workflow) return true;
+    for (const field of ['publishedRelease', 'publishedRevision', 'generation']) {
+      if (pin[field] !== null && pin[field] !== workflow[field]) return true;
+    }
     covered.add(key);
   }
   return covered.size + unknown < expected.size;
@@ -1016,11 +1024,17 @@ export function validateBusinessGate(gate) {
 
 function normalizeRuns(runs) {
   if (!Array.isArray(runs)) throw new Error('realExecution.runs must be an array');
-  return runs.map(r => ({
-    ...normalizeRunPin(r),
-    runId: requireNonEmptyString(r.runId, 'run.runId'),
-    consumerReceiptDigest: requireSha256(r.consumerReceiptDigest, 'run.consumerReceiptDigest'),
-  }));
+  return runs.map(r => {
+    const pin = readRunPin(r);
+    for (const [field, value] of Object.entries(pin)) {
+      if (value === null) throw new Error(`run.${field} is missing or invalid`);
+    }
+    return {
+      ...pin,
+      runId: requireNonEmptyString(r.runId, 'run.runId'),
+      consumerReceiptDigest: requireSha256(r.consumerReceiptDigest, 'run.consumerReceiptDigest'),
+    };
+  });
 }
 
 export function assertPromotionEvidence({ businessGate, baseline, acceptance, release, toChannel, nowMs = Date.now() }) {
@@ -1054,10 +1068,6 @@ export function assertPromotionEvidence({ businessGate, baseline, acceptance, re
   if (!runs || runs.length !== executedCount || new Set(runs.map(r => r.runId)).size !== executedCount ||
       new Set(runs.map(r => r.consumerReceiptDigest)).size !== executedCount) {
     throw new Error('Each execution requires a distinct run and consumer receipt');
-  }
-  if (runs.some(r => !Number.isSafeInteger(r.publishedRevision) || r.publishedRevision < 1 ||
-      !/^[1-9]\d*$/.test(r.generation))) {
-    throw new Error('Incomplete or mismatched workflow execution coverage');
   }
   return true;
 }

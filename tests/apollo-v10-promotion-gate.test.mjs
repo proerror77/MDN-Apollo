@@ -253,6 +253,10 @@ for (const backend of ['sqlite', 'pg']) {
         a => { a.realExecution.runs.pop(); delete a.realExecution.afterMetrics; },
         a => { a.realExecution.runs.pop(); delete a.realExecution.runs[0].consumerReceiptDigest; },
         a => { a.realExecution.runs[1].workflowId = 'a'; delete a.realExecution.afterMetrics; },
+        a => { a.realExecution.runs[1].workflowId = 'other'; delete a.realExecution.runs[1].generation; },
+        a => { a.realExecution.runs[1].publishedRevision = 3; delete a.realExecution.runs[1].generation; },
+        a => { a.realExecution.runs[1].publishedRelease = sha('other'); delete a.realExecution.runs[1].publishedRevision; },
+        a => { a.realExecution.runs[1].generation = '4'; delete a.realExecution.runs[1].publishedRelease; },
         a => { a.realExecution.runs[1].generation = '4'; delete a.realExecution.runs[0].runId; },
         a => { a.scope = 'separate'; a.realExecution.executedCount = 0; delete a.realExecution.runs; },
       ]) {
@@ -273,11 +277,54 @@ for (const backend of ['sqlite', 'pg']) {
       // Repeated runs of a pin are allowed when every pin was exercised.
       const complete = fresh();
       complete.realExecution.executedCount = complete.realExecution.passedCount = 3;
-      complete.realExecution.runs.push({ ...complete.realExecution.runs[0], runId: 'again', consumerReceiptDigest: sha('again') });
+      complete.realExecution.runs.push({
+        ...complete.realExecution.runs[0], ontology: ' Demo ', workflowId: ' a ', generation: ' 3 ',
+        runId: 'again', consumerReceiptDigest: sha('again'),
+      });
+      const malformedRetry = structuredClone(complete);
+      delete malformedRetry.realExecution.runs[2].publishedRevision;
+      await assert.rejects(submit(malformedRetry), /run\.publishedRevision/);
+      assert.equal(await latest(), current.id);
       await submit(complete);
       assert.equal((await promote()).channel, 'release');
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
+
+  for (const [field, malformed] of [
+    ['generation', 'invalid'], ['publishedRelease', 'invalid'], ['publishedRevision', '2'],
+  ]) {
+    test(`${backend}: an invalid ${field} cannot hide a known duplicate workflow`,
+      { skip: backend === 'pg' && !url }, async t => {
+        const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+        await prepare(registry);
+        let clock = Date.now() - 60_000;
+        const fresh = () => evidence(new Date(++clock).toISOString());
+        const latest = async () => (await registry.getPlatformBaseline(baselineId)).latestAcceptanceId;
+        const submit = async report => registry.recordPlatformAcceptance(baselineId, report);
+        const original = await submit(fresh());
+
+        for (const value of [undefined, malformed]) {
+          const report = fresh();
+          const run = report.realExecution.runs[1];
+          if (value === undefined) delete run[field];
+          else run[field] = value;
+          await assert.rejects(submit(report), /run\.|realExecution/);
+          assert.equal(await latest(), original.id, 'bad version alone preserves the prior receipt');
+        }
+
+        const duplicate = fresh();
+        const second = duplicate.realExecution.runs[1];
+        second.ontology = ' Demo ';
+        second.workflowId = ' a ';
+        delete second[field];
+        await assert.rejects(submit(duplicate), /run\.|realExecution/);
+        assert.equal(await latest(), null, 'b is missing even though the version is incomplete');
+        await assert.rejects(submit(evidence(duplicate.independentReadback.verifiedAt)), /verifiedAt must be newer/);
+        const restored = await submit(fresh());
+        assert.equal(await latest(), restored.id);
+        assert.equal((await registry.verifyAuditChain()).valid, true);
+      });
+  }
 
   test(backend + ': invalid, zero, or negative verifiedAt on failure advances watermark to registry clock and blocks delayed green',
     { skip: backend === 'pg' && !url }, async t => {
