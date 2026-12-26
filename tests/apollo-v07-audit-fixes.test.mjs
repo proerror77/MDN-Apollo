@@ -911,7 +911,7 @@ test('P2-7 & P1-4: Spoke service/config templates + real adapters/vm/mdn-rollout
   let healthSrv;
   let daemonProc;
   t.after(async () => {
-    if (daemonProc && daemonProc.exitCode === null) {
+    if (daemonProc && daemonProc.exitCode === null && daemonProc.signalCode === null) {
       daemonProc.kill('SIGTERM');
       await new Promise(r => daemonProc.once('exit', r));
     }
@@ -1236,13 +1236,25 @@ if (action === 'verify') {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    const st = hub.registry.statusOne('vm-cust-1');
-    if (st.actual?.archiveDigest === d3 && st.drift === 'in_sync') break;
+  // The adapter starts multiple real processes. Wait for the Hub to confirm the
+  // rollout and probe, allowing for contention on a busy development host.
+  daemonProc.stdout.resume();
+  daemonProc.stderr.resume();
+  const deadline = Date.now() + 60_000;
+  let finalVmStatus;
+  for (;;) {
+    const { exitCode, signalCode } = daemonProc;
+    if (exitCode !== null || signalCode !== null) {
+      assert.fail(`Spoke exited before confirming the rollout (code=${exitCode}, signal=${signalCode})`);
+    }
+    finalVmStatus = hub.registry.statusOne('vm-cust-1');
+    if (finalVmStatus.actual?.archiveDigest === d3 && finalVmStatus.drift === 'in_sync' &&
+        finalVmStatus.lastSuccessfulProbeAt) break;
+    if (Date.now() >= deadline) {
+      assert.fail(`Spoke did not converge to ${d3} within 60s (actual=${finalVmStatus.actual?.archiveDigest}, drift=${finalVmStatus.drift}, probe=${finalVmStatus.lastSuccessfulProbeAt})`);
+    }
     await new Promise(r => setTimeout(r, 100));
   }
-  const finalVmStatus = hub.registry.statusOne('vm-cust-1');
   assert.equal(finalVmStatus.actual?.archiveDigest, d3);
   assert.equal(finalVmStatus.drift, 'in_sync');
   assert.ok(finalVmStatus.lastSuccessfulProbeAt);
