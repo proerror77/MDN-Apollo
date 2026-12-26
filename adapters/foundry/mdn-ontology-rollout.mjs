@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // First-class native Foundry Ontology / Solution / Overlay / Function adapter
 // (`kind: solution | overlay | function`) for MDN Apollo.
-// Drives Foundry's HTTP control plane (`/ontology/services/...`) with preflight checks,
-// idempotent apply (`install_solution`, `activate_candidate_bundle`, `apply_component`,
-// `publish_ontology`), and live `/health` + `installed_solution_views` / `applied_components`
-// readback into Apollo telemetry (`ontologyRelease`, `definitionDigest`, `overlayDigest`,
-// `overlayConfigDigest`).
+// Drives Foundry's POST HTTP control plane (`/ontology/services/:operation`) with preflight checks,
+// idempotent apply (`install_solution_package`, `prepare_solution_upgrade`, `activate_solution_upgrade`,
+// `evaluate_bundle_gate`, `apply_component`), and live `/health` + `installed_solution_views` /
+// `list_applied_components` readback into Apollo telemetry (`ontologyRelease`, `definitionDigest`,
+// `overlayDigest`, `overlayConfigDigest`, `active_candidate_digest`).
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
+import { resolveSafeRelativePath } from '../agents-descriptor.mjs';
 import {
   extractFoundryEvolveProvenance,
   extractFoundryHealthFields,
@@ -72,6 +73,7 @@ function extractItemEvolveReadback(item) {
       prov?.candidateDigest ??
       item.candidate_digest ??
       item.candidateDigest ??
+      item.bundleDigest ??
       null,
     active_proposal_id:
       item.active_proposal_id ??
@@ -92,20 +94,32 @@ function extractItemEvolveReadback(item) {
   };
 }
 
+function mergeAppliedComponents(appliedComponents = [], healthAppliedComponents = null) {
+  if (Array.isArray(appliedComponents) && appliedComponents.length > 0) return appliedComponents;
+  if (Array.isArray(healthAppliedComponents) && healthAppliedComponents.length > 0) return healthAppliedComponents;
+  return [];
+}
+
 function extractLiveEvolveReadback({ health, views = [], appliedComponents = [], pkg = null, productKind = 'solution' }) {
   const fromHealth = {
     active_candidate_digest: health?.activeCandidateDigest ?? null,
     active_proposal_id: health?.activeProposalId ?? null,
     active_eval_run_id: health?.activeEvalRunId ?? null,
   };
+  const effectiveApplied = mergeAppliedComponents(appliedComponents, health?.appliedComponents);
   let matchedItem = null;
   if (productKind === 'overlay' || productKind === 'function') {
-    matchedItem = appliedComponents.find(c =>
+    matchedItem = effectiveApplied.find(c =>
       isPlainObject(c) && (
-        (pkg?.componentId && (c.componentId === pkg.componentId || c.id === pkg.componentId || c.solution === pkg.componentId)) ||
+        (pkg?.componentId && (
+          c.componentId === pkg.componentId ||
+          c.product === pkg.componentId ||
+          c.id === pkg.componentId ||
+          c.solution === pkg.componentId
+        )) ||
         c.kind === productKind
       ),
-    ) ?? appliedComponents[0] ?? null;
+    ) ?? effectiveApplied[0] ?? null;
   } else {
     matchedItem = views.find(v =>
       isPlainObject(v) && (
@@ -149,22 +163,24 @@ function extractList(payload, keys) {
 
 async function fetchControlPlaneViews(inst, config) {
   const viewsUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.installedSolutionViews);
-  const compsUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.appliedComponents);
+  const compsEndpoint = config.endpoints.listAppliedComponents ?? config.endpoints.appliedComponents;
+  const compsUrl = joinUrlPath(inst.controlPlaneUrl, compsEndpoint);
   const authToken = inst.authToken ?? config.authToken;
   const authHeader = config.authHeader;
 
+  // Foundry mounts ALL `/ontology/services/:operation` routes strictly as POST with JSON body.
   const [viewsRes, compsRes] = await Promise.all([
-    foundryHttpJson(viewsUrl, { method: 'GET', authToken, authHeader, timeoutMs: config.healthTimeoutMs })
+    foundryHttpJson(viewsUrl, { method: 'POST', body: {}, authToken, authHeader, timeoutMs: config.healthTimeoutMs })
       .catch(err => ({ ok: false, status: 0, error: err.message, json: null })),
-    foundryHttpJson(compsUrl, { method: 'GET', authToken, authHeader, timeoutMs: config.healthTimeoutMs })
+    foundryHttpJson(compsUrl, { method: 'POST', body: {}, authToken, authHeader, timeoutMs: config.healthTimeoutMs })
       .catch(err => ({ ok: false, status: 0, error: err.message, json: null })),
   ]);
 
   const installedSolutionViews = viewsRes.ok
-    ? extractList(viewsRes.json, ['views', 'solutions', 'installedSolutionViews', 'items', 'data'])
+    ? extractList(viewsRes.json, ['items', 'views', 'solutions', 'installedSolutionViews', 'data'])
     : [];
   const appliedComponents = compsRes.ok
-    ? extractList(compsRes.json, ['components', 'appliedComponents', 'items', 'data'])
+    ? extractList(compsRes.json, ['items', 'components', 'appliedComponents', 'data'])
     : [];
 
   return {
@@ -208,17 +224,18 @@ function matchesInstalledState({
     }
   }
 
+  const effectiveApplied = mergeAppliedComponents(appliedComponents, health?.appliedComponents);
   if (pkg.kind === 'overlay' || pkg.kind === 'function') {
-    const compMatch = appliedComponents.some(c => {
+    const compMatch = effectiveApplied.some(c => {
       if (!c || typeof c !== 'object') return false;
-      const cDigest = c.archiveDigest ?? c.digest ?? c.overlayDigest ?? c.functionDigest ?? null;
-      const cId = c.componentId ?? c.id ?? c.name ?? c.solution ?? null;
+      const cDigest = c.archiveDigest ?? c.digest ?? c.overlayDigest ?? c.functionDigest ?? c.packageDigest ?? null;
+      const cId = c.product ?? c.componentId ?? c.id ?? c.name ?? c.solution ?? null;
       const cVer = c.version ?? c.solutionVersion ?? null;
       if (cDigest && (cDigest === digest || (pkg.overlayDigest && cDigest === pkg.overlayDigest))) {
         return true;
       }
       if (pkg.componentId && cId === pkg.componentId && cVer && cVer === pkg.solutionVersion) {
-        return !pkg.overlayDigest || (c.overlayDigest ?? health.overlayDigest) === pkg.overlayDigest;
+        return !pkg.overlayDigest || (c.overlayDigest ?? c.packageDigest ?? health.overlayDigest) === pkg.overlayDigest;
       }
       return false;
     });
@@ -237,8 +254,10 @@ function matchesInstalledState({
     const vSol = v.solution ?? v.solutionId ?? v.packageId ?? v.name ?? null;
     const vVer = v.solutionVersion ?? v.version ?? null;
     const vDigest = v.archiveDigest ?? v.digest ?? null;
+    const vBundle = v.bundleDigest ?? null;
     const vDef = v.definitionDigest ?? null;
     if (vDigest && vDigest === digest) return true;
+    if (pkg.bundleDigest && vBundle && vBundle === pkg.bundleDigest) return true;
     if (pkg.definitionDigest && vDef && vDef === pkg.definitionDigest) return true;
     if (vSol === pkg.solution && vVer === pkg.solutionVersion) {
       return !pkg.definitionDigest || !health.definitionDigest || health.definitionDigest === pkg.definitionDigest;
@@ -337,125 +356,234 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
     };
   }
 
-  // 3. Execute Foundry HTTP control-plane operation
-  const idempotencyHeaders = { 'idempotency-key': digest };
-  const provenancePayloadFields = evolveProvenance
-    ? {
-      evolve_provenance: evolveProvenance,
-      candidate_digest: evolveProvenance.candidate_digest,
-      proposal_id: evolveProvenance.proposal_id,
-      eval_run_id: evolveProvenance.eval_run_id,
-    }
-    : {};
+  // 3. Execute Foundry POST /ontology/services/:operation with real Foundry request schemas
+  const idempotencyHeaders = {
+    'idempotency-key': digest,
+    'x-apollo-archive-digest': digest,
+    ...(evolveProvenance
+      ? {
+        'x-apollo-evolve-candidate-digest': evolveProvenance.candidate_digest,
+        'x-apollo-evolve-proposal-id': evolveProvenance.proposal_id,
+        'x-apollo-evolve-eval-run-id': evolveProvenance.eval_run_id,
+        'x-apollo-evolve-delivery-mode': evolveProvenance.delivery_mode,
+        'x-apollo-evolve-provenance': JSON.stringify(evolveProvenance),
+      }
+      : {}),
+  };
+  const buildSolutionPackageBody = ({ includeEvaluationGuard = false } = {}) => {
+    const basePkg = pkg.solutionPackage ?? pkg.payload ?? {};
+    // Never inject unknown keys into a real sealed `mdn-solution-package-v1` (strict Zod schema on Foundry);
+    // carry evolve_provenance in HTTP headers for strict Foundry packages, and also inside non-strict descriptors.
+    const isStrictFoundryPkg = basePkg?.format === 'mdn-solution-package-v1';
+    const pkgPayload = isStrictFoundryPkg
+      ? basePkg
+      : {
+        ...basePkg,
+        ...(evolveProvenance
+          ? {
+            evolve_provenance: evolveProvenance,
+            candidate_digest: evolveProvenance.candidate_digest,
+            proposal_id: evolveProvenance.proposal_id,
+            eval_run_id: evolveProvenance.eval_run_id,
+          }
+          : {}),
+      };
+    const guardPayload = includeEvaluationGuard && pkg.evaluationGuard
+      ? {
+        evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
+        evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
+        evaluationSuites: pkg.evaluationGuard.evaluationSuites,
+      }
+      : {};
+    return {
+      package: pkgPayload,
+      overlay: pkg.solutionOverlay ?? {},
+      ...guardPayload,
+    };
+  };
   let applyResponse;
-  if (pkg.operation === 'activate_candidate_bundle') {
-    if (pkg.bundleId && pkg.raw?.skipGateEvaluation !== true) {
+  let prepareResult = null;
+  let gateResult = null;
+
+  if (
+    pkg.operation === 'prepare_solution_upgrade' ||
+    pkg.operation === 'activate_solution_upgrade' ||
+    pkg.operation === 'upgrade_solution_package'
+  ) {
+    let installationId = pkg.installationId ?? null;
+    let bundleDigest = pkg.bundleDigest ?? pkg.candidateDigest ?? null;
+    const isGuardedUpgrade = pkg.upgradeMode === 'guarded';
+    const shouldPrepare =
+      pkg.operation === 'prepare_solution_upgrade' ||
+      pkg.operation === 'upgrade_solution_package' ||
+      (!installationId && pkg.solutionPackage && pkg.solutionOverlay);
+    const shouldActivate =
+      pkg.operation === 'activate_solution_upgrade' ||
+      pkg.operation === 'upgrade_solution_package' ||
+      pkg.raw?.autoActivate === true;
+
+    if (shouldPrepare && isGuardedUpgrade && !pkg.evaluationGuard) {
+      throw new Error(
+        `Foundry guarded upgrade on ${inst.name} requires evaluationPlanDigest, evaluationPolicyDigest, and evaluationSuites in prepare_solution_upgrade`,
+      );
+    }
+    if (shouldActivate && isGuardedUpgrade && (!pkg.evaluationEvidenceIds || pkg.evaluationEvidenceIds.length === 0)) {
+      throw new Error(
+        `Foundry guarded upgrade activation on ${inst.name} requires evaluationEvidenceIds`,
+      );
+    }
+    if (shouldActivate && !isGuardedUpgrade && pkg.evaluationEvidenceIds && pkg.evaluationEvidenceIds.length > 0) {
+      throw new Error(
+        `Foundry standard upgrade activation on ${inst.name} cannot submit evaluationEvidenceIds without a guarded evaluation plan`,
+      );
+    }
+
+    if (shouldPrepare) {
+      const prepUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.prepareSolutionUpgrade);
+      const prepBody = buildSolutionPackageBody({ includeEvaluationGuard: true });
+      const prepRes = await foundryHttpJson(prepUrl, {
+        method: 'POST',
+        authToken,
+        authHeader,
+        headers: idempotencyHeaders,
+        timeoutMs: config.healthTimeoutMs,
+        body: prepBody,
+      });
+      if (!prepRes.ok) {
+        throw new Error(
+          `Foundry prepare_solution_upgrade failed on ${inst.name} (HTTP ${prepRes.status}): ${prepRes.text.slice(0, 300)}`,
+        );
+      }
+      if (prepRes.json && prepRes.json.ok === false) {
+        throw new Error(
+          `Foundry prepare_solution_upgrade rejected on ${inst.name}: ${prepRes.json.error ?? prepRes.json.reason ?? 'rejected'}`,
+        );
+      }
+      prepareResult = prepRes.json ?? null;
+      installationId = prepRes.json?.installation?.id ?? prepRes.json?.installationId ?? installationId;
+      bundleDigest = prepRes.json?.bundleDigest ?? bundleDigest;
+      applyResponse = prepRes;
+    }
+
+    let gateEffectivePolicyDigest = pkg.expectedEffectivePolicyDigest ?? null;
+    if (bundleDigest && pkg.raw?.skipGateEvaluation !== true) {
       const gateUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.evaluateBundleGate);
+      const gateBody = {
+        bundleDigest,
+        ...(pkg.requiredPolicies ? { requiredPolicies: pkg.requiredPolicies } : {}),
+      };
       const gateRes = await foundryHttpJson(gateUrl, {
         method: 'POST',
         authToken,
         authHeader,
         headers: idempotencyHeaders,
         timeoutMs: config.healthTimeoutMs,
-        body: {
-          bundleId: pkg.bundleId,
-          archiveDigest: digest,
-          solution: pkg.solution,
-          solutionVersion: pkg.solutionVersion,
-          definitionDigest: pkg.definitionDigest,
-          ...provenancePayloadFields,
-        },
+        body: gateBody,
       });
-      if (!gateRes.ok && gateRes.status !== 404 && gateRes.status !== 405) {
-        throw new Error(`Foundry evaluate_bundle_gate failed on ${inst.name} (HTTP ${gateRes.status}): ${gateRes.text.slice(0, 300)}`);
+      // Fail closed on ALL non-2xx statuses (including 404/405 — never silently bypass gate!).
+      if (!gateRes.ok) {
+        throw new Error(
+          `Foundry evaluate_bundle_gate failed on ${inst.name} (HTTP ${gateRes.status}): ${gateRes.text.slice(0, 300)}`,
+        );
       }
-      if (gateRes.ok && gateRes.json && (gateRes.json.allowed === false || gateRes.json.passed === false)) {
-        throw new Error(`Foundry bundle gate rejected ${pkg.bundleId} on ${inst.name}: ${gateRes.json.reason ?? 'gate_denied'}`);
+      if (
+        !gateRes.json ||
+        gateRes.json.allowed === false ||
+        gateRes.json.passed === false ||
+        (gateRes.json.passed !== true && gateRes.json.allowed !== true)
+      ) {
+        throw new Error(
+          `Foundry bundle gate rejected ${bundleDigest} on ${inst.name}: ${gateRes.json?.reason ?? 'gate_denied'}`,
+        );
+      }
+      if (gateRes.json.evolve_provenance !== undefined && gateRes.json.evolve_provenance !== null) {
+        validateFoundryEvolveProvenance(gateRes.json.evolve_provenance);
+      }
+      if (typeof gateRes.json.effectivePolicyDigest === 'string' && SHA256_REGEX.test(gateRes.json.effectivePolicyDigest)) {
+        if (pkg.expectedEffectivePolicyDigest && gateRes.json.effectivePolicyDigest !== pkg.expectedEffectivePolicyDigest) {
+          throw new Error(
+            `Foundry gate effectivePolicyDigest mismatch on ${inst.name}: expected ${pkg.expectedEffectivePolicyDigest}, got ${gateRes.json.effectivePolicyDigest}`,
+          );
+        }
+        gateEffectivePolicyDigest = gateRes.json.effectivePolicyDigest;
+      }
+      gateResult = gateRes.json;
+    }
+
+    if (shouldActivate) {
+      if (!installationId) {
+        throw new Error(`Foundry activate_solution_upgrade on ${inst.name} requires installationId (from package or prepare_solution_upgrade)`);
+      }
+      const actUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.activateSolutionUpgrade);
+      const actBody = {
+        installationId,
+        ...(pkg.evaluationEvidenceIds ? { evaluationEvidenceIds: pkg.evaluationEvidenceIds } : {}),
+        ...(pkg.requiredPolicies ? { requiredPolicies: pkg.requiredPolicies } : {}),
+        ...(gateEffectivePolicyDigest ? { expectedEffectivePolicyDigest: gateEffectivePolicyDigest } : {}),
+      };
+      applyResponse = await foundryHttpJson(actUrl, {
+        method: 'POST',
+        authToken,
+        authHeader,
+        headers: idempotencyHeaders,
+        timeoutMs: config.healthTimeoutMs,
+        body: actBody,
+      });
+      if (
+        applyResponse?.ok &&
+        gateEffectivePolicyDigest &&
+        typeof applyResponse.json?.effectivePolicyDigest === 'string' &&
+        SHA256_REGEX.test(applyResponse.json.effectivePolicyDigest) &&
+        applyResponse.json.effectivePolicyDigest !== gateEffectivePolicyDigest
+      ) {
+        throw new Error(
+          `Foundry activation effectivePolicyDigest mismatch on ${inst.name}: preflight=${gateEffectivePolicyDigest}, activated=${applyResponse.json.effectivePolicyDigest}`,
+        );
       }
     }
-    const actUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.activateCandidateBundle);
-    applyResponse = await foundryHttpJson(actUrl, {
-      method: 'POST',
-      authToken,
-      authHeader,
-      headers: idempotencyHeaders,
-      timeoutMs: config.healthTimeoutMs,
-      body: {
-        bundleId: pkg.bundleId,
-        solution: pkg.solution,
-        solutionVersion: pkg.solutionVersion,
-        archiveDigest: digest,
-        definitionDigest: pkg.definitionDigest,
-        ontologyRelease: pkg.ontologyRelease,
-        migrationMode,
-        ...provenancePayloadFields,
-        payload: pkg.payload,
-      },
-    });
   } else if (pkg.operation === 'apply_component') {
     const compUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.applyComponent);
+    let wasmBase64 = pkg.wasmBase64 ?? null;
+    if (!wasmBase64 && pkg.kind === 'function' && pkg.wasmFile && pkg.root) {
+      const wasmPath = resolveSafeRelativePath(pkg.root, pkg.wasmFile, 'wasmFile');
+      if (!existsSync(wasmPath)) {
+        throw new Error(`Foundry function package missing wasmFile "${pkg.wasmFile}"`);
+      }
+      wasmBase64 = readFileSync(wasmPath).toString('base64');
+    }
+    const compBody = {
+      kind: pkg.kind,
+      manifest: pkg.componentManifest ?? pkg.payload,
+      ...(wasmBase64 ? { wasmBase64 } : {}),
+      archiveDigest: digest,
+      ...(pkg.expectedBundleDigest ? { expectedBundleDigest: pkg.expectedBundleDigest } : {}),
+      ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
+    };
     applyResponse = await foundryHttpJson(compUrl, {
       method: 'POST',
       authToken,
       authHeader,
       headers: idempotencyHeaders,
       timeoutMs: config.healthTimeoutMs,
-      body: {
-        kind: pkg.kind,
-        componentId: pkg.componentId ?? pkg.solution,
-        solution: pkg.solution,
-        solutionVersion: pkg.solutionVersion,
-        archiveDigest: digest,
-        overlayDigest: pkg.overlayDigest ?? (pkg.kind === 'overlay' ? digest : null),
-        overlayConfigDigest: pkg.overlayConfigDigest,
-        migrationMode,
-        ...provenancePayloadFields,
-        payload: pkg.payload,
-      },
-    });
-  } else if (pkg.operation === 'publish_ontology') {
-    const pubUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.publishOntology);
-    applyResponse = await foundryHttpJson(pubUrl, {
-      method: 'POST',
-      authToken,
-      authHeader,
-      headers: idempotencyHeaders,
-      timeoutMs: config.healthTimeoutMs,
-      body: {
-        solution: pkg.solution,
-        solutionVersion: pkg.solutionVersion,
-        archiveDigest: digest,
-        definitionDigest: pkg.definitionDigest,
-        ontologyRelease: pkg.ontologyRelease,
-        migrationMode,
-        ...provenancePayloadFields,
-        payload: pkg.payload,
-      },
+      body: compBody,
     });
   } else {
-    const installUrl = joinUrlPath(inst.controlPlaneUrl, config.endpoints.installSolution);
+    const installEndpoint = config.endpoints.installSolutionPackage ?? config.endpoints.installSolution;
+    const installUrl = joinUrlPath(inst.controlPlaneUrl, installEndpoint);
+    const installBody = buildSolutionPackageBody();
     applyResponse = await foundryHttpJson(installUrl, {
       method: 'POST',
       authToken,
       authHeader,
       headers: idempotencyHeaders,
       timeoutMs: config.healthTimeoutMs,
-      body: {
-        solution: pkg.solution,
-        solutionVersion: pkg.solutionVersion,
-        archiveDigest: digest,
-        definitionDigest: pkg.definitionDigest,
-        ontologyRelease: pkg.ontologyRelease,
-        migrationMode,
-        ...provenancePayloadFields,
-        payload: pkg.payload,
-      },
+      body: installBody,
     });
   }
 
-  if (!applyResponse.ok) {
+  if (!applyResponse || !applyResponse.ok) {
     throw new Error(
-      `Foundry ${pkg.operation} failed on ${inst.name} (HTTP ${applyResponse.status}): ${applyResponse.text.slice(0, 300)}`,
+      `Foundry ${pkg.operation} failed on ${inst.name} (HTTP ${applyResponse?.status ?? 0}): ${String(applyResponse?.text ?? '').slice(0, 300)}`,
     );
   }
   if (applyResponse.json && applyResponse.json.ok === false) {
@@ -464,47 +592,61 @@ async function applyToInstance(inst, pkg, digest, migrationMode, config, evolveP
     );
   }
 
-  // 4. Live post-apply readback: /health + installed_solution_views + applied_components
+  // 4. Live post-apply readback: /health + POST installed_solution_views + POST list_applied_components
+  //    Never fabricate active_candidate_digest; require genuine live readback match!
+  const isPrepareOnly = pkg.operation === 'prepare_solution_upgrade' && pkg.raw?.autoActivate !== true;
   const postHealth = await pollFoundryHealth(healthUrl, {
     authToken,
     authHeader,
     timeoutMs: config.healthTimeoutMs,
     pollIntervalMs: config.healthPollIntervalMs,
-    expectedDefinitionDigest: pkg.definitionDigest,
-    expectedOntologyRelease: pkg.ontologyRelease,
-    expectedCandidateDigest: evolveProvenance?.candidate_digest ?? null,
+    expectedDefinitionDigest: isPrepareOnly ? null : pkg.definitionDigest,
+    expectedOntologyRelease: isPrepareOnly ? null : pkg.ontologyRelease,
+    expectedCandidateDigest: isPrepareOnly ? null : (evolveProvenance?.candidate_digest ?? null),
+    requireCandidateDigestMatch: false,
   });
   const postViews = await fetchControlPlaneViews(inst, config);
 
-  const hasLiveCheckData =
-    postViews.viewsAvailable ||
-    postViews.componentsAvailable ||
-    Boolean(pkg.definitionDigest || pkg.overlayDigest || pkg.ontologyRelease || evolveProvenance?.candidate_digest);
+  if (isPrepareOnly) {
+    if (!prepareResult?.installation?.id || !prepareResult?.bundleDigest) {
+      throw new Error(
+        `Post-prepare readback on ${inst.name} did not confirm prepared installation and bundleDigest for ${pkg.solution}@${pkg.solutionVersion}`,
+      );
+    }
+  } else {
+    const hasLiveCheckData =
+      postViews.viewsAvailable ||
+      postViews.componentsAvailable ||
+      Boolean(pkg.definitionDigest || pkg.overlayDigest || pkg.ontologyRelease || evolveProvenance?.candidate_digest);
 
-  if (
-    hasLiveCheckData &&
-    !matchesInstalledState({
-      pkg,
-      digest,
-      health: postHealth,
-      views: postViews.installedSolutionViews,
-      appliedComponents: postViews.appliedComponents,
-      evolveProvenance,
-    })
-  ) {
-    throw new Error(
-      `Post-apply live readback on ${inst.name} did not confirm ${pkg.kind} ${pkg.solution}@${pkg.solutionVersion} (${digest.slice(0, 12)})`,
-    );
+    if (
+      hasLiveCheckData &&
+      !matchesInstalledState({
+        pkg,
+        digest,
+        health: postHealth,
+        views: postViews.installedSolutionViews,
+        appliedComponents: postViews.appliedComponents,
+        evolveProvenance,
+        requireLiveCandidateDigest: Boolean(evolveProvenance),
+      })
+    ) {
+      throw new Error(
+        `Post-apply live readback on ${inst.name} did not confirm ${pkg.kind} ${pkg.solution}@${pkg.solutionVersion} (${digest.slice(0, 12)})`,
+      );
+    }
   }
 
   return {
     instance: inst.name,
     idempotent: false,
     operation: pkg.operation,
+    ...(prepareResult ? { prepareResult } : {}),
+    ...(gateResult ? { gateResult } : {}),
     applyResult: applyResponse.json ?? null,
     health: postHealth,
     installedSolutionViews: postViews.installedSolutionViews,
-    appliedComponents: postViews.appliedComponents,
+    appliedComponents: mergeAppliedComponents(postViews.appliedComponents, postHealth.appliedComponents),
   };
 }
 
@@ -530,20 +672,25 @@ function buildOntologyReceipt({
     pkg,
     productKind,
   });
+  // Never fabricate active_candidate_digest / active_proposal_id / active_eval_run_id from desired
+  // evolveProvenance when live Foundry readback did not genuinely confirm them.
   const isMainSolution = productKind === 'solution';
   const prevMatchesDigest = Boolean(previousState && previousState.digest === digest);
   const canInheritPrevProv = (!isMainSolution || (op === 'verify' && prevMatchesDigest));
   const activeCandidateDigest = liveEvolve.active_candidate_digest
-    ?? evolveProvenance?.candidate_digest
     ?? (canInheritPrevProv ? (previousState?.active_candidate_digest ?? null) : null);
   const activeProposalId = liveEvolve.active_proposal_id
-    ?? evolveProvenance?.proposal_id
     ?? (canInheritPrevProv ? (previousState?.active_proposal_id ?? null) : null);
   const activeEvalRunId = liveEvolve.active_eval_run_id
-    ?? evolveProvenance?.eval_run_id
     ?? (canInheritPrevProv ? (previousState?.active_eval_run_id ?? null) : null);
-  const effectiveEvolveProvenance = evolveProvenance
-    ?? (canInheritPrevProv ? (previousState?.evolve_provenance ?? null) : null);
+  const liveConfirmedRequestedProv = Boolean(
+    evolveProvenance &&
+    liveEvolve.active_candidate_digest &&
+    liveEvolve.active_candidate_digest === evolveProvenance.candidate_digest,
+  );
+  const effectiveEvolveProvenance = liveConfirmedRequestedProv
+    ? evolveProvenance
+    : (canInheritPrevProv ? (previousState?.evolve_provenance ?? null) : null);
 
   const matchedOverlayComp = liveApplied.find(c => c && (c.kind === 'overlay' || c.overlayDigest));
   const matchedFuncComp = liveApplied.find(c => c && (c.kind === 'function' || c.functionDigest));
@@ -579,6 +726,11 @@ function buildOntologyReceipt({
     ?? matchedFuncComp?.archiveDigest
     ?? (productKind === 'function' ? digest : previousState?.functionDigest ?? null);
 
+  const isPrepareOnly =
+    op === 'apply'
+    && pkg?.operation === 'prepare_solution_upgrade'
+    && pkg?.raw?.autoActivate !== true;
+
   const components = {
     ...(previousState?.components && typeof previousState.components === 'object' ? previousState.components : {}),
   };
@@ -590,7 +742,7 @@ function buildOntologyReceipt({
       ...(liveImplementationDigest ? { implementationDigest: liveImplementationDigest } : {}),
     };
   }
-  if (pkg) {
+  if (pkg && !isPrepareOnly) {
     components[pkg.solution] = {
       kind: pkg.kind,
       version: pkg.solutionVersion,
@@ -606,14 +758,14 @@ function buildOntologyReceipt({
   }
   for (const c of liveApplied) {
     if (!c || typeof c !== 'object') continue;
-    const key = c.componentId ?? c.solution ?? c.name ?? c.id;
+    const key = c.product ?? c.componentId ?? c.solution ?? c.name ?? c.id;
     if (!key) continue;
     const cEvolve = extractItemEvolveReadback(c);
     components[key] = {
       ...(components[key] ?? {}),
       kind: c.kind ?? components[key]?.kind ?? 'overlay',
       version: c.version ?? c.solutionVersion ?? components[key]?.version ?? '0.0.0',
-      ...(c.archiveDigest ?? c.digest ? { archiveDigest: c.archiveDigest ?? c.digest } : {}),
+      ...(c.archiveDigest ?? c.digest ?? c.packageDigest ? { archiveDigest: c.archiveDigest ?? c.digest ?? c.packageDigest } : {}),
       ...(c.overlayDigest ? { overlayDigest: c.overlayDigest } : {}),
       ...(c.overlayConfigDigest ? { overlayConfigDigest: c.overlayConfigDigest } : {}),
       ...(cEvolve.active_candidate_digest ? { active_candidate_digest: cEvolve.active_candidate_digest } : {}),
@@ -622,19 +774,69 @@ function buildOntologyReceipt({
     };
   }
 
+  const liveEffectivePolicyDigest =
+    primary?.applyResult?.effectivePolicyDigest ??
+    primary?.gateResult?.effectivePolicyDigest ??
+    pkg?.expectedEffectivePolicyDigest ??
+    previousState?.effectivePolicyDigest ??
+    null;
+
+  const preparedInstallation = isPrepareOnly
+    ? {
+      solution: pkg.solution,
+      solutionVersion: pkg.solutionVersion,
+      archiveDigest: digest,
+      installationId: primary?.prepareResult?.installation?.id ?? null,
+      bundleDigest: primary?.prepareResult?.bundleDigest ?? null,
+      preparedRelease: primary?.prepareResult?.preparedRelease ?? pkg.ontologyRelease ?? null,
+      ...(pkg.upgradeMode ? { upgradeMode: pkg.upgradeMode } : {}),
+      ...(pkg.evaluationGuard
+        ? {
+          evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
+          evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
+        }
+        : {}),
+      ...(liveEffectivePolicyDigest ? { effectivePolicyDigest: liveEffectivePolicyDigest } : {}),
+      preparedAt: new Date().toISOString(),
+    }
+    : null;
+
+  const activeSolutionVersion = isPrepareOnly
+    ? (liveViews[0]?.solutionVersion ?? liveViews[0]?.version ?? previousState?.solutionVersion ?? '0.0.0')
+    : isMainSolution
+      ? (pkg?.solutionVersion ?? previousState?.solutionVersion ?? '0.0.0')
+      : (previousState?.solutionVersion ?? pkg?.solutionVersion ?? '0.0.0');
+  const activeDigest = isPrepareOnly
+    ? (previousState?.digest ?? liveViews[0]?.archiveDigest ?? liveViews[0]?.digest ?? null)
+    : isMainSolution
+      ? digest
+      : (previousState?.digest ?? digest);
+
   const installation = {
     ...(previousState && typeof previousState === 'object' ? previousState : {}),
     instance: target,
     storage: 'foundry',
-    solution: isMainSolution ? (pkg?.solution ?? previousState?.solution ?? target) : (previousState?.solution ?? pkg?.solution ?? target),
-    solutionVersion: isMainSolution
-      ? (pkg?.solutionVersion ?? previousState?.solutionVersion ?? '0.0.0')
-      : (previousState?.solutionVersion ?? pkg?.solutionVersion ?? '0.0.0'),
-    digest: isMainSolution ? digest : (previousState?.digest ?? digest),
+    solution: isPrepareOnly
+      ? (previousState?.solution ?? liveViews[0]?.solution ?? pkg?.solution ?? target)
+      : isMainSolution
+        ? (pkg?.solution ?? previousState?.solution ?? target)
+        : (previousState?.solution ?? pkg?.solution ?? target),
+    solutionVersion: activeSolutionVersion,
+    digest: activeDigest,
     release: liveOntologyRelease,
     ontologyRelease: liveOntologyRelease,
     projection: liveDefinitionDigest,
     definitionDigest: liveDefinitionDigest,
+    ...(preparedInstallation ? { preparedInstallation } : {}),
+    ...(!isPrepareOnly && pkg?.upgradeMode ? { upgradeMode: pkg.upgradeMode } : {}),
+    ...(!isPrepareOnly && pkg?.evaluationGuard
+      ? {
+        evaluationPlanDigest: pkg.evaluationGuard.evaluationPlanDigest,
+        evaluationPolicyDigest: pkg.evaluationGuard.evaluationPolicyDigest,
+      }
+      : {}),
+    ...(!isPrepareOnly && pkg?.evaluationEvidenceIds ? { evaluationEvidenceIds: pkg.evaluationEvidenceIds } : {}),
+    ...(!isPrepareOnly && liveEffectivePolicyDigest ? { effectivePolicyDigest: liveEffectivePolicyDigest } : {}),
     bindings: liveImplementationDigest ?? previousState?.bindings ?? null,
     ...(liveImplementationDigest ? { implementationDigest: liveImplementationDigest } : {}),
     runtime: 'foundry-http',
@@ -668,6 +870,9 @@ function buildOntologyReceipt({
   };
   if (!effectiveEvolveProvenance) {
     delete installation.evolve_provenance;
+  }
+  if (!isPrepareOnly && op === 'apply') {
+    delete installation.preparedInstallation;
   }
 
   return {
@@ -805,8 +1010,8 @@ export async function runFoundryOntologyRollout({
           productKind: pkg?.kind ?? productKind,
         });
         const candidateMatches = !effectiveEvolveProvenance
-          || !liveProv.active_candidate_digest
           || liveProv.active_candidate_digest === effectiveEvolveProvenance.candidate_digest;
+        const effectiveApplied = mergeAppliedComponents(liveViews.appliedComponents, liveHealth.appliedComponents);
         const matchedLive =
           candidateMatches && (
             (pkg && matchesInstalledState({
@@ -814,13 +1019,14 @@ export async function runFoundryOntologyRollout({
               digest: cleanDigest,
               health: liveHealth,
               views: liveViews.installedSolutionViews,
-              appliedComponents: liveViews.appliedComponents,
+              appliedComponents: effectiveApplied,
               evolveProvenance: effectiveEvolveProvenance,
+              requireLiveCandidateDigest: Boolean(effectiveEvolveProvenance),
             })) ||
             liveHealth.overlayDigest === cleanDigest ||
             liveHealth.definitionDigest === cleanDigest ||
             liveViews.installedSolutionViews.some(v => v && (v.archiveDigest === cleanDigest || v.digest === cleanDigest)) ||
-            liveViews.appliedComponents.some(c => c && (c.archiveDigest === cleanDigest || c.digest === cleanDigest || c.overlayDigest === cleanDigest || c.functionDigest === cleanDigest)) ||
+            effectiveApplied.some(c => c && (c.archiveDigest === cleanDigest || c.digest === cleanDigest || c.overlayDigest === cleanDigest || c.functionDigest === cleanDigest || c.packageDigest === cleanDigest)) ||
             (previousState?.digest === cleanDigest && liveHealth.ok) ||
             (knownComps.some(c => c && c.archiveDigest === cleanDigest) && liveHealth.ok)
           );
@@ -1127,6 +1333,44 @@ export async function verifyCandidateDeliveryConvergence({
   };
 }
 
+// Never read previous installation state here. A cached archive and a healthy
+// gateway can refer to different releases. Only the live view can bind them.
+async function attestSolution(target, digest, solution, configPath) {
+  const effectiveConfigPath = configPath || process.env.MDN_FOUNDRY_CONFIG || null;
+  if (!effectiveConfigPath || !SHA256_REGEX.test(digest) ||
+      (process.env.MDN_PRODUCT_KIND ?? 'solution') !== 'solution' ||
+      !solution || !/^[a-z][a-z0-9-]{0,62}$/.test(solution))
+    throw Error('Invalid solution attestation request');
+  const config = loadFoundryTargetConfig({ configPath: effectiveConfigPath, target });
+  if (config.target !== target)
+    throw Error('Invalid solution attestation request');
+  let release;
+  for (const inst of selectTargetInstances(config, { env: {} })) {
+    const auth = { authHeader: config.authHeader,
+      authToken: inst.authToken ?? config.authToken, timeoutMs: config.healthTimeoutMs };
+    const views = await foundryHttpJson(
+      joinUrlPath(inst.controlPlaneUrl, config.endpoints.installedSolutionViews),
+      { ...auth, method: 'POST', body: {} },
+    );
+    const health = await foundryHttpJson(
+      inst.healthUrl || joinUrlPath(inst.controlPlaneUrl, config.endpoints.health),
+      { ...auth, method: 'GET' },
+    );
+    const matches = extractList(views.json, ['views', 'solutions', 'installedSolutionViews', 'items', 'data'])
+      .filter(v => (v?.solution ?? v?.solutionId) === solution);
+    const view = matches[0];
+    const live = extractFoundryHealthFields(health.json);
+    if (!views.ok || !health.ok || !live.ok || matches.length !== 1 || view.archiveDigest !== digest ||
+        typeof view.ontologyRelease !== 'string' || !view.ontologyRelease.trim() ||
+        view.ontologyRelease !== health.json.ontologyRelease ||
+        (release !== undefined && release !== view.ontologyRelease) ||
+        (view.definitionDigest && view.definitionDigest !== live.definitionDigest))
+      throw Error('Live Foundry installation does not confirm archive and release');
+    release = view.ontologyRelease;
+  }
+  return { target, digest, installation: { release } };
+}
+
 async function runCli() {
   const args = process.argv.slice(2);
   let configPath = null;
@@ -1143,6 +1387,12 @@ async function runCli() {
   const [op, target, digest, arg4, arg5, arg6] = positional;
   if (!op || !target || !digest) {
     throw new Error('Usage: mdn-ontology-rollout.mjs <apply|verify> <target> <archive-sha256> [archive-path] [migration-mode] [product-kind] [--config path]');
+  }
+  if (op === 'attest') {
+    if (positional.length !== 4) throw Error('Expected a solution identifier');
+    const result = await attestSolution(target, digest, arg4, configPath);
+    process.stdout.write(JSON.stringify(result) + '\n');
+    return;
   }
   let archivePath = null;
   let migrationMode = process.env.MDN_MIGRATION_MODE || 'online';

@@ -8,41 +8,73 @@ import { isNamedApprovalActor } from './auth.mjs';
 // & Ed25519 signatures, recall blocklists, release channels, compatibility & dependency solving,
 // maintenance windows, release freezes, multi-approver change requests, health auto-pause, and autonomous waves.
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
+import { canonicalJson, reportDigest, validateFleetReport, verifyFleetReportSignature } from './fleet-report.mjs';
+import {
+  evaluateCanarySlo,
+  formatRollingDigestMetricsRow,
+  mergeRollingDigestMetrics,
+  validateHealthMetrics,
+  validateSloPolicy,
+} from './canary-slo.mjs';
 import {
   assertExpectedCandidateDigestPrecondition,
   assertImmutableReleaseMetadata,
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
+  DEFAULT_APOLLO_VERSION,
   evaluateCompatibility,
   extractExpectedCandidateDigest,
+  freezeTargetFromEntry,
   inspectReleaseArchiveProvenanceSync,
   normalizeReleaseRegistrationInput,
   optionalDigest,
+  optionalIsoTimestamp,
   requireChannel,
   requireDigest,
   requireId,
   requireSpokeSignatureError,
   resolveActiveEvolveReadback,
+  resolveApolloVersion,
   resolveInstalledAgentsVersion,
   resolveInstalledFoundryVersion,
+  resolveInstalledNodeVersion,
+  resolveInstalledPostgresVersion,
+  validateEncryptionPublicKeyPem,
+  validateFreezeScope,
   verifyAuditRows,
 } from './fleet-store.mjs';
-import { isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow } from './governance.mjs';
+import {
+  isFreezeActiveFor,
+  isWithinMaintenanceWindow,
+  isWithinSuppressionWindow,
+  validateMaintenanceWindow,
+  validateSuppressionWindow,
+} from './governance.mjs';
+import {
+  computeEffectiveConfigDigest,
+  decryptSecretAtRest,
+  diffEntityConfigAndSecrets,
+  encryptSecretAtRest,
+  requireSecretName,
+  sealSecretEnvelope,
+  SECRET_ENVELOPE_FORMAT,
+  SecretVaultError,
+  validateSecretRefs,
+} from './secrets-vault.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
-import { computePlanDigest, defaultMigrationMode, solveUpgradePlan } from './solver.mjs';
+import { computePlanDigest, defaultMigrationMode, PRODUCT_KINDS, solveJointEntityPlan, solveUpgradePlan } from './solver.mjs';
 import {
   checkPlatformBaseline,
-  planPlatformHotUpgrade,
   evaluateAcceptanceSubmission,
-  validateBusinessGate,
+  planPlatformHotUpgrade,
   promotionGateForRule,
-  verifyStoredPromotion,
+  validateBusinessGate,
   validatePlatformBaseline,
+  verifyStoredPromotion,
 } from './platform-baseline.mjs';
 
 export { CHANNEL_ORDER };
@@ -81,9 +113,62 @@ function openFleetDb(dbPath) {
       last_heartbeat_at_ms INTEGER,
       last_audit_event_at_ms INTEGER,
       failed_target_digest TEXT,
+      resume_generation INTEGER NOT NULL DEFAULT 0,
+      cleared_failed_target_digest TEXT,
+      suppression_windows_json TEXT,
+      auto_track_channel INTEGER NOT NULL DEFAULT 0,
+      business_gate_json TEXT,
+      encryption_public_key_pem TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS fleet_entities (
+      installation_id TEXT NOT NULL REFERENCES fleet_installations(installation_id) ON DELETE CASCADE,
+      entity_id TEXT NOT NULL,
+      product TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'solution',
+      channel TEXT NOT NULL DEFAULT 'release',
+      desired_version TEXT,
+      desired_digest TEXT,
+      config_overrides_json TEXT,
+      config_digest TEXT,
+      secret_refs_json TEXT,
+      effective_config_digest TEXT,
+      auto_track_channel INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (installation_id, entity_id)
+    );
+    CREATE INDEX IF NOT EXISTS fleet_entities_inst_idx ON fleet_entities(installation_id);
+    CREATE TABLE IF NOT EXISTS fleet_secrets (
+      installation_id TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      secret_name TEXT NOT NULL,
+      current_version INTEGER NOT NULL DEFAULT 1,
+      description TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      deleted_at TEXT,
+      PRIMARY KEY (installation_id, entity_id, secret_name),
+      FOREIGN KEY (installation_id, entity_id) REFERENCES fleet_entities(installation_id, entity_id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS fleet_secret_versions (
+      installation_id TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      secret_name TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      format TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      iv TEXT NOT NULL,
+      auth_tag TEXT NOT NULL,
+      ciphertext TEXT NOT NULL,
+      plaintext_sha256 TEXT NOT NULL,
+      created_by TEXT NOT NULL DEFAULT 'operator',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (installation_id, entity_id, secret_name, version),
+      FOREIGN KEY (installation_id, entity_id, secret_name) REFERENCES fleet_secrets(installation_id, entity_id, secret_name) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS fleet_secrets_inst_idx ON fleet_secrets(installation_id, entity_id);
     CREATE TABLE IF NOT EXISTS fleet_reports (
       id TEXT PRIMARY KEY,
       installation_id TEXT NOT NULL REFERENCES fleet_installations(installation_id) ON DELETE CASCADE,
@@ -94,11 +179,40 @@ function openFleetDb(dbPath) {
       last_verified_at TEXT,
       blocked_reason TEXT,
       health_checks_json TEXT,
+      health_metrics_json TEXT,
       report_digest TEXT NOT NULL,
       signature_valid INTEGER NOT NULL,
       received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS fleet_reports_latest ON fleet_reports(installation_id, reported_at_ms DESC, received_at DESC);
+    CREATE TABLE IF NOT EXISTS fleet_digest_metrics (
+      installation_id TEXT NOT NULL REFERENCES fleet_installations(installation_id) ON DELETE CASCADE,
+      archive_digest TEXT NOT NULL,
+      sample_count INTEGER NOT NULL DEFAULT 0,
+      error_rate_sum REAL NOT NULL DEFAULT 0,
+      error_rate_max REAL,
+      error_rate_count INTEGER NOT NULL DEFAULT 0,
+      latency_p95_sum REAL NOT NULL DEFAULT 0,
+      latency_p95_max REAL,
+      latency_p95_count INTEGER NOT NULL DEFAULT 0,
+      latency_p99_sum REAL NOT NULL DEFAULT 0,
+      latency_p99_max REAL,
+      latency_p99_count INTEGER NOT NULL DEFAULT 0,
+      throughput_rps_sum REAL NOT NULL DEFAULT 0,
+      throughput_rps_count INTEGER NOT NULL DEFAULT 0,
+      memory_mb_sum REAL NOT NULL DEFAULT 0,
+      memory_mb_max REAL,
+      memory_mb_count INTEGER NOT NULL DEFAULT 0,
+      cpu_pct_sum REAL NOT NULL DEFAULT 0,
+      cpu_pct_max REAL,
+      cpu_pct_count INTEGER NOT NULL DEFAULT 0,
+      latest_metrics_json TEXT,
+      first_reported_at TEXT,
+      last_reported_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (installation_id, archive_digest)
+    );
+    CREATE INDEX IF NOT EXISTS fleet_digest_metrics_digest_idx ON fleet_digest_metrics(archive_digest);
     CREATE TABLE IF NOT EXISTS fleet_releases (
       archive_digest TEXT PRIMARY KEY,
       solution TEXT NOT NULL,
@@ -112,6 +226,8 @@ function openFleetDb(dbPath) {
       signature_json TEXT,
       oci_image TEXT,
       evolve_provenance_json TEXT,
+      sealed INTEGER NOT NULL DEFAULT 0,
+      sealed_metadata_json TEXT,
       registered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS fleet_releases_solution ON fleet_releases(solution, channel, registered_at DESC);
@@ -172,6 +288,8 @@ function openFleetDb(dbPath) {
       current_batch INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL DEFAULT 'pending',
       halt_reason TEXT,
+      slo_policy_json TEXT,
+      slo_evaluation_json TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
@@ -201,6 +319,7 @@ function openFleetDb(dbPath) {
       to_channel TEXT NOT NULL,
       min_healthy_installations INTEGER NOT NULL DEFAULT 1,
       soak_seconds INTEGER NOT NULL DEFAULT 300,
+      business_gate_json TEXT,
       enabled INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE (solution, from_channel, to_channel)
@@ -250,6 +369,8 @@ function openFleetDb(dbPath) {
       manifest_json TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'registered',
       actor TEXT NOT NULL DEFAULT 'operator',
+      latest_acceptance_id TEXT,
+      readback_watermark_ms INTEGER,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
@@ -265,21 +386,6 @@ function openFleetDb(dbPath) {
     );`);
 
   // Non-destructive upgrade for pre-existing Apollo SQLite databases.
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_channel_rules') WHERE name='business_gate_json'").get()) {
-    db.exec('ALTER TABLE fleet_channel_rules ADD COLUMN business_gate_json TEXT');
-  }
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_platform_baselines') WHERE name='latest_acceptance_id'").get()) {
-    db.exec('ALTER TABLE fleet_platform_baselines ADD COLUMN latest_acceptance_id TEXT');
-  }
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('fleet_platform_baselines') WHERE name='readback_watermark_ms'").get()) {
-    // Pre-watermark stores cannot reconstruct rejected observations. Keep
-    // history but require a new readback before authorizing promotion.
-    transaction(db, () => db.exec(`
-      ALTER TABLE fleet_platform_baselines ADD COLUMN readback_watermark_ms INTEGER;
-      UPDATE fleet_platform_baselines SET readback_watermark_ms=CAST(unixepoch('subsec') * 1000 AS INTEGER),
-        latest_acceptance_id=NULL, status='registered';
-    `));
-  }
   const evCols = new Set(db.prepare('PRAGMA table_info(fleet_events)').all().map(col => col.name));
   if (!evCols.has('actor')) db.exec("ALTER TABLE fleet_events ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'");
   if (!evCols.has('prev_hash')) db.exec('ALTER TABLE fleet_events ADD COLUMN prev_hash TEXT');
@@ -333,6 +439,32 @@ function openFleetDb(dbPath) {
   if (!instCols.has('failed_target_digest')) {
     db.exec('ALTER TABLE fleet_installations ADD COLUMN failed_target_digest TEXT');
   }
+  if (!instCols.has('resume_generation')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN resume_generation INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!instCols.has('cleared_failed_target_digest')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN cleared_failed_target_digest TEXT');
+  }
+  if (!instCols.has('suppression_windows_json')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN suppression_windows_json TEXT');
+  }
+  if (!instCols.has('auto_track_channel')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN auto_track_channel INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!instCols.has('business_gate_json')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN business_gate_json TEXT');
+  }
+  if (!instCols.has('encryption_public_key_pem')) {
+    db.exec('ALTER TABLE fleet_installations ADD COLUMN encryption_public_key_pem TEXT');
+  }
+
+  const entCols = new Set(db.prepare('PRAGMA table_info(fleet_entities)').all().map(col => col.name));
+  if (!entCols.has('secret_refs_json')) {
+    db.exec('ALTER TABLE fleet_entities ADD COLUMN secret_refs_json TEXT');
+  }
+  if (!entCols.has('effective_config_digest')) {
+    db.exec('ALTER TABLE fleet_entities ADD COLUMN effective_config_digest TEXT');
+  }
 
   const crCols = new Set(db.prepare('PRAGMA table_info(fleet_change_requests)').all().map(col => col.name));
   if (!crCols.has('expires_at')) {
@@ -358,15 +490,49 @@ function openFleetDb(dbPath) {
   if (!relCols.has('evolve_provenance_json')) {
     db.exec('ALTER TABLE fleet_releases ADD COLUMN evolve_provenance_json TEXT');
   }
+  if (!relCols.has('sealed')) {
+    db.exec('ALTER TABLE fleet_releases ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!relCols.has('sealed_metadata_json')) {
+    db.exec('ALTER TABLE fleet_releases ADD COLUMN sealed_metadata_json TEXT');
+  }
+
+  const ruleCols = new Set(db.prepare('PRAGMA table_info(fleet_channel_rules)').all().map(col => col.name));
+  if (!ruleCols.has('business_gate_json')) {
+    db.exec('ALTER TABLE fleet_channel_rules ADD COLUMN business_gate_json TEXT');
+  }
+
+  const pbCols = new Set(db.prepare('PRAGMA table_info(fleet_platform_baselines)').all().map(col => col.name));
+  if (!pbCols.has('latest_acceptance_id')) {
+    db.exec('ALTER TABLE fleet_platform_baselines ADD COLUMN latest_acceptance_id TEXT');
+  }
+  if (!pbCols.has('readback_watermark_ms')) {
+    // Pre-watermark stores cannot reconstruct rejected observations. Keep
+    // history but require a new readback before authorizing promotion.
+    transaction(db, () => db.exec(`
+      ALTER TABLE fleet_platform_baselines ADD COLUMN readback_watermark_ms INTEGER;
+      UPDATE fleet_platform_baselines SET readback_watermark_ms=CAST(unixepoch('subsec') * 1000 AS INTEGER),
+        latest_acceptance_id=NULL, status='registered';
+    `));
+  }
 
   const waveCols = new Set(db.prepare('PRAGMA table_info(fleet_waves)').all().map(col => col.name));
   if (!waveCols.has('expected_candidate_digest')) {
     db.exec('ALTER TABLE fleet_waves ADD COLUMN expected_candidate_digest TEXT');
   }
+  if (!waveCols.has('slo_policy_json')) {
+    db.exec('ALTER TABLE fleet_waves ADD COLUMN slo_policy_json TEXT');
+  }
+  if (!waveCols.has('slo_evaluation_json')) {
+    db.exec('ALTER TABLE fleet_waves ADD COLUMN slo_evaluation_json TEXT');
+  }
 
   const repCols = new Set(db.prepare('PRAGMA table_info(fleet_reports)').all().map(col => col.name));
   if (!repCols.has('health_checks_json')) {
     db.exec('ALTER TABLE fleet_reports ADD COLUMN health_checks_json TEXT');
+  }
+  if (!repCols.has('health_metrics_json')) {
+    db.exec('ALTER TABLE fleet_reports ADD COLUMN health_metrics_json TEXT');
   }
 
   const wtCols = new Set(db.prepare('PRAGMA table_info(fleet_wave_targets)').all().map(col => col.name));
@@ -402,6 +568,10 @@ export class FleetRegistry {
     this.requireSignature = Boolean(options.requireSignature);
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
     this.nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => new Date();
+    this.apolloVersion = options.apolloVersion ?? DEFAULT_APOLLO_VERSION;
+    this.vaultKek = options.vaultKek !== undefined ? options.vaultKek : (process.env.APOLLO_VAULT_KEK ?? null);
+    this.spokeSecretKek = options.spokeSecretKek !== undefined ? options.spokeSecretKek : (process.env.APOLLO_SPOKE_SECRET_KEK ?? null);
+    this.allowLoopbackWebhooks = Boolean(options.allowLoopbackWebhooks);
     const rawCheckpoint = options.heartbeatAuditCheckpointMs ?? process.env.APOLLO_HEARTBEAT_AUDIT_CHECKPOINT_MS;
     this.heartbeatAuditCheckpointMs = rawCheckpoint !== undefined && rawCheckpoint !== null && rawCheckpoint !== ''
       ? Math.max(0, Number(rawCheckpoint) || 0)
@@ -416,6 +586,33 @@ export class FleetRegistry {
       : 0;
     this._auditCheckpoint = null;
     this._auditRowsHashed = 0;
+    this._pendingTxEvents = null;
+  }
+
+  _transaction(fn) {
+    if (this._pendingTxEvents !== null) {
+      return fn();
+    }
+    const buffered = [];
+    this._pendingTxEvents = buffered;
+    let result;
+    try {
+      result = transaction(this.db, fn);
+    } catch (error) {
+      this._pendingTxEvents = null;
+      throw error;
+    }
+    this._pendingTxEvents = null;
+    if (this.onEvent) {
+      for (const ev of buffered) {
+        try {
+          this.onEvent(ev);
+        } catch {
+          // Non-fatal listener error
+        }
+      }
+    }
+    return result;
   }
 
   ping() {
@@ -447,7 +644,9 @@ export class FleetRegistry {
       eventHash,
       at: new Date().toISOString(),
     };
-    if (this.onEvent) {
+    if (this._pendingTxEvents !== null) {
+      this._pendingTxEvents.push(event);
+    } else if (this.onEvent) {
       try {
         this.onEvent(event);
       } catch {
@@ -467,7 +666,7 @@ export class FleetRegistry {
     if (!['active', 'verify_only'].includes(status)) {
       throw new Error(`Invalid publisher key status: ${status}`);
     }
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const existing = this.db.prepare('SELECT status FROM fleet_publisher_keys WHERE key_id=?').get(keyId);
       if (existing && existing.status === 'revoked') {
         throw new Error(`Publisher key ${keyId} was revoked and cannot be reactivated; generate a new keyId`);
@@ -487,7 +686,7 @@ export class FleetRegistry {
   revokePublisherKey(keyId, { reason = 'key_compromised_or_rotated', actor = 'admin' } = {}) {
     requireId(keyId, 'keyId');
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('Revocation requires a non-empty reason');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare(`
         UPDATE fleet_publisher_keys SET status='revoked', revoke_reason=?, revoked_at=CURRENT_TIMESTAMP
         WHERE key_id=? AND status != 'revoked'
@@ -533,7 +732,7 @@ export class FleetRegistry {
     if (typeof secret !== 'string' || secret.length < 12) throw new Error('Webhook requires secret (>=12 chars)');
     if (!Array.isArray(events) || events.length === 0) throw new Error('Webhook requires non-empty events array');
     const id = randomUUID();
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       this.db.prepare(`
         INSERT INTO fleet_webhooks (id, url, events_json, secret, enabled) VALUES (?, ?, ?, ?, ?)
       `).run(id, url.trim(), JSON.stringify(events), secret, enabled ? 1 : 0);
@@ -555,7 +754,7 @@ export class FleetRegistry {
   }
 
   deleteWebhook(id, { actor = 'admin' } = {}) {
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare('DELETE FROM fleet_webhooks WHERE id=?').run(id);
       if (!res.changes) throw new Error(`Unknown webhook: ${id}`);
       this._emitEvent('__observability__', 'webhook_deleted', { id }, actor);
@@ -698,6 +897,7 @@ export class FleetRegistry {
     const evolveProvenance = row.evolve_provenance_json
       ? JSON.parse(row.evolve_provenance_json)
       : (signature?.evolve_provenance ?? null);
+    const sealedMetadata = row.sealed_metadata_json ? JSON.parse(row.sealed_metadata_json) : null;
     return {
       archiveDigest: row.archive_digest,
       solution: row.solution,
@@ -712,6 +912,8 @@ export class FleetRegistry {
       evolve_provenance: evolveProvenance,
       signature,
       signed: Boolean(signature?.signature?.value),
+      sealed: Boolean(row.sealed || sealedMetadata),
+      sealedMetadata,
       registeredAt: row.registered_at,
       recalled: Boolean(recallReason),
       recallReason: recallReason ?? null,
@@ -740,7 +942,7 @@ export class FleetRegistry {
 
     const expectedDigestForInspect = signatureEnvelope?.archiveDigest ?? input.archiveDigest ?? null;
     const archiveManifestAttestation = input._verifiedArchiveManifestAttestation
-      ?? (input.archivePath && expectedDigestForInspect
+      ?? (input.archivePath && expectedDigestForInspect && !input.sealed
         ? inspectReleaseArchiveProvenanceSync(input.archivePath, expectedDigestForInspect)
         : null);
 
@@ -761,20 +963,25 @@ export class FleetRegistry {
       compatibility,
       migration,
       evolveProvenance,
+      sealed,
+      sealedMetadata,
     } = normalized;
 
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const existing = this.db.prepare('SELECT * FROM fleet_releases WHERE archive_digest=?').get(archiveDigest);
       assertImmutableReleaseMetadata(existing, normalized);
       this.db.prepare(`
         INSERT INTO fleet_releases (
           archive_digest, solution, solution_version, kind, channel, foundry_version,
-          dependencies_json, compatibility_json, migration_json, signature_json, oci_image, evolve_provenance_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          dependencies_json, compatibility_json, migration_json, signature_json, oci_image, evolve_provenance_json,
+          sealed, sealed_metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(archive_digest) DO UPDATE SET
           signature_json = COALESCE(excluded.signature_json, fleet_releases.signature_json),
           oci_image = COALESCE(excluded.oci_image, fleet_releases.oci_image),
-          evolve_provenance_json = COALESCE(excluded.evolve_provenance_json, fleet_releases.evolve_provenance_json)
+          evolve_provenance_json = COALESCE(excluded.evolve_provenance_json, fleet_releases.evolve_provenance_json),
+          sealed = CASE WHEN excluded.sealed = 1 THEN 1 ELSE fleet_releases.sealed END,
+          sealed_metadata_json = COALESCE(excluded.sealed_metadata_json, fleet_releases.sealed_metadata_json)
       `).run(
         archiveDigest,
         solution,
@@ -788,6 +995,8 @@ export class FleetRegistry {
         signatureEnvelope ? JSON.stringify(signatureEnvelope) : null,
         ociImage,
         evolveProvenance ? JSON.stringify(evolveProvenance) : null,
+        sealed ? 1 : 0,
+        sealedMetadata ? JSON.stringify(sealedMetadata) : null,
       );
       const effectiveChannel = existing ? existing.channel : channel;
       this._emitEvent(
@@ -800,6 +1009,7 @@ export class FleetRegistry {
           kind,
           ...(ociImage ? { ociImage } : {}),
           ...(evolveProvenance ? { evolve_provenance: evolveProvenance } : {}),
+          ...(sealed ? { sealed: true } : {}),
           channel: effectiveChannel,
           foundryVersion,
           signed: Boolean(signatureEnvelope),
@@ -852,7 +1062,7 @@ export class FleetRegistry {
     if (typeof input.reason !== 'string' || !input.reason.trim()) {
       throw new Error('Recall requires a non-empty reason');
     }
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const catalog = this.db.prepare('SELECT solution, solution_version FROM fleet_releases WHERE archive_digest=?').get(archiveDigest);
       const solution = input.solution ?? catalog?.solution ?? null;
       const solutionVersion = input.solutionVersion ?? catalog?.solution_version ?? null;
@@ -866,18 +1076,18 @@ export class FleetRegistry {
           recalled_at = CURRENT_TIMESTAMP,
           cleared_at = NULL
       `).run(archiveDigest, solution, solutionVersion, input.reason.trim());
-      this._emitEvent('__catalog__', 'release_recalled', { archiveDigest, solution, solutionVersion, reason: input.reason.trim() }, input.actor ?? 'operator');
+      this._emitEvent('__catalog__', 'release_recalled', { archiveDigest, solution, solutionVersion, reason: input.reason.trim() }, input.actor ?? 'approver');
       return this._getActiveRecall(archiveDigest);
     });
   }
 
-  clearRecall(archiveDigest) {
+  clearRecall(archiveDigest, { actor = 'approver' } = {}) {
     requireDigest(archiveDigest);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare('UPDATE fleet_recalls SET cleared_at=CURRENT_TIMESTAMP WHERE archive_digest=? AND cleared_at IS NULL')
         .run(archiveDigest);
       if (!res.changes) throw new Error(`No active recall for archive digest: ${archiveDigest}`);
-      this._emitEvent('__catalog__', 'recall_cleared', { archiveDigest }, 'approver');
+      this._emitEvent('__catalog__', 'recall_cleared', { archiveDigest }, actor);
       return { archiveDigest, cleared: true };
     });
   }
@@ -897,34 +1107,66 @@ export class FleetRegistry {
     }));
   }
 
-  // --- Governance: Maintenance Windows, Release Freezes, Change Requests ---
+  // --- Governance: Maintenance Windows, Suppression Windows, Business Gates, Release Freezes, Change Requests ---
 
-  setMaintenanceWindow(installationId, windowConfig) {
+  setMaintenanceWindow(installationId, windowConfig, { actor = 'operator' } = {}) {
     requireId(installationId, 'installationId');
     const validated = windowConfig === null ? null : validateMaintenanceWindow(windowConfig);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare(`
         UPDATE fleet_installations SET maintenance_window_json=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
       `).run(validated ? JSON.stringify(validated) : null, installationId);
       if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
-      this._emitEvent(installationId, 'window_updated', { window: validated }, 'operator');
+      this._emitEvent(installationId, 'window_updated', { window: validated }, actor);
+      return this.statusOne(installationId);
+    });
+  }
+
+  setSuppressionWindows(installationId, windows, { actor = 'operator' } = {}) {
+    requireId(installationId, 'installationId');
+    let validated = null;
+    if (windows !== null && windows !== undefined) {
+      if (!Array.isArray(windows)) throw new Error('suppressionWindows must be an array or null');
+      validated = windows.map(w => validateSuppressionWindow(w));
+    }
+    return this._transaction(() => {
+      const res = this.db.prepare(`
+        UPDATE fleet_installations SET suppression_windows_json=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
+      `).run(validated && validated.length > 0 ? JSON.stringify(validated) : null, installationId);
+      if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
+      this._emitEvent(installationId, 'suppression_windows_updated', { suppressionWindows: validated ?? [] }, actor);
+      return this.statusOne(installationId);
+    });
+  }
+
+  setBusinessGate(installationId, businessGate, { actor = 'operator' } = {}) {
+    requireId(installationId, 'installationId');
+    const validated = businessGate === null || businessGate === undefined ? null : validateBusinessGate(businessGate);
+    return this._transaction(() => {
+      const res = this.db.prepare(`
+        UPDATE fleet_installations SET business_gate_json=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
+      `).run(validated ? JSON.stringify(validated) : null, installationId);
+      if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
+      this._emitEvent(installationId, 'business_gate_updated', { businessGate: validated }, actor);
       return this.statusOne(installationId);
     });
   }
 
   createFreeze(input) {
-    const scope = input.scope ?? 'global';
-    if (scope !== 'global' && !scope.startsWith('customer:') && !scope.startsWith('installation:')) {
-      throw new Error(`Invalid freeze scope: ${scope} (expected global, customer:<id>, or installation:<id>)`);
-    }
+    const scope = validateFreezeScope(input.scope ?? 'global');
     if (typeof input.reason !== 'string' || !input.reason.trim()) {
       throw new Error('Freeze requires a non-empty reason');
     }
-    const startsAt = input.startsAt ? new Date(Date.parse(input.startsAt)).toISOString() : null;
-    const endsAt = input.endsAt ? new Date(Date.parse(input.endsAt)).toISOString() : null;
+    const startsAt = optionalIsoTimestamp(input.startsAt, 'startsAt');
+    const endsAt = optionalIsoTimestamp(input.endsAt, 'endsAt');
+    if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) {
+      const err = new Error('Freeze endsAt must be strictly after startsAt');
+      err.statusCode = 400;
+      throw err;
+    }
     const id = randomUUID();
     const createdBy = input.createdBy ?? 'operator';
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       this.db.prepare(`
         INSERT INTO fleet_freezes (id, scope, reason, created_by, starts_at, ends_at, active)
         VALUES (?, ?, ?, ?, ?, ?, 1)
@@ -934,14 +1176,14 @@ export class FleetRegistry {
     });
   }
 
-  liftFreeze(freezeId) {
+  liftFreeze(freezeId, { actor = 'approver' } = {}) {
     if (typeof freezeId !== 'string' || !freezeId.trim()) throw new Error('Invalid freezeId');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare(`
         UPDATE fleet_freezes SET active=0, lifted_at=CURRENT_TIMESTAMP WHERE id=? AND active=1
       `).run(freezeId);
       if (!res.changes) throw new Error(`No active freeze found with id: ${freezeId}`);
-      this._emitEvent('__governance__', 'freeze_lifted', { id: freezeId }, 'approver');
+      this._emitEvent('__governance__', 'freeze_lifted', { id: freezeId }, actor);
       return { id: freezeId, active: false };
     });
   }
@@ -994,7 +1236,7 @@ export class FleetRegistry {
     const archiveDigest = input.archiveDigest ? requireDigest(input.archiveDigest) : (planDigest ?? requireDigest(input.archiveDigest));
     if (typeof input.reason !== 'string' || !input.reason.trim()) throw new Error('Change request requires a non-empty reason');
     const requestedBy = requireId(input.requestedBy ?? 'operator', 'requestedBy');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!inst) throw new Error(`Unknown installation: ${installationId}`);
       const recall = this._getActiveRecall(archiveDigest);
@@ -1011,7 +1253,7 @@ export class FleetRegistry {
       const preventSelf = inst.require_approval
         ? 1
         : (input.preventSelfApproval === undefined ? 1 : (input.preventSelfApproval ? 1 : 0));
-      const expiresAt = input.expiresAt ? new Date(Date.parse(input.expiresAt)).toISOString() : null;
+      const expiresAt = optionalIsoTimestamp(input.expiresAt, 'expiresAt');
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO fleet_change_requests (
@@ -1053,12 +1295,21 @@ export class FleetRegistry {
     return this.db.prepare(sql).all(...params).map(row => this._formatChangeRequest(row));
   }
 
-  approveChangeRequest(id, { approver, comment = null }) {
+  approveChangeRequest(id, { approver, comment = null, now = this.nowFn() }) {
     const actor = requireId(approver, 'approver');
-    return transaction(this.db, () => {
+    const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+    const out = this._transaction(() => {
       const cr = this.db.prepare('SELECT * FROM fleet_change_requests WHERE id=?').get(id);
       if (!cr) throw new Error(`Unknown change request: ${id}`);
       if (cr.state !== 'pending') throw new Error(`Change request ${id} is ${cr.state}, cannot approve`);
+      if (cr.expires_at) {
+        const expMs = Date.parse(cr.expires_at);
+        if (!Number.isNaN(expMs) && expMs <= nowMs) {
+          this.db.prepare("UPDATE fleet_change_requests SET state='expired', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(id);
+          this._emitEvent(cr.installation_id, 'change_request_expired', { id, expiresAt: cr.expires_at }, 'system');
+          return { __expired: true, expiresAt: cr.expires_at };
+        }
+      }
       if (cr.prevent_self_approval && cr.requested_by === actor) {
         throw new Error(`Self-approval prohibited: ${actor} requested change ${id}`);
       }
@@ -1071,12 +1322,16 @@ export class FleetRegistry {
       this._emitEvent(cr.installation_id, 'change_request_approved', { id, approver: actor, approvals: count, minApprovals: cr.min_approvals, state: nextState }, actor);
       return this.getChangeRequest(id);
     });
+    if (out?.__expired) {
+      throw new Error(`Change request ${id} is expired (expired at ${out.expiresAt}), cannot approve`);
+    }
+    return out;
   }
 
   rejectChangeRequest(id, { approver, reason }) {
     const actor = requireId(approver, 'approver');
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('Rejection requires a non-empty reason');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const cr = this.db.prepare('SELECT * FROM fleet_change_requests WHERE id=?').get(id);
       if (!cr) throw new Error(`Unknown change request: ${id}`);
       if (cr.state !== 'pending') throw new Error(`Change request ${id} is ${cr.state}, cannot reject`);
@@ -1101,10 +1356,21 @@ export class FleetRegistry {
     }
     const desiredArchiveDigest = optionalDigest(input.desiredArchiveDigest);
     const publicKeyPem = input.publicKeyPem ?? null;
+    const encryptionPublicKeyPem = validateEncryptionPublicKeyPem(input.encryptionPublicKeyPem);
     const autoPause = input.autoPauseOnUnhealthy ? 1 : 0;
     const requireApproval = input.requireApproval ? 1 : 0;
     const minApprovals = Math.max(1, Number(input.minApprovals ?? 1));
     const maintenanceWindow = input.maintenanceWindow ? validateMaintenanceWindow(input.maintenanceWindow) : null;
+    const suppressionWindows = input.suppressionWindows !== undefined && input.suppressionWindows !== null
+      ? (() => {
+        if (!Array.isArray(input.suppressionWindows)) throw new Error('suppressionWindows must be an array');
+        return input.suppressionWindows.map(w => validateSuppressionWindow(w));
+      })()
+      : null;
+    const autoTrackChannel = input.autoTrackChannel !== undefined ? (input.autoTrackChannel ? 1 : 0) : null;
+    const businessGate = input.businessGate !== undefined && input.businessGate !== null
+      ? validateBusinessGate(input.businessGate)
+      : null;
     const componentsJson = input.components ? JSON.stringify(input.components) : null;
     const desiredOverlayDigest = optionalDigest(input.desiredOverlayDigest);
     const desiredOverlayConfigDigest = optionalDigest(input.desiredOverlayConfigDigest);
@@ -1112,7 +1378,7 @@ export class FleetRegistry {
       ? Math.max(0, Number(input.heartbeatTimeoutSeconds))
       : null;
 
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const existing = this.db.prepare('SELECT customer, stage FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (existing && (existing.customer !== customer || existing.stage !== stage)) {
         throw new Error(`Cannot change immutable identity (customer/stage) for existing installation ${installationId}`);
@@ -1120,9 +1386,10 @@ export class FleetRegistry {
       this.db.prepare(`
         INSERT INTO fleet_installations (
           installation_id, customer, stage, channel, desired_solution, desired_solution_version, desired_archive_digest,
-          auto_pause_on_unhealthy, require_approval, min_approvals, maintenance_window_json, components_json,
-          desired_overlay_digest, desired_overlay_config_digest, heartbeat_timeout_seconds, public_key_pem
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          auto_pause_on_unhealthy, require_approval, min_approvals, maintenance_window_json, suppression_windows_json,
+          auto_track_channel, business_gate_json, components_json,
+          desired_overlay_digest, desired_overlay_config_digest, heartbeat_timeout_seconds, public_key_pem, encryption_public_key_pem
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(installation_id) DO UPDATE SET
           channel = excluded.channel,
           desired_solution = excluded.desired_solution,
@@ -1132,14 +1399,22 @@ export class FleetRegistry {
           require_approval = excluded.require_approval,
           min_approvals = excluded.min_approvals,
           maintenance_window_json = COALESCE(excluded.maintenance_window_json, fleet_installations.maintenance_window_json),
+          suppression_windows_json = COALESCE(excluded.suppression_windows_json, fleet_installations.suppression_windows_json),
+          auto_track_channel = CASE WHEN ? IS NOT NULL THEN excluded.auto_track_channel ELSE fleet_installations.auto_track_channel END,
+          business_gate_json = COALESCE(excluded.business_gate_json, fleet_installations.business_gate_json),
           components_json = COALESCE(excluded.components_json, fleet_installations.components_json),
           desired_overlay_digest = COALESCE(excluded.desired_overlay_digest, fleet_installations.desired_overlay_digest),
           desired_overlay_config_digest = COALESCE(excluded.desired_overlay_config_digest, fleet_installations.desired_overlay_config_digest),
           heartbeat_timeout_seconds = COALESCE(excluded.heartbeat_timeout_seconds, fleet_installations.heartbeat_timeout_seconds),
           public_key_pem = COALESCE(excluded.public_key_pem, fleet_installations.public_key_pem),
+          encryption_public_key_pem = COALESCE(excluded.encryption_public_key_pem, fleet_installations.encryption_public_key_pem),
           failed_target_digest = CASE
             WHEN excluded.desired_archive_digest IS NOT fleet_installations.desired_archive_digest THEN NULL
             ELSE fleet_installations.failed_target_digest
+          END,
+          cleared_failed_target_digest = CASE
+            WHEN excluded.desired_archive_digest IS NOT fleet_installations.desired_archive_digest THEN NULL
+            ELSE fleet_installations.cleared_failed_target_digest
           END,
           updated_at = CURRENT_TIMESTAMP
       `).run(
@@ -1154,11 +1429,16 @@ export class FleetRegistry {
         requireApproval,
         minApprovals,
         maintenanceWindow ? JSON.stringify(maintenanceWindow) : null,
+        suppressionWindows ? JSON.stringify(suppressionWindows) : null,
+        autoTrackChannel ?? 0,
+        businessGate ? JSON.stringify(businessGate) : null,
         componentsJson,
         desiredOverlayDigest,
         desiredOverlayConfigDigest,
         heartbeatTimeoutSeconds,
         publicKeyPem,
+        encryptionPublicKeyPem,
+        autoTrackChannel,
       );
 
       this._emitEvent(installationId, 'registered', {
@@ -1171,9 +1451,784 @@ export class FleetRegistry {
         autoPauseOnUnhealthy: Boolean(autoPause),
         requireApproval: Boolean(requireApproval),
         minApprovals,
+        ...(autoTrackChannel !== null ? { autoTrackChannel: Boolean(autoTrackChannel) } : {}),
       }, input.actor ?? 'operator');
 
       return this.statusOne(installationId);
+    });
+  }
+
+  // --- Multi-Entity per Environment + Config Overrides + Secret Vault ---
+
+  _resolveSecretDigestsForRefs(installationId, entityId, secretRefs, { strict = false } = {}) {
+    const normalized = Array.isArray(secretRefs) ? secretRefs : [];
+    const resolvedRefs = [];
+    const secretDigests = {};
+    if (normalized.length === 0) {
+      return { resolvedRefs, secretDigests };
+    }
+    const secretStmt = this.db.prepare(
+      'SELECT current_version, deleted_at FROM fleet_secrets WHERE installation_id=? AND entity_id=? AND secret_name=?',
+    );
+    const verStmt = this.db.prepare(
+      'SELECT version, plaintext_sha256 FROM fleet_secret_versions WHERE installation_id=? AND entity_id=? AND secret_name=? AND version=?',
+    );
+    for (const ref of normalized) {
+      const secretRow = secretStmt.get(installationId, entityId, ref.name);
+      if (!secretRow || secretRow.deleted_at) {
+        if (strict) {
+          throw new SecretVaultError(
+            `Unknown or deleted secret ${ref.name} for installation ${installationId} entity ${entityId}`,
+            { code: 'secret_not_found', statusCode: 404 },
+          );
+        }
+        resolvedRefs.push({ ...ref });
+        continue;
+      }
+      const targetVersion = ref.version ?? secretRow.current_version;
+      const verRow = verStmt.get(installationId, entityId, ref.name, targetVersion);
+      if (!verRow) {
+        if (strict) {
+          throw new SecretVaultError(
+            `Unknown version ${targetVersion} for secret ${ref.name} on installation ${installationId} entity ${entityId}`,
+            { code: 'secret_version_not_found', statusCode: 404 },
+          );
+        }
+        resolvedRefs.push({ ...ref, version: targetVersion });
+        continue;
+      }
+      resolvedRefs.push({
+        name: ref.name,
+        version: verRow.version,
+        ...(ref.envVar ? { envVar: ref.envVar } : {}),
+        ...(ref.mountPath ? { mountPath: ref.mountPath } : {}),
+      });
+      secretDigests[ref.name] = verRow.plaintext_sha256;
+    }
+    return { resolvedRefs, secretDigests };
+  }
+
+  _formatEntityRow(row) {
+    if (!row) return null;
+    const configOverrides = row.config_overrides_json ? JSON.parse(row.config_overrides_json) : null;
+    const rawSecretRefs = row.secret_refs_json ? JSON.parse(row.secret_refs_json) : [];
+    const { resolvedRefs, secretDigests } = this._resolveSecretDigestsForRefs(
+      row.installation_id,
+      row.entity_id,
+      rawSecretRefs,
+      { strict: false },
+    );
+    const effectiveConfigDigest = row.effective_config_digest
+      ?? computeEffectiveConfigDigest({
+        configOverrides,
+        configDigest: row.config_digest ?? null,
+        secretDigests,
+      });
+    return {
+      installationId: row.installation_id,
+      entityId: row.entity_id,
+      product: row.product,
+      kind: row.kind ?? 'solution',
+      channel: row.channel,
+      desiredVersion: row.desired_version ?? null,
+      desiredDigest: row.desired_digest ?? null,
+      configOverrides,
+      configOverridesJson: row.config_overrides_json ?? null,
+      configDigest: row.config_digest ?? null,
+      secretRefs: resolvedRefs,
+      secretDigests,
+      effectiveConfigDigest,
+      autoTrackChannel: Boolean(row.auto_track_channel),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  putSecret(installationId, entityId, { name, value, description = null, actor = 'operator', vaultKek = null } = {}) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    const secretName = requireSecretName(name);
+    if (typeof value !== 'string') {
+      throw new SecretVaultError('Secret value must be a string', { code: 'invalid_secret_value', statusCode: 400 });
+    }
+    const kek = vaultKek ?? this.vaultKek;
+    if (!kek) {
+      throw new SecretVaultError('Vault KEK is not configured (set APOLLO_VAULT_KEK)', {
+        code: 'vault_kek_required',
+        statusCode: 400,
+      });
+    }
+    const desc = typeof description === 'string' && description.trim() ? description.trim() : null;
+    return this._transaction(() => {
+      const inst = this.db.prepare('SELECT 1 FROM fleet_installations WHERE installation_id=?').get(installationId);
+      if (!inst) throw new Error(`Unknown installation: ${installationId}`);
+      const ent = this.db.prepare('SELECT 1 FROM fleet_entities WHERE installation_id=? AND entity_id=?').get(installationId, entityId);
+      if (!ent) throw new Error(`Unknown entity ${entityId} for installation ${installationId}`);
+
+      const existing = this.db.prepare(
+        'SELECT current_version FROM fleet_secrets WHERE installation_id=? AND entity_id=? AND secret_name=?',
+      ).get(installationId, entityId, secretName);
+      const nextVersion = existing ? Number(existing.current_version) + 1 : 1;
+      const encrypted = encryptSecretAtRest({
+        installationId,
+        entityId,
+        secretName,
+        version: nextVersion,
+        plaintext: value,
+        vaultKek: kek,
+      });
+      this.db.prepare(`
+        INSERT INTO fleet_secrets (installation_id, entity_id, secret_name, current_version, description, deleted_at)
+        VALUES (?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(installation_id, entity_id, secret_name) DO UPDATE SET
+          current_version = excluded.current_version,
+          description = COALESCE(excluded.description, fleet_secrets.description),
+          deleted_at = NULL,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(installationId, entityId, secretName, nextVersion, desc);
+      this.db.prepare(`
+        INSERT INTO fleet_secret_versions (
+          installation_id, entity_id, secret_name, version, format, salt, iv, auth_tag, ciphertext, plaintext_sha256, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        installationId,
+        entityId,
+        secretName,
+        nextVersion,
+        encrypted.format,
+        encrypted.salt,
+        encrypted.iv,
+        encrypted.authTag,
+        encrypted.ciphertext,
+        encrypted.plaintextSha256,
+        actor,
+      );
+      this._emitEvent(installationId, 'secret_version_created', {
+        entityId,
+        secretName,
+        version: nextVersion,
+        digest: encrypted.plaintextSha256,
+      }, actor);
+      return {
+        installationId,
+        entityId,
+        name: secretName,
+        version: nextVersion,
+        digest: encrypted.plaintextSha256,
+        description: desc,
+        createdBy: actor,
+      };
+    });
+  }
+
+  listSecrets(installationId, { entityId = null, includeDeleted = false } = {}) {
+    requireId(installationId, 'installationId');
+    const exists = this.db.prepare('SELECT 1 FROM fleet_installations WHERE installation_id=?').get(installationId);
+    if (!exists) throw new Error(`Unknown installation: ${installationId}`);
+    const clauses = ['installation_id = ?'];
+    const params = [installationId];
+    if (entityId) {
+      clauses.push('entity_id = ?');
+      params.push(requireId(entityId, 'entityId'));
+    }
+    if (!includeDeleted) {
+      clauses.push('deleted_at IS NULL');
+    }
+    const rows = this.db.prepare(
+      `SELECT installation_id, entity_id, secret_name, current_version, description, created_at, updated_at, deleted_at
+       FROM fleet_secrets WHERE ${clauses.join(' AND ')} ORDER BY entity_id, secret_name`,
+    ).all(...params);
+    const verStmt = this.db.prepare(
+      `SELECT version, plaintext_sha256, created_by, created_at
+       FROM fleet_secret_versions WHERE installation_id=? AND entity_id=? AND secret_name=? ORDER BY version ASC`,
+    );
+    return rows.map(row => {
+      const versions = verStmt.all(row.installation_id, row.entity_id, row.secret_name).map(v => ({
+        version: v.version,
+        digest: v.plaintext_sha256,
+        createdBy: v.created_by,
+        createdAt: v.created_at,
+      }));
+      const latest = versions.find(v => v.version === row.current_version) ?? versions[versions.length - 1] ?? null;
+      return {
+        installationId: row.installation_id,
+        entityId: row.entity_id,
+        name: row.secret_name,
+        currentVersion: row.current_version,
+        digest: latest?.digest ?? null,
+        description: row.description ?? null,
+        deleted: Boolean(row.deleted_at),
+        deletedAt: row.deleted_at ?? null,
+        versions,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    });
+  }
+
+  deleteSecret(installationId, entityId, secretName, { actor = 'operator' } = {}) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    const name = requireSecretName(secretName);
+    return this._transaction(() => {
+      const res = this.db.prepare(`
+        UPDATE fleet_secrets SET deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+        WHERE installation_id=? AND entity_id=? AND secret_name=? AND deleted_at IS NULL
+      `).run(installationId, entityId, name);
+      if (!res.changes) {
+        throw new SecretVaultError(
+          `Unknown secret ${name} for installation ${installationId} entity ${entityId}`,
+          { code: 'secret_not_found', statusCode: 404 },
+        );
+      }
+      this._emitEvent(installationId, 'secret_deleted', { entityId, secretName: name }, actor);
+      return { installationId, entityId, name, deleted: true };
+    });
+  }
+
+  checkEntityConfigGate(installationId, entityId, {
+    effectiveConfigDigest = null,
+    configDigest = null,
+    product = null,
+    channel = null,
+    migrationMode = 'online',
+    now = this.nowFn(),
+    bypassWindow = false,
+    bypassApproval = false,
+  } = {}) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    const entry = this.statusOne(installationId);
+    const entity = this.getEntity(installationId, entityId);
+    if (entry.paused) {
+      throw new Error(`Config update blocked: installation ${installationId} is paused (${entry.pauseReason})`);
+    }
+    const target = freezeTargetFromEntry(entry, {
+      product: product ?? entity?.product ?? entry.desired.solution,
+      channel: channel ?? entity?.channel ?? entry.channel,
+    });
+    const activeFreezes = this.listFreezes();
+    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, target, now));
+    if (hitFreeze) {
+      throw new Error(`Config update blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
+    }
+    if (entry.maintenanceWindow && !bypassWindow) {
+      const mustCheckWindow = entry.maintenanceWindow.enforceForAll || migrationMode === 'maintenance';
+      if (mustCheckWindow && !isWithinMaintenanceWindow(entry.maintenanceWindow, now)) {
+        throw new Error(`Config update blocked: outside maintenance window for installation ${installationId}`);
+      }
+    }
+    if (Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0 && !bypassWindow) {
+      const hitSup = entry.suppressionWindows.find(sw =>
+        (sw.enforceForAll !== false || migrationMode === 'maintenance') && isWithinSuppressionWindow(sw, now),
+      );
+      if (hitSup) {
+        throw new Error(`Config update blocked: within suppression window for installation ${installationId}${hitSup.reason ? ` (${hitSup.reason})` : ''}`);
+      }
+    }
+    const targetDigest = effectiveConfigDigest ?? configDigest ?? entity?.effectiveConfigDigest ?? entity?.configDigest ?? null;
+    if (entry.requireApproval && !bypassApproval && targetDigest) {
+      const approvedCr = this.db.prepare(
+        "SELECT id FROM fleet_change_requests WHERE installation_id=? AND (archive_digest=? OR plan_digest=?) AND state='approved' ORDER BY updated_at DESC LIMIT 1",
+      ).get(installationId, targetDigest, targetDigest);
+      if (!approvedCr) {
+        throw new Error(
+          `Config update blocked: installation ${installationId} entity ${entityId} requires an approved change request for effectiveConfigDigest ${targetDigest}`,
+        );
+      }
+    }
+    return {
+      allowed: true,
+      installationId,
+      entityId,
+      effectiveConfigDigest: targetDigest,
+    };
+  }
+
+  upsertEntity(installationId, input, {
+    actor = 'operator',
+    enforceGates = false,
+    now = this.nowFn(),
+    bypassWindow = false,
+    bypassApproval = false,
+  } = {}) {
+    requireId(installationId, 'installationId');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('Entity payload must be a JSON object');
+    }
+    const product = requireId(input.product, 'product');
+    const entityId = requireId(input.entityId ?? input.id ?? product, 'entityId');
+    const kind = input.kind ?? 'solution';
+    if (!PRODUCT_KINDS.has(kind)) throw new Error(`Invalid entity kind: ${kind}`);
+    const desiredDigest = optionalDigest(input.desiredDigest, 'desiredDigest');
+    let configOverrides = null;
+    if (input.configOverrides !== undefined && input.configOverrides !== null) {
+      if (typeof input.configOverrides !== 'object' || Array.isArray(input.configOverrides)) {
+        throw new Error('configOverrides must be a JSON object or null');
+      }
+      configOverrides = input.configOverrides;
+    } else if (typeof input.configOverridesJson === 'string' && input.configOverridesJson.trim()) {
+      const parsed = JSON.parse(input.configOverridesJson);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('configOverridesJson must decode to a JSON object');
+      }
+      configOverrides = parsed;
+    }
+    const configOverridesJson = configOverrides !== null ? canonicalJson(configOverrides) : null;
+    const computedConfigDigest = configOverridesJson !== null
+      ? createHash('sha256').update(configOverridesJson, 'utf8').digest('hex')
+      : null;
+    const explicitConfigDigest = optionalDigest(input.configDigest, 'configDigest');
+    if (computedConfigDigest && explicitConfigDigest && computedConfigDigest !== explicitConfigDigest) {
+      throw new Error('configDigest does not match canonical SHA-256 of configOverrides');
+    }
+    const configDigest = computedConfigDigest ?? explicitConfigDigest;
+    const validatedSecretRefs = input.secretRefs !== undefined
+      ? validateSecretRefs(input.secretRefs)
+      : null;
+    const autoTrackChannel = Boolean(input.autoTrackChannel);
+
+    return this._transaction(() => {
+      const inst = this.db.prepare('SELECT channel FROM fleet_installations WHERE installation_id=?').get(installationId);
+      if (!inst) throw new Error(`Unknown installation: ${installationId}`);
+      const existingRow = this.db.prepare(
+        'SELECT secret_refs_json FROM fleet_entities WHERE installation_id=? AND entity_id=?',
+      ).get(installationId, entityId);
+      const channel = requireChannel(input.channel ?? inst.channel);
+      if (desiredDigest) {
+        const recall = this._getActiveRecall(desiredDigest);
+        if (recall) {
+          throw new Error(`Cannot set entity desiredDigest ${desiredDigest}: release is recalled (${recall.reason})`);
+        }
+      }
+      let desiredVersion = typeof input.desiredVersion === 'string' && input.desiredVersion.trim()
+        ? input.desiredVersion.trim()
+        : null;
+      if (!desiredVersion && desiredDigest) {
+        const rel = this.getRelease(desiredDigest);
+        desiredVersion = rel?.solutionVersion ?? null;
+      }
+      const rawRefsToResolve = validatedSecretRefs !== null
+        ? validatedSecretRefs
+        : (existingRow?.secret_refs_json ? JSON.parse(existingRow.secret_refs_json) : []);
+      const { resolvedRefs, secretDigests } = this._resolveSecretDigestsForRefs(
+        installationId,
+        entityId,
+        rawRefsToResolve,
+        { strict: validatedSecretRefs !== null },
+      );
+      const effectiveConfigDigest = computeEffectiveConfigDigest({
+        configOverrides,
+        configDigest,
+        secretDigests,
+      });
+      if (enforceGates) {
+        this.checkEntityConfigGate(installationId, entityId, {
+          effectiveConfigDigest,
+          configDigest,
+          product,
+          channel,
+          migrationMode: input.migrationMode ?? 'online',
+          now,
+          bypassWindow,
+          bypassApproval,
+        });
+      }
+      const secretRefsJson = resolvedRefs.length > 0 ? canonicalJson(resolvedRefs) : null;
+      this.db.prepare(`
+        INSERT INTO fleet_entities (
+          installation_id, entity_id, product, kind, channel, desired_version, desired_digest,
+          config_overrides_json, config_digest, secret_refs_json, effective_config_digest, auto_track_channel
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(installation_id, entity_id) DO UPDATE SET
+          product = excluded.product,
+          kind = excluded.kind,
+          channel = excluded.channel,
+          desired_version = excluded.desired_version,
+          desired_digest = excluded.desired_digest,
+          config_overrides_json = excluded.config_overrides_json,
+          config_digest = excluded.config_digest,
+          secret_refs_json = excluded.secret_refs_json,
+          effective_config_digest = excluded.effective_config_digest,
+          auto_track_channel = excluded.auto_track_channel,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(
+        installationId,
+        entityId,
+        product,
+        kind,
+        channel,
+        desiredVersion,
+        desiredDigest,
+        configOverridesJson,
+        configDigest,
+        secretRefsJson,
+        effectiveConfigDigest,
+        autoTrackChannel ? 1 : 0,
+      );
+      this._emitEvent(installationId, 'entity_upserted', {
+        entityId,
+        product,
+        kind,
+        channel,
+        desiredVersion,
+        desiredDigest,
+        configDigest,
+        secretRefNames: resolvedRefs.map(r => r.name),
+        effectiveConfigDigest,
+        autoTrackChannel,
+      }, actor);
+      return this.getEntity(installationId, entityId);
+    });
+  }
+
+  updateEntityConfig(installationId, entityId, input = {}, {
+    actor = 'operator',
+    enforceGates = true,
+    now = this.nowFn(),
+    bypassWindow = false,
+    bypassApproval = false,
+  } = {}) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('Config update payload must be a JSON object');
+    }
+    return this._transaction(() => {
+      const existing = this.getEntity(installationId, entityId);
+      if (!existing) {
+        throw new Error(`Unknown entity ${entityId} for installation ${installationId}`);
+      }
+      const nextConfigOverrides = input.configOverrides !== undefined
+        ? input.configOverrides
+        : (input.configOverridesJson !== undefined
+          ? (input.configOverridesJson ? JSON.parse(input.configOverridesJson) : null)
+          : existing.configOverrides);
+      if (nextConfigOverrides !== null && (typeof nextConfigOverrides !== 'object' || Array.isArray(nextConfigOverrides))) {
+        throw new Error('configOverrides must be a JSON object or null');
+      }
+      const nextConfigOverridesJson = nextConfigOverrides !== null ? canonicalJson(nextConfigOverrides) : null;
+      const computedConfigDigest = nextConfigOverridesJson !== null
+        ? createHash('sha256').update(nextConfigOverridesJson, 'utf8').digest('hex')
+        : null;
+      const explicitConfigDigest = optionalDigest(input.configDigest, 'configDigest');
+      if (computedConfigDigest && explicitConfigDigest && computedConfigDigest !== explicitConfigDigest) {
+        throw new Error('configDigest does not match canonical SHA-256 of configOverrides');
+      }
+      const nextConfigDigest = computedConfigDigest ?? explicitConfigDigest;
+      const rawNextSecretRefs = input.secretRefs !== undefined
+        ? validateSecretRefs(input.secretRefs)
+        : existing.secretRefs;
+      const { resolvedRefs, secretDigests } = this._resolveSecretDigestsForRefs(
+        installationId,
+        entityId,
+        rawNextSecretRefs,
+        { strict: true },
+      );
+      const effectiveConfigDigest = computeEffectiveConfigDigest({
+        configOverrides: nextConfigOverrides,
+        configDigest: nextConfigDigest,
+        secretDigests,
+      });
+      if (enforceGates) {
+        this.checkEntityConfigGate(installationId, entityId, {
+          effectiveConfigDigest,
+          configDigest: nextConfigDigest,
+          product: existing.product,
+          channel: existing.channel,
+          migrationMode: input.migrationMode ?? 'online',
+          now,
+          bypassWindow,
+          bypassApproval,
+        });
+      }
+      const secretRefsJson = resolvedRefs.length > 0 ? canonicalJson(resolvedRefs) : null;
+      this.db.prepare(`
+        UPDATE fleet_entities
+        SET config_overrides_json = ?,
+            config_digest = ?,
+            secret_refs_json = ?,
+            effective_config_digest = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE installation_id = ? AND entity_id = ?
+      `).run(
+        nextConfigOverridesJson,
+        nextConfigDigest,
+        secretRefsJson,
+        effectiveConfigDigest,
+        installationId,
+        entityId,
+      );
+      this._emitEvent(installationId, 'entity_config_updated', {
+        entityId,
+        product: existing.product,
+        previousEffectiveConfigDigest: existing.effectiveConfigDigest,
+        configDigest: nextConfigDigest,
+        secretRefNames: resolvedRefs.map(r => r.name),
+        effectiveConfigDigest,
+      }, actor);
+      return this.getEntity(installationId, entityId);
+    });
+  }
+
+  diffEntityConfig(installationId, entityId, proposed = {}) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    const existing = this.getEntity(installationId, entityId);
+    if (!existing) {
+      throw new Error(`Unknown entity ${entityId} for installation ${installationId}`);
+    }
+    const nextConfigOverrides = proposed.configOverrides !== undefined
+      ? proposed.configOverrides
+      : (proposed.configOverridesJson !== undefined
+        ? (proposed.configOverridesJson ? JSON.parse(proposed.configOverridesJson) : null)
+        : existing.configOverrides);
+    if (nextConfigOverrides !== null && (typeof nextConfigOverrides !== 'object' || Array.isArray(nextConfigOverrides))) {
+      throw new Error('configOverrides must be a JSON object or null');
+    }
+    const nextConfigDigest = nextConfigOverrides !== null
+      ? createHash('sha256').update(canonicalJson(nextConfigOverrides), 'utf8').digest('hex')
+      : optionalDigest(proposed.configDigest, 'configDigest');
+    const rawNextSecretRefs = proposed.secretRefs !== undefined
+      ? validateSecretRefs(proposed.secretRefs)
+      : existing.secretRefs;
+    const { resolvedRefs, secretDigests } = this._resolveSecretDigestsForRefs(
+      installationId,
+      entityId,
+      rawNextSecretRefs,
+      { strict: true },
+    );
+    const diff = diffEntityConfigAndSecrets({
+      current: {
+        configOverrides: existing.configOverrides,
+        configDigest: existing.configDigest,
+        secretRefs: existing.secretRefs,
+        secretDigests: existing.secretDigests,
+      },
+      proposed: {
+        configOverrides: nextConfigOverrides,
+        configDigest: nextConfigDigest,
+        secretRefs: resolvedRefs,
+        secretDigests,
+      },
+    });
+    return {
+      installationId,
+      entityId,
+      product: existing.product,
+      ...diff,
+    };
+  }
+
+  resolveSecretsForSpoke({
+    installationId,
+    entityId = null,
+    secretRefs = null,
+    recipientId = null,
+    recipientPublicKeyPem = null,
+    spokeSecretKek = null,
+    vaultKek = null,
+    now = this.nowFn(),
+  } = {}) {
+    requireId(installationId, 'installationId');
+    const inst = this.db.prepare(
+      'SELECT installation_id, encryption_public_key_pem FROM fleet_installations WHERE installation_id=?',
+    ).get(installationId);
+    if (!inst) throw new Error(`Unknown installation: ${installationId}`);
+
+    let resolvedEntityId = entityId ? requireId(entityId, 'entityId') : null;
+    let entityRow = null;
+    if (resolvedEntityId) {
+      entityRow = this.db.prepare(
+        'SELECT * FROM fleet_entities WHERE installation_id=? AND entity_id=?',
+      ).get(installationId, resolvedEntityId);
+      if (!entityRow) {
+        throw new SecretVaultError(
+          `Entity ${resolvedEntityId} is not authorized for installation ${installationId}`,
+          { code: 'secret_forbidden', statusCode: 403 },
+        );
+      }
+    } else {
+      const entities = this.db.prepare(
+        'SELECT * FROM fleet_entities WHERE installation_id=? ORDER BY entity_id',
+      ).all(installationId);
+      if (entities.length === 0) {
+        throw new SecretVaultError(
+          `No entity secret bindings found for installation ${installationId}`,
+          { code: 'secret_forbidden', statusCode: 403 },
+        );
+      }
+      if (entities.length > 1) {
+        throw new SecretVaultError(
+          `entityId is required when installation ${installationId} has multiple entities`,
+          { code: 'entity_id_required', statusCode: 400 },
+        );
+      }
+      entityRow = entities[0];
+      resolvedEntityId = entityRow.entity_id;
+    }
+
+    const boundRefs = entityRow.secret_refs_json ? JSON.parse(entityRow.secret_refs_json) : [];
+    const boundByName = new Map(boundRefs.map(r => [r.name, r]));
+    let refsToResolve;
+    if (secretRefs !== null && secretRefs !== undefined) {
+      const requested = validateSecretRefs(secretRefs);
+      refsToResolve = [];
+      for (const reqRef of requested) {
+        const bound = boundByName.get(reqRef.name);
+        if (!bound) {
+          throw new SecretVaultError(
+            `Secret ${reqRef.name} is not bound to installation ${installationId} entity ${resolvedEntityId}`,
+            { code: 'secret_forbidden', statusCode: 403 },
+          );
+        }
+        if (bound.version !== null && bound.version !== undefined && reqRef.version !== null && reqRef.version !== undefined && reqRef.version !== bound.version) {
+          throw new SecretVaultError(
+            `Secret ${reqRef.name} version ${reqRef.version} does not match bound version ${bound.version}`,
+            { code: 'secret_forbidden', statusCode: 403 },
+          );
+        }
+        refsToResolve.push({
+          name: bound.name,
+          version: reqRef.version ?? bound.version ?? null,
+          ...(bound.envVar ? { envVar: bound.envVar } : {}),
+          ...(bound.mountPath ? { mountPath: bound.mountPath } : {}),
+        });
+      }
+    } else {
+      refsToResolve = boundRefs;
+    }
+
+    const reqPubKey = validateEncryptionPublicKeyPem(recipientPublicKeyPem);
+    const registeredPubKey = inst.encryption_public_key_pem ?? null;
+    if (registeredPubKey && reqPubKey && registeredPubKey.trim() !== reqPubKey.trim()) {
+      throw new SecretVaultError(
+        'Provided recipientPublicKeyPem does not match registered installation encryption key',
+        { code: 'recipient_key_mismatch', statusCode: 403 },
+      );
+    }
+    const effectivePubKey = registeredPubKey ?? reqPubKey ?? null;
+    const effectiveSpokeKek = effectivePubKey ? null : (spokeSecretKek ?? this.spokeSecretKek ?? null);
+    if (!effectivePubKey && !effectiveSpokeKek) {
+      throw new SecretVaultError(
+        'Secret resolution requires a recipient X25519 public key or configured spokeSecretKek',
+        { code: 'recipient_key_required', statusCode: 400 },
+      );
+    }
+
+    const kek = vaultKek ?? this.vaultKek;
+    if (!kek) {
+      throw new SecretVaultError('Vault KEK is not configured (set APOLLO_VAULT_KEK)', {
+        code: 'vault_kek_required',
+        statusCode: 500,
+      });
+    }
+
+    const decryptedSecrets = [];
+    const secretDigests = {};
+    for (const ref of refsToResolve) {
+      const secretRow = this.db.prepare(
+        'SELECT current_version, deleted_at FROM fleet_secrets WHERE installation_id=? AND entity_id=? AND secret_name=?',
+      ).get(installationId, resolvedEntityId, ref.name);
+      if (!secretRow || secretRow.deleted_at) {
+        throw new SecretVaultError(
+          `Bound secret ${ref.name} is missing or deleted`,
+          { code: 'secret_forbidden', statusCode: 403 },
+        );
+      }
+      const version = ref.version ?? secretRow.current_version;
+      const verRow = this.db.prepare(
+        'SELECT * FROM fleet_secret_versions WHERE installation_id=? AND entity_id=? AND secret_name=? AND version=?',
+      ).get(installationId, resolvedEntityId, ref.name, version);
+      if (!verRow) {
+        throw new SecretVaultError(
+          `Bound secret ${ref.name} version ${version} not found`,
+          { code: 'secret_forbidden', statusCode: 403 },
+        );
+      }
+      const dec = decryptSecretAtRest({
+        installationId,
+        entityId: resolvedEntityId,
+        secretName: ref.name,
+        version,
+        record: verRow,
+        vaultKek: kek,
+      });
+      secretDigests[ref.name] = verRow.plaintext_sha256;
+      decryptedSecrets.push({
+        name: ref.name,
+        version,
+        digest: verRow.plaintext_sha256,
+        value: dec.plaintext,
+        ...(ref.envVar ? { envVar: ref.envVar } : {}),
+        ...(ref.mountPath ? { mountPath: ref.mountPath } : {}),
+      });
+    }
+
+    const envelope = sealSecretEnvelope({
+      installationId,
+      entityId: resolvedEntityId,
+      secrets: decryptedSecrets,
+      recipientId: recipientId ?? installationId,
+      recipientPublicKeyPem: effectivePubKey,
+      kek: effectiveSpokeKek,
+      now,
+    });
+    const configOverrides = entityRow.config_overrides_json ? JSON.parse(entityRow.config_overrides_json) : null;
+    const effectiveConfigDigest = entityRow.effective_config_digest ?? computeEffectiveConfigDigest({
+      configOverrides,
+      configDigest: entityRow.config_digest ?? null,
+      secretDigests,
+    });
+
+    this._transaction(() => {
+      this._emitEvent(installationId, 'secrets_resolved', {
+        entityId: resolvedEntityId,
+        secretNames: decryptedSecrets.map(s => s.name),
+        count: decryptedSecrets.length,
+        algorithm: envelope.recipient.algorithm,
+        effectiveConfigDigest,
+      }, 'spoke');
+    });
+
+    return {
+      format: SECRET_ENVELOPE_FORMAT,
+      installationId,
+      entityId: resolvedEntityId,
+      effectiveConfigDigest,
+      secretDigests,
+      envelope,
+    };
+  }
+
+  getEntity(installationId, entityId) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    const row = this.db.prepare(
+      'SELECT * FROM fleet_entities WHERE installation_id=? AND entity_id=?',
+    ).get(installationId, entityId);
+    return this._formatEntityRow(row);
+  }
+
+  listEntities(installationId) {
+    requireId(installationId, 'installationId');
+    const exists = this.db.prepare('SELECT 1 FROM fleet_installations WHERE installation_id=?').get(installationId);
+    if (!exists) throw new Error(`Unknown installation: ${installationId}`);
+    return this.db.prepare(
+      'SELECT * FROM fleet_entities WHERE installation_id=? ORDER BY entity_id',
+    ).all(installationId).map(r => this._formatEntityRow(r));
+  }
+
+  deleteEntity(installationId, entityId, { actor = 'operator' } = {}) {
+    requireId(installationId, 'installationId');
+    requireId(entityId, 'entityId');
+    return this._transaction(() => {
+      const res = this.db.prepare(
+        'DELETE FROM fleet_entities WHERE installation_id=? AND entity_id=?',
+      ).run(installationId, entityId);
+      if (!res.changes) throw new Error(`Unknown entity ${entityId} for installation ${installationId}`);
+      this._emitEvent(installationId, 'entity_deleted', { entityId }, actor);
+      return { installationId, entityId, deleted: true };
     });
   }
 
@@ -1192,7 +2247,7 @@ export class FleetRegistry {
 
   rotateSpokeKey(installationId, { nextPublicKeyPem = null, promote = false, actor = 'admin' } = {}) {
     requireId(installationId, 'installationId');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const inst = this.db.prepare('SELECT public_key_pem, secondary_public_key_pem FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!inst) throw new Error(`Unknown installation: ${installationId}`);
       if (promote) {
@@ -1218,7 +2273,7 @@ export class FleetRegistry {
   }
 
   acquireReconcilerLease(hubId, leaseTtlMs, nowMs) {
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const existing = this.db.prepare("SELECT holder_id, expires_at_ms FROM fleet_hub_leases WHERE lease_key='reconciler'").get();
       if (existing && existing.holder_id !== hubId && existing.expires_at_ms > nowMs) {
         return false;
@@ -1250,7 +2305,7 @@ export class FleetRegistry {
     }
     const desiredArchiveDigest = optionalDigest(input.desiredArchiveDigest);
     const expectedCandidateDigest = extractExpectedCandidateDigest(input);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const existing = this.db.prepare('SELECT installation_id FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!existing) throw new Error(`Unknown installation: ${installationId}`);
       if (desiredArchiveDigest) {
@@ -1265,7 +2320,7 @@ export class FleetRegistry {
       }
       this.db.prepare(`
         UPDATE fleet_installations
-        SET desired_solution_version = ?, desired_archive_digest = ?, failed_target_digest = NULL, updated_at = CURRENT_TIMESTAMP
+        SET desired_solution_version = ?, desired_archive_digest = ?, failed_target_digest = NULL, cleared_failed_target_digest = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(input.desiredSolutionVersion.trim(), desiredArchiveDigest, installationId);
       this._emitEvent(
@@ -1312,7 +2367,7 @@ export class FleetRegistry {
   }
 
   pruneReports({ installationId = null, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs, nowMs = this.nowFn().getTime() } = {}) {
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const ids = installationId
         ? [requireId(installationId, 'installationId')]
         : this.db.prepare('SELECT installation_id FROM fleet_installations').all().map(r => r.installation_id);
@@ -1353,7 +2408,7 @@ export class FleetRegistry {
 
   ingestReport(rawReport, { requireSignature = false, nowMs = undefined, maxClockSkewMs = 5 * 60 * 1000 } = {}) {
     const report = validateFleetReport(rawReport);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const inst = this.db.prepare('SELECT * FROM fleet_installations WHERE installation_id=?').get(report.installationId);
       if (!inst) throw new Error(`Unregistered installation: ${report.installationId}`);
       if (inst.customer !== report.customer) {
@@ -1445,10 +2500,12 @@ export class FleetRegistry {
       const healthChecksJson = report.health?.checks && typeof report.health.checks === 'object'
         ? JSON.stringify(report.health.checks)
         : null;
+      const healthMetrics = validateHealthMetrics(report.health?.metrics);
+      const healthMetricsJson = healthMetrics ? JSON.stringify(healthMetrics) : null;
       this.db.prepare(`
         INSERT INTO fleet_reports (
-          id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json, report_digest, signature_valid
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, installation_id, reported_at, reported_at_ms, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json, health_metrics_json, report_digest, signature_valid
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         report.installationId,
@@ -1459,9 +2516,74 @@ export class FleetRegistry {
         normalizedLastVerifiedAt,
         report.blockedReason ?? null,
         healthChecksJson,
+        healthMetricsJson,
         digest,
         signatureValid,
       );
+      if (healthMetrics && report.actual?.archiveDigest) {
+        const existingRoll = this.db.prepare(
+          'SELECT * FROM fleet_digest_metrics WHERE installation_id=? AND archive_digest=?',
+        ).get(report.installationId, report.actual.archiveDigest);
+        const merged = mergeRollingDigestMetrics(existingRoll, healthMetrics, normalizedReportedAt);
+        this.db.prepare(`
+          INSERT INTO fleet_digest_metrics (
+            installation_id, archive_digest, sample_count,
+            error_rate_sum, error_rate_max, error_rate_count,
+            latency_p95_sum, latency_p95_max, latency_p95_count,
+            latency_p99_sum, latency_p99_max, latency_p99_count,
+            throughput_rps_sum, throughput_rps_count,
+            memory_mb_sum, memory_mb_max, memory_mb_count,
+            cpu_pct_sum, cpu_pct_max, cpu_pct_count,
+            latest_metrics_json, first_reported_at, last_reported_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(installation_id, archive_digest) DO UPDATE SET
+            sample_count = excluded.sample_count,
+            error_rate_sum = excluded.error_rate_sum,
+            error_rate_max = excluded.error_rate_max,
+            error_rate_count = excluded.error_rate_count,
+            latency_p95_sum = excluded.latency_p95_sum,
+            latency_p95_max = excluded.latency_p95_max,
+            latency_p95_count = excluded.latency_p95_count,
+            latency_p99_sum = excluded.latency_p99_sum,
+            latency_p99_max = excluded.latency_p99_max,
+            latency_p99_count = excluded.latency_p99_count,
+            throughput_rps_sum = excluded.throughput_rps_sum,
+            throughput_rps_count = excluded.throughput_rps_count,
+            memory_mb_sum = excluded.memory_mb_sum,
+            memory_mb_max = excluded.memory_mb_max,
+            memory_mb_count = excluded.memory_mb_count,
+            cpu_pct_sum = excluded.cpu_pct_sum,
+            cpu_pct_max = excluded.cpu_pct_max,
+            cpu_pct_count = excluded.cpu_pct_count,
+            latest_metrics_json = excluded.latest_metrics_json,
+            last_reported_at = excluded.last_reported_at,
+            updated_at = CURRENT_TIMESTAMP
+        `).run(
+          report.installationId,
+          report.actual.archiveDigest,
+          merged.sample_count,
+          merged.error_rate_sum,
+          merged.error_rate_max,
+          merged.error_rate_count,
+          merged.latency_p95_sum,
+          merged.latency_p95_max,
+          merged.latency_p95_count,
+          merged.latency_p99_sum,
+          merged.latency_p99_max,
+          merged.latency_p99_count,
+          merged.throughput_rps_sum,
+          merged.throughput_rps_count,
+          merged.memory_mb_sum,
+          merged.memory_mb_max,
+          merged.memory_mb_count,
+          merged.cpu_pct_sum,
+          merged.cpu_pct_max,
+          merged.cpu_pct_count,
+          merged.latest_metrics_json,
+          merged.first_reported_at,
+          merged.last_reported_at,
+        );
+      }
       let auditRecorded = false;
       if (shouldAudit) {
         this._emitEvent(
@@ -1502,8 +2624,21 @@ export class FleetRegistry {
       }
 
       const blockedStr = report.blockedReason ?? '';
-      const isRollbackCircuitBreak = /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
+      const rawReportedGen = report.health?.checks?._resumeGeneration;
+      const reportedGen = Number.isInteger(rawReportedGen) && rawReportedGen >= 0 ? rawReportedGen : null;
+      const isFoundryRecoveryHold = /^foundry_recovery_hold:/.test(blockedStr);
+      const isStalePreResumeFailure = Boolean(
+        !isFoundryRecoveryHold &&
+        reportedGen !== null &&
+        reportedGen < Number(inst.resume_generation ?? 0) &&
+        !inst.failed_target_digest &&
+        inst.cleared_failed_target_digest &&
+        inst.cleared_failed_target_digest === inst.desired_archive_digest,
+      );
+      const isRollbackCircuitBreak = !isStalePreResumeFailure &&
+        /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
+        !isStalePreResumeFailure &&
         inst.desired_archive_digest &&
         report.actual.archiveDigest !== inst.desired_archive_digest &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
@@ -1530,6 +2665,7 @@ export class FleetRegistry {
             last_heartbeat_at_ms = ?,
             last_audit_event_at_ms = COALESCE(?, last_audit_event_at_ms),
             failed_target_digest = ?,
+            cleared_failed_target_digest = CASE WHEN ? IS NOT NULL THEN NULL ELSE cleared_failed_target_digest END,
             updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(
@@ -1540,13 +2676,18 @@ export class FleetRegistry {
         reportedAtMs,
         auditRecorded ? reportedAtMs : null,
         nextFailedTargetDigest,
+        isFailedDesiredTarget ? nextFailedTargetDigest : null,
         report.installationId,
       );
 
       this._pruneInstallationReports(report.installationId, refNowMs);
 
       let autoPaused = false;
-      if (!inst.paused && (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))) {
+      if (
+        !isStalePreResumeFailure &&
+        !inst.paused &&
+        (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))
+      ) {
         const autoReason = isRollbackCircuitBreak && !inst.auto_pause_on_unhealthy
           ? `circuit_breaker: ${blockedStr}`
           : `auto_paused: ${report.blockedReason ?? `health=${report.health.status}`}`;
@@ -1561,15 +2702,15 @@ export class FleetRegistry {
     });
   }
 
-  pause(installationId, reason) {
+  pause(installationId, reason, { actor = 'operator' } = {}) {
     requireId(installationId, 'installationId');
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('Pause requires a non-empty reason');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare(`
         UPDATE fleet_installations SET paused=1, pause_reason=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
       `).run(reason.trim(), installationId);
       if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
-      this._emitEvent(installationId, 'paused', { reason: reason.trim() }, 'operator');
+      this._emitEvent(installationId, 'paused', { reason: reason.trim() }, actor);
       return this.statusOne(installationId);
     });
   }
@@ -1580,9 +2721,20 @@ export class FleetRegistry {
     return event && { ...event, detail: JSON.parse(event.detail) };
   }
 
+  hasAuthorizedPreparedDigest(installationId, digest) {
+    const row = this.db.prepare(`
+      SELECT 1 FROM fleet_events
+      WHERE installation_id=?
+        AND kind IN ('prepared_recovery_authorized', 'prepared_forward_authorized', 'prepared_recovery_unlock_authorized')
+        AND (json_extract(detail, '$.digest')=? OR json_extract(detail, '$.successor.previousDigest')=?)
+      LIMIT 1
+    `).get(installationId, digest, digest);
+    return Boolean(row);
+  }
+
   recordPreparedRecovery(request, actor, { forward = false, now = new Date() } = {}) {
     requireNamedPreparedActor(actor);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       (forward ? validatePreparedForward : validatePreparedRecovery)(request, now.getTime());
       this.checkGate(request.installationId, { archiveDigest: request.digest, preparedRecovery: request, forward, now });
       const kind = forward ? 'prepared_forward_authorized' : 'prepared_recovery_authorized';
@@ -1601,7 +2753,7 @@ export class FleetRegistry {
 
   recordPreparedRejection(installationId, payload, actor) {
     requireNamedPreparedActor(actor);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const validated = validatePreparedRejection(payload);
       const status = this.statusOne(installationId);
       if (!status.paused || !status.signatureVerified || status.blockedReason !== preparedRecoveryHold) {
@@ -1630,7 +2782,7 @@ export class FleetRegistry {
 
   recordPreparedUnlock(request, actor, now = new Date()) {
     requireNamedPreparedActor(actor);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       validatePreparedUnlock(request, now.getTime());
       const { installationId, recoveryId, requestId } = request;
       const prior = this.findPreparedEvent(installationId, 'prepared_recovery_authorized', recoveryId)
@@ -1659,7 +2811,7 @@ export class FleetRegistry {
 
   recordPreparedResume(installationId, requestId, actor, now = new Date(), confirmationId = null) {
     requireNamedPreparedActor(actor);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const unlock = this.findPreparedEvent(installationId, 'prepared_recovery_unlock_authorized', requestId);
       const request = preparedResumeRequest(unlock);
       const status = this.statusOne(installationId);
@@ -1680,7 +2832,7 @@ export class FleetRegistry {
   }
 
   completePreparedResume(installationId, request, now) {
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const status = this.statusOne(installationId);
       const named = this.findPreparedEvent(installationId, 'prepared_recovery_resume_authorized', request.requestId);
       if (!status.paused || !status.signatureVerified || status.healthStatus !== 'healthy' || !status.lastVerifiedAt || status.blockedReason ||
@@ -1694,29 +2846,50 @@ export class FleetRegistry {
             recoveryFingerprint({ ...scope, requestId: confirmationId, unlockRequestId: requestId })) return false;
       }
       this.checkGate(installationId, { archiveDigest: request.digest, preparedCompletion: request, now });
-      this.db.prepare("UPDATE fleet_installations SET paused=0, pause_reason=NULL, failed_target_digest=NULL, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?")
-        .run(installationId);
+      this.db.prepare(`
+        UPDATE fleet_installations
+        SET paused=0,
+            pause_reason=NULL,
+            cleared_failed_target_digest=COALESCE(failed_target_digest, cleared_failed_target_digest),
+            failed_target_digest=NULL,
+            resume_generation=COALESCE(resume_generation, 0) + 1,
+            updated_at=CURRENT_TIMESTAMP
+        WHERE installation_id=?
+      `).run(installationId);
       this._emitEvent(installationId, 'prepared_recovery_resumed', request, named.actor);
       return true;
     });
   }
 
-  resume(installationId) {
+  resume(installationId, { actor = 'operator' } = {}) {
     requireId(installationId, 'installationId');
-    return transaction(this.db, () => {
-      assertOrdinaryResume(this.statusOne(installationId));
+    return this._transaction(() => {
+      const before = this.statusOne(installationId);
+      assertOrdinaryResume(before);
       const res = this.db.prepare(`
-        UPDATE fleet_installations SET paused=0, pause_reason=NULL, failed_target_digest=NULL, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
+        UPDATE fleet_installations
+        SET paused=0,
+            pause_reason=NULL,
+            cleared_failed_target_digest=COALESCE(failed_target_digest, cleared_failed_target_digest),
+            failed_target_digest=NULL,
+            resume_generation=COALESCE(resume_generation, 0) + 1,
+            updated_at=CURRENT_TIMESTAMP
+        WHERE installation_id=?
       `).run(installationId);
       if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
-      this._emitEvent(installationId, 'resumed', {}, 'operator');
-      return this.statusOne(installationId);
+      const after = this.statusOne(installationId);
+      this._emitEvent(installationId, 'resumed', {
+        resumeGeneration: after.resumeGeneration,
+        ...(before.failedTargetDigest ? { clearedFailedTargetDigest: before.failedTargetDigest } : {}),
+      }, actor);
+      return after;
     });
   }
 
   listSafeFallbackReleases(installationId, { excludeDigest = null } = {}) {
     const entry = this.statusOne(installationId);
     const recalls = this._activeRecallsSet();
+    const compatCtx = { apolloVersion: this.apolloVersion };
     const isSafe = (rel) => {
       if (!rel || !rel.archiveDigest) return false;
       if (excludeDigest && rel.archiveDigest === excludeDigest) return false;
@@ -1725,6 +2898,9 @@ export class FleetRegistry {
       if (CHANNEL_ORDER[rel.channel] < CHANNEL_ORDER[entry.channel]) return false;
       if (this.requireSignature && !rel.signed) return false;
       if (rel.signature?.signature?.keyId && this._isPublisherKeyRevoked(rel.signature.signature.keyId)) {
+        return false;
+      }
+      if (evaluateCompatibility(entry, rel, null, compatCtx)) {
         return false;
       }
       return true;
@@ -1750,7 +2926,8 @@ export class FleetRegistry {
       if (rel) addCandidate(rel);
     }
 
-    // 2. Fall back to non-recalled, non-revoked catalog releases for the installation's solution & channel.
+    // 2. Fall back ONLY to strictly older non-recalled, non-revoked, compatible catalog releases
+    //    for the installation's solution & channel (never append newer versions as rollback targets).
     const catalog = this.listReleases({ solution: entry.desired.solution })
       .filter(isSafe)
       .sort((a, b) => {
@@ -1766,7 +2943,6 @@ export class FleetRegistry {
         if (sv && compareSemver(sv, curVer) < 0) addCandidate(rel);
       }
     }
-    for (const rel of catalog) addCandidate(rel);
 
     return ordered;
   }
@@ -1789,7 +2965,11 @@ export class FleetRegistry {
       throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
     }
     const activeFreezes = this.listFreezes();
-    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
+    const freezeTarget = freezeTargetFromEntry(entry, {
+      product: options.entityProduct ?? options.solution ?? entry.desired.solution,
+      channel: options.channel ?? entry.channel,
+    });
+    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTarget, now));
     if (hitFreeze) {
       throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
     }
@@ -1848,10 +3028,15 @@ export class FleetRegistry {
       if (expectedCandidateDigest) {
         assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, digest);
       }
-      if (options.solution && options.solution !== entry.desired.solution) {
-        throw new Error(`Promotion blocked: solution ${options.solution} does not match installation solution ${entry.desired.solution}`);
+      const expectedSolution = options.entityProduct ?? entry.desired.solution;
+      if (options.solution && options.solution !== expectedSolution) {
+        throw new Error(`Promotion blocked: solution ${options.solution} does not match installation solution ${expectedSolution}`);
       }
-      const compatError = evaluateCompatibility(entry, releaseMeta);
+      const compatError = evaluateCompatibility(entry, releaseMeta, null, {
+        apolloVersion: this.apolloVersion,
+        ...(options.entityProduct ? { expectedSolution: options.entityProduct } : {}),
+        ...(options.channel ? { channel: options.channel } : {}),
+      });
       if (compatError) {
         throw new Error(`Promotion blocked: ${compatError}`);
       }
@@ -1862,6 +3047,14 @@ export class FleetRegistry {
         const mustCheckWindow = entry.maintenanceWindow.enforceForAll || migrationMode === 'maintenance';
         if (mustCheckWindow && !isWithinMaintenanceWindow(entry.maintenanceWindow, now)) {
           throw new Error(`Promotion blocked: outside maintenance window for installation ${installationId}`);
+        }
+      }
+      if (Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0 && !options.bypassWindow) {
+        const hitSup = entry.suppressionWindows.find(sw =>
+          (sw.enforceForAll !== false || migrationMode === 'maintenance') && isWithinSuppressionWindow(sw, now),
+        );
+        if (hitSup) {
+          throw new Error(`Promotion blocked: within suppression window for installation ${installationId}${hitSup.reason ? ` (${hitSup.reason})` : ''}`);
         }
       }
 
@@ -1910,7 +3103,7 @@ export class FleetRegistry {
       throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
     }
     const activeFreezes = this.listFreezes();
-    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
+    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry), now));
     if (hitFreeze) {
       throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
     }
@@ -1921,6 +3114,14 @@ export class FleetRegistry {
     let anyStepRequiresWindow = Boolean(solved.requiresMaintenanceWindow);
     const plannedVersions = new Map();
     for (const step of solved.steps) {
+      const stepFreezeTarget = freezeTargetFromEntry(entry, {
+        product: step.product,
+        channel: step.channel ?? entry.channel,
+      });
+      const stepFreeze = activeFreezes.find(f => isFreezeActiveFor(f, stepFreezeTarget, now));
+      if (stepFreeze) {
+        throw new Error(`Promotion blocked: active ${stepFreeze.scope} freeze for plan step ${step.product} (${stepFreeze.reason})`);
+      }
       requireDigest(step.archiveDigest);
       const recall = this._getActiveRecall(step.archiveDigest);
       if (recall) {
@@ -1964,9 +3165,34 @@ export class FleetRegistry {
           );
         }
       }
-      const currentCompVer = step.fromVersion
+      if (stepRel.compatibility?.node) {
+        const nVer = resolveInstalledNodeVersion(entry, plannedVersions);
+        if (nVer && !satisfiesRange(nVer, stepRel.compatibility.node)) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} node version ${nVer} does not satisfy compatibility.node ${stepRel.compatibility.node}`,
+          );
+        }
+      }
+      if (stepRel.compatibility?.postgres) {
+        const pgVer = resolveInstalledPostgresVersion(entry, plannedVersions);
+        if (pgVer && !satisfiesRange(pgVer, stepRel.compatibility.postgres)) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} postgres version ${pgVer} does not satisfy compatibility.postgres ${stepRel.compatibility.postgres}`,
+          );
+        }
+      }
+      if (stepRel.compatibility?.apollo) {
+        const apVer = resolveApolloVersion(entry, plannedVersions, { apolloVersion: this.apolloVersion });
+        if (apVer && !satisfiesRange(apVer, stepRel.compatibility.apollo)) {
+          throw new Error(
+            `Promotion blocked: plan step ${step.product} apollo version ${apVer} does not satisfy compatibility.apollo ${stepRel.compatibility.apollo}`,
+          );
+        }
+      }
+      const currentCompVer = plannedVersions.get(step.product)
         ?? entry.components?.[step.product]?.version
-        ?? (step.product === entry.actual?.solution ? entry.actual?.solutionVersion : null);
+        ?? (step.product === entry.actual?.solution ? entry.actual?.solutionVersion : null)
+        ?? step.fromVersion;
       if (stepRel.migration?.minFromVersion && currentCompVer && parseSemver(currentCompVer)) {
         if (compareSemver(currentCompVer, stepRel.migration.minFromVersion) < 0) {
           throw new Error(`Promotion blocked: plan step ${step.product} current version ${currentCompVer} is below migration.minFromVersion ${stepRel.migration.minFromVersion}`);
@@ -1982,6 +3208,14 @@ export class FleetRegistry {
       const mustCheckWindow = Boolean(entry.maintenanceWindow.enforceForAll || anyStepRequiresWindow);
       if (mustCheckWindow && !isWithinMaintenanceWindow(entry.maintenanceWindow, now)) {
         throw new Error(`Promotion blocked: multi-step plan requires maintenance window for installation ${installationId}`);
+      }
+    }
+    if (Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0 && !options.bypassWindow) {
+      const hitSup = entry.suppressionWindows.find(sw =>
+        (sw.enforceForAll !== false || anyStepRequiresWindow) && isWithinSuppressionWindow(sw, now),
+      );
+      if (hitSup) {
+        throw new Error(`Promotion blocked: multi-step plan blocked by suppression window for installation ${installationId}${hitSup.reason ? ` (${hitSup.reason})` : ''}`);
       }
     }
 
@@ -2015,9 +3249,25 @@ export class FleetRegistry {
     };
   }
 
+  verifyInstallationBusinessGate(installationId, release, { now = this.nowFn(), gateOverride = null } = {}) {
+    const entry = this.statusOne(installationId);
+    const gate = gateOverride ?? entry.businessGate ?? null;
+    if (!gate) return null;
+    if (!release) {
+      return verifyStoredPromotion(gate, null, { solution: entry.desired.solution, solutionVersion: entry.desired.solutionVersion, archiveDigest: entry.desired.archiveDigest }, entry.channel, now instanceof Date ? now.getTime() : Date.parse(now));
+    }
+    const record = this.db.prepare(`
+      SELECT b.*, a.acceptance_json, a.acceptance_digest FROM fleet_platform_baselines b
+      JOIN fleet_platform_acceptances a ON a.baseline_id=b.baseline_id AND a.id=b.latest_acceptance_id
+      WHERE b.baseline_id=?
+    `).get(gate.baselineId);
+    const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+    return verifyStoredPromotion(gate, record, release, entry.channel, nowMs);
+  }
+
   // --- Multi-Component Dependency Constraint Solver ---
 
-  solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null } = {}) {
+  solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null, channel = null } = {}) {
     const entry = this.statusOne(installationId);
     const currentComponents = { ...(entry.components ?? {}) };
     if (entry.actual?.solution && entry.actual?.solutionVersion) {
@@ -2033,13 +3283,164 @@ export class FleetRegistry {
     const recalls = this._activeRecallsSet();
     return solveUpgradePlan({
       currentComponents,
+      entities: entry.entities ?? [],
       targetProduct: targetProduct ?? entry.desired.solution,
       targetVersion,
       targetDigest,
       catalog,
-      channel: entry.channel,
+      channel: channel ?? entry.channel,
       recalls,
     });
+  }
+
+  computeJointReconcilePlan(installationId, { targets = null, now = this.nowFn(), bypassWindow = false, bypassApproval = false } = {}) {
+    requireId(installationId, 'installationId');
+    const entry = this.statusOne(installationId);
+    const currentComponents = { ...(entry.components ?? {}) };
+    if (entry.actual?.solution && entry.actual?.solutionVersion) {
+      currentComponents[entry.actual.solution] = {
+        version: entry.actual.solutionVersion,
+        archiveDigest: entry.actual.archiveDigest ?? undefined,
+      };
+    }
+    if (entry.actual?.foundryVersion && !currentComponents['mdn-foundry']) {
+      currentComponents['mdn-foundry'] = { version: entry.actual.foundryVersion };
+    }
+    if (entry.actual?.entities && typeof entry.actual.entities === 'object') {
+      for (const entState of Object.values(entry.actual.entities)) {
+        if (entState?.product && entState?.version && !currentComponents[entState.product]) {
+          currentComponents[entState.product] = {
+            version: entState.version,
+            ...(entState.archiveDigest ? { archiveDigest: entState.archiveDigest } : {}),
+          };
+        }
+      }
+    }
+    const catalog = this.listReleases();
+    const recalls = this._activeRecallsSet();
+    const solved = solveJointEntityPlan({
+      currentComponents,
+      entities: entry.entities ?? [],
+      baseTarget: {
+        product: entry.desired.solution,
+        version: entry.desired.solutionVersion,
+        digest: entry.desired.archiveDigest,
+        channel: entry.channel,
+      },
+      targetOverrides: targets,
+      catalog,
+      recalls,
+    });
+
+    const activeFreezes = this.listFreezes();
+    const entitiesPlan = (entry.entities ?? []).map(ent => {
+      const actualEnt = entry.actual?.entities?.[ent.entityId] ?? null;
+      const actualComp = entry.actual?.components?.[ent.product] ?? entry.components?.[ent.product] ?? null;
+      const actualDigest = actualEnt?.archiveDigest
+        ?? actualComp?.archiveDigest
+        ?? (ent.product === entry.actual?.solution ? entry.actual?.archiveDigest : null)
+        ?? null;
+      const actualConfigDigest = actualEnt?.configDigest ?? null;
+      const actualSecretDigests = actualEnt?.secretDigests ?? {};
+      const actualEffectiveConfigDigest = actualEnt?.effectiveConfigDigest
+        ?? computeEffectiveConfigDigest({ configDigest: actualConfigDigest, secretDigests: actualSecretDigests });
+      const resolvedProd = solved.resolved?.[ent.product] ?? null;
+      const desiredDigest = resolvedProd?.archiveDigest ?? ent.desiredDigest ?? null;
+      const digestDrifted = Boolean(desiredDigest && actualDigest !== desiredDigest);
+      const configDrifted = Boolean(ent.configDigest && actualConfigDigest !== ent.configDigest);
+      const secretDrifted = Boolean(
+        ent.secretRefs.length > 0 &&
+        canonicalJson(actualSecretDigests) !== canonicalJson(ent.secretDigests),
+      );
+      const effectiveDrifted = Boolean(
+        ent.effectiveConfigDigest && actualEffectiveConfigDigest !== ent.effectiveConfigDigest,
+      );
+      const configDiff = diffEntityConfigAndSecrets({
+        current: {
+          configOverrides: null,
+          configDigest: actualConfigDigest,
+          secretRefs: Object.keys(actualSecretDigests).map(name => ({ name, version: null })),
+          secretDigests: actualSecretDigests,
+        },
+        proposed: {
+          configOverrides: ent.configOverrides,
+          configDigest: ent.configDigest,
+          secretRefs: ent.secretRefs,
+          secretDigests: ent.secretDigests,
+        },
+      });
+      const entFreeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry, {
+        product: ent.product,
+        channel: ent.channel,
+      }), now));
+      return {
+        entityId: ent.entityId,
+        product: ent.product,
+        kind: ent.kind,
+        channel: ent.channel,
+        currentDigest: actualDigest,
+        desiredVersion: resolvedProd?.version ?? ent.desiredVersion,
+        desiredDigest,
+        configDigest: ent.configDigest,
+        secretRefs: ent.secretRefs,
+        secretDigests: ent.secretDigests,
+        effectiveConfigDigest: ent.effectiveConfigDigest,
+        actualEffectiveConfigDigest,
+        digestDrifted,
+        configDrifted,
+        secretDrifted,
+        effectiveDrifted,
+        configDiff,
+        frozenBy: entFreeze ? { id: entFreeze.id, scope: entFreeze.scope, reason: entFreeze.reason } : null,
+      };
+    });
+
+    const gateReasons = [];
+    let gateAllowed = true;
+    try {
+      if (solved.steps.length > 0) {
+        this.checkPlanGate(installationId, solved, { now, bypassWindow, bypassApproval });
+      } else {
+        if (entry.paused) throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
+        const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry), now));
+        if (hitFreeze) throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
+      }
+    } catch (err) {
+      gateAllowed = false;
+      gateReasons.push(err.message);
+    }
+    for (const ep of entitiesPlan) {
+      if (ep.effectiveDrifted && !ep.digestDrifted) {
+        try {
+          this.checkEntityConfigGate(installationId, ep.entityId, {
+            effectiveConfigDigest: ep.effectiveConfigDigest,
+            configDigest: ep.configDigest,
+            product: ep.product,
+            channel: ep.channel,
+            now,
+            bypassWindow,
+            bypassApproval,
+          });
+        } catch (err) {
+          gateAllowed = false;
+          gateReasons.push(err.message);
+        }
+      }
+    }
+
+    return {
+      installationId,
+      channel: entry.channel,
+      planDigest: solved.planDigest,
+      steps: solved.steps,
+      resolved: solved.resolved ?? {},
+      requiresMaintenanceWindow: Boolean(solved.requiresMaintenanceWindow),
+      entities: entitiesPlan,
+      gates: {
+        allowed: gateAllowed,
+        reasons: gateReasons,
+      },
+    };
   }
 
   // --- Wave Planning & Autonomous Waves ---
@@ -2073,7 +3474,7 @@ export class FleetRegistry {
         skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `paused: ${entry.pauseReason}` });
         continue;
       }
-      const freeze = activeFreezes.find(f => isFreezeActiveFor(f, entry, now));
+      const freeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry, { product: solution, channel: entry.channel }), now));
       if (freeze) {
         skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `frozen: ${freeze.scope} (${freeze.reason})` });
         continue;
@@ -2086,10 +3487,20 @@ export class FleetRegistry {
         skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: 'already_in_sync' });
         continue;
       }
-      const compatError = evaluateCompatibility(entry, releaseMeta);
+      const compatError = evaluateCompatibility(entry, releaseMeta, null, { apolloVersion: this.apolloVersion });
       if (compatError) {
         skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: compatError });
         continue;
+      }
+      if (Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0) {
+        const migMode = releaseMeta?.migration?.mode ?? defaultMigrationMode(releaseMeta?.kind ?? 'solution');
+        const hitSup = entry.suppressionWindows.find(sw =>
+          (sw.enforceForAll !== false || migMode === 'maintenance') && isWithinSuppressionWindow(sw, now),
+        );
+        if (hitSup) {
+          skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `suppressed: ${hitSup.reason ?? 'suppression_window'}` });
+          continue;
+        }
       }
       eligible.push({
         installationId: entry.installationId,
@@ -2194,6 +3605,8 @@ export class FleetRegistry {
       batchSizes: JSON.parse(row.batch_sizes_json),
       soakSeconds: row.soak_seconds,
       autoRecallOnCanaryFailure: Boolean(row.auto_recall_on_canary_failure),
+      sloPolicy: row.slo_policy_json ? JSON.parse(row.slo_policy_json) : null,
+      sloEvaluation: row.slo_evaluation_json ? JSON.parse(row.slo_evaluation_json) : null,
       currentBatch: row.current_batch,
       state: row.state,
       haltReason: row.halt_reason,
@@ -2218,6 +3631,8 @@ export class FleetRegistry {
       : [1, 100];
     const soakSeconds = Math.max(0, Number(options.soakSeconds ?? 300));
     const autoRecall = options.autoRecallOnCanaryFailure === undefined ? 1 : (options.autoRecallOnCanaryFailure ? 1 : 0);
+    const sloPolicy = validateSloPolicy(options.sloPolicy, { allowLoopback: this.allowLoopbackWebhooks });
+    const sloPolicyJson = sloPolicy ? JSON.stringify(sloPolicy) : null;
 
     const plan = this.planWave({
       solution,
@@ -2233,13 +3648,13 @@ export class FleetRegistry {
       throw new Error(`No eligible installations to roll out ${solution}@${solutionVersion}`);
     }
 
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const id = randomUUID();
       this.db.prepare(`
         INSERT INTO fleet_waves (
-          id, solution, solution_version, archive_digest, expected_candidate_digest, channel, stage, batch_sizes_json, soak_seconds, auto_recall_on_canary_failure, current_batch, state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
-      `).run(id, solution, solutionVersion, archiveDigest, expectedCandidateDigest, options.channel ?? null, options.stage ?? null, JSON.stringify(batchSizes), soakSeconds, autoRecall);
+          id, solution, solution_version, archive_digest, expected_candidate_digest, channel, stage, batch_sizes_json, soak_seconds, auto_recall_on_canary_failure, slo_policy_json, current_batch, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
+      `).run(id, solution, solutionVersion, archiveDigest, expectedCandidateDigest, options.channel ?? null, options.stage ?? null, JSON.stringify(batchSizes), soakSeconds, autoRecall, sloPolicyJson);
 
       let cursor = 0;
       let batchIndex = 0;
@@ -2279,7 +3694,7 @@ export class FleetRegistry {
           targetCount: ordered.length,
           batches: batchIndex,
         },
-        'operator',
+        options.actor ?? 'operator',
       );
       return this.getWave(id);
     });
@@ -2303,9 +3718,9 @@ export class FleetRegistry {
     return this.db.prepare(sql).all(...params).map(row => this._formatWave(row));
   }
 
-  haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false } = {}) {
+  haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false, actor = 'operator' } = {}) {
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('haltWave requires a non-empty reason');
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const waveRow = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
       const res = this.db.prepare(`
         UPDATE fleet_waves SET state='halted', halt_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND state IN ('pending','rolling','soaking')
@@ -2318,64 +3733,282 @@ export class FleetRegistry {
         '__wave__',
         'wave_halted',
         { id: waveId, reason: reason.trim(), restoreDesired: Boolean(restoreDesired), restoredTargets },
-        'operator',
+        actor,
       );
       return this.getWave(waveId);
     });
   }
 
-  tickWave(waveId, { now = new Date() } = {}) {
-    const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
-    const wave = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
-    if (!wave) throw new Error(`Unknown wave: ${waveId}`);
-    if (wave.state === 'completed' || wave.state === 'halted') {
-      return this.getWave(waveId);
+  _evaluateWaveTargetEligibility(installationId, releaseMeta, activeFreezes, nowDate) {
+    const status = this.statusOne(installationId);
+    if (status.paused) {
+      return { ok: false, kind: 'skip', reason: `paused: ${status.pauseReason ?? 'paused'}` };
+    }
+    const freezeTarget = freezeTargetFromEntry(status, {
+      product: releaseMeta?.solution ?? status.desired.solution,
+      channel: status.channel,
+    });
+    const hitFreeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTarget, nowDate));
+    if (hitFreeze) {
+      return { ok: false, kind: 'defer', reason: `frozen: ${hitFreeze.scope} (${hitFreeze.reason})` };
+    }
+    const compatErr = evaluateCompatibility(status, releaseMeta, null, { apolloVersion: this.apolloVersion });
+    if (compatErr) {
+      return { ok: false, kind: 'skip', reason: `incompatible: ${compatErr}` };
+    }
+    if (Array.isArray(status.suppressionWindows) && status.suppressionWindows.length > 0) {
+      const migMode = releaseMeta?.migration?.mode ?? defaultMigrationMode(releaseMeta?.kind ?? 'solution');
+      const hitSup = status.suppressionWindows.find(sw =>
+        (sw.enforceForAll !== false || migMode === 'maintenance') && isWithinSuppressionWindow(sw, nowDate),
+      );
+      if (hitSup) {
+        return { ok: false, kind: 'defer', reason: `suppressed: ${hitSup.reason ?? 'suppression_window'}` };
+      }
+    }
+    return { ok: true, status };
+  }
+
+  _launchWaveTarget(wave, target) {
+    const snap = this._snapshotInstallationDesired(target.installation_id);
+    const keepPrevVersion = snap.archiveDigest !== wave.archive_digest
+      ? (snap.version ?? target.previous_desired_version ?? null)
+      : (target.previous_desired_version ?? null);
+    const keepPrevDigest = snap.archiveDigest !== wave.archive_digest
+      ? (snap.archiveDigest ?? target.previous_desired_archive_digest ?? null)
+      : (target.previous_desired_archive_digest ?? null);
+    const keepPrevOci = snap.archiveDigest !== wave.archive_digest
+      ? (snap.ociImage ?? target.previous_desired_oci_image ?? null)
+      : (target.previous_desired_oci_image ?? null);
+    this.db.prepare(`
+      UPDATE fleet_installations
+      SET desired_solution_version=?,
+          desired_archive_digest=?,
+          cleared_failed_target_digest=CASE WHEN failed_target_digest IS NOT NULL THEN failed_target_digest ELSE cleared_failed_target_digest END,
+          resume_generation=CASE WHEN failed_target_digest IS NOT NULL THEN COALESCE(resume_generation, 0) + 1 ELSE COALESCE(resume_generation, 0) END,
+          failed_target_digest=NULL,
+          updated_at=CURRENT_TIMESTAMP
+      WHERE installation_id=?
+    `).run(wave.solution_version, wave.archive_digest, target.installation_id);
+    this.db.prepare(`
+      UPDATE fleet_wave_targets
+      SET state='rolling',
+          detail=NULL,
+          previous_desired_version=?,
+          previous_desired_archive_digest=?,
+          previous_desired_oci_image=?,
+          updated_at=CURRENT_TIMESTAMP
+      WHERE wave_id=? AND installation_id=?
+    `).run(keepPrevVersion, keepPrevDigest, keepPrevOci, wave.id, target.installation_id);
+  }
+
+  _collectWaveSloEvaluation(wave, batchTargets, { prometheusMetrics = null, nowDate = new Date() } = {}) {
+    const sloPolicy = wave.slo_policy_json ? JSON.parse(wave.slo_policy_json) : null;
+    if (!sloPolicy) return null;
+
+    const canaryIds = batchTargets
+      .filter(t => t.state !== 'skipped' && t.state !== 'pending')
+      .map(t => t.installation_id);
+    const canaryIdSet = new Set(canaryIds);
+
+    const canarySamples = [];
+    const reportStmt = this.db.prepare(
+      `SELECT actual_json, health_metrics_json, reported_at_ms
+       FROM fleet_reports
+       WHERE installation_id = ? AND health_metrics_json IS NOT NULL
+       ORDER BY reported_at_ms DESC, rowid DESC LIMIT 100`,
+    );
+    const rollingStmt = this.db.prepare(
+      'SELECT * FROM fleet_digest_metrics WHERE installation_id=? AND archive_digest=?',
+    );
+    for (const t of batchTargets) {
+      if (!canaryIdSet.has(t.installation_id)) continue;
+      const sinceMs = t.healthy_since_ms !== null && t.healthy_since_ms !== undefined
+        ? Number(t.healthy_since_ms)
+        : null;
+      const rows = reportStmt.all(t.installation_id);
+      let foundForTarget = 0;
+      for (const r of rows) {
+        const actual = r.actual_json ? JSON.parse(r.actual_json) : null;
+        if (actual?.archiveDigest !== wave.archive_digest) continue;
+        if (sinceMs !== null && Number(r.reported_at_ms) < sinceMs) continue;
+        const m = r.health_metrics_json ? JSON.parse(r.health_metrics_json) : null;
+        if (m) {
+          canarySamples.push(m);
+          foundForTarget += 1;
+        }
+      }
+      if (foundForTarget === 0) {
+        const roll = rollingStmt.get(t.installation_id, wave.archive_digest);
+        if (roll?.latest_metrics_json) {
+          canarySamples.push(JSON.parse(roll.latest_metrics_json));
+        }
+      }
     }
 
-    const recall = this._getActiveRecall(wave.archive_digest);
-    if (recall) {
-      return this.haltWave(waveId, `archive_recalled: ${recall.reason}`);
+    const recalls = this._activeRecallsSet();
+    const allInsts = this.status();
+    const baselineIds = [];
+    const baselineSamples = [];
+    for (const inst of allInsts) {
+      if (canaryIdSet.has(inst.installationId)) continue;
+      if (inst.desired.solution !== wave.solution) continue;
+      if (wave.stage && inst.stage !== wave.stage) continue;
+      if (inst.healthStatus !== 'healthy' || inst.blockedReason) continue;
+      const actualDigest = inst.actual?.archiveDigest;
+      if (!actualDigest || actualDigest === wave.archive_digest || recalls.has(actualDigest)) continue;
+      const rows = reportStmt.all(inst.installationId);
+      let found = 0;
+      for (const r of rows) {
+        if (found >= 50) break;
+        const actual = r.actual_json ? JSON.parse(r.actual_json) : null;
+        if (actual?.archiveDigest !== actualDigest) continue;
+        const m = r.health_metrics_json ? JSON.parse(r.health_metrics_json) : null;
+        if (m) {
+          baselineSamples.push(m);
+          found += 1;
+        }
+      }
+      if (found === 0) {
+        const roll = rollingStmt.get(inst.installationId, actualDigest);
+        if (roll?.latest_metrics_json) {
+          baselineSamples.push(JSON.parse(roll.latest_metrics_json));
+          found += 1;
+        }
+      }
+      if (found > 0) baselineIds.push(inst.installationId);
     }
 
-    return transaction(this.db, () => {
-      const targets = this.db.prepare('SELECT * FROM fleet_wave_targets WHERE wave_id=? ORDER BY batch_index, installation_id').all(waveId);
+    const evaluation = evaluateCanarySlo({
+      policy: sloPolicy,
+      canarySamples,
+      baselineSamples,
+      prometheusMetrics,
+      evaluatedAt: nowDate.toISOString(),
+    });
+    return {
+      ...evaluation,
+      batchIndex: wave.current_batch,
+      canaryInstallations: canaryIds,
+      baselineInstallations: baselineIds,
+    };
+  }
+
+  getWaveSloReport(waveId, { prometheusMetrics = null, now = this.nowFn() } = {}) {
+    const waveRow = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
+    if (!waveRow) throw new Error(`Unknown wave: ${waveId}`);
+    const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
+    const wave = this._formatWave(waveRow);
+    const targets = this.db.prepare(
+      'SELECT * FROM fleet_wave_targets WHERE wave_id=? ORDER BY batch_index, installation_id',
+    ).all(waveId);
+    const batchTargets = targets.filter(t => t.batch_index === waveRow.current_batch);
+    const liveEvaluation = waveRow.slo_policy_json
+      ? this._collectWaveSloEvaluation(waveRow, batchTargets, { prometheusMetrics, nowDate })
+      : null;
+    const digestMetrics = batchTargets.map(t => {
+      const row = this.db.prepare(
+        'SELECT * FROM fleet_digest_metrics WHERE installation_id=? AND archive_digest=?',
+      ).get(t.installation_id, waveRow.archive_digest);
+      return {
+        installationId: t.installation_id,
+        state: t.state,
+        rollingMetrics: formatRollingDigestMetricsRow(row),
+      };
+    });
+    return {
+      waveId: wave.id,
+      solution: wave.solution,
+      solutionVersion: wave.solutionVersion,
+      archiveDigest: wave.archiveDigest,
+      state: wave.state,
+      haltReason: wave.haltReason,
+      currentBatch: wave.currentBatch,
+      sloPolicy: wave.sloPolicy,
+      persistedEvaluation: wave.sloEvaluation,
+      liveEvaluation,
+      canaryDigestMetrics: digestMetrics,
+    };
+  }
+
+  tickWave(waveId, { now = new Date(), prometheusMetrics = null } = {}) {
+    const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
+    const nowMs = nowDate.getTime();
+    if (Number.isNaN(nowMs)) throw new Error(`Invalid tickWave timestamp: ${now}`);
+
+    return this._transaction(() => {
+      const wave = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
+      if (!wave) throw new Error(`Unknown wave: ${waveId}`);
+      if (wave.state === 'completed' || wave.state === 'halted') {
+        return this.getWave(waveId);
+      }
+
+      const recall = this._getActiveRecall(wave.archive_digest);
+      if (recall) {
+        const reason = `archive_recalled: ${recall.reason}`;
+        this.db.prepare(`
+          UPDATE fleet_waves SET state='halted', halt_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?
+        `).run(reason, waveId);
+        const restoredTargets = this._restoreWaveTargetDesiredStates(wave, { includeCompleted: false });
+        this._emitEvent(
+          '__wave__',
+          'wave_halted',
+          { id: waveId, reason, restoreDesired: true, restoredTargets },
+          'reconciler',
+        );
+        return this.getWave(waveId);
+      }
+
+      const releaseMeta = this.getRelease(wave.archive_digest);
+      const activeFreezes = this.listFreezes();
+      let targets = this.db.prepare('SELECT * FROM fleet_wave_targets WHERE wave_id=? ORDER BY batch_index, installation_id').all(waveId);
       const maxBatch = Math.max(...targets.map(t => t.batch_index));
       const activeBatch = wave.current_batch;
-      const batchTargets = targets.filter(t => t.batch_index === activeBatch);
+      let batchTargets = targets.filter(t => t.batch_index === activeBatch);
 
       if (wave.state === 'pending' || batchTargets.some(t => t.state === 'pending')) {
+        let launchedAny = false;
+        let deferredAny = false;
+        const skippedReasons = [];
         for (const t of batchTargets) {
-          if (t.state === 'pending') {
-            const snap = this._snapshotInstallationDesired(t.installation_id);
-            const keepPrevVersion = snap.archiveDigest !== wave.archive_digest
-              ? (snap.version ?? t.previous_desired_version ?? null)
-              : (t.previous_desired_version ?? null);
-            const keepPrevDigest = snap.archiveDigest !== wave.archive_digest
-              ? (snap.archiveDigest ?? t.previous_desired_archive_digest ?? null)
-              : (t.previous_desired_archive_digest ?? null);
-            const keepPrevOci = snap.archiveDigest !== wave.archive_digest
-              ? (snap.ociImage ?? t.previous_desired_oci_image ?? null)
-              : (t.previous_desired_oci_image ?? null);
+          if (t.state !== 'pending') continue;
+          const elig = this._evaluateWaveTargetEligibility(t.installation_id, releaseMeta, activeFreezes, nowDate);
+          if (elig.ok) {
+            this._launchWaveTarget(wave, t);
+            launchedAny = true;
+          } else if (elig.kind === 'skip') {
             this.db.prepare(`
-              UPDATE fleet_installations SET desired_solution_version=?, desired_archive_digest=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
-            `).run(wave.solution_version, wave.archive_digest, t.installation_id);
+              UPDATE fleet_wave_targets SET state='skipped', detail=?, updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
+            `).run(elig.reason, waveId, t.installation_id);
+            this._emitEvent('__wave__', 'wave_target_skipped', { id: waveId, batch: activeBatch, installationId: t.installation_id, reason: elig.reason }, 'reconciler');
+            skippedReasons.push(`${t.installation_id}:${elig.reason}`);
+          } else {
             this.db.prepare(`
-              UPDATE fleet_wave_targets
-              SET state='rolling',
-                  previous_desired_version=?,
-                  previous_desired_archive_digest=?,
-                  previous_desired_oci_image=?,
-                  updated_at=CURRENT_TIMESTAMP
-              WHERE wave_id=? AND installation_id=?
-            `).run(keepPrevVersion, keepPrevDigest, keepPrevOci, waveId, t.installation_id);
+              UPDATE fleet_wave_targets SET detail=?, updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
+            `).run(elig.reason, waveId, t.installation_id);
+            deferredAny = true;
           }
         }
-        this.db.prepare(`UPDATE fleet_waves SET state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(waveId);
+        if (launchedAny) {
+          this.db.prepare(`UPDATE fleet_waves SET state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(waveId);
+        } else if (wave.state === 'pending' && !deferredAny && skippedReasons.length > 0) {
+          const reason = `batch_${activeBatch}_no_eligible_targets:${skippedReasons.join(',')}`;
+          this.db.prepare(`UPDATE fleet_waves SET state='halted', halt_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(reason, waveId);
+          this._emitEvent('__wave__', 'wave_auto_halted', { id: waveId, batch: activeBatch, reason, restoredTargets: [] }, 'reconciler');
+          return this.getWave(waveId);
+        }
+        targets = this.db.prepare('SELECT * FROM fleet_wave_targets WHERE wave_id=? ORDER BY batch_index, installation_id').all(waveId);
+        batchTargets = targets.filter(t => t.batch_index === activeBatch);
       }
 
       let allSoaked = true;
       let anySoaking = false;
+      const readyToComplete = [];
       for (const t of batchTargets) {
+        if (t.state === 'skipped') continue;
+        if (t.state === 'pending') {
+          allSoaked = false;
+          continue;
+        }
         const status = this.statusOne(t.installation_id);
         const failed = status.healthStatus === 'unhealthy' || Boolean(status.blockedReason) || status.drift === 'recalled';
         if (failed) {
@@ -2424,21 +4057,95 @@ export class FleetRegistry {
           continue;
         }
 
-        const verifiedAtMs = Date.parse(status.lastVerifiedAt);
-        const healthySinceMs = t.healthy_since_ms ?? (!Number.isNaN(verifiedAtMs) ? verifiedAtMs : nowMs);
-        if (!t.healthy_since_ms) {
+        // Anchor soak strictly to Hub-observed continuous_healthy_since_ms (never client-supplied lastVerifiedAt).
+        const continuousSinceMs = this.getContinuousHealthySinceMs(t.installation_id, wave.archive_digest);
+        const prevSinceMs = t.healthy_since_ms !== null && t.healthy_since_ms !== undefined ? Number(t.healthy_since_ms) : null;
+        const healthySinceMs = continuousSinceMs !== null
+          ? (prevSinceMs !== null ? Math.max(prevSinceMs, continuousSinceMs) : continuousSinceMs)
+          : (prevSinceMs ?? nowMs);
+        if (prevSinceMs === null || prevSinceMs !== healthySinceMs) {
           this.db.prepare(`
             UPDATE fleet_wave_targets SET state='soaking', healthy_since_ms=?, updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
           `).run(healthySinceMs, waveId, t.installation_id);
+          t.healthy_since_ms = healthySinceMs;
         }
         anySoaking = true;
         const elapsedSeconds = (nowMs - healthySinceMs) / 1000;
         if (elapsedSeconds >= wave.soak_seconds) {
+          readyToComplete.push(t);
+        } else {
+          allSoaked = false;
+        }
+      }
+
+      // Evaluate declarative Canary SLO policy against structured metrics & healthy baseline.
+      let sloEval = null;
+      if (wave.slo_policy_json && (anySoaking || readyToComplete.length > 0)) {
+        sloEval = this._collectWaveSloEvaluation(wave, batchTargets, { prometheusMetrics, nowDate });
+        const sloEvalJson = JSON.stringify(sloEval);
+        this.db.prepare(
+          'UPDATE fleet_waves SET slo_evaluation_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?',
+        ).run(sloEvalJson, waveId);
+
+        if (sloEval.verdict === 'breach') {
+          const breachCodes = sloEval.breaches.map(b => b.code).join(',');
+          const reason = `batch_${activeBatch}_slo_breach:${breachCodes}`;
+          for (const t of batchTargets) {
+            if (t.state === 'skipped' || t.state === 'pending') continue;
+            this.db.prepare(`
+              UPDATE fleet_wave_targets SET state='failed', detail=?, updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
+            `).run(reason, waveId, t.installation_id);
+            const st = this.statusOne(t.installation_id);
+            if (!st.paused) {
+              this.db.prepare(`
+                UPDATE fleet_installations SET paused=1, pause_reason=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
+              `).run(`wave_halted: ${reason}`, t.installation_id);
+            }
+          }
+          this.db.prepare(`
+            UPDATE fleet_waves SET state='halted', halt_reason=?, slo_evaluation_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?
+          `).run(reason, sloEvalJson, waveId);
+          const restoredTargets = this._restoreWaveTargetDesiredStates(wave, { includeCompleted: false });
+          this._emitEvent(
+            '__wave__',
+            'wave_slo_breached',
+            { id: waveId, batch: activeBatch, reason, breaches: sloEval.breaches, canary: sloEval.canary, baseline: sloEval.baseline },
+            'reconciler',
+          );
+          this._emitEvent(
+            '__wave__',
+            'wave_auto_halted',
+            { id: waveId, batch: activeBatch, reason, restoredTargets, sloBreaches: sloEval.breaches },
+            'reconciler',
+          );
+          if (activeBatch === 0 && wave.auto_recall_on_canary_failure) {
+            this.db.prepare(`
+              INSERT INTO fleet_recalls (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
+              VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, NULL)
+              ON CONFLICT(archive_digest) DO UPDATE SET reason=excluded.reason, recalled_at=CURRENT_TIMESTAMP, cleared_at=NULL
+            `).run(wave.archive_digest, wave.solution, wave.solution_version, `canary_auto_recall: ${reason}`);
+            this._emitEvent('__catalog__', 'canary_auto_recalled', { waveId, archiveDigest: wave.archive_digest, reason }, 'reconciler');
+          }
+          return this.getWave(waveId);
+        }
+        if (sloEval.verdict === 'insufficient_data') {
+          allSoaked = false;
+        }
+      }
+
+      if (!sloEval || sloEval.verdict === 'pass') {
+        for (const t of readyToComplete) {
           this.db.prepare(`
             UPDATE fleet_wave_targets SET state='completed', updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
           `).run(waveId, t.installation_id);
-        } else {
-          allSoaked = false;
+        }
+        if (sloEval && allSoaked) {
+          this._emitEvent(
+            '__wave__',
+            'wave_slo_passed',
+            { id: waveId, batch: activeBatch, canary: sloEval.canary, baseline: sloEval.baseline },
+            'reconciler',
+          );
         }
       }
 
@@ -2449,34 +4156,39 @@ export class FleetRegistry {
         } else {
           const nextBatch = activeBatch + 1;
           const nextTargets = targets.filter(t => t.batch_index === nextBatch);
+          const launchedIds = [];
+          const deferredIds = [];
+          const skippedReasons = [];
           for (const nt of nextTargets) {
-            const snap = this._snapshotInstallationDesired(nt.installation_id);
-            const keepPrevVersion = snap.archiveDigest !== wave.archive_digest
-              ? (snap.version ?? nt.previous_desired_version ?? null)
-              : (nt.previous_desired_version ?? null);
-            const keepPrevDigest = snap.archiveDigest !== wave.archive_digest
-              ? (snap.archiveDigest ?? nt.previous_desired_archive_digest ?? null)
-              : (nt.previous_desired_archive_digest ?? null);
-            const keepPrevOci = snap.archiveDigest !== wave.archive_digest
-              ? (snap.ociImage ?? nt.previous_desired_oci_image ?? null)
-              : (nt.previous_desired_oci_image ?? null);
-            this.db.prepare(`
-              UPDATE fleet_installations SET desired_solution_version=?, desired_archive_digest=?, updated_at=CURRENT_TIMESTAMP WHERE installation_id=?
-            `).run(wave.solution_version, wave.archive_digest, nt.installation_id);
-            this.db.prepare(`
-              UPDATE fleet_wave_targets
-              SET state='rolling',
-                  previous_desired_version=?,
-                  previous_desired_archive_digest=?,
-                  previous_desired_oci_image=?,
-                  updated_at=CURRENT_TIMESTAMP
-              WHERE wave_id=? AND installation_id=?
-            `).run(keepPrevVersion, keepPrevDigest, keepPrevOci, waveId, nt.installation_id);
+            const elig = this._evaluateWaveTargetEligibility(nt.installation_id, releaseMeta, activeFreezes, nowDate);
+            if (elig.ok) {
+              this._launchWaveTarget(wave, nt);
+              launchedIds.push(nt.installation_id);
+            } else if (elig.kind === 'skip') {
+              this.db.prepare(`
+                UPDATE fleet_wave_targets SET state='skipped', detail=?, updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
+              `).run(elig.reason, waveId, nt.installation_id);
+              this._emitEvent('__wave__', 'wave_target_skipped', { id: waveId, batch: nextBatch, installationId: nt.installation_id, reason: elig.reason }, 'reconciler');
+              skippedReasons.push(`${nt.installation_id}:${elig.reason}`);
+            } else {
+              this.db.prepare(`
+                UPDATE fleet_wave_targets SET detail=?, updated_at=CURRENT_TIMESTAMP WHERE wave_id=? AND installation_id=?
+              `).run(elig.reason, waveId, nt.installation_id);
+              deferredIds.push(nt.installation_id);
+            }
           }
-          this.db.prepare(`
-            UPDATE fleet_waves SET current_batch=?, state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?
-          `).run(nextBatch, waveId);
-          this._emitEvent('__wave__', 'wave_batch_promoted', { id: waveId, nextBatch, targets: nextTargets.map(n => n.installation_id) }, 'reconciler');
+          if (launchedIds.length > 0) {
+            this.db.prepare(`
+              UPDATE fleet_waves SET current_batch=?, state='rolling', updated_at=CURRENT_TIMESTAMP WHERE id=?
+            `).run(nextBatch, waveId);
+            this._emitEvent('__wave__', 'wave_batch_promoted', { id: waveId, nextBatch, targets: launchedIds, ...(skippedReasons.length ? { skipped: skippedReasons } : {}) }, 'reconciler');
+          } else if (deferredIds.length > 0) {
+            this.db.prepare(`UPDATE fleet_waves SET state='soaking', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(waveId);
+          } else {
+            const reason = `batch_${nextBatch}_no_eligible_targets:${skippedReasons.join(',')}`;
+            this.db.prepare(`UPDATE fleet_waves SET state='halted', halt_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(reason, waveId);
+            this._emitEvent('__wave__', 'wave_auto_halted', { id: waveId, batch: nextBatch, reason, restoredTargets: [] }, 'reconciler');
+          }
         }
       } else if (anySoaking) {
         this.db.prepare(`UPDATE fleet_waves SET state='soaking', updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(waveId);
@@ -2488,23 +4200,23 @@ export class FleetRegistry {
 
   // --- Channel Auto-Promotion, Overlay Desired State, Stale & CR Expiry ---
 
-  setDesiredOverlay({ installationId, overlayDigest = null, overlayConfigDigest = null }) {
+  setDesiredOverlay({ installationId, overlayDigest = null, overlayConfigDigest = null, actor = 'operator' }) {
     requireId(installationId, 'installationId');
     const od = optionalDigest(overlayDigest);
     const ocd = optionalDigest(overlayConfigDigest);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const res = this.db.prepare(`
         UPDATE fleet_installations
         SET desired_overlay_digest = ?, desired_overlay_config_digest = ?, updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(od, ocd, installationId);
       if (!res.changes) throw new Error(`Unknown installation: ${installationId}`);
-      this._emitEvent(installationId, 'desired_overlay_updated', { overlayDigest: od, overlayConfigDigest: ocd }, 'operator');
+      this._emitEvent(installationId, 'desired_overlay_updated', { overlayDigest: od, overlayConfigDigest: ocd }, actor);
       return this.statusOne(installationId);
     });
   }
 
-  setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true, businessGate }) {
+  setChannelRule({ solution, fromChannel, toChannel, minHealthyInstallations = 1, soakSeconds = 300, enabled = true, businessGate, actor = 'operator' }) {
     requireId(solution, 'solution');
     const from = requireChannel(fromChannel);
     const to = requireChannel(toChannel);
@@ -2515,7 +4227,7 @@ export class FleetRegistry {
     const minHealthy = Math.max(1, Number(minHealthyInstallations));
     const soak = Math.max(0, Number(soakSeconds));
     const id = randomUUID();
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       this.db.prepare(`
         INSERT INTO fleet_channel_rules (id, solution, from_channel, to_channel, min_healthy_installations, soak_seconds, enabled, business_gate_json)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2528,7 +4240,17 @@ export class FleetRegistry {
       const row = this.db.prepare(
         'SELECT * FROM fleet_channel_rules WHERE solution=? AND from_channel=? AND to_channel=?',
       ).get(solution, from, to);
-      this._emitEvent('__catalog__', 'channel_rule_saved', { id: row.id, solution, fromChannel: from, toChannel: to, minHealthyInstallations: minHealthy, soakSeconds: soak, enabled: Boolean(enabled), businessGate: promotionGateForRule(row) }, 'operator');
+      const effectiveGate = promotionGateForRule(row);
+      this._emitEvent('__catalog__', 'channel_rule_saved', {
+        id: row.id,
+        solution,
+        fromChannel: from,
+        toChannel: to,
+        minHealthyInstallations: minHealthy,
+        soakSeconds: soak,
+        businessGate: effectiveGate,
+        enabled: Boolean(enabled),
+      }, actor);
       return {
         id: row.id,
         solution: row.solution,
@@ -2536,7 +4258,8 @@ export class FleetRegistry {
         toChannel: row.to_channel,
         minHealthyInstallations: row.min_healthy_installations,
         soakSeconds: row.soak_seconds,
-        businessGate: promotionGateForRule(row), enabled: Boolean(row.enabled),
+        businessGate: effectiveGate,
+        enabled: Boolean(row.enabled),
         createdAt: row.created_at,
       };
     });
@@ -2553,27 +4276,40 @@ export class FleetRegistry {
       toChannel: row.to_channel,
       minHealthyInstallations: row.min_healthy_installations,
       soakSeconds: row.soak_seconds,
-      businessGate: promotionGateForRule(row), enabled: Boolean(row.enabled),
+      businessGate: promotionGateForRule(row),
+      enabled: Boolean(row.enabled),
       createdAt: row.created_at,
     }));
   }
 
-  deleteChannelRule(id) {
-    return transaction(this.db, () => {
+  deleteChannelRule(id, { actor = 'operator' } = {}) {
+    return this._transaction(() => {
       const res = this.db.prepare('DELETE FROM fleet_channel_rules WHERE id=?').run(id);
       if (!res.changes) throw new Error(`Unknown channel rule: ${id}`);
+      this._emitEvent('__catalog__', 'channel_rule_deleted', { id }, actor);
       return { id, deleted: true };
     });
   }
 
-  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', autoRule } = {}) {
+  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', actor = undefined, autoRule } = {}) {
     requireDigest(archiveDigest);
     const target = requireChannel(toChannel);
-    return transaction(this.db, () => {
+    const effectiveActor = actor ?? (autoRule ? 'reconciler' : 'operator');
+    return this._transaction(() => {
       const existing = this.db.prepare('SELECT * FROM fleet_releases WHERE archive_digest=?').get(archiveDigest);
       if (!existing) throw new Error(`Unknown release: ${archiveDigest}`);
       const recall = this._getActiveRecall(archiveDigest);
       if (recall) throw new Error(`Cannot promote recalled release ${archiveDigest} (${recall.reason})`);
+      const sig = existing.signature_json ? JSON.parse(existing.signature_json) : null;
+      if (this.requireSignature && !sig?.signature?.value) {
+        throw new Error(`Cannot promote unsigned release ${archiveDigest} when signature verification is required`);
+      }
+      if (sig?.signature?.keyId) {
+        const rev = this._isPublisherKeyRevoked(sig.signature.keyId);
+        if (rev) {
+          throw new Error(`Cannot promote release ${archiveDigest}: signed by revoked publisher key ${sig.signature.keyId} (${rev})`);
+        }
+      }
       if (CHANNEL_ORDER[target] <= CHANNEL_ORDER[existing.channel]) {
         throw new Error(`Target channel ${target} is not higher than current channel ${existing.channel}`);
       }
@@ -2591,7 +4327,20 @@ export class FleetRegistry {
         evidence = verifyStoredPromotion(gate, record, existing, target, this.nowFn().getTime());
       }
       this.db.prepare('UPDATE fleet_releases SET channel=? WHERE archive_digest=?').run(target, archiveDigest);
-      this._emitEvent('__catalog__', 'channel_auto_promoted', { archiveDigest, solution: existing.solution, solutionVersion: existing.solution_version, fromChannel: existing.channel, toChannel: target, evidence, reason }, 'reconciler');
+      this._emitEvent(
+        '__catalog__',
+        'channel_auto_promoted',
+        {
+          archiveDigest,
+          solution: existing.solution,
+          solutionVersion: existing.solution_version,
+          fromChannel: existing.channel,
+          toChannel: target,
+          evidence,
+          reason,
+        },
+        effectiveActor,
+      );
       return this.getRelease(archiveDigest);
     });
   }
@@ -2612,7 +4361,7 @@ export class FleetRegistry {
   }
 
   recordStaleObservation(installationId, ageSeconds, timeoutSeconds) {
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const inst = this.db.prepare('SELECT stale_notified_at FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!inst || inst.stale_notified_at) return false;
       this.db.prepare('UPDATE fleet_installations SET stale_notified_at=CURRENT_TIMESTAMP WHERE installation_id=?').run(installationId);
@@ -2623,7 +4372,7 @@ export class FleetRegistry {
 
   expirePendingChangeRequests(nowDate = new Date()) {
     const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.parse(nowDate);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const pending = this.db.prepare("SELECT id, installation_id, expires_at FROM fleet_change_requests WHERE state='pending' AND expires_at IS NOT NULL").all();
       const expired = [];
       for (const cr of pending) {
@@ -2639,8 +4388,9 @@ export class FleetRegistry {
 
   // --- Status & Audit Views ---
 
-  _formatInstallationStatus(inst, latest, recalls, desiredReleaseMeta = null, actualReleaseMeta = null) {
+  _formatInstallationStatus(inst, latest, recalls, desiredReleaseMeta = null, actualReleaseMeta = null, entities = []) {
     const healthChecks = latest?.health_checks_json ? JSON.parse(latest.health_checks_json) : null;
+    const healthMetrics = latest?.health_metrics_json ? JSON.parse(latest.health_metrics_json) : null;
     const continuousHealthySinceMs = inst.continuous_healthy_since_ms !== null && inst.continuous_healthy_since_ms !== undefined
       ? Number(inst.continuous_healthy_since_ms)
       : null;
@@ -2674,6 +4424,7 @@ export class FleetRegistry {
       active_eval_run_id: activeReadback.active_eval_run_id,
       healthStatus: latest ? latest.health_status : 'unknown',
       healthChecks,
+      healthMetrics,
       rollbackStatus: healthChecks?.rollback ?? null,
       lastReportedAt: latest ? latest.reported_at : null,
       lastHeartbeatAt: latest ? latest.reported_at : null,
@@ -2684,16 +4435,23 @@ export class FleetRegistry {
       paused: Boolean(inst.paused),
       pauseReason: inst.pause_reason,
       autoPauseOnUnhealthy: Boolean(inst.auto_pause_on_unhealthy),
+      autoTrackChannel: Boolean(inst.auto_track_channel),
       requireApproval: Boolean(inst.require_approval),
       minApprovals: inst.min_approvals ?? 1,
       maintenanceWindow: inst.maintenance_window_json ? JSON.parse(inst.maintenance_window_json) : null,
+      suppressionWindows: inst.suppression_windows_json ? JSON.parse(inst.suppression_windows_json) : [],
+      businessGate: inst.business_gate_json ? JSON.parse(inst.business_gate_json) : null,
       components: inst.components_json ? JSON.parse(inst.components_json) : null,
+      entities,
       heartbeatTimeoutSeconds: inst.heartbeat_timeout_seconds ?? null,
       staleNotifiedAt: inst.stale_notified_at ?? null,
       continuousHealthySinceMs,
       continuousHealthySince: continuousHealthySinceMs !== null ? new Date(continuousHealthySinceMs).toISOString() : null,
       failedTargetDigest: inst.failed_target_digest ?? null,
+      resumeGeneration: Number(inst.resume_generation ?? 0),
+      clearedFailedTargetDigest: inst.cleared_failed_target_digest ?? null,
       spokeKeyRotationInProgress: Boolean(inst.secondary_public_key_pem),
+      encryptionPublicKeyPem: inst.encryption_public_key_pem ?? null,
       drift: computeDrift(inst, latest, recalls),
     };
   }
@@ -2725,6 +4483,9 @@ export class FleetRegistry {
         ? desiredRelRow
         : this.db.prepare('SELECT oci_image, evolve_provenance_json, signature_json FROM fleet_releases WHERE archive_digest=?').get(actualDigest))
       : null;
+    const entities = this.db.prepare('SELECT * FROM fleet_entities WHERE installation_id=? ORDER BY entity_id')
+      .all(installationId)
+      .map(r => this._formatEntityRow(r));
     const recalls = this._activeRecallsSet();
     return this._formatInstallationStatus(
       inst,
@@ -2732,6 +4493,7 @@ export class FleetRegistry {
       recalls,
       this._extractCompactReleaseMeta(desiredRelRow),
       this._extractCompactReleaseMeta(actualRelRow),
+      entities,
     );
   }
 
@@ -2758,6 +4520,15 @@ export class FleetRegistry {
         .all()
         .map(r => [r.archive_digest, this._extractCompactReleaseMeta(r)]),
     );
+    const entitiesByInst = new Map();
+    for (const row of this.db.prepare('SELECT * FROM fleet_entities ORDER BY installation_id, entity_id').all()) {
+      let arr = entitiesByInst.get(row.installation_id);
+      if (!arr) {
+        arr = [];
+        entitiesByInst.set(row.installation_id, arr);
+      }
+      arr.push(this._formatEntityRow(row));
+    }
     return this.db.prepare(sql).all(...params).map(inst => {
       const latest = latestStmt.get(inst.installation_id);
       const actualDigest = latest ? (JSON.parse(latest.actual_json)?.archiveDigest ?? null) : null;
@@ -2767,14 +4538,24 @@ export class FleetRegistry {
         recalls,
         inst.desired_archive_digest ? (releaseMetaByDigest.get(inst.desired_archive_digest) ?? null) : null,
         actualDigest ? (releaseMetaByDigest.get(actualDigest) ?? null) : null,
+        entitiesByInst.get(inst.installation_id) ?? [],
       );
     });
   }
 
   history(installationId) {
     requireId(installationId, 'installationId');
-    return this.db.prepare('SELECT seq, installation_id, kind, detail, at FROM fleet_events WHERE installation_id=? ORDER BY seq').all(installationId)
-      .map(row => ({ seq: row.seq, installationId: row.installation_id, kind: row.kind, detail: row.detail ? JSON.parse(row.detail) : null, at: row.at }));
+    return this.db.prepare(
+      'SELECT seq, installation_id, kind, detail, actor, event_hash, at FROM fleet_events WHERE installation_id=? ORDER BY seq',
+    ).all(installationId).map(row => ({
+      seq: row.seq,
+      installationId: row.installation_id,
+      kind: row.kind,
+      detail: row.detail ? JSON.parse(row.detail) : null,
+      actor: row.actor ?? 'system',
+      eventHash: row.event_hash ?? null,
+      at: row.at,
+    }));
   }
 
   listEvents({ installationId = null, limit = 100 } = {}) {
@@ -2797,7 +4578,7 @@ export class FleetRegistry {
 
   registerPlatformBaseline(input, { actor = 'operator' } = {}) {
     const normalized = validatePlatformBaseline(input);
-    return transaction(this.db, () => {
+    return this._transaction(() => {
       const existing = this.db.prepare('SELECT baseline_digest, status FROM fleet_platform_baselines WHERE baseline_id=?').get(normalized.baselineId);
       const nextStatus = existing?.baseline_digest === normalized.baselineDigest ? existing.status : 'registered';
       this.db.prepare(`
@@ -2845,9 +4626,11 @@ export class FleetRegistry {
       : this.db.prepare('SELECT * FROM fleet_platform_baselines ORDER BY updated_at DESC, baseline_id DESC LIMIT ?').all(cap);
     return rows.map(row => {
       const manifest = JSON.parse(row.manifest_json);
-      const latestAcc = this.db.prepare(
-        'SELECT id, acceptance_digest, scope, actor, recorded_at FROM fleet_platform_acceptances WHERE baseline_id=? AND id=?',
-      ).get(row.baseline_id, row.latest_acceptance_id);
+      const latestAcc = row.latest_acceptance_id
+        ? this.db.prepare(
+          'SELECT id, acceptance_digest, scope, actor, recorded_at FROM fleet_platform_acceptances WHERE baseline_id=? AND id=?',
+        ).get(row.baseline_id, row.latest_acceptance_id)
+        : null;
       return {
         baselineId: row.baseline_id,
         name: row.name,
@@ -2859,6 +4642,7 @@ export class FleetRegistry {
         createdAt: row.created_at,
         updatedAt: row.updated_at,
         manifest,
+        latestAcceptanceId: row.latest_acceptance_id ?? null,
         latestAcceptance: latestAcc ? {
           id: latestAcc.id,
           acceptanceDigest: latestAcc.acceptance_digest,
@@ -2875,7 +4659,7 @@ export class FleetRegistry {
     if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
     const acceptances = this.db.prepare(
       'SELECT * FROM fleet_platform_acceptances WHERE baseline_id=? ORDER BY (id=?) DESC, recorded_at DESC, rowid DESC',
-    ).all(baselineId, row.latest_acceptance_id).map(a => ({
+    ).all(baselineId, row.latest_acceptance_id ?? '').map(a => ({
       id: a.id,
       baselineId: a.baseline_id,
       baselineDigest: a.baseline_digest,
@@ -2896,7 +4680,7 @@ export class FleetRegistry {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       manifest: JSON.parse(row.manifest_json),
-      latestAcceptanceId: row.latest_acceptance_id,
+      latestAcceptanceId: row.latest_acceptance_id ?? null,
       acceptances,
     };
   }
@@ -2924,11 +4708,14 @@ export class FleetRegistry {
   }
 
   recordPlatformAcceptance(baselineId, input, { actor = 'operator' } = {}) {
-    const result = transaction(this.db, () => {
+    const result = this._transaction(() => {
       const row = this.db.prepare('SELECT * FROM fleet_platform_baselines WHERE baseline_id=?').get(baselineId);
       if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);
       const { validated, invalidation, error, watermarkMs } = evaluateAcceptanceSubmission(
-        input, JSON.parse(row.manifest_json), row, this.nowFn().getTime(),
+        input,
+        JSON.parse(row.manifest_json),
+        row,
+        this.nowFn().getTime(),
       );
       if (invalidation) {
         this.db.prepare(`
@@ -2951,7 +4738,9 @@ export class FleetRegistry {
         JSON.stringify(validated),
         actor,
       );
-      this.db.prepare("UPDATE fleet_platform_baselines SET status='accepted', latest_acceptance_id=?, readback_watermark_ms=?, updated_at=CURRENT_TIMESTAMP WHERE baseline_id=?").run(id, watermarkMs, baselineId);
+      this.db.prepare(
+        "UPDATE fleet_platform_baselines SET status='accepted', latest_acceptance_id=?, readback_watermark_ms=?, updated_at=CURRENT_TIMESTAMP WHERE baseline_id=?",
+      ).run(id, watermarkMs, baselineId);
       this._emitEvent('__platform__', 'platform_acceptance_recorded', {
         acceptanceId: id,
         baselineId: validated.baselineId,
@@ -2993,7 +4782,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const [command, dbPath, ...rest] = process.argv.slice(2);
   if (!command || !dbPath) {
     throw new Error(
-      'Usage: fleet.mjs register-installation|set-desired|ingest-report|status|pause|resume|check-gate|history|register-release|list-releases|recall-release|clear-recall|list-recalls|plan-wave|create-wave|tick-wave|halt-wave|list-waves|set-window|create-freeze|lift-freeze|list-freezes|create-cr|approve-cr|reject-cr|list-crs|solve-plan DB_PATH [flags]',
+      'Usage: fleet.mjs register-installation|set-desired|ingest-report|status|pause|resume|check-gate|history|register-release|promote-release|list-releases|recall-release|clear-recall|list-recalls|plan-wave|create-wave|tick-wave|halt-wave|list-waves|set-window|create-freeze|lift-freeze|list-freezes|create-cr|approve-cr|reject-cr|list-crs|solve-plan DB_PATH [flags]',
     );
   }
   const flags = parseFlags(rest);
@@ -3092,6 +4881,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       }
       case 'list-releases':
         console.log(JSON.stringify(registry.listReleases({ solution: flags.solution, kind: flags.kind, channel: flags.channel }), null, 2));
+        break;
+      case 'promote-release':
+        console.log(JSON.stringify(registry.promoteReleaseChannel(
+          flags.digest,
+          flags['to-channel'] ?? flags.channel,
+          {
+            reason: flags.reason ?? 'operator_promotion',
+            actor: flags.actor ?? 'operator',
+          },
+        ), null, 2));
         break;
       case 'recall-release':
         console.log(JSON.stringify(registry.recallRelease({

@@ -1,6 +1,10 @@
 // Shared validation, compatibility, drift, release-registration, and incremental audit-chain helpers
 // used by both FleetRegistry (SQLite) and PgFleetRegistry (PostgreSQL 17).
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SEALED_BUNDLE_FORMAT } from './bundle-crypto.mjs';
 import {
   assertEvolveProvenanceDigestIntegrity,
   assertExpectedCandidateDigestPrecondition,
@@ -16,6 +20,15 @@ import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { validateOciImage, verifyReleaseAttestation } from './signing.mjs';
 import { PRODUCT_KINDS } from './solver.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_APOLLO_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.10.0';
+  } catch {
+    return '0.10.0';
+  }
+})();
 
 export {
   assertEvolveProvenanceDigestIntegrity,
@@ -55,10 +68,121 @@ export function optionalDigest(value, label = 'archive') {
   return value;
 }
 
+export function optionalIsoTimestamp(value, label = 'timestamp') {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') {
+    const err = new Error(`Invalid ${label}: expected ISO-8601 timestamp string`);
+    err.statusCode = 400;
+    throw err;
+  }
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) {
+    const err = new Error(`Invalid ${label} ISO-8601 timestamp: ${value}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return new Date(ms).toISOString();
+}
+
+export function validateSealedMetadata(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    const err = new Error('Invalid sealedMetadata: expected JSON object');
+    err.statusCode = 400;
+    throw err;
+  }
+  const out = {
+    format: raw.format ? String(raw.format).trim() : SEALED_BUNDLE_FORMAT,
+  };
+  if (out.format !== SEALED_BUNDLE_FORMAT) {
+    const err = new Error(`Unsupported sealedMetadata.format: ${out.format}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  if (raw.plaintextSha256 !== undefined && raw.plaintextSha256 !== null && raw.plaintextSha256 !== '') {
+    out.plaintextSha256 = requireDigest(raw.plaintextSha256, 'sealedMetadata.plaintextSha256');
+  }
+  for (const field of ['bundleId', 'customer', 'tenantId', 'contentType', 'publisherKeyId']) {
+    if (raw[field] !== undefined && raw[field] !== null && raw[field] !== '') {
+      if (typeof raw[field] !== 'string' || !raw[field].trim() || raw[field].length > 256) {
+        const err = new Error(`Invalid sealedMetadata.${field}`);
+        err.statusCode = 400;
+        throw err;
+      }
+      out[field] = raw[field].trim();
+    }
+  }
+  return out;
+}
+
 export function requireChannel(value) {
   const ch = value ?? 'release';
   if (!CHANNELS.has(ch)) throw new Error(`Invalid channel: ${ch} (expected dev, rc, or release)`);
   return ch;
+}
+
+export function validateFreezeScope(rawScope) {
+  const scope = rawScope ?? 'global';
+  if (typeof scope !== 'string' || !scope.trim()) {
+    const err = new Error('Invalid freeze scope');
+    err.statusCode = 400;
+    throw err;
+  }
+  const s = scope.trim();
+  if (s === 'global') return s;
+  if (s.startsWith('customer:')) {
+    requireId(s.slice('customer:'.length), 'freeze customer scope');
+    return s;
+  }
+  if (s.startsWith('installation:')) {
+    requireId(s.slice('installation:'.length), 'freeze installation scope');
+    return s;
+  }
+  if (s.startsWith('product:')) {
+    requireId(s.slice('product:'.length), 'freeze product scope');
+    return s;
+  }
+  if (s.startsWith('channel:')) {
+    requireChannel(s.slice('channel:'.length));
+    return s;
+  }
+  const err = new Error(
+    `Invalid freeze scope: ${s} (expected global, customer:<id>, installation:<id>, product:<name>, or channel:<dev|rc|release>)`,
+  );
+  err.statusCode = 400;
+  throw err;
+}
+
+export function freezeTargetFromEntry(entry, { product = null, solution = null, channel = null } = {}) {
+  return {
+    installationId: entry?.installationId ?? entry?.installation_id ?? null,
+    customer: entry?.customer ?? null,
+    product: product ?? solution ?? entry?.desired?.solution ?? entry?.desired_solution ?? null,
+    channel: channel ?? entry?.channel ?? null,
+  };
+}
+
+export function validateEncryptionPublicKeyPem(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    const err = new Error('encryptionPublicKeyPem must be an X25519 SPKI PEM string');
+    err.statusCode = 400;
+    throw err;
+  }
+  let keyObj;
+  try {
+    keyObj = createPublicKey(raw.trim());
+  } catch {
+    const err = new Error('Invalid encryptionPublicKeyPem: failed to parse PEM public key');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (keyObj.asymmetricKeyType !== 'x25519') {
+    const err = new Error(`Invalid encryptionPublicKeyPem key type "${keyObj.asymmetricKeyType}": expected x25519`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return raw.trim();
 }
 
 export function parseMaybeJson(val, fallback = null) {
@@ -146,9 +270,8 @@ export function resolveInstalledAgentsVersion(entry, plannedVersions = null) {
     if (plannedVersions.has('mdn-agents')) return plannedVersions.get('mdn-agents');
     if (plannedVersions.has('__kind:agent__')) return plannedVersions.get('__kind:agent__');
   }
-  const directComp = entry?.components?.['mdn-agents']?.version
-    ?? entry?.actual?.components?.['mdn-agents']?.version
-    ?? null;
+  const rawComp = entry?.components?.['mdn-agents'] ?? entry?.actual?.components?.['mdn-agents'] ?? null;
+  const directComp = typeof rawComp === 'string' ? rawComp.trim() : (rawComp?.version ?? null);
   if (directComp) return directComp;
 
   for (const map of [entry?.components, entry?.actual?.components]) {
@@ -173,24 +296,98 @@ export function resolveInstalledFoundryVersion(entry, plannedVersions = null) {
     ? entry.actual.foundryVersion.trim()
     : null;
   if (actualFoundry) return actualFoundry;
-  const compFoundry = entry?.components?.['mdn-foundry']?.version
-    ?? entry?.actual?.components?.['mdn-foundry']?.version
-    ?? null;
+  const rawFoundryComp = entry?.components?.['mdn-foundry'] ?? entry?.actual?.components?.['mdn-foundry'] ?? null;
+  const compFoundry = typeof rawFoundryComp === 'string' ? rawFoundryComp : (rawFoundryComp?.version ?? null);
   if (typeof compFoundry === 'string' && compFoundry.trim()) {
     return compFoundry.trim();
   }
   return null;
 }
 
-export function evaluateCompatibility(entry, releaseMeta, plannedVersions = null) {
+function normalizeRuntimeSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (parseSemver(trimmed)) return trimmed;
+  // Normalize short major/major.minor runtime versions (e.g. PostgreSQL "17" or "17.2", Node "22")
+  const shortMatch = /^v?(\d+)(?:\.(\d+))?(?:\s.*)?$/.exec(trimmed);
+  if (shortMatch) {
+    const normalized = `${shortMatch[1]}.${shortMatch[2] ?? '0'}.0`;
+    if (parseSemver(normalized)) return normalized;
+  }
+  return null;
+}
+
+function componentVersionValue(comp) {
+  if (typeof comp === 'string') return comp;
+  if (comp && typeof comp === 'object' && typeof comp.version === 'string') return comp.version;
+  return null;
+}
+
+export function resolveInstalledNodeVersion(entry, plannedVersions = null) {
+  const candidates = [
+    plannedVersions?.get('node'),
+    entry?.actual?.nodeVersion,
+    entry?.actual?.runtime?.node,
+    componentVersionValue(entry?.components?.node),
+    componentVersionValue(entry?.actual?.components?.node),
+    entry?.healthChecks?.runtime?.node,
+    entry?.healthChecks?.nodeVersion,
+  ];
+  for (const c of candidates) {
+    const norm = normalizeRuntimeSemver(c);
+    if (norm) return norm;
+  }
+  return null;
+}
+
+export function resolveInstalledPostgresVersion(entry, plannedVersions = null) {
+  const candidates = [
+    plannedVersions?.get('postgres'),
+    entry?.actual?.postgresVersion,
+    entry?.actual?.runtime?.postgres,
+    componentVersionValue(entry?.components?.postgres),
+    componentVersionValue(entry?.actual?.components?.postgres),
+    entry?.healthChecks?.runtime?.postgres,
+    entry?.healthChecks?.postgresVersion,
+  ];
+  for (const c of candidates) {
+    const norm = normalizeRuntimeSemver(c);
+    if (norm) return norm;
+  }
+  return null;
+}
+
+export function resolveApolloVersion(entry, plannedVersions = null, context = null) {
+  const candidates = [
+    plannedVersions?.get('apollo'),
+    entry?.actual?.apolloVersion,
+    entry?.actual?.runtime?.apollo,
+    componentVersionValue(entry?.components?.apollo),
+    componentVersionValue(entry?.actual?.components?.apollo),
+    entry?.healthChecks?.runtime?.apollo,
+    entry?.healthChecks?.apolloVersion,
+    context?.apolloVersion,
+    DEFAULT_APOLLO_VERSION,
+  ];
+  for (const c of candidates) {
+    const norm = normalizeRuntimeSemver(c);
+    if (norm) return norm;
+  }
+  return null;
+}
+
+export function evaluateCompatibility(entry, releaseMeta, plannedVersions = null, context = null) {
   if (!releaseMeta) return null;
   const kind = releaseMeta.kind ?? 'solution';
   const isAddonProduct = ADDON_PRODUCT_KINDS.has(kind);
-  if (!isAddonProduct && releaseMeta.solution && releaseMeta.solution !== entry.desired.solution) {
-    return `Release solution ${releaseMeta.solution} does not match installation solution ${entry.desired.solution}`;
+  const expectedSolution = context?.expectedSolution ?? entry.desired.solution;
+  const requiredChannel = context?.channel ?? entry.channel;
+  if (!isAddonProduct && releaseMeta.solution && releaseMeta.solution !== expectedSolution) {
+    return `Release solution ${releaseMeta.solution} does not match installation solution ${expectedSolution}`;
   }
-  if (releaseMeta.channel && CHANNEL_ORDER[releaseMeta.channel] < CHANNEL_ORDER[entry.channel]) {
-    return `Release channel ${releaseMeta.channel} cannot promote to ${entry.channel} channel installation`;
+  if (releaseMeta.channel && CHANNEL_ORDER[releaseMeta.channel] < CHANNEL_ORDER[requiredChannel]) {
+    return `Release channel ${releaseMeta.channel} cannot promote to ${requiredChannel} channel installation`;
   }
   if (releaseMeta.compatibility?.foundry) {
     const foundryVer = resolveInstalledFoundryVersion(entry, plannedVersions);
@@ -208,6 +405,24 @@ export function evaluateCompatibility(entry, releaseMeta, plannedVersions = null
     }
     if (!satisfiesRange(agentsVer, releaseMeta.compatibility.agents)) {
       return `Installed agents version ${agentsVer} does not satisfy compatibility.agents ${releaseMeta.compatibility.agents}`;
+    }
+  }
+  if (releaseMeta.compatibility?.node) {
+    const nodeVer = resolveInstalledNodeVersion(entry, plannedVersions);
+    if (nodeVer && !satisfiesRange(nodeVer, releaseMeta.compatibility.node)) {
+      return `Installed node version ${nodeVer} does not satisfy compatibility.node ${releaseMeta.compatibility.node}`;
+    }
+  }
+  if (releaseMeta.compatibility?.postgres) {
+    const pgVer = resolveInstalledPostgresVersion(entry, plannedVersions);
+    if (pgVer && !satisfiesRange(pgVer, releaseMeta.compatibility.postgres)) {
+      return `Installed postgres version ${pgVer} does not satisfy compatibility.postgres ${releaseMeta.compatibility.postgres}`;
+    }
+  }
+  if (releaseMeta.compatibility?.apollo) {
+    const apolloVer = resolveApolloVersion(entry, plannedVersions, context);
+    if (apolloVer && !satisfiesRange(apolloVer, releaseMeta.compatibility.apollo)) {
+      return `Apollo version ${apolloVer} does not satisfy compatibility.apollo ${releaseMeta.compatibility.apollo}`;
     }
   }
   if (releaseMeta.migration?.minFromVersion) {
@@ -325,6 +540,9 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
       callerManifest,
     });
 
+    const sealedMetadata = validateSealedMetadata(input.sealedMetadata ?? null);
+    const sealed = Boolean(input.sealed || sealedMetadata);
+
     return {
       archiveDigest: sigDigest,
       solution: sigSolution,
@@ -338,6 +556,8 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
       migration: sigMig,
       evolveProvenance: sigProv,
       signatureEnvelope,
+      sealed,
+      sealedMetadata,
     };
   }
 
@@ -356,6 +576,8 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
   const dependencies = validDeps && Object.keys(validDeps).length > 0 ? validDeps : null;
   const compatibility = validateCompatibility(input.compatibility);
   const migration = validateMigration(input.migration);
+  const sealedMetadata = validateSealedMetadata(input.sealedMetadata ?? null);
+  const sealed = Boolean(input.sealed || sealedMetadata);
 
   assertEvolveProvenanceDigestIntegrity({
     evolveProvenance: inputProv,
@@ -378,12 +600,14 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
     migration,
     evolveProvenance: inputProv,
     signatureEnvelope: null,
+    sealed,
+    sealedMetadata,
   };
 }
 
 export function assertImmutableReleaseMetadata(existing, normalized) {
   if (!existing) return;
-  const { archiveDigest, solution, solutionVersion, kind, ociImage, foundryVersion, dependencies, compatibility, migration, evolveProvenance, signatureEnvelope } = normalized;
+  const { archiveDigest, solution, solutionVersion, kind, ociImage, foundryVersion, dependencies, compatibility, migration, evolveProvenance, signatureEnvelope, sealed, sealedMetadata } = normalized;
   if (existing.solution !== solution || existing.solution_version !== solutionVersion) {
     throw new Error(`Archive digest ${archiveDigest} is already registered for ${existing.solution}@${existing.solution_version}`);
   }
@@ -416,6 +640,14 @@ export function assertImmutableReleaseMetadata(existing, normalized) {
     err.statusCode = 409;
     err.code = 'immutable_evolve_provenance';
     throw err;
+  }
+  const exSealed = Boolean(existing.sealed);
+  if (exSealed && !sealed) {
+    throw new Error(`Cannot mutate immutable release sealed flag for ${archiveDigest}`);
+  }
+  const exSealedMeta = parseMaybeJson(existing.sealed_metadata_json, null);
+  if (exSealedMeta && sealedMetadata && canonicalJson(exSealedMeta) !== canonicalJson(sealedMetadata)) {
+    throw new Error(`Cannot mutate immutable release sealedMetadata for ${archiveDigest}`);
   }
   if (existing.signature_json && !signatureEnvelope) {
     throw new Error(`Cannot downgrade signed release ${archiveDigest} to unsigned`);

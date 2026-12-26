@@ -1,11 +1,25 @@
-// Autonomous Hub Reconciler Loop for MDN Apollo (v0.8.0).
-// Lease-fenced leader execution with re-entrancy protection (`inFlight` mutex) across 4 passes:
+// Autonomous Hub Reconciler Loop for MDN Apollo (v0.10.0).
+// Lease-fenced leader execution with re-entrancy protection (`inFlight` mutex) across 5 passes:
 // 1. Stale/silent spoke detection (halts rolling waves waiting on vanished targets)
 // 2. Pending Change Request TTL expiration
 // 3. Active autonomous wave advancement (canary soak & batch promotion / auto-halt)
-// 4. Release Channel auto-promotion rules (dev -> rc -> release after healthy soak)
-import { PromotionBlocked } from './platform-baseline.mjs';
+// 4. Release Channel auto-promotion rules (dev -> rc -> release after healthy soak & optional pinned business gate)
+// 5. Autonomous Channel Auto-Planning for autoTrackChannel installations & entities
 import { randomUUID } from 'node:crypto';
+import { queryPrometheusMetrics } from './canary-slo.mjs';
+import {
+  CHANNEL_ORDER,
+  evaluateCompatibility,
+  freezeTargetFromEntry,
+} from './fleet-store.mjs';
+import {
+  isFreezeActiveFor,
+  isWithinMaintenanceWindow,
+  isWithinSuppressionWindow,
+} from './governance.mjs';
+import { PromotionBlocked } from './platform-baseline.mjs';
+import { compareSemver, parseSemver } from './semver.mjs';
+import { defaultMigrationMode } from './solver.mjs';
 
 export class ApolloReconciler {
   constructor({
@@ -13,12 +27,14 @@ export class ApolloReconciler {
     hubId = `hub-${randomUUID().slice(0, 8)}`,
     leaseTtlMs = 30_000,
     defaultHeartbeatTimeoutSeconds = 0,
+    allowLoopbackWebhooks = false,
     nowFn = () => new Date(),
   }) {
     this.registry = registry;
     this.hubId = hubId;
     this.leaseTtlMs = leaseTtlMs;
     this.defaultHeartbeatTimeoutSeconds = defaultHeartbeatTimeoutSeconds;
+    this.allowLoopbackWebhooks = Boolean(allowLoopbackWebhooks);
     this.nowFn = nowFn;
     this._timer = null;
     this._inFlight = null;
@@ -69,6 +85,8 @@ export class ApolloReconciler {
       advancedWaves: [],
       autoPromotedReleases: [],
       blockedPromotions: [],
+      autoPlannedUpgrades: [],
+      autoCreatedChangeRequests: [],
     };
 
     // 1. Stale Spoke Detection
@@ -105,13 +123,27 @@ export class ApolloReconciler {
         summary.advancedWaves.push({ id: wave.id, state: halted.state, haltReason: halted.haltReason });
         continue;
       }
-      const next = await this.registry.tickWave(wave.id, { now: nowDate });
+      let prometheusMetrics = null;
+      if (wave.sloPolicy?.prometheusUrl && wave.sloPolicy?.promqlQueries) {
+        try {
+          prometheusMetrics = await queryPrometheusMetrics(
+            wave.sloPolicy.prometheusUrl,
+            wave.sloPolicy.promqlQueries,
+            { allowLoopback: this.allowLoopbackWebhooks || Boolean(this.registry?.allowLoopbackWebhooks) },
+          );
+        } catch {
+          prometheusMetrics = null;
+        }
+      }
+      const next = await this.registry.tickWave(wave.id, { now: nowDate, prometheusMetrics });
       summary.advancedWaves.push({ id: wave.id, state: next.state, currentBatch: next.currentBatch });
     }
 
-    // 4. Evaluate Release Channel Auto-Promotion Rules
+    // 4. Evaluate Release Channel Auto-Promotion Rules (with optional pinned business acceptance gate)
     const rules = await this.registry.listChannelRules({ enabledOnly: true });
-    const allReleases = rules.length > 0 ? await this.registry.listReleases() : [];
+    let allReleases = (rules.length > 0 || installations.some(i => i.autoTrackChannel || (i.entities ?? []).some(e => e.autoTrackChannel)))
+      ? await this.registry.listReleases()
+      : [];
     for (const rule of rules) {
       const candidates = allReleases.filter(
         r => r.solution === rule.solution && r.channel === rule.fromChannel && !r.recalled,
@@ -134,11 +166,16 @@ export class ApolloReconciler {
           try {
             promoted = await this.registry.promoteReleaseChannel(rel.archiveDigest, rule.toChannel, {
               autoRule: rule,
+              actor: 'reconciler',
               reason: `auto_promoted_by_rule:${rule.id} (${healthyOnChannel.length} healthy on ${rule.fromChannel} for >=${rule.soakSeconds}s)`,
             });
           } catch (error) {
             if (!(error instanceof PromotionBlocked)) throw error;
-            summary.blockedPromotions.push({ ruleId: rule.id, archiveDigest: rel.archiveDigest, reason: error.message });
+            summary.blockedPromotions.push({
+              ruleId: rule.id,
+              archiveDigest: rel.archiveDigest,
+              reason: error.message,
+            });
             continue;
           }
           summary.autoPromotedReleases.push({
@@ -148,6 +185,217 @@ export class ApolloReconciler {
             archiveDigest: rel.archiveDigest,
             fromChannel: rule.fromChannel,
             toChannel: promoted.channel,
+          });
+        }
+      }
+    }
+
+    // 5. Autonomous Channel Auto-Planning for installations & entities with autoTrackChannel=true
+    const autoTrackTargets = installations.filter(
+      inst => inst.autoTrackChannel || (inst.entities ?? []).some(e => e.autoTrackChannel),
+    );
+    if (autoTrackTargets.length > 0) {
+      if (summary.autoPromotedReleases.length > 0) {
+        allReleases = await this.registry.listReleases();
+      }
+      const activeFreezes = await this.registry.listFreezes();
+      const activeRecalls = new Set((await this.registry.listRecalls()).map(r => r.archiveDigest));
+      const compatCtx = { apolloVersion: this.registry.apolloVersion };
+
+      const planTarget = async ({ inst, product, subscribedChannel, currentDesiredVer, currentDesiredDigest, currentActualVer, entity = null }) => {
+        const minRank = CHANNEL_ORDER[subscribedChannel] ?? 0;
+        const baselineVer = parseSemver(currentDesiredVer ?? '') ?? parseSemver(currentActualVer ?? '');
+
+        const candidates = [];
+        for (const r of allReleases) {
+          if (r.solution !== product) continue;
+          if (r.recalled || activeRecalls.has(r.archiveDigest)) continue;
+          if ((CHANNEL_ORDER[r.channel] ?? 0) < minRank) continue;
+          if (this.registry.requireSignature && !r.signed) continue;
+          if (r.signature?.signature?.keyId && (await this.registry._isPublisherKeyRevoked(r.signature.signature.keyId))) {
+            continue;
+          }
+          const sv = parseSemver(r.solutionVersion);
+          if (!sv) continue;
+          if (r.archiveDigest === currentDesiredDigest) continue;
+          if (!entity && inst.failedTargetDigest && r.archiveDigest === inst.failedTargetDigest) continue;
+          if (baselineVer && compareSemver(sv, baselineVer) <= 0) continue;
+          candidates.push(r);
+        }
+        candidates.sort((a, b) => {
+          const sem = compareSemver(b.solutionVersion, a.solutionVersion);
+          if (sem !== 0) return sem;
+          const chDiff = (CHANNEL_ORDER[b.channel] ?? 0) - (CHANNEL_ORDER[a.channel] ?? 0);
+          if (chDiff !== 0) return chDiff;
+          return String(a.archiveDigest).localeCompare(String(b.archiveDigest));
+        });
+
+        for (const cand of candidates) {
+          let solved;
+          try {
+            solved = await this.registry.solvePlan(inst.installationId, {
+              targetProduct: product,
+              targetDigest: cand.archiveDigest,
+              channel: subscribedChannel,
+            });
+          } catch {
+            continue;
+          }
+          // Verify runtime compatibility (foundry/agents/node/postgres/apollo) across the solved plan.
+          const plannedVersions = new Map();
+          let compatOk = true;
+          const stepsToCheck = solved.steps.length > 0
+            ? solved.steps
+            : [{ product: cand.solution, kind: cand.kind ?? 'solution', toVersion: cand.solutionVersion, archiveDigest: cand.archiveDigest }];
+          for (const step of stepsToCheck) {
+            const stepRel = allReleases.find(r => r.archiveDigest === step.archiveDigest) ?? cand;
+            // Temporarily omit minFromVersion here because solvePlan already validated/stepped minFromVersion per hop.
+            const stepRelNoMin = stepRel.migration
+              ? { ...stepRel, migration: { ...stepRel.migration, minFromVersion: undefined } }
+              : stepRel;
+            const entryForCompat = {
+              ...inst,
+              channel: subscribedChannel,
+              desired: { ...inst.desired, solution: stepRel.solution },
+            };
+            const err = evaluateCompatibility(entryForCompat, stepRelNoMin, plannedVersions, compatCtx);
+            if (err) {
+              compatOk = false;
+              break;
+            }
+            plannedVersions.set(step.product, step.toVersion);
+            if ((stepRel.kind ?? step.kind) === 'agent') {
+              plannedVersions.set('__kind:agent__', step.toVersion);
+            }
+          }
+          if (!compatOk) continue;
+
+          // Respect optional pinned business gate on the installation.
+          if (inst.businessGate && typeof this.registry.verifyInstallationBusinessGate === 'function') {
+            try {
+              await this.registry.verifyInstallationBusinessGate(inst.installationId, cand, { now: nowDate });
+            } catch (error) {
+              if (error instanceof PromotionBlocked) continue;
+              throw error;
+            }
+          }
+
+          const migrationMode = solved.requiresMaintenanceWindow
+            ? 'maintenance'
+            : (cand.migration?.mode ?? defaultMigrationMode(cand.kind ?? 'solution'));
+
+          // Respect suppression windows & maintenance windows.
+          if (Array.isArray(inst.suppressionWindows) && inst.suppressionWindows.length > 0) {
+            const hitSup = inst.suppressionWindows.find(sw =>
+              (sw.enforceForAll !== false || migrationMode === 'maintenance') && isWithinSuppressionWindow(sw, nowDate),
+            );
+            if (hitSup) return;
+          }
+          if (inst.maintenanceWindow) {
+            const mustCheckWindow = Boolean(inst.maintenanceWindow.enforceForAll || migrationMode === 'maintenance');
+            if (mustCheckWindow && !isWithinMaintenanceWindow(inst.maintenanceWindow, nowDate)) {
+              return;
+            }
+          }
+
+          if (inst.requireApproval) {
+            const existingCrs = await this.registry.listChangeRequests({ installationId: inst.installationId });
+            const matchingApproved = existingCrs.find(
+              cr => cr.state === 'approved' && (cr.archiveDigest === cand.archiveDigest || (solved.planDigest && cr.planDigest === solved.planDigest)),
+            );
+            if (!matchingApproved) {
+              const matchingPending = existingCrs.find(
+                cr => cr.state === 'pending' && (cr.archiveDigest === cand.archiveDigest || (solved.planDigest && cr.planDigest === solved.planDigest)),
+              );
+              if (matchingPending) return;
+              const createdCr = await this.registry.createChangeRequest({
+                installationId: inst.installationId,
+                solution: cand.solution,
+                archiveDigest: cand.archiveDigest,
+                planDigest: solved.planDigest ?? null,
+                reason: `auto_track_channel:${subscribedChannel} (${cand.solution}@${cand.solutionVersion})`,
+                requestedBy: 'reconciler',
+              });
+              summary.autoCreatedChangeRequests.push({
+                changeRequestId: createdCr.id,
+                installationId: inst.installationId,
+                ...(entity ? { entityId: entity.entityId } : {}),
+                product: cand.solution,
+                version: cand.solutionVersion,
+                archiveDigest: cand.archiveDigest,
+                channel: subscribedChannel,
+              });
+              return;
+            }
+          }
+
+          if (entity) {
+            await this.registry.upsertEntity(inst.installationId, {
+              entityId: entity.entityId,
+              product: entity.product,
+              kind: entity.kind,
+              channel: entity.channel,
+              desiredVersion: cand.solutionVersion,
+              desiredDigest: cand.archiveDigest,
+              configOverrides: entity.configOverrides,
+              ...(entity.configOverrides ? {} : { configDigest: entity.configDigest }),
+              autoTrackChannel: true,
+            }, { actor: 'reconciler' });
+          } else {
+            await this.registry.setDesired({
+              installationId: inst.installationId,
+              desiredSolutionVersion: cand.solutionVersion,
+              desiredArchiveDigest: cand.archiveDigest,
+              actor: 'reconciler',
+            });
+          }
+          summary.autoPlannedUpgrades.push({
+            installationId: inst.installationId,
+            ...(entity ? { entityId: entity.entityId } : {}),
+            product: cand.solution,
+            fromVersion: currentDesiredVer ?? currentActualVer ?? null,
+            toVersion: cand.solutionVersion,
+            archiveDigest: cand.archiveDigest,
+            channel: subscribedChannel,
+          });
+          return;
+        }
+      };
+
+      for (const inst of autoTrackTargets) {
+        if (inst.paused || staleSet.has(inst.installationId) || inst.blockedReason || inst.drift === 'recalled') {
+          continue;
+        }
+        if (activeFreezes.some(f => isFreezeActiveFor(f, { installationId: inst.installationId, customer: inst.customer }, nowDate))) {
+          continue;
+        }
+        if (inst.autoTrackChannel) {
+          const baseFreezeTarget = freezeTargetFromEntry(inst, { product: inst.desired.solution, channel: inst.channel });
+          if (!activeFreezes.some(f => isFreezeActiveFor(f, baseFreezeTarget, nowDate))) {
+            await planTarget({
+              inst,
+              product: inst.desired.solution,
+              subscribedChannel: inst.channel,
+              currentDesiredVer: inst.desired.solutionVersion,
+              currentDesiredDigest: inst.desired.archiveDigest,
+              currentActualVer: inst.actual?.solutionVersion ?? null,
+            });
+          }
+        }
+        for (const entity of inst.entities ?? []) {
+          if (!entity.autoTrackChannel) continue;
+          const entityFreezeTarget = freezeTargetFromEntry(inst, { product: entity.product, channel: entity.channel });
+          if (activeFreezes.some(f => isFreezeActiveFor(f, entityFreezeTarget, nowDate))) {
+            continue;
+          }
+          await planTarget({
+            inst,
+            product: entity.product,
+            subscribedChannel: entity.channel,
+            currentDesiredVer: entity.desiredVersion,
+            currentDesiredDigest: entity.desiredDigest,
+            currentActualVer: inst.components?.[entity.product]?.version ?? inst.actual?.components?.[entity.product]?.version ?? null,
+            entity,
           });
         }
       }

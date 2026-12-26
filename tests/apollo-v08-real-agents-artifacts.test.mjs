@@ -533,9 +533,12 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   const agentV1 = catalogV1.releases.find(r => r.solution === 'mdn-agents');
   const packsV1 = catalogV1.releases.find(r => r.solution === 'mdn-agents-packs');
   const agentV2 = catalogV2.releases.find(r => r.solution === 'mdn-agents');
-  assert.ok(agentV1 && packsV1 && agentV2);
+  const packsV2 = catalogV2.releases.find(r => r.solution === 'mdn-agents-packs');
+  assert.ok(agentV1 && packsV1 && agentV2 && packsV2);
   assert.equal(agentV1.kind, 'agent');
   assert.equal(packsV1.kind, 'agent-pack');
+  assert.equal(packsV2.kind, 'agent-pack');
+  assert.notEqual(packsV2.archiveDigest, packsV1.archiveDigest);
   assert.equal(agentV1.ociImage, ociImageV1);
 
   // Confirm real archive structure (no EIGOS install.mjs or apps/eigos-vm.js!).
@@ -724,11 +727,43 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(vmPackRes.receipt.installation.components['mdn-agents-packs'].packs.length, vmPackCatalog.packCount);
 
   const vmHubAfterPack = (await opFetch('/api/v1/installations')).body.find(i => i.installationId === vmTarget);
+  assert.equal(vmHubAfterPack.drift, 'in_sync');
+  assert.equal(vmHubAfterPack.actual.overlayDigest, packsV1.archiveDigest);
   assert.equal(vmHubAfterPack.actual.archiveDigest, agentV1.archiveDigest);
   assert.equal(vmHubAfterPack.actual.solutionVersion, baseVersion);
   assert.equal(vmHubAfterPack.actual.components['mdn-agents'].archiveDigest, agentV1.archiveDigest);
   assert.equal(vmHubAfterPack.actual.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest);
   assert.equal(vmHubAfterPack.actual.components['mdn-agents-packs'].packCount, vmPackCatalog.packCount);
+
+  const vmSavedReceiptAfterPack = JSON.parse(readFileSync(vmReceiptFile, 'utf8'));
+  assert.equal(vmSavedReceiptAfterPack.overlayDigest, packsV1.archiveDigest);
+  assert.equal(vmSavedReceiptAfterPack.agentPackDigest, packsV1.archiveDigest);
+
+  // Subsequent heartbeat via Node spoke.mjs (and Rust apollo-spoke if built) MUST converge to noop with ZERO adapter calls!
+  const vmHooksBeforeNoop = readFileSync(vm.hooksLog, 'utf8');
+  const vmSystemctlBeforeNoop = readFileSync(vm.systemctlLog, 'utf8');
+  const vmPackNoopNode = JSON.parse((await execFileAsync(
+    process.execPath,
+    [join(repoRoot, 'spoke.mjs'), `--config=${vmSpokeCfg}`, '--once'],
+    { env: vm.env, encoding: 'utf8' },
+  )).stdout);
+  assert.equal(vmPackNoopNode.action, 'noop');
+  assert.equal(vmPackNoopNode.reason, 'in_sync');
+  assert.equal(vmPackNoopNode.report.actual.overlayDigest, packsV1.archiveDigest);
+  assert.equal(readFileSync(vm.hooksLog, 'utf8'), vmHooksBeforeNoop, 'Post-pack Node noop must not re-invoke VM adapter');
+  assert.equal(readFileSync(vm.systemctlLog, 'utf8'), vmSystemctlBeforeNoop);
+  if (existsSync(rustSpokeBin)) {
+    const vmPackNoopRust = JSON.parse((await execFileAsync(
+      rustSpokeBin,
+      ['--config', vmSpokeCfg, '--once'],
+      { env: vm.env, encoding: 'utf8' },
+    )).stdout);
+    assert.equal(vmPackNoopRust.action, 'noop');
+    assert.equal(vmPackNoopRust.reason, 'in_sync');
+    assert.equal(vmPackNoopRust.report.actual.overlayDigest, packsV1.archiveDigest);
+    assert.equal(readFileSync(vm.hooksLog, 'utf8'), vmHooksBeforeNoop, 'Post-pack Rust noop must not re-invoke VM adapter');
+    assert.equal(readFileSync(vm.systemctlLog, 'utf8'), vmSystemctlBeforeNoop);
+  }
 
   // Verify `mdn-rollout verify` for `agent-pack` matches apply receipt and fails closed on wrong digest!
   const vmVerifyPackOut = JSON.parse(execFileSync(
@@ -766,12 +801,18 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(vmUpgradeOut.action, 'applied');
   assert.equal(vmUpgradeOut.postReport.actual.solutionVersion, v2Version);
   assert.equal(vmUpgradeOut.postReport.actual.archiveDigest, agentV2.archiveDigest);
+  assert.equal(vmUpgradeOut.postReport.actual.overlayDigest, packsV1.archiveDigest);
   assert.equal(vmUpgradeOut.postReport.actual.components['mdn-agents'].archiveDigest, agentV2.archiveDigest);
   assert.equal(vmUpgradeOut.postReport.actual.components['mdn-agents'].version, v2Version);
   assert.equal(vmUpgradeOut.postReport.actual.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest, 'Upgrading base mdn-agents must preserve installed mdn-agents-packs');
   assert.match(readFileSync(vm.hooksLog, 'utf8'), new RegExp(`before-upgrade:${agentV2.archiveDigest}`));
   assert.match(readFileSync(vm.systemctlLog, 'utf8'), /restart:mdn-agents-api\.service:/);
   assert.match(readFileSync(vm.systemctlLog, 'utf8'), /restart:mdn-agents-worker\.service:/);
+
+  const vmHubAfterV2 = (await opFetch('/api/v1/installations')).body.find(i => i.installationId === vmTarget);
+  assert.equal(vmHubAfterV2.drift, 'in_sync');
+  assert.equal(vmHubAfterV2.actual.archiveDigest, agentV2.archiveDigest);
+  assert.equal(vmHubAfterV2.actual.overlayDigest, packsV1.archiveDigest);
 
   const vmVerifyV2Out = JSON.parse(execFileSync(
     'bash',
@@ -782,6 +823,52 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(vmVerifyV2Out.installation.ociImage, ociImageV2);
   assert.equal(vmVerifyV2Out.installation.agentPackDigest, packsV1.archiveDigest);
   assert.equal(vmVerifyV2Out.installation.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest);
+
+  // (a.3b) Hot-apply real `mdn-agents-packs` v2 via compiled Rust `apollo-spoke` (or `spoke.mjs` fallback),
+  //        verifying Hub reaches `in_sync` with `actual.overlayDigest === packsV2.archiveDigest` and subsequent poll is `noop`!
+  const vmSystemctlBeforePacksV2 = readFileSync(vm.systemctlLog, 'utf8');
+  assert.equal((await opFetch(`/api/v1/installations/${vmTarget}/overlay`, {
+    method: 'PUT',
+    body: JSON.stringify({ overlayDigest: packsV2.archiveDigest }),
+  })).status, 200);
+
+  const vmPackV2Res = existsSync(rustSpokeBin)
+    ? JSON.parse((await execFileAsync(rustSpokeBin, ['--config', vmSpokeCfg, '--once'], {
+      env: vm.env,
+      encoding: 'utf8',
+    })).stdout)
+    : JSON.parse((await execFileAsync(process.execPath, [join(repoRoot, 'spoke.mjs'), `--config=${vmSpokeCfg}`, '--once'], {
+      env: vm.env,
+      encoding: 'utf8',
+    })).stdout);
+  assert.equal(vmPackV2Res.action, 'applied');
+  assert.equal(vmPackV2Res.directive.kind, 'agent-pack');
+  assert.equal(vmPackV2Res.directive.migrationMode, 'online');
+  assert.equal(readFileSync(vm.systemctlLog, 'utf8'), vmSystemctlBeforePacksV2, 'Rust agent-pack hot-apply must not restart VM units');
+
+  const vmHubAfterPackV2 = (await opFetch('/api/v1/installations')).body.find(i => i.installationId === vmTarget);
+  assert.equal(vmHubAfterPackV2.drift, 'in_sync');
+  assert.equal(vmHubAfterPackV2.actual.overlayDigest, packsV2.archiveDigest);
+  assert.equal(vmHubAfterPackV2.actual.archiveDigest, agentV2.archiveDigest);
+  assert.equal(vmHubAfterPackV2.actual.solutionVersion, v2Version);
+  assert.equal(vmHubAfterPackV2.actual.components['mdn-agents'].archiveDigest, agentV2.archiveDigest);
+  assert.equal(vmHubAfterPackV2.actual.components['mdn-agents-packs'].archiveDigest, packsV2.archiveDigest);
+
+  const vmHooksBeforeV2Noop = readFileSync(vm.hooksLog, 'utf8');
+  const vmPackV2Noop = existsSync(rustSpokeBin)
+    ? JSON.parse((await execFileAsync(rustSpokeBin, ['--config', vmSpokeCfg, '--once'], {
+      env: vm.env,
+      encoding: 'utf8',
+    })).stdout)
+    : JSON.parse((await execFileAsync(process.execPath, [join(repoRoot, 'spoke.mjs'), `--config=${vmSpokeCfg}`, '--once'], {
+      env: vm.env,
+      encoding: 'utf8',
+    })).stdout);
+  assert.equal(vmPackV2Noop.action, 'noop');
+  assert.equal(vmPackV2Noop.reason, 'in_sync');
+  assert.equal(vmPackV2Noop.report.actual.overlayDigest, packsV2.archiveDigest);
+  assert.equal(readFileSync(vm.hooksLog, 'utf8'), vmHooksBeforeV2Noop, 'Post-pack-v2 noop must not re-invoke VM adapter');
+  assert.equal(readFileSync(vm.systemctlLog, 'utf8'), vmSystemctlBeforePacksV2);
 
   // (a.4) Custom MDN_AGENTS_PACKS_DIR override on VM apply + verify WITHOUT repeating MDN_AGENTS_PACKS_DIR!
   const customPacksDir = join(dir, 'custom-vm-packs');
@@ -947,11 +1034,27 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(k8sPackRes.receipt.installation.components['mdn-agents-packs'].packCount, podPackCatalog.packCount);
 
   const k8sHubAfterPack = (await opFetch('/api/v1/installations')).body.find(i => i.installationId === k8sTarget);
+  assert.equal(k8sHubAfterPack.drift, 'in_sync');
+  assert.equal(k8sHubAfterPack.actual.overlayDigest, packsV1.archiveDigest);
   assert.equal(k8sHubAfterPack.actual.archiveDigest, agentV1.archiveDigest);
   assert.equal(k8sHubAfterPack.actual.solutionVersion, baseVersion);
   assert.equal(k8sHubAfterPack.actual.components['mdn-agents'].archiveDigest, agentV1.archiveDigest);
   assert.equal(k8sHubAfterPack.actual.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest);
   assert.equal(k8sHubAfterPack.actual.components['mdn-agents-packs'].packCount, podPackCatalog.packCount);
+
+  // Subsequent K8s heartbeat MUST return noop with ZERO additional kubectl or hook calls!
+  const k8sKubectlBeforeNoop = readFileSync(k8s.kubectlLog, 'utf8');
+  const k8sHooksBeforeNoop = readFileSync(k8s.hooksLog, 'utf8');
+  const k8sPackNoopNode = JSON.parse((await execFileAsync(
+    process.execPath,
+    [join(repoRoot, 'spoke.mjs'), `--config=${k8sSpokeCfg}`, '--once'],
+    { env: k8s.env, encoding: 'utf8' },
+  )).stdout);
+  assert.equal(k8sPackNoopNode.action, 'noop');
+  assert.equal(k8sPackNoopNode.reason, 'in_sync');
+  assert.equal(k8sPackNoopNode.report.actual.overlayDigest, packsV1.archiveDigest);
+  assert.equal(readFileSync(k8s.kubectlLog, 'utf8'), k8sKubectlBeforeNoop, 'Post-pack K8s Node noop must not re-invoke kubectl');
+  assert.equal(readFileSync(k8s.hooksLog, 'utf8'), k8sHooksBeforeNoop);
 
   // Verify `mdn-kubernetes verify` for `agent-pack` matches apply receipt and fails closed on wrong digest!
   const k8sVerifyPackOut = JSON.parse(execFileSync(
@@ -989,8 +1092,14 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(k8sUpgradeOut.action, 'applied');
   assert.equal(k8sUpgradeOut.postReport.actual.solutionVersion, v2Version);
   assert.equal(k8sUpgradeOut.postReport.actual.archiveDigest, agentV2.archiveDigest);
+  assert.equal(k8sUpgradeOut.postReport.actual.overlayDigest, packsV1.archiveDigest);
   assert.equal(k8sUpgradeOut.postReport.actual.components['mdn-agents'].archiveDigest, agentV2.archiveDigest);
   assert.equal(k8sUpgradeOut.postReport.actual.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest);
+
+  const k8sHubAfterV2 = (await opFetch('/api/v1/installations')).body.find(i => i.installationId === k8sTarget);
+  assert.equal(k8sHubAfterV2.drift, 'in_sync');
+  assert.equal(k8sHubAfterV2.actual.archiveDigest, agentV2.archiveDigest);
+  assert.equal(k8sHubAfterV2.actual.overlayDigest, packsV1.archiveDigest);
 
   const k8sVerifyV2Out = JSON.parse(execFileSync(
     'bash',
@@ -1004,6 +1113,56 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(k8sVerifyV2Out.installation.agentPackDigest, packsV1.archiveDigest);
   assert.equal(k8sVerifyV2Out.installation.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest);
   assert.match(readFileSync(k8s.hooksLog, 'utf8'), new RegExp(`before-upgrade:${agentV2.archiveDigest}`));
+
+  // (b.3b) Hot-apply real `mdn-agents-packs` v2 on K8s via compiled Rust `apollo-spoke` (or `spoke.mjs` fallback),
+  //        verifying Hub `drift === 'in_sync'`, `actual.overlayDigest === packsV2.archiveDigest`, and subsequent `noop`!
+  const clusterBeforePackV2 = JSON.parse(readFileSync(k8s.clusterStateFile, 'utf8'));
+  assert.equal((await opFetch(`/api/v1/installations/${k8sTarget}/overlay`, {
+    method: 'PUT',
+    body: JSON.stringify({ overlayDigest: packsV2.archiveDigest }),
+  })).status, 200);
+
+  const k8sPackV2Res = existsSync(rustSpokeBin)
+    ? JSON.parse((await execFileAsync(rustSpokeBin, ['--config', k8sSpokeCfg, '--once'], {
+      env: k8s.env,
+      encoding: 'utf8',
+    })).stdout)
+    : JSON.parse((await execFileAsync(process.execPath, [join(repoRoot, 'spoke.mjs'), `--config=${k8sSpokeCfg}`, '--once'], {
+      env: k8s.env,
+      encoding: 'utf8',
+    })).stdout);
+  assert.equal(k8sPackV2Res.action, 'applied');
+  assert.equal(k8sPackV2Res.directive.kind, 'agent-pack');
+  assert.equal(k8sPackV2Res.directive.migrationMode, 'online');
+
+  const clusterAfterPackV2 = JSON.parse(readFileSync(k8s.clusterStateFile, 'utf8'));
+  assert.equal(clusterAfterPackV2.deployments['mdn-agents-api'].generation, clusterBeforePackV2.deployments['mdn-agents-api'].generation);
+  assert.equal(clusterAfterPackV2.deployments['mdn-agents-worker'].generation, clusterBeforePackV2.deployments['mdn-agents-worker'].generation);
+  assert.equal(clusterAfterPackV2.deployments['mdn-agents-worker-isolated'].generation, clusterBeforePackV2.deployments['mdn-agents-worker-isolated'].generation);
+
+  const k8sHubAfterPackV2 = (await opFetch('/api/v1/installations')).body.find(i => i.installationId === k8sTarget);
+  assert.equal(k8sHubAfterPackV2.drift, 'in_sync');
+  assert.equal(k8sHubAfterPackV2.actual.overlayDigest, packsV2.archiveDigest);
+  assert.equal(k8sHubAfterPackV2.actual.archiveDigest, agentV2.archiveDigest);
+  assert.equal(k8sHubAfterPackV2.actual.components['mdn-agents'].archiveDigest, agentV2.archiveDigest);
+  assert.equal(k8sHubAfterPackV2.actual.components['mdn-agents-packs'].archiveDigest, packsV2.archiveDigest);
+
+  const k8sKubectlBeforeV2Noop = readFileSync(k8s.kubectlLog, 'utf8');
+  const k8sHooksBeforeV2Noop = readFileSync(k8s.hooksLog, 'utf8');
+  const k8sPackV2Noop = existsSync(rustSpokeBin)
+    ? JSON.parse((await execFileAsync(rustSpokeBin, ['--config', k8sSpokeCfg, '--once'], {
+      env: k8s.env,
+      encoding: 'utf8',
+    })).stdout)
+    : JSON.parse((await execFileAsync(process.execPath, [join(repoRoot, 'spoke.mjs'), `--config=${k8sSpokeCfg}`, '--once'], {
+      env: k8s.env,
+      encoding: 'utf8',
+    })).stdout);
+  assert.equal(k8sPackV2Noop.action, 'noop');
+  assert.equal(k8sPackV2Noop.reason, 'in_sync');
+  assert.equal(k8sPackV2Noop.report.actual.overlayDigest, packsV2.archiveDigest);
+  assert.equal(readFileSync(k8s.kubectlLog, 'utf8'), k8sKubectlBeforeV2Noop, 'Post-pack-v2 K8s noop must not re-invoke kubectl');
+  assert.equal(readFileSync(k8s.hooksLog, 'utf8'), k8sHooksBeforeV2Noop);
 
   // (b.4) OCI-only K8s maintenance-mode rollout (empty archive, MDN_OCI_IMAGE only) must scale down,
   //       invoke backup hook, update images via `kubectl set image`, scale replicas back up, and pass `verify`!
@@ -1028,7 +1187,7 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   assert.equal(k8sOciMaintOut.installation.migrationMode, 'maintenance');
   assert.equal(k8sOciMaintOut.installation.deployments['mdn-agents-api'].replicas, 1);
   assert.equal(k8sOciMaintOut.installation.deployments['mdn-agents-api'].image, ociImageV3);
-  assert.equal(k8sOciMaintOut.installation.components['mdn-agents-packs'].archiveDigest, packsV1.archiveDigest);
+  assert.equal(k8sOciMaintOut.installation.components['mdn-agents-packs'].archiveDigest, packsV2.archiveDigest);
   assert.match(readFileSync(k8s.hooksLog, 'utf8'), new RegExp(`backup:${dOciV3}`));
 
   const k8sVerifyV3Out = JSON.parse(execFileSync(

@@ -107,6 +107,7 @@ export function packRelease(options = {}) {
     'spoke.mjs',
     'prepared-recovery.mjs',
     'platform-baseline.mjs',
+    'private-inference.mjs',
     'airgap.mjs',
     'eigos-rollout',
     'eigos-ssh',
@@ -121,6 +122,7 @@ export function packRelease(options = {}) {
   cpSync(resolve(rootDir, 'scripts/migrate-sqlite-to-pg.mjs'), resolve(stage, 'scripts/migrate-sqlite-to-pg.mjs'));
   cpSync(resolve(rootDir, 'bin'), resolve(stage, 'bin'), { recursive: true });
   cpSync(resolve(rootDir, 'adapters'), resolve(stage, 'adapters'), { recursive: true });
+  cpSync(resolve(rootDir, 'infrastructure'), resolve(stage, 'infrastructure'), { recursive: true });
   cpSync(resolve(rootDir, 'kubernetes'), resolve(stage, 'kubernetes'), { recursive: true });
   cpSync(resolve(rootDir, 'deploy'), resolve(stage, 'deploy'), { recursive: true });
   cpSync(resolve(rootDir, 'ui'), resolve(stage, 'ui'), { recursive: true });

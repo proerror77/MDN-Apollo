@@ -859,9 +859,9 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
 // A reported failure for this exact manifest revokes an earlier green
 // receipt. Return its validation error so the caller can commit the revocation
 // and its audit event *before* rejecting the request.
-export function evaluateAcceptanceSubmission(input, manifest, row, nowMs) {
-  const latestId = row.latest_acceptance_id;
-  const prior = row.readback_watermark_ms == null ? -Infinity : Number(row.readback_watermark_ms);
+export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.now()) {
+  const latestId = row?.latest_acceptance_id ?? null;
+  const prior = row?.readback_watermark_ms == null ? -Infinity : Number(row.readback_watermark_ms);
   if (!Number.isFinite(nowMs) || Number.isNaN(prior)) throw new Error('Invalid acceptance clock');
   let validated;
   try {
@@ -884,11 +884,14 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs) {
     const at = Date.parse(input.independentReadback?.verifiedAt);
     const watermarkMs = Math.max(prior, Number.isFinite(at) && at <= nowMs ? at : nowMs);
     return {
-      error, watermarkMs,
+      error,
+      watermarkMs,
       invalidation: {
         watermarkMs,
-        baselineId: manifest.baselineId, baselineDigest: manifest.baselineDigest,
-        invalidatedAcceptanceId: latestId, reason: 'negative_business_evidence',
+        baselineId: manifest.baselineId,
+        baselineDigest: manifest.baselineDigest,
+        invalidatedAcceptanceId: latestId,
+        reason: 'negative_business_evidence',
         submissionDigest: sha256Hex(canonicalJson(input)),
       },
     };
@@ -900,8 +903,8 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs) {
   return { validated, watermarkMs };
 }
 
-// The rule owns the policy. A receipt cannot loosen the latency budget or
-// declare a smaller set of services to be sufficient for promotion.
+// The rule/installation owns the policy. A receipt cannot loosen the latency budget or
+// declare a smaller set of services to be sufficient for promotion or rollout.
 export function validateBusinessGate(gate) {
   if (!gate || typeof gate !== 'object' || Array.isArray(gate) ||
       Object.keys(gate).some(k => !['baselineId', 'baselineDigest', 'scope', 'requiredServices', 'maxAgeSeconds', 'maxP95Ratio'].includes(k))) {
@@ -992,18 +995,26 @@ export function promotionGateForRule(row, autoRule) {
   return typeof row.business_gate_json === 'string' ? JSON.parse(row.business_gate_json) : row.business_gate_json;
 }
 
-export function verifyStoredPromotion(gate, record, candidate, toChannel, nowMs) {
+export function verifyStoredPromotion(gate, record, candidate, toChannel, nowMs = Date.now()) {
   try {
     const decode = value => typeof value === 'string' ? JSON.parse(value) : value;
     const baseline = decode(record?.manifest_json);
     const acceptance = decode(record?.acceptance_json);
-    const release = { solution: candidate.solution, solutionVersion: candidate.solution_version, archiveDigest: candidate.archive_digest };
+    const release = {
+      solution: candidate.solution,
+      solutionVersion: candidate.solution_version ?? candidate.solutionVersion,
+      archiveDigest: candidate.archive_digest ?? candidate.archiveDigest,
+    };
     assertPromotionEvidence({ businessGate: gate, baseline, acceptance, release, toChannel, nowMs });
     const digest = validateBusinessAcceptance(acceptance, baseline).acceptanceDigest;
     if (record.baseline_digest !== gate.baselineDigest || record.acceptance_digest !== digest) {
       throw new Error('Stored business evidence digest mismatch');
     }
-    return { baselineDigest: gate.baselineDigest, acceptanceDigest: digest, acceptanceId: record.latest_acceptance_id };
+    return {
+      baselineDigest: gate.baselineDigest,
+      acceptanceDigest: digest,
+      acceptanceId: record.latest_acceptance_id,
+    };
   } catch (error) {
     throw new PromotionBlocked(error.message);
   }

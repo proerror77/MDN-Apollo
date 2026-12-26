@@ -50,6 +50,8 @@ WORKDIR /opt/mdn-apollo
 
 COPY --from=spoke-builder /src/spoke-rs/target/release/apollo-spoke /usr/local/bin/apollo-spoke
 COPY adapters ./adapters
+COPY infrastructure ./infrastructure
+RUN node --check infrastructure/resident-ssh.mjs
 COPY kubernetes ./kubernetes
 
 RUN mkdir -p /var/lib/mdn-apollo/cache \

@@ -20,7 +20,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { assertNoSymlinksRecursive } from '../agents-descriptor.mjs';
@@ -265,13 +265,18 @@ function buildEngineReceipt({
     ?? Object.values(instanceResults).find(r => r.health)
     ?? null;
   const liveHealth = gatewayResult?.health ?? null;
-  const implementationDigest = liveHealth?.implementationDigest
+  const engineCoreDigest = liveHealth?.engineCoreDigest
+    ?? descriptor?.engineCoreDigest
     ?? descriptor?.implementationDigest
+    ?? liveHealth?.implementationDigest
     ?? descriptor?.treeDigest
+    ?? null;
+  const implementationDigest = liveHealth?.implementationDigest
+    ?? engineCoreDigest
     ?? null;
   const definitionDigest = liveHealth?.definitionDigest ?? null;
   const ontologyRelease = liveHealth?.ontologyRelease ?? null;
-  const engineVersion = descriptor?.version ?? liveHealth?.foundryVersion ?? '0.0.0';
+  const engineVersion = descriptor?.version ?? liveHealth?.foundryVersion ?? previousState?.foundryVersion ?? '0.0.0';
 
   const prevComponents = previousState?.components && typeof previousState.components === 'object'
     ? { ...previousState.components }
@@ -280,6 +285,7 @@ function buildEngineReceipt({
     kind: 'engine',
     version: engineVersion,
     archiveDigest: digest,
+    ...(engineCoreDigest ? { engineCoreDigest } : {}),
     ...(implementationDigest ? { implementationDigest } : {}),
     engineDir: dest,
   };
@@ -302,9 +308,11 @@ function buildEngineReceipt({
     foundryVersion: engineVersion,
     foundry: {
       version: engineVersion,
+      ...(engineCoreDigest ? { engineCoreDigest } : {}),
       ...(implementationDigest ? { implementationDigest } : {}),
       engineDir: dest,
     },
+    ...(engineCoreDigest ? { engineCoreDigest } : {}),
     ...(implementationDigest ? { implementationDigest } : {}),
     ...(definitionDigest ? { definitionDigest } : {}),
     ...(ontologyRelease ? { ontologyRelease } : {}),
@@ -383,9 +391,9 @@ export async function runFoundryEngineRollout({
           authHeader: config.authHeader,
           timeoutMs: config.healthTimeoutMs,
           pollIntervalMs: config.healthPollIntervalMs,
-          expectedImplementationDigest:
+          expectedEngineCoreDigest:
             config.verifyImplementationDigest && inst.verifyImplementationDigest
-              ? descriptor.implementationDigest
+              ? (descriptor.engineCoreDigest ?? descriptor.implementationDigest)
               : null,
         });
       }
@@ -473,9 +481,9 @@ export async function runFoundryEngineRollout({
           authHeader: config.authHeader,
           timeoutMs: config.healthTimeoutMs,
           pollIntervalMs: config.healthPollIntervalMs,
-          expectedImplementationDigest:
+          expectedEngineCoreDigest:
             config.verifyImplementationDigest && inst.verifyImplementationDigest
-              ? descriptor.implementationDigest
+              ? (descriptor.engineCoreDigest ?? descriptor.implementationDigest)
               : null,
         });
       }
@@ -539,9 +547,9 @@ export async function runFoundryEngineRollout({
               authHeader: config.authHeader,
               timeoutMs: config.healthTimeoutMs,
               pollIntervalMs: config.healthPollIntervalMs,
-              expectedImplementationDigest:
-                config.verifyImplementationDigest && inst.verifyImplementationDigest && prevDesc?.implementationDigest
-                  ? prevDesc.implementationDigest
+              expectedEngineCoreDigest:
+                config.verifyImplementationDigest && inst.verifyImplementationDigest && (prevDesc?.engineCoreDigest ?? prevDesc?.implementationDigest)
+                  ? (prevDesc.engineCoreDigest ?? prevDesc.implementationDigest)
                   : null,
             });
           }
@@ -554,11 +562,25 @@ export async function runFoundryEngineRollout({
 
     if (!rollbackHealthy) {
       const liveDir = existsSync(currentLink) ? realpathSync(currentLink) : dest;
+      const revertedToPrevDir = Boolean(prevTarget && liveDir === prevTarget);
+      let liveDescriptor = descriptor;
+      let liveDigest = cleanDigest;
+      if (revertedToPrevDir) {
+        try {
+          liveDescriptor = parseFoundryEngineDescriptor(prevTarget);
+        } catch {
+          liveDescriptor = null;
+        }
+        const prevBase = basename(prevTarget);
+        liveDigest = /^[a-f0-9]{64}$/.test(prevBase)
+          ? prevBase
+          : (previousState?.components?.['mdn-foundry']?.archiveDigest ?? previousState?.digest ?? cleanDigest);
+      }
       const unhealthyReceipt = buildEngineReceipt({
         target: effectiveTarget,
-        digest: cleanDigest,
+        digest: liveDigest,
         dest: liveDir,
-        descriptor,
+        descriptor: liveDescriptor,
         config,
         migrationMode,
         instanceResults: {},
