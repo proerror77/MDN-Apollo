@@ -65,6 +65,13 @@ fi
 remote_cmd+=("$remote_helper" "$op" "$target" "$digest" "$migration_mode" "$product_kind")
 
 case $op in
+  attest)
+    solution=${4:-}
+    [[ $product_kind == solution && $solution =~ ^[a-z][a-z0-9-]{0,62}$ ]] || exit 2
+    [[ $target =~ ^[a-z][a-z0-9-]{0,62}$ && $digest =~ ^[a-f0-9]{64}$ ]] || exit 2
+    # Two arguments only. Legacy helpers require $3 under nounset before setup.
+    exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" sudo -n "$remote_helper" attest "$target:$digest:$solution" </dev/null
+    ;;
   apply)
     if [[ -n $archive ]]; then
       exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" "${remote_cmd[@]}" < "$archive"

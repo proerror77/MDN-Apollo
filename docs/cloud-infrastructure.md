@@ -53,6 +53,63 @@ A previously used alias cannot be rebound, upgraded from an unscoped history,
 or silently downgraded by removing the infrastructure map. Use new aliases
 when migrating or replacing resources. Unbound legacy configs continue to work.
 
+## Register and check an existing installation
+
+Use the three-stage map above, or supply only the existing stage and matching
+resource for a standalone installation. For example, a production-only site
+uses `"targets": { "production": "prod-vm" }` and only the `prod-vm` entry in
+`infrastructure`. This smaller configuration works only for `register` and
+`attest`. Obtain the expected archive SHA-256 from an independently trusted
+release record. Confirm the configured adapter can verify a running
+installation without receiving archive bytes.
+
+```sh
+node deploy.mjs register config.json production
+node deploy.mjs attest config.json production "$SHA256"
+```
+
+Under the shared target lock, `register` checks the selected resource identity,
+running state and transport before saving any bindings. It reserves every
+configured assignment in the local journal and records the selected stage and
+adapter path as registered. Standalone registration pins that resource to the
+specified stage, including when a full three-stage configuration is added
+later. Repeat registration rechecks the live target. Register
+each other stage separately before attesting it. Protect the executable at
+the registered path and its runtime configuration against replacement.
+
+`attest` opens the journal read-only and uses the shared target lock. It rejects
+unresolved deployments and VM operations. It checks the registered resource
+before and after calling the adapter. The adapter time limit defaults to
+60 seconds. Set `attestTimeoutMs` to an integer from 1 through 120000 to
+change it. A failed or timed-out check cannot initiate a rollout.
+
+- Built-in `mdn-ssh` and `eigos-ssh` use `attest TARGET SHA256 SOLUTION`.
+  Install the updated helper and adapters on the VM with their package layout.
+  The remote request uses two arguments so legacy helpers that require three
+  reject it before initialization. Only Foundry solutions are supported.
+  Set the target alias in `$MDN_ETC_DIR/deployment-target` (default directory
+  `/etc/eigos`). For current Foundry Spoke installations, provide the trusted
+  [resident verification config](resident-verification.md) `resident-attest.json`
+  there. An invalid resident config blocks attestation.
+- Without that file, the remote helper requires `foundry-target.json` or
+  `MDN_FOUNDRY_CONFIG`. This mode is only compatible with control planes that
+  expose exactly one installed solution view for the requested solution with
+  its `archiveDigest` and an `ontologyRelease` matching live health on every
+  configured control plane. Current Foundry views can omit the archive digest.
+  Cached receipts and healthy endpoints alone cannot qualify.
+- Kubernetes and custom adapters receive `ADAPTER verify TARGET SHA256 ""`.
+  They must independently read back the active digest and release and keep
+  verify free of workload mutations.
+
+A successful result includes the matching target,
+archive digest, nonempty installation release and the final cloud observation.
+Save this output separately for operational evidence.
+
+These commands do not issue apply, recovery, promotion or fleet operations.
+They create no deployment plan or verified deployment history and cannot
+satisfy a promotion prerequisite. A matching installation still needs separate
+business-level acceptance.
+
 ## Verification and recovery
 
 - The Alibaba CLI checks the STS account and exact ECS instance in the region,
@@ -76,16 +133,16 @@ when migrating or replacing resources. Unbound legacy configs continue to work.
   resource identity before invoking the existing recover flow. The controller
   still checks original installation invariants and applicable fleet gates.
 
-Run `node --test tests/deploy.test.mjs tests/apollo-v10-infrastructure.test.mjs`.
+Run `node --test tests/deploy.test.mjs tests/apollo-v10-infra*.test.mjs`.
 The CLI fixtures are synthetic. They exercise retries, mismatches, redaction
 and local recovery without accessing cloud accounts. These probes do not
 purchase resources, change network configuration or issue scheduling requests.
 
 ## Shared journal boundaries
 
-When creating the first cloud deployment plan or accepting the first signed
-VM operation, Apollo pins all three stage assignments in the same SQLite
-transaction. Each alias belongs to one solution and stage. The provider,
+For a full configuration, registration, the first cloud deployment plan or
+the first signed VM operation pins all three stage assignments in the same
+SQLite transaction. Each alias belongs to one solution and stage. The provider,
 account, resource kind and immutable resource ID identify one resource across
 configurations, even if the alias changes. This reserves production before
 the first development rollout. Reusing a production alias or its resource
