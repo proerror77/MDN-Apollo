@@ -49,8 +49,9 @@ deleting its rule.
 
 Add p95Ms to both realExecution metric objects and a realExecution.runs
 array with one entry per execution. Each entry contains ontology, workflowId,
-publishedRelease, publishedRevision, generation (positive decimal string),
-runId and consumerReceiptDigest (SHA-256). Cover every published pin.
+publishedRelease, publishedRevision (positive safe integer), generation
+(positive decimal string), runId and consumerReceiptDigest (SHA-256).
+Cover every published pin.
 Run IDs and consumption receipt digests must each be unique. The trusted
 operator must independently collect and retain the underlying evidence.
 Apollo validates reported fields and bindings without fetching external
@@ -65,7 +66,26 @@ and digests. See tests/apollo-v10-promotion-gate.test.mjs for both stores.
 
 For the same baseline ID and digest, an operator report of failed or skipped
 work, incomplete pass counts, or violated invariants invalidates the current
-receipt. The API still rejects the negative submission. The invalidation
+receipt. The same applies to zero executions, fewer verified workflows or
+executions than registered pins, and an explicit run list with missing or
+mismatched coverage. Apollo checks each distinct ontology and workflow ID
+even when a version field, metric or receipt is missing. A duplicate cannot
+stand in for an omitted workflow. Repeating a workflow is allowed when all
+pins are covered. A malformed version field alone rejects the report without
+revoking the prior receipt. Any other valid version field that contradicts
+the registered pin still revokes it. If part of an identity is missing,
+Apollo rejects the report and checks which workflows its known fields could
+represent. The prior receipt is revoked if a row has no compatible pin or if
+the rows cannot cover all workflows with a separate row for each.
+Each manifest has a single current receipt across scopes. Submit only formal
+observations here and keep partial sampling outside the acceptance endpoint.
+A malformed counter alone or a report for another digest does not invalidate
+the current receipt. Even if a total is missing or invalid, the matched
+workflow count and pass count must each cover the registered workflows.
+When an explicit list includes retries, the pass count must also cover
+every listed run.
+
+The API still rejects the negative submission. The invalidation
 and its audit event commit together before the error is returned. A fresh
 passing receipt is required to promote again. Use latestAcceptanceId in
 baseline detail or latestAcceptance in the list to identify the current

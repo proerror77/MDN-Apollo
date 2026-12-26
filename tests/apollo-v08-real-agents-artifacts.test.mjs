@@ -18,6 +18,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { createApolloHubServer } from '../hub.mjs';
+import { compareSemver, parseSemver, satisfiesRange } from '../semver.mjs';
+import { solveUpgradePlan } from '../solver.mjs';
 import { parseSimpleYaml, parseReleaseDescriptor, prepareK8sOverlay } from '../adapters/agents-descriptor.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -29,7 +31,13 @@ const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
 
 const mandoforgeDir = resolve(process.env.MDN_AGENTS_REPO || join(repoRoot, '../mandoforge'));
 const packScriptPath = join(mandoforgeDir, 'scripts/pack-apollo-release.mjs');
-const hasRealMandoforgePacker = existsSync(packScriptPath);
+const optionalLocalPacker = process.env.CI !== 'true' && process.env.MDN_AGENTS_REPO === undefined;
+
+function nextPatch(version) {
+  const parsed = parseSemver(version);
+  assert.ok(parsed, `Expected a semver release from MDN-Agents, got ${version}`);
+  return `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
+}
 
 function sha256(bufOrStr) {
   return createHash('sha256').update(bufOrStr).digest('hex');
@@ -484,10 +492,11 @@ process.exit(1);
 }
 
 test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spoke -> VM mdn-rollout & K8s mdn-kubernetes (agent + zero-downtime agent-pack + verify)', {
-  skip: hasRealMandoforgePacker
-    ? false
-    : `Sibling MDN-Agents packer not found at ${packScriptPath}`,
+  skip: optionalLocalPacker && !existsSync(packScriptPath)
+    ? `Sibling MDN-Agents packer not found at ${packScriptPath}`
+    : false,
 }, async t => {
+  assert.ok(existsSync(packScriptPath), `Required MDN-Agents packer missing at ${packScriptPath}`);
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v08-real-agents-')));
   let hub;
   t.after(async () => {
@@ -518,8 +527,8 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
     signingKeyPem: publisher.priv,
     keyId: 'mdn-agents-ci-2026',
   });
-  const baseVersion = catalogV1.releases[0].solutionVersion;
-  const v2Version = '0.1.99';
+  const baseVersion = catalogV1.releases.find(r => r.solution === 'mdn-agents').solutionVersion;
+  const v2Version = nextPatch(baseVersion);
   const catalogV2 = await packApolloRelease({
     repoRoot: mandoforgeDir,
     outDir: outDirV2,
@@ -535,6 +544,9 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   const agentV2 = catalogV2.releases.find(r => r.solution === 'mdn-agents');
   const packsV2 = catalogV2.releases.find(r => r.solution === 'mdn-agents-packs');
   assert.ok(agentV1 && packsV1 && agentV2 && packsV2);
+  assert.ok(compareSemver(agentV2.solutionVersion, agentV1.solutionVersion) > 0);
+  assert.ok(packsV1.dependencies['mdn-agents'] && satisfiesRange(v2Version, packsV1.dependencies['mdn-agents']),
+    'The runtime-only upgrade must remain compatible with the installed pack');
   assert.equal(agentV1.kind, 'agent');
   assert.equal(packsV1.kind, 'agent-pack');
   assert.equal(packsV2.kind, 'agent-pack');
@@ -1177,7 +1189,7 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
         MDN_PRODUCT_KIND: 'agent',
         MDN_MIGRATION_MODE: 'maintenance',
         MDN_OCI_IMAGE: ociImageV3,
-        MDN_PRODUCT_VERSION: '0.1.100',
+        MDN_PRODUCT_VERSION: nextPatch(v2Version),
       },
       encoding: 'utf8',
     },
@@ -1196,6 +1208,27 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
     { env: k8s.env, encoding: 'utf8' },
   ));
   assert.deepEqual(k8sVerifyV3Out, k8sOciMaintOut);
+});
+
+test('an incompatible runtime change requires a coordinated Agent Pack replacement', () => {
+  const release = (kind, version) => ({
+    kind, solution: kind === 'agent' ? 'mdn-agents' : 'mdn-agents-packs',
+    solutionVersion: version, archiveDigest: sha256(kind + version), channel: 'release',
+    dependencies: kind === 'agent' ? {} : { 'mdn-agents': `^${version}` },
+  });
+  const installed = [release('agent', '0.3.0'), release('agent-pack', '0.3.0')];
+  const target = release('agent', '0.4.0');
+  const replacement = release('agent-pack', '0.4.0');
+  const options = {
+    currentComponents: Object.fromEntries(installed.map(r => [r.solution, {
+      version: r.solutionVersion, archiveDigest: r.archiveDigest,
+    }])),
+    targetProduct: target.solution, targetDigest: target.archiveDigest,
+    catalog: [...installed, target],
+  };
+  assert.throws(() => solveUpgradePlan(options), { code: 'SOLVER_CONFLICT' });
+  const plan = solveUpgradePlan({ ...options, catalog: [...options.catalog, replacement] });
+  assert.deepEqual(plan.steps.map(step => step.archiveDigest), [target.archiveDigest, replacement.archiveDigest]);
 });
 
 test('v0.8 agents-descriptor.mjs fail-closed security validation (path traversal, mutable OCI tags, YAML parser)', t => {
