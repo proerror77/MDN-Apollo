@@ -507,6 +507,8 @@ function openFleetDb(dbPath) {
     db.exec('ALTER TABLE fleet_platform_baselines ADD COLUMN latest_acceptance_id TEXT');
   }
   if (!pbCols.has('readback_watermark_ms')) {
+    // Pre-watermark stores cannot reconstruct rejected observations. Keep
+    // history but require a new readback before authorizing promotion.
     transaction(db, () => db.exec(`
       ALTER TABLE fleet_platform_baselines ADD COLUMN readback_watermark_ms INTEGER;
       UPDATE fleet_platform_baselines SET readback_watermark_ms=CAST(unixepoch('subsec') * 1000 AS INTEGER),
@@ -4221,10 +4223,7 @@ export class FleetRegistry {
     if (CHANNEL_ORDER[to] <= CHANNEL_ORDER[from]) {
       throw new Error(`toChannel (${to}) must be higher than fromChannel (${from})`);
     }
-    const gateJson = businessGate === undefined
-      ? null
-      : (businessGate === null ? null : JSON.stringify(validateBusinessGate(businessGate)));
-    const clearGate = businessGate === null;
+    const gateJson = businessGate === undefined ? null : JSON.stringify(validateBusinessGate(businessGate));
     const minHealthy = Math.max(1, Number(minHealthyInstallations));
     const soak = Math.max(0, Number(soakSeconds));
     const id = randomUUID();
@@ -4235,9 +4234,9 @@ export class FleetRegistry {
         ON CONFLICT(solution, from_channel, to_channel) DO UPDATE SET
           min_healthy_installations = excluded.min_healthy_installations,
           soak_seconds = excluded.soak_seconds,
-          business_gate_json = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.business_gate_json, fleet_channel_rules.business_gate_json) END,
+          business_gate_json = COALESCE(excluded.business_gate_json, fleet_channel_rules.business_gate_json),
           enabled = excluded.enabled
-      `).run(id, solution, from, to, minHealthy, soak, enabled ? 1 : 0, gateJson, clearGate ? 1 : 0);
+      `).run(id, solution, from, to, minHealthy, soak, enabled ? 1 : 0, gateJson);
       const row = this.db.prepare(
         'SELECT * FROM fleet_channel_rules WHERE solution=? AND from_channel=? AND to_channel=?',
       ).get(solution, from, to);
@@ -4337,7 +4336,7 @@ export class FleetRegistry {
           solutionVersion: existing.solution_version,
           fromChannel: existing.channel,
           toChannel: target,
-          ...(evidence ? { evidence } : {}),
+          evidence,
           reason,
         },
         effectiveActor,

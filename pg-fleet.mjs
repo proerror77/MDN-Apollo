@@ -435,18 +435,19 @@ export class PgFleetRegistry {
       );
       ALTER TABLE "${s}".fleet_channel_rules ADD COLUMN IF NOT EXISTS business_gate_json JSONB;
       ALTER TABLE "${s}".fleet_platform_baselines ADD COLUMN IF NOT EXISTS latest_acceptance_id TEXT;
-      DO $$ BEGIN
+      DO $migration$
+      BEGIN
         IF NOT EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = '${s}' AND table_name = 'fleet_platform_baselines' AND column_name = 'readback_watermark_ms'
         ) THEN
           ALTER TABLE "${s}".fleet_platform_baselines ADD COLUMN readback_watermark_ms BIGINT;
           UPDATE "${s}".fleet_platform_baselines
-          SET readback_watermark_ms = (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT,
+          SET readback_watermark_ms = floor(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT,
               latest_acceptance_id = NULL,
               status = 'registered';
         END IF;
-      END $$;
+      END $migration$;
       ALTER TABLE "${s}".fleet_change_requests ADD COLUMN IF NOT EXISTS plan_digest TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS oci_image TEXT;
       ALTER TABLE "${s}".fleet_releases ADD COLUMN IF NOT EXISTS evolve_provenance_json JSONB;
@@ -4243,10 +4244,7 @@ export class PgFleetRegistry {
     const from = requireChannel(fromChannel);
     const to = requireChannel(toChannel);
     if (CHANNEL_ORDER[to] <= CHANNEL_ORDER[from]) throw new Error(`toChannel (${to}) must be higher than fromChannel (${from})`);
-    const gateJson = businessGate === undefined
-      ? null
-      : (businessGate === null ? null : JSON.stringify(validateBusinessGate(businessGate)));
-    const clearGate = businessGate === null;
+    const gateJson = businessGate === undefined ? null : JSON.stringify(validateBusinessGate(businessGate));
     const minHealthy = Math.max(1, Number(minHealthyInstallations));
     const soak = Math.max(0, Number(soakSeconds));
     const id = randomUUID();
@@ -4257,10 +4255,10 @@ export class PgFleetRegistry {
          ON CONFLICT (solution, from_channel, to_channel) DO UPDATE SET
            min_healthy_installations = EXCLUDED.min_healthy_installations,
            soak_seconds = EXCLUDED.soak_seconds,
-           business_gate_json = CASE WHEN $9::boolean THEN NULL ELSE COALESCE(EXCLUDED.business_gate_json, ${this._t('fleet_channel_rules')}.business_gate_json) END,
+           business_gate_json = COALESCE(EXCLUDED.business_gate_json, ${this._t('fleet_channel_rules')}.business_gate_json),
            enabled = EXCLUDED.enabled
          RETURNING *`,
-        [id, solution, from, to, minHealthy, soak, Boolean(enabled), gateJson, clearGate],
+        [id, solution, from, to, minHealthy, soak, Boolean(enabled), gateJson],
       );
       const row = res.rows[0];
       const effectiveGate = promotionGateForRule(row);
@@ -4325,6 +4323,8 @@ export class PgFleetRegistry {
       const gate = promotionGateForRule(rule, autoRule);
       let evidence = null;
       if (gate) {
+        // Serialize with acceptance insertion and manifest replacement, then
+        // read the receipt selected by that exact baseline update.
         const baseline = (await client.query(
           `SELECT * FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR SHARE`,
           [gate.baselineId],
@@ -4344,7 +4344,7 @@ export class PgFleetRegistry {
         solutionVersion: ex.solution_version,
         fromChannel: ex.channel,
         toChannel: target,
-        ...(evidence ? { evidence } : {}),
+        evidence,
         reason,
       }, effectiveActor);
     });
@@ -4803,7 +4803,7 @@ export class PgFleetRegistry {
     const id = randomUUID();
     const result = await this._withTx(async (client, emitted) => {
       const row = (await client.query(
-        `SELECT * FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR UPDATE`,
+        `SELECT manifest_json, latest_acceptance_id, readback_watermark_ms FROM ${this._t('fleet_platform_baselines')} WHERE baseline_id=$1 FOR UPDATE`,
         [baselineId],
       )).rows[0];
       if (!row) throw new Error(`Unknown platform baseline: ${baselineId}`);

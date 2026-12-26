@@ -186,7 +186,10 @@ export async function migrateSqliteToPostgres({ sqlitePath, databaseUrl, schema 
         'latest_acceptance_id', 'readback_watermark_ms', 'created_at', 'updated_at',
       ], r => [
         r.baseline_id, r.name, r.stage ?? 'production', r.channel ?? 'release', r.baseline_digest, r.manifest_json,
-        r.status ?? 'registered', r.actor ?? 'operator', r.latest_acceptance_id ?? null, r.readback_watermark_ms ?? null,
+        ('readback_watermark_ms' in r ? r.status : 'registered') ?? 'registered',
+        r.actor ?? 'operator',
+        'readback_watermark_ms' in r ? (r.latest_acceptance_id ?? null) : null,
+        'readback_watermark_ms' in r ? (r.readback_watermark_ms ?? null) : Date.now(),
         toIso(r.created_at), toIso(r.updated_at),
       ], 'baseline_id');
 

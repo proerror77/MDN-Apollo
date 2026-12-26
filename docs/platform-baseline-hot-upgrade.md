@@ -35,3 +35,48 @@ readbacks. Every execution must pass, with zero failures and no skips.
 Metrics must be nonempty, token counts must be nonnegative integers with a
 positive total, and readback service names cannot be blank. Existing receipts
 remain readable without rewriting their stored evidence or digests.
+
+## Business-gated channel promotions
+
+Configure each governed channel transition via POST /api/v1/channel-rules.
+Add a businessGate object with baselineId, baselineDigest, requiredServices
+(nonempty list), scope, maxAgeSeconds (positive integer), and maxP95Ratio
+(positive number). The manifest channel is the destination. A solution or
+Agents pin must match the exact product, version and archive. Existing
+ungoverned transitions keep their behavior. Configure every allowed path.
+Omitting the policy during updates preserves it. Removing a policy requires
+deleting its rule.
+
+Add p95Ms to both realExecution metric objects and a realExecution.runs
+array with one entry per execution. Each entry contains ontology, workflowId,
+publishedRelease, publishedRevision, generation (positive decimal string),
+runId and consumerReceiptDigest (SHA-256). Cover every published pin.
+Run IDs and consumption receipt digests must each be unique. The trusted
+operator must independently collect and retain the underlying evidence.
+Apollo validates reported fields and bindings without fetching external
+receipts.
+
+Recording an observation and authorizing a promotion are separate.
+The latest receipt recorded under this manifest wins, including regressions.
+Re-registering a changed manifest clears eligibility. Legacy receipts stay
+readable but cannot authorize a gated promotion by themselves. A blocked
+tick reports blockedPromotions. Successful promotions audit the evidence ID
+and digests. See tests/apollo-v10-promotion-gate.test.mjs for both stores.
+
+For the same baseline ID and digest, an operator report of failed or skipped
+work, incomplete pass counts, or violated invariants invalidates the current
+receipt. The API still rejects the negative submission. The invalidation
+and its audit event commit together before the error is returned. A fresh
+passing receipt is required to promote again. Use latestAcceptanceId in
+baseline detail or latestAcceptance in the list to identify the current
+receipt. The acceptances array also includes ineligible historical records.
+
+Each baseline ID has a persisted verification time watermark in milliseconds.
+Readback times must be non-negative ISO-8601 timestamps with an explicit Z or
+±HH:MM offset. New acceptance records must have a strictly later independent
+readback than the watermark and cannot be future dated. Replacing and
+restoring a manifest under the same ID preserves the watermark. Matching
+negative reports revoke eligibility and never lower the watermark. If their
+readback time is missing, invalid or in the future, Apollo uses the registry
+clock. An upgrade from a store without this watermark retains all historical
+receipts and requires a fresh independent readback after upgrade.
