@@ -46,6 +46,39 @@ function optionalGitSha(value, label) {
   return value.trim();
 }
 
+const STRICT_VERIFIED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseVerifiedAtMs(value) {
+  if (typeof value !== 'string') return null;
+  const match = STRICT_VERIFIED_AT_RE.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const ms = match[7] ? Number(match[7].padEnd(3, '0').slice(0, 3)) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const utc = new Date(0);
+  utc.setUTCFullYear(year, month - 1, day);
+  utc.setUTCHours(hour, minute, second, ms);
+  if (utc.getUTCFullYear() !== year || utc.getUTCMonth() !== month - 1 || utc.getUTCDate() !== day) {
+    return null;
+  }
+  let offsetMs = 0;
+  if (match[8] !== 'Z') {
+    const offHours = Number(match[10]);
+    const offMinutes = Number(match[11]);
+    if (offHours > 23 || offMinutes > 59) return null;
+    offsetMs = (match[9] === '+' ? 1 : -1) * (offHours * 60 + offMinutes) * 60_000;
+  }
+  const epochMs = utc.getTime() - offsetMs;
+  return Number.isFinite(epochMs) && epochMs >= 0 ? epochMs : null;
+}
+
 /**
  * Computes Foundry's canonical per-ontology runtimeId from the shared engine core digest
  * and the solution's implementation.mjs SHA-256 digest (matches MDN-Foundry `computeOntologyRuntimeId`).
@@ -807,8 +840,11 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
       rb.servicesChecked.some(service => typeof service !== 'string' || !service.trim())) {
     throw new Error('independentReadback requires verifiedAt and non-empty servicesChecked');
   }
-  const verifiedAt = requireNonEmptyString(rb.verifiedAt, 'independentReadback.verifiedAt');
-  if (Number.isNaN(Date.parse(verifiedAt))) {
+  const verifiedAt = rb.verifiedAt;
+  if (typeof verifiedAt !== 'string' || !verifiedAt.trim()) {
+    throw new Error('independentReadback.verifiedAt must be a non-empty string');
+  }
+  if (parseVerifiedAtMs(verifiedAt) === null) {
     throw new Error('independentReadback.verifiedAt must be a valid ISO timestamp');
   }
 
@@ -881,8 +917,8 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.
       throw error;
     }
     // Repeated failures advance the floor even when no active receipt remains.
-    const at = Date.parse(input.independentReadback?.verifiedAt);
-    const watermarkMs = Math.max(prior, Number.isFinite(at) && at <= nowMs ? at : nowMs);
+    const at = parseVerifiedAtMs(input.independentReadback?.verifiedAt);
+    const watermarkMs = Math.max(prior, at !== null && at <= nowMs ? at : nowMs);
     return {
       error,
       watermarkMs,
@@ -896,8 +932,8 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.
       },
     };
   }
-  const watermarkMs = Date.parse(validated.independentReadback.verifiedAt);
-  if (watermarkMs > nowMs || watermarkMs <= prior) {
+  const watermarkMs = parseVerifiedAtMs(validated.independentReadback.verifiedAt);
+  if (watermarkMs === null || watermarkMs > nowMs || watermarkMs <= prior) {
     throw new Error('independentReadback.verifiedAt must be newer than the last observation and not in the future');
   }
   return { validated, watermarkMs };
@@ -952,9 +988,9 @@ export function assertPromotionEvidence({ businessGate, baseline, acceptance, re
   const evidence = validateBusinessAcceptance(acceptance, manifest);
   if (evidence.scope !== gate.scope) throw new Error('Acceptance scope mismatch');
   const { verifiedAt, servicesChecked } = evidence.independentReadback;
-  const age = nowMs - Date.parse(verifiedAt);
-  if (!Number.isFinite(age) || age < 0 || age > gate.maxAgeSeconds * 1000 ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(verifiedAt)) {
+  const verifiedAtMs = parseVerifiedAtMs(verifiedAt);
+  const age = verifiedAtMs === null ? NaN : nowMs - verifiedAtMs;
+  if (!Number.isFinite(age) || age < 0 || age > gate.maxAgeSeconds * 1000) {
     throw new Error('Stale, invalid or future independent readback');
   }
   if (gate.requiredServices.some(s => !servicesChecked.includes(s))) {

@@ -56,6 +56,15 @@ test('binds release, scope, coverage, readback, and p95 to operator policy', () 
   ]) assert.throws(() => assertPromotionEvidence({ ...params, ...patch }));
   for (const change of [
     a => { a.scope = 'different'; },
+    a => { a.independentReadback.verifiedAt = 0; },
+    a => { a.independentReadback.verifiedAt = '0'; },
+    a => { a.independentReadback.verifiedAt = -1; },
+    a => { a.independentReadback.verifiedAt = '-1'; },
+    a => { a.independentReadback.verifiedAt = '1969-12-31T23:59:59Z'; },
+    a => { a.independentReadback.verifiedAt = '1970-01-01T00:00:00+01:00'; },
+    a => { a.independentReadback.verifiedAt = '2026-02-31T00:00:00Z'; },
+    a => { a.independentReadback.verifiedAt = '2026-12-26T12:00:00'; },
+    a => { a.independentReadback.verifiedAt = '2026-12-26T12:00:00+25:00'; },
     a => { a.independentReadback.verifiedAt = '2020-01-01T00:00:00.000Z'; },
     a => { a.independentReadback.verifiedAt = '2999-01-01T00:00:00.000Z'; },
     a => { a.independentReadback.servicesChecked.pop(); },
@@ -74,16 +83,16 @@ test('binds release, scope, coverage, readback, and p95 to operator policy', () 
   }
 });
 
-function sqlite(t) {
+function sqlite(t, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gate-'));
   const sqlitePath = join(root, 'fleet.sqlite');
-  const registry = new FleetRegistry(sqlitePath);
+  const registry = new FleetRegistry(sqlitePath, options);
   t.after(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
   return { registry, sqlitePath };
 }
-async function postgres(t) {
+async function postgres(t, options = {}) {
   const schema = 'gate_' + randomUUID().replaceAll('-', '');
-  const registry = new PgFleetRegistry(url, { schema });
+  const registry = new PgFleetRegistry(url, { schema, ...options });
   await registry.initialize();
   t.after(async () => {
     try { await registry.pool.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await registry.close(); }
@@ -179,6 +188,93 @@ for (const backend of ['sqlite', 'pg']) {
       await assert.rejects(async () => registry.promoteReleaseChannel(release.archiveDigest, 'release'), /recalled/);
       await registry.clearRecall(release.archiveDigest);
       assert.equal((await reconciler.reconcileTick()).autoPromotedReleases.length, 1);
+      assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'release');
+      assert.equal((await registry.verifyAuditChain()).valid, true);
+    });
+
+  test(backend + ': invalid, zero, or negative verifiedAt on failure advances watermark to registry clock and blocks delayed green',
+    { skip: backend === 'pg' && !url }, async t => {
+      let clockMs = Date.parse('2026-12-26T12:00:00.000Z');
+      const nowFn = () => new Date(clockMs);
+      const registry = backend === 'pg' ? await postgres(t, { nowFn }) : sqlite(t, { nowFn }).registry;
+      await prepare(registry);
+      const keys = generateKeyPairSync('ed25519');
+      const installation = { installationId: 'demo-clock-1', customer: 'demo', stage: 'dev' };
+      await registry.registerInstallation({
+        ...installation, channel: 'dev', desiredSolution: release.solution, desiredSolutionVersion: release.solutionVersion,
+        desiredArchiveDigest: release.archiveDigest, publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }),
+      });
+      const reportedIso = new Date(clockMs - 120_000).toISOString();
+      await registry.ingestReport(buildFleetReport({
+        ...installation, ...release, healthStatus: 'healthy', reportedAt: reportedIso, lastVerifiedAt: reportedIso,
+        privateKeyPem: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      }), { requireSignature: true });
+      const reconciler = new ApolloReconciler({ registry, nowFn });
+
+      for (const badVerifiedAt of [
+        0,
+        '0',
+        -1,
+        '-1',
+        '1969-12-31T23:59:59Z',
+        '1970-01-01T00:00:00+01:00',
+        '2026-02-31T00:00:00Z',
+        '2026-12-26T12:00:00',
+        'invalid',
+        undefined,
+      ]) {
+        clockMs += 120_000;
+        // 1. Green report itself cannot forge a zero/negative/non-ISO timestamp.
+        const badGreen = evidence();
+        badGreen.independentReadback.verifiedAt = badVerifiedAt;
+        await assert.rejects(
+          async () => registry.recordPlatformAcceptance(baselineId, badGreen),
+          /verifiedAt/,
+        );
+
+        // 2. Record valid green verification at T - 60s.
+        const greenBefore = await registry.recordPlatformAcceptance(
+          baselineId,
+          evidence(new Date(clockMs - 60_000).toISOString()),
+        );
+        assert.equal((await registry.getPlatformBaseline(baselineId)).latestAcceptanceId, greenBefore.id);
+
+        // 3. Submit matching failure at T with badVerifiedAt -> must advance watermark to registry clock T.
+        const failed = evidence();
+        failed.realExecution.failedCount = 1;
+        failed.realExecution.passedCount = 1;
+        failed.independentReadback.verifiedAt = badVerifiedAt;
+        await assert.rejects(
+          async () => registry.recordPlatformAcceptance(baselineId, failed),
+          /realExecution/,
+        );
+        const event = (await registry.listEvents({ installationId: '__platform__' }))[0];
+        assert.equal(event.kind, 'platform_acceptance_invalidated');
+        assert.equal(event.detail.watermarkMs, clockMs);
+
+        // 4. Submit delayed green dated T - 30s -> must be rejected and promotion must stay blocked.
+        await assert.rejects(
+          async () => registry.recordPlatformAcceptance(
+            baselineId,
+            evidence(new Date(clockMs - 30_000).toISOString()),
+          ),
+          /verifiedAt must be newer/,
+        );
+        const tick = await reconciler.reconcileTick({ now: new Date(clockMs) });
+        assert.equal(tick.autoPromotedReleases.length, 0);
+        assert.match(tick.blockedPromotions[0].reason, /Missing baseline/);
+        await assert.rejects(
+          async () => registry.promoteReleaseChannel(release.archiveDigest, 'release'),
+          /Missing baseline/,
+        );
+        assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'dev');
+      }
+
+      // Fresh valid readback strictly after the last failure watermark T admits promotion.
+      clockMs += 2_000;
+      await registry.recordPlatformAcceptance(baselineId, evidence(new Date(clockMs - 1_000).toISOString()));
+      const tickOk = await reconciler.reconcileTick({ now: new Date(clockMs) });
+      assert.equal(tickOk.autoPromotedReleases.length, 1);
       assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'release');
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
