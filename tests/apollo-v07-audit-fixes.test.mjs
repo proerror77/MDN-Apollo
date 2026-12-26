@@ -237,6 +237,9 @@ test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, block
     if (norm.includes('FROM "apollo"."fleet_freezes" WHERE active=TRUE')) {
       return { rows: state.freezes, rowCount: state.freezes.length };
     }
+    if (norm.includes('FROM "apollo"."fleet_entities" WHERE installation_id=$1')) {
+      return { rows: [], rowCount: 0 };
+    }
     if (norm.includes('FROM "apollo"."fleet_installations" WHERE installation_id=$1')) {
       const inst = state.installations.get(params[0]);
       return { rows: inst ? [inst] : [], rowCount: inst ? 1 : 0 };
@@ -426,6 +429,7 @@ test('P1-2 (Full-Plan Governance & Spoke Verification): online root + maintenanc
   const pub = makeEd25519();
   const spoke = makeEd25519();
   const adminToken = 'apollo-v07-plan-token-0123456789abcdef';
+  const approverToken = 'apollo-v07-bob-approver-0123456789abcd';
   const dbPath = join(dir, 'fleet.sqlite');
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
@@ -445,6 +449,7 @@ test('P1-2 (Full-Plan Governance & Spoke Verification): online root + maintenanc
     dbPath,
     artifactDir,
     operatorToken: adminToken,
+    principals: [{ id: 'bob', role: 'approver', token: approverToken }],
     publisherPublicKeys: pub.pub,
     requireSignature: true,
     nowFn,
@@ -452,10 +457,10 @@ test('P1-2 (Full-Plan Governance & Spoke Verification): online root + maintenanc
   const { port } = await hub.start(0, '127.0.0.1');
   const hubUrl = `http://127.0.0.1:${port}`;
 
-  const opFetch = async (path, init = {}) => {
+  const opFetch = async (path, init = {}, tok = adminToken) => {
     const res = await fetch(`${hubUrl}${path}`, {
       ...init,
-      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json', ...(init.headers || {}) },
+      headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json', ...(init.headers || {}) },
     });
     return { status: res.status, body: await res.json() };
   };
@@ -551,9 +556,10 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
   // 1. Root-only CR (approving eigos@0.7.0 WITHOUT mdn-foundry or planDigest) MUST NOT unlock the multi-step plan even inside window!
   const rootOnlyCr = (await opFetch('/api/v1/change-requests', {
     method: 'POST',
-    body: JSON.stringify({ installationId: 'ent-prod-1', archiveDigest: dEigosV2, reason: 'root only', requestedBy: 'alice' }),
+    body: JSON.stringify({ installationId: 'ent-prod-1', archiveDigest: dEigosV2, reason: 'root only' }),
   })).body;
-  await opFetch(`/api/v1/change-requests/${rootOnlyCr.id}/approve`, { method: 'POST', body: JSON.stringify({ approver: 'bob' }) });
+  const rootOnlyApp = await opFetch(`/api/v1/change-requests/${rootOnlyCr.id}/approve`, { method: 'POST', body: '{}' }, approverToken);
+  assert.equal(rootOnlyApp.status, 200);
 
   fakeNowMs = Date.parse('2026-12-05T02:30:00Z'); // Saturday inside window
   const blockedUnapprovedDep = await runSpoke();
@@ -569,11 +575,11 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
       archiveDigest: dEigosV2,
       planDigest: solved.planDigest,
       reason: 'Approve full 2-step upgrade plan',
-      requestedBy: 'alice',
     }),
   })).body;
   assert.equal(planCr.planDigest, solved.planDigest);
-  await opFetch(`/api/v1/change-requests/${planCr.id}/approve`, { method: 'POST', body: JSON.stringify({ approver: 'bob' }) });
+  const planApp = await opFetch(`/api/v1/change-requests/${planCr.id}/approve`, { method: 'POST', body: '{}' }, approverToken);
+  assert.equal(planApp.status, 200);
 
   fakeNowMs = Date.parse('2026-12-05T08:00:00Z'); // Saturday 08:00 UTC -> OUTSIDE 02:00..05:00 window!
   const blockedOutsideWindow = await runSpoke();
@@ -1336,6 +1342,7 @@ test('PR #2 Review Regressions: (1) null-migration function/overlay solver+spoke
   const pub = makeEd25519();
   const spoke = makeEd25519();
   const adminToken = 'apollo-v07-pr2-review-token-0123456789';
+  const approverToken = 'apollo-v07-pr2-bob-approver-0123456789';
   const dbPath = join(dir, 'fleet.sqlite');
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
@@ -1376,6 +1383,7 @@ test('PR #2 Review Regressions: (1) null-migration function/overlay solver+spoke
     dbPath,
     artifactDir,
     operatorToken: adminToken,
+    principals: [{ id: 'bob', role: 'approver', token: approverToken }],
     publisherPublicKeys: pub.pub,
     requireSignature: true,
     nowFn,
@@ -1385,10 +1393,10 @@ test('PR #2 Review Regressions: (1) null-migration function/overlay solver+spoke
   const { port } = await hub.start(0, '127.0.0.1');
   const hubUrl = `http://127.0.0.1:${port}`;
 
-  const opFetch = async (path, init = {}) => {
+  const opFetch = async (path, init = {}, tok = adminToken) => {
     const res = await fetch(`${hubUrl}${path}`, {
       ...init,
-      headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json', ...(init.headers || {}) },
+      headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json', ...(init.headers || {}) },
     });
     return { status: res.status, body: await res.json() };
   };
@@ -1587,15 +1595,15 @@ console.log(JSON.stringify({
       installationId: 'sol-inst',
       planDigest: singleSolved.planDigest,
       reason: 'Approve single-step release by planDigest',
-      requestedBy: 'alice',
     }),
   })).body;
   assert.notEqual(planOnlyCr.archiveDigest, dBase071);
   assert.equal(planOnlyCr.planDigest, singleSolved.planDigest);
-  await opFetch(`/api/v1/change-requests/${planOnlyCr.id}/approve`, {
+  const planOnlyApp = await opFetch(`/api/v1/change-requests/${planOnlyCr.id}/approve`, {
     method: 'POST',
-    body: JSON.stringify({ approver: 'bob' }),
-  });
+    body: '{}',
+  }, approverToken);
+  assert.equal(planOnlyApp.status, 200);
 
   // Trigger rollout: pre-apply probe opens HTTP socket -> adapter blocks synchronously 500ms (>200ms keepAliveTimeout) -> postProbe + postReport succeed!
   fakeNowMs += 5_000;

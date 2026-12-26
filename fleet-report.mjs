@@ -10,6 +10,64 @@ export const FLEET_REPORT_FORMAT = 'mdn-fleet-report-v1';
 const idRegex = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
 const sha256Regex = /^[a-f0-9]{64}$/;
 const healthStatuses = new Set(['healthy', 'degraded', 'unhealthy', 'unknown']);
+const ALLOWED_HEALTH_METRIC_KEYS = new Set([
+  'errorRate',
+  'latencyP95Ms',
+  'latencyP99Ms',
+  'throughputRps',
+  'memoryMb',
+  'cpuPct',
+  'custom',
+]);
+
+export function validateHealthMetrics(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid health.metrics: expected JSON object');
+  }
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!ALLOWED_HEALTH_METRIC_KEYS.has(key)) {
+      throw new Error(`Invalid health.metrics field: ${key}`);
+    }
+    if (val === undefined || val === null) continue;
+    if (key === 'custom') {
+      if (typeof val !== 'object' || Array.isArray(val)) {
+        throw new Error('Invalid health.metrics.custom: expected object');
+      }
+      const entries = Object.entries(val);
+      if (entries.length > 32) {
+        throw new Error('Invalid health.metrics.custom: maximum 32 custom metrics allowed');
+      }
+      const customOut = {};
+      for (const [ck, cv] of entries) {
+        if (typeof ck !== 'string' || !ck.trim() || ck.length > 64) {
+          throw new Error(`Invalid health.metrics.custom key: ${ck}`);
+        }
+        if (typeof cv !== 'number' || !Number.isFinite(cv)) {
+          throw new Error(`Invalid health.metrics.custom.${ck}: expected finite number`);
+        }
+        customOut[ck] = cv;
+      }
+      if (Object.keys(customOut).length > 0) {
+        out.custom = customOut;
+      }
+      continue;
+    }
+    if (typeof val !== 'number' || !Number.isFinite(val)) {
+      throw new Error(`Invalid health.metrics.${key}: expected finite number`);
+    }
+    if (key === 'errorRate') {
+      if (val < 0 || val > 1) {
+        throw new Error('Invalid health.metrics.errorRate: expected number between 0 and 1');
+      }
+    } else if (val < 0) {
+      throw new Error(`Invalid health.metrics.${key}: expected non-negative number`);
+    }
+    out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 /**
  * RFC 8785 (JCS) canonical JSON (contract `mdn-jcs-v1`): keys sorted by UTF-16 code units, numbers and
@@ -60,6 +118,9 @@ export function validateFleetReport(raw) {
     projectionFingerprint,
     overlayDigest,
     overlayConfigDigest,
+    configDigest,
+    secretDigests,
+    entities,
     components,
     active_candidate_digest,
     active_proposal_id,
@@ -91,6 +152,48 @@ export function validateFleetReport(raw) {
   if (overlayConfigDigest !== null && overlayConfigDigest !== undefined && (typeof overlayConfigDigest !== 'string' || !sha256Regex.test(overlayConfigDigest))) {
     throw new Error('Invalid actual.overlayConfigDigest');
   }
+  if (configDigest !== null && configDigest !== undefined && (typeof configDigest !== 'string' || !sha256Regex.test(configDigest))) {
+    throw new Error('Invalid actual.configDigest');
+  }
+  if (secretDigests !== undefined && secretDigests !== null) {
+    if (typeof secretDigests !== 'object' || Array.isArray(secretDigests)) {
+      throw new Error('Invalid actual.secretDigests');
+    }
+    for (const [sk, sv] of Object.entries(secretDigests)) {
+      if (typeof sk !== 'string' || !sk.trim() || sk.length > 128 || typeof sv !== 'string' || !sha256Regex.test(sv)) {
+        throw new Error(`Invalid actual.secretDigests.${sk}`);
+      }
+    }
+  }
+  if (entities !== undefined && entities !== null) {
+    if (typeof entities !== 'object' || Array.isArray(entities)) {
+      throw new Error('Invalid actual.entities');
+    }
+    for (const [eid, ent] of Object.entries(entities)) {
+      if (typeof eid !== 'string' || !idRegex.test(eid) || !ent || typeof ent !== 'object' || Array.isArray(ent)) {
+        throw new Error(`Invalid actual.entities.${eid}`);
+      }
+      if (ent.archiveDigest !== undefined && ent.archiveDigest !== null && (typeof ent.archiveDigest !== 'string' || !sha256Regex.test(ent.archiveDigest))) {
+        throw new Error(`Invalid actual.entities.${eid}.archiveDigest`);
+      }
+      if (ent.configDigest !== undefined && ent.configDigest !== null && (typeof ent.configDigest !== 'string' || !sha256Regex.test(ent.configDigest))) {
+        throw new Error(`Invalid actual.entities.${eid}.configDigest`);
+      }
+      if (ent.effectiveConfigDigest !== undefined && ent.effectiveConfigDigest !== null && (typeof ent.effectiveConfigDigest !== 'string' || !sha256Regex.test(ent.effectiveConfigDigest))) {
+        throw new Error(`Invalid actual.entities.${eid}.effectiveConfigDigest`);
+      }
+      if (ent.secretDigests !== undefined && ent.secretDigests !== null) {
+        if (typeof ent.secretDigests !== 'object' || Array.isArray(ent.secretDigests)) {
+          throw new Error(`Invalid actual.entities.${eid}.secretDigests`);
+        }
+        for (const [sk, sv] of Object.entries(ent.secretDigests)) {
+          if (typeof sk !== 'string' || !sk.trim() || typeof sv !== 'string' || !sha256Regex.test(sv)) {
+            throw new Error(`Invalid actual.entities.${eid}.secretDigests.${sk}`);
+          }
+        }
+      }
+    }
+  }
   if (components !== undefined && components !== null && (typeof components !== 'object' || Array.isArray(components))) {
     throw new Error('Invalid actual.components');
   }
@@ -115,6 +218,9 @@ export function validateFleetReport(raw) {
   if (raw.health.lastVerifiedAt !== null && raw.health.lastVerifiedAt !== undefined &&
     (typeof raw.health.lastVerifiedAt !== 'string' || Number.isNaN(Date.parse(raw.health.lastVerifiedAt)))) {
     throw new Error('Invalid health.lastVerifiedAt');
+  }
+  if (raw.health.metrics !== undefined && raw.health.metrics !== null) {
+    validateHealthMetrics(raw.health.metrics);
   }
   if (raw.blockedReason !== null && raw.blockedReason !== undefined &&
     (typeof raw.blockedReason !== 'string' || raw.blockedReason.length > 500)) {
@@ -186,6 +292,18 @@ export function buildFleetReport(options) {
       ? options.evolveProvenance
       : (receipt.evolve_provenance ?? release.evolve_provenance ?? null));
   const evolveProvenance = rawEvolveProv ? validateEvolveProvenance(rawEvolveProv) : null;
+  const resolvedMetrics = options.metrics !== undefined
+    ? validateHealthMetrics(options.metrics)
+    : (receipt.health?.metrics ? validateHealthMetrics(receipt.health.metrics) : null);
+  const resolvedConfigDigest = options.configDigest !== undefined
+    ? options.configDigest
+    : (receipt.configDigest ?? undefined);
+  const resolvedSecretDigests = options.secretDigests !== undefined
+    ? options.secretDigests
+    : (receipt.secretDigests ?? undefined);
+  const resolvedEntities = options.entities !== undefined
+    ? options.entities
+    : (receipt.entities ?? undefined);
   const report = {
     format: FLEET_REPORT_FORMAT,
     installationId: options.installationId ?? receipt.instance ?? receipt.installationId,
@@ -203,6 +321,9 @@ export function buildFleetReport(options) {
       ...(options.ociImage !== undefined && options.ociImage !== null ? { ociImage: options.ociImage } : {}),
       ...(options.overlayDigest !== undefined ? { overlayDigest: options.overlayDigest } : {}),
       ...(options.overlayConfigDigest !== undefined ? { overlayConfigDigest: options.overlayConfigDigest } : {}),
+      ...(resolvedConfigDigest !== undefined && resolvedConfigDigest !== null ? { configDigest: resolvedConfigDigest } : {}),
+      ...(resolvedSecretDigests !== undefined && resolvedSecretDigests !== null ? { secretDigests: resolvedSecretDigests } : {}),
+      ...(resolvedEntities !== undefined && resolvedEntities !== null ? { entities: resolvedEntities } : {}),
       ...(options.components !== undefined ? { components: options.components } : {}),
       ...(activeCandidateDigest ? { active_candidate_digest: activeCandidateDigest } : {}),
       ...(activeProposalId ? { active_proposal_id: activeProposalId } : {}),
@@ -213,6 +334,7 @@ export function buildFleetReport(options) {
       status: healthStatus,
       lastVerifiedAt,
       checks,
+      ...(resolvedMetrics ? { metrics: resolvedMetrics } : {}),
     },
     blockedReason: options.blockedReason ?? null,
   };

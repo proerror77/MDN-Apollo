@@ -582,6 +582,7 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
         return res.end(JSON.stringify({
           status: 'ok',
           foundryVersion: liveState.foundryVersion,
+          engineCoreDigest: liveState.implementationDigest,
           implementationDigest: liveState.implementationDigest,
           ontologyRelease: liveState.ontologyRelease,
           definitionDigest: liveState.definitionDigest,
@@ -589,60 +590,91 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
           overlayConfigDigest: liveState.overlayConfigDigest,
         }));
       }
-      if (req.method === 'GET' && req.url === '/ontology/services/installed_solution_views') {
+      if (req.method === 'POST' && req.url === '/ontology/services/installed_solution_views') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ views: liveState.installedSolutionViews }));
+        return res.end(JSON.stringify({ items: liveState.installedSolutionViews }));
       }
-      if (req.method === 'GET' && req.url === '/ontology/services/applied_components') {
+      if (req.method === 'POST' && req.url === '/ontology/services/list_applied_components') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ components: liveState.appliedComponents }));
+        return res.end(JSON.stringify({ items: liveState.appliedComponents }));
       }
-      if (req.method === 'POST' && req.url === '/ontology/services/install_solution') {
-        liveState.ontologyRelease = body.ontologyRelease || `${body.solution}-${body.solutionVersion}`;
-        liveState.definitionDigest = body.definitionDigest || sha(`def-${body.solutionVersion}`);
+      if (req.method === 'POST' && req.url === '/ontology/services/install_solution_package') {
+        const pkg = body.package || body;
+        liveState.ontologyRelease = pkg.ontologyRelease || `${pkg.solution}-${pkg.solutionVersion}`;
+        liveState.definitionDigest = pkg.definitionDigest || sha(`def-${pkg.solutionVersion}`);
         liveState.installedSolutionViews = [{
-          solution: body.solution,
-          solutionVersion: body.solutionVersion,
-          archiveDigest: body.archiveDigest,
+          solution: pkg.solution,
+          solutionVersion: pkg.solutionVersion,
+          archiveDigest: pkg.archiveDigest || body.archiveDigest,
           definitionDigest: liveState.definitionDigest,
           ontologyRelease: liveState.ontologyRelease,
         }];
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, installed: true }));
       }
+      if (req.method === 'POST' && req.url === '/ontology/services/prepare_solution_upgrade') {
+        const pkg = body.package || body;
+        liveState.preparedUpgrade = {
+          installationId: 'inst-upgrade-210',
+          solution: pkg.solution,
+          solutionVersion: pkg.solutionVersion,
+          archiveDigest: pkg.archiveDigest || body.archiveDigest,
+          ontologyRelease: pkg.ontologyRelease,
+          definitionDigest: pkg.definitionDigest,
+          bundleDigest: pkg.bundleDigest || pkg.definitionDigest,
+        };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({
+          ok: true,
+          installationId: liveState.preparedUpgrade.installationId,
+          bundleDigest: liveState.preparedUpgrade.bundleDigest,
+        }));
+      }
       if (req.method === 'POST' && req.url === '/ontology/services/evaluate_bundle_gate') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, allowed: true, bundleId: body.bundleId }));
+        return res.end(JSON.stringify({
+          ok: true,
+          passed: true,
+          allowed: true,
+          bundleDigest: body.bundleDigest,
+        }));
       }
-      if (req.method === 'POST' && req.url === '/ontology/services/activate_candidate_bundle') {
-        liveState.ontologyRelease = body.ontologyRelease;
-        liveState.definitionDigest = body.definitionDigest;
+      if (req.method === 'POST' && req.url === '/ontology/services/activate_solution_upgrade') {
+        const prep = liveState.preparedUpgrade;
+        if (!prep || body.installationId !== prep.installationId) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'unknown installationId' }));
+        }
+        liveState.ontologyRelease = prep.ontologyRelease;
+        liveState.definitionDigest = prep.definitionDigest;
         liveState.installedSolutionViews = [{
-          solution: body.solution,
-          solutionVersion: body.solutionVersion,
-          archiveDigest: body.archiveDigest,
-          definitionDigest: body.definitionDigest,
-          ontologyRelease: body.ontologyRelease,
+          solution: prep.solution,
+          solutionVersion: prep.solutionVersion,
+          archiveDigest: prep.archiveDigest,
+          definitionDigest: prep.definitionDigest,
+          ontologyRelease: prep.ontologyRelease,
         }];
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, activated: body.bundleId }));
+        return res.end(JSON.stringify({ ok: true, activated: prep.installationId }));
       }
       if (req.method === 'POST' && req.url === '/ontology/services/apply_component') {
+        const manifest = body.manifest || body;
+        const componentId = manifest.solution || manifest.componentId || body.componentId;
         if (body.kind === 'overlay') {
-          liveState.overlayDigest = body.overlayDigest || body.archiveDigest;
-          liveState.overlayConfigDigest = body.overlayConfigDigest || null;
+          liveState.overlayDigest = manifest.overlayDigest || body.archiveDigest;
+          liveState.overlayConfigDigest = manifest.overlayConfigDigest || null;
         }
-        liveState.appliedComponents = liveState.appliedComponents.filter(c => c.componentId !== body.componentId);
+        liveState.appliedComponents = liveState.appliedComponents.filter(c => c.componentId !== componentId);
         liveState.appliedComponents.push({
-          componentId: body.componentId,
+          componentId,
           kind: body.kind,
-          version: body.solutionVersion,
+          version: manifest.solutionVersion || body.solutionVersion,
           archiveDigest: body.archiveDigest,
-          overlayDigest: body.overlayDigest ?? null,
-          overlayConfigDigest: body.overlayConfigDigest ?? null,
+          overlayDigest: manifest.overlayDigest ?? body.archiveDigest ?? null,
+          overlayConfigDigest: manifest.overlayConfigDigest ?? null,
         });
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, applied: body.componentId }));
+        return res.end(JSON.stringify({ ok: true, applied: componentId }));
       }
       res.writeHead(404);
       res.end();
@@ -659,7 +691,7 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
     MDN_FOUNDRY_BASE_DIR: join(dir, 'base'),
   };
 
-  // 3a. SolutionPackage install (`install_solution`)
+  // 3a. SolutionPackage install (`install_solution_package`)
   const solSrc = join(dir, 'sol-src');
   mkdirSync(solSrc, { recursive: true });
   const defDigestV2 = sha('mdn-company-def-2.0.0');
@@ -669,7 +701,7 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
     solutionVersion: '2.0.0',
     ontologyRelease: 'MDNCompany-2.0.0',
     definitionDigest: defDigestV2,
-    operation: 'install_solution',
+    operation: 'install_solution_package',
   }));
   const solTar = join(dir, 'mdn-company-2.0.0.tar.gz');
   const solSha = createTarGz(solSrc, solTar);
@@ -685,9 +717,10 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
   assert.equal(solReceipt.installation.ontologyRelease, 'MDNCompany-2.0.0');
   assert.equal(solReceipt.installation.definitionDigest, defDigestV2);
   assert.equal(solReceipt.installation.foundryVersion, '0.13.0');
-  assert.equal(liveState.calls.filter(c => c.url === '/ontology/services/install_solution').length, 1);
+  assert.equal(liveState.calls.filter(c => c.url === '/ontology/services/install_solution_package').length, 1);
+  assert.equal(liveState.calls.filter(c => c.method === 'GET' && c.url.startsWith('/ontology/services/')).length, 0);
 
-  // 3b. Idempotent re-apply MUST NOT POST `install_solution` a second time!
+  // 3b. Idempotent re-apply MUST NOT POST `install_solution_package` a second time!
   const solReceiptAgain = await runFoundryOntologyRollout({
     op: 'apply',
     target: 'company-host',
@@ -697,9 +730,9 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
     env,
   });
   assert.equal(solReceiptAgain.installation.instances['company-host'].idempotent, true);
-  assert.equal(liveState.calls.filter(c => c.url === '/ontology/services/install_solution').length, 1);
+  assert.equal(liveState.calls.filter(c => c.url === '/ontology/services/install_solution_package').length, 1);
 
-  // 3c. Candidate bundle gate + activation (`activate_candidate_bundle`)
+  // 3c. Solution upgrade flow (`prepare_solution_upgrade` + `evaluate_bundle_gate` + `activate_solution_upgrade`)
   const bundleSrc = join(dir, 'bundle-src');
   mkdirSync(bundleSrc, { recursive: true });
   const defDigestV21 = sha('mdn-company-def-2.1.0');
@@ -707,7 +740,7 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
     kind: 'solution',
     solution: 'MDNCompany',
     solutionVersion: '2.1.0',
-    candidateBundleId: 'cand-210',
+    bundleDigest: defDigestV21,
     ontologyRelease: 'MDNCompany-2.1.0',
     definitionDigest: defDigestV21,
   }));
@@ -723,8 +756,10 @@ test('Wave3 [P1-4B]: Foundry Ontology/Solution/Overlay adapter drives /ontology/
   });
   assert.equal(bundleReceipt.installation.ontologyRelease, 'MDNCompany-2.1.0');
   assert.equal(bundleReceipt.installation.definitionDigest, defDigestV21);
-  assert.ok(liveState.calls.some(c => c.url === '/ontology/services/evaluate_bundle_gate'));
-  assert.ok(liveState.calls.some(c => c.url === '/ontology/services/activate_candidate_bundle'));
+  assert.ok(liveState.calls.some(c => c.method === 'POST' && c.url === '/ontology/services/prepare_solution_upgrade'));
+  assert.ok(liveState.calls.some(c => c.method === 'POST' && c.url === '/ontology/services/evaluate_bundle_gate'));
+  assert.ok(liveState.calls.some(c => c.method === 'POST' && c.url === '/ontology/services/activate_solution_upgrade'));
+  assert.equal(liveState.calls.filter(c => c.method === 'GET' && c.url.startsWith('/ontology/services/')).length, 0);
 
   // 3d. Overlay hot-apply (`apply_component`) + live overlayDigest/overlayConfigDigest readback
   const ovSrc = join(dir, 'ov-src');

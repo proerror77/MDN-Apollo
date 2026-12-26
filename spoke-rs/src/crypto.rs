@@ -64,6 +64,24 @@ pub fn extract_oci_image_digest(s: &str) -> Option<&str> {
     }
 }
 
+fn pick_provenance_field<'a>(
+    obj: &'a Map<String, Value>,
+    snake_key: &str,
+    camel_key: &str,
+    label: &str,
+) -> Result<Option<&'a Value>, String> {
+    let snake = obj.get(snake_key);
+    let camel = obj.get(camel_key);
+    if let (Some(sv), Some(cv)) = (snake, camel) {
+        if sv != cv {
+            return Err(format!(
+                "Conflicting {label} fields: both {snake_key} and {camel_key} were provided with different values"
+            ));
+        }
+    }
+    Ok(snake.or(camel))
+}
+
 pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
     let obj = val
         .as_object()
@@ -72,37 +90,43 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
         if !matches!(
             key.as_str(),
             "candidate_digest"
+                | "candidateDigest"
                 | "proposal_id"
+                | "proposalId"
                 | "eval_run_id"
+                | "evalRunId"
                 | "holdout_eval_run_id"
+                | "holdoutEvalRunId"
                 | "agent_version_id"
+                | "agentVersionId"
                 | "delivery_mode"
+                | "deliveryMode"
         ) {
             return Err(format!("Unknown evolve_provenance field: {key}"));
         }
     }
-    let candidate_digest = obj
-        .get("candidate_digest")
-        .and_then(Value::as_str)
-        .filter(|s| is_sha256_hex(s))
-        .ok_or_else(|| "Invalid evolve_provenance.candidate_digest".to_string())?;
-    let proposal_id = obj
-        .get("proposal_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_valid_id(s))
-        .ok_or_else(|| "Invalid evolve_provenance.proposal_id".to_string())?;
-    let eval_run_id = obj
-        .get("eval_run_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_valid_id(s))
-        .ok_or_else(|| "Invalid evolve_provenance.eval_run_id".to_string())?;
-    let delivery_mode = obj
-        .get("delivery_mode")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "artifact_backed" | "behavior_config_only"))
-        .ok_or_else(|| "Invalid evolve_provenance.delivery_mode".to_string())?;
+    let candidate_digest =
+        pick_provenance_field(obj, "candidate_digest", "candidateDigest", "candidate_digest")?
+            .and_then(Value::as_str)
+            .filter(|s| is_sha256_hex(s))
+            .ok_or_else(|| "Invalid evolve_provenance.candidate_digest".to_string())?;
+    let proposal_id =
+        pick_provenance_field(obj, "proposal_id", "proposalId", "proposal_id")?
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_id(s))
+            .ok_or_else(|| "Invalid evolve_provenance.proposal_id".to_string())?;
+    let eval_run_id =
+        pick_provenance_field(obj, "eval_run_id", "evalRunId", "eval_run_id")?
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_id(s))
+            .ok_or_else(|| "Invalid evolve_provenance.eval_run_id".to_string())?;
+    let delivery_mode =
+        pick_provenance_field(obj, "delivery_mode", "deliveryMode", "delivery_mode")?
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "artifact_backed" | "behavior_config_only"))
+            .ok_or_else(|| "Invalid evolve_provenance.delivery_mode".to_string())?;
 
     let mut out = Map::new();
     out.insert(
@@ -117,7 +141,14 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
         "eval_run_id".to_string(),
         Value::String(eval_run_id.to_string()),
     );
-    if let Some(h_val) = obj.get("holdout_eval_run_id").filter(|v| !v.is_null()) {
+    if let Some(h_val) = pick_provenance_field(
+        obj,
+        "holdout_eval_run_id",
+        "holdoutEvalRunId",
+        "holdout_eval_run_id",
+    )?
+    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
         let h_str = h_val
             .as_str()
             .map(str::trim)
@@ -131,7 +162,14 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
             Value::String(h_str.to_string()),
         );
     }
-    if let Some(av_val) = obj.get("agent_version_id").filter(|v| !v.is_null()) {
+    if let Some(av_val) = pick_provenance_field(
+        obj,
+        "agent_version_id",
+        "agentVersionId",
+        "agent_version_id",
+    )?
+    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
         let av_str = av_val
             .as_str()
             .map(str::trim)
@@ -150,6 +188,34 @@ pub fn validate_evolve_provenance(val: &Value) -> Result<Value, String> {
         Value::String(delivery_mode.to_string()),
     );
     Ok(Value::Object(out))
+}
+
+pub fn extract_evolve_provenance(obj: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let aliases = [
+        "evolve_provenance",
+        "evolveProvenance",
+        "candidate_provenance",
+        "candidateProvenance",
+    ];
+    let mut found: Option<Value> = None;
+    let mut found_key: Option<&str> = None;
+    for key in aliases {
+        let Some(raw) = obj.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let normalized = validate_evolve_provenance(raw)?;
+        if let Some(ref prev) = found {
+            if canonical_json(prev) != canonical_json(&normalized) {
+                return Err(format!(
+                    "Conflicting Evolve provenance fields ({} vs {key})",
+                    found_key.unwrap_or("unknown")
+                ));
+            }
+        }
+        found = Some(normalized);
+        found_key = Some(key);
+    }
+    Ok(found)
 }
 
 pub fn format_millis_utc(ms: i64) -> String {
@@ -348,6 +414,91 @@ pub fn sign_artifact_headers(
     ])
 }
 
+pub fn sign_request_headers(
+    installation_id: &str,
+    raw_body: &[u8],
+    private_key_pem: &str,
+    timestamp_iso: &str,
+) -> Result<[(String, String); 3], String> {
+    let body_digest = sha256_hex(raw_body);
+    sign_artifact_headers(installation_id, &body_digest, private_key_pem, timestamp_iso)
+}
+
+pub fn validate_health_metrics(raw: &Value) -> Result<Option<Value>, String> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "Invalid health.metrics: expected JSON object".to_string())?;
+    let mut out = Map::new();
+    for (key, val) in obj {
+        if !matches!(
+            key.as_str(),
+            "errorRate"
+                | "latencyP95Ms"
+                | "latencyP99Ms"
+                | "throughputRps"
+                | "memoryMb"
+                | "cpuPct"
+                | "custom"
+        ) {
+            return Err(format!("Invalid health.metrics field: {key}"));
+        }
+        if val.is_null() {
+            continue;
+        }
+        if key == "custom" {
+            let custom_obj = val
+                .as_object()
+                .ok_or_else(|| "Invalid health.metrics.custom: expected object".to_string())?;
+            if custom_obj.len() > 32 {
+                return Err(
+                    "Invalid health.metrics.custom: maximum 32 custom metrics allowed".to_string(),
+                );
+            }
+            let mut custom_out = Map::new();
+            for (ck, cv) in custom_obj {
+                if ck.trim().is_empty() || ck.len() > 64 {
+                    return Err(format!("Invalid health.metrics.custom key: {ck}"));
+                }
+                let Some(_num) = cv.as_f64().filter(|n| n.is_finite()) else {
+                    return Err(format!(
+                        "Invalid health.metrics.custom.{ck}: expected finite number"
+                    ));
+                };
+                custom_out.insert(ck.clone(), cv.clone());
+            }
+            if !custom_out.is_empty() {
+                out.insert("custom".to_string(), Value::Object(custom_out));
+            }
+            continue;
+        }
+        let Some(num) = val.as_f64().filter(|n| n.is_finite()) else {
+            return Err(format!(
+                "Invalid health.metrics.{key}: expected finite number"
+            ));
+        };
+        if key == "errorRate" {
+            if !(0.0..=1.0).contains(&num) {
+                return Err(
+                    "Invalid health.metrics.errorRate: expected number between 0 and 1".to_string(),
+                );
+            }
+        } else if num < 0.0 {
+            return Err(format!(
+                "Invalid health.metrics.{key}: expected non-negative number"
+            ));
+        }
+        out.insert(key.clone(), val.clone());
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(out)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FleetReportInput {
     pub installation_id: String,
@@ -356,12 +507,16 @@ pub struct FleetReportInput {
     pub solution: String,
     pub solution_version: String,
     pub archive_digest: Option<String>,
+    pub oci_image: Option<String>,
     pub foundry_version: Option<String>,
     pub ontology_release: Option<String>,
     pub projection_fingerprint: Option<String>,
     pub pipeline_digests: Map<String, Value>,
     pub overlay_digest: Option<String>,
     pub overlay_config_digest: Option<String>,
+    pub config_digest: Option<String>,
+    pub secret_digests: Option<Value>,
+    pub entities: Option<Value>,
     pub components: Option<Value>,
     pub active_candidate_digest: Option<String>,
     pub active_proposal_id: Option<String>,
@@ -369,6 +524,7 @@ pub struct FleetReportInput {
     pub evolve_provenance: Option<Value>,
     pub health_status: String,
     pub checks: Value,
+    pub metrics: Option<Value>,
     pub blocked_reason: Option<String>,
     pub reported_at: String,
     pub last_verified_at: Option<String>,
@@ -398,6 +554,11 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
             return Err("Invalid actual.archiveDigest".to_string());
         }
     }
+    if let Some(ref oci) = input.oci_image {
+        if !is_valid_oci_image(oci) {
+            return Err("Invalid actual.ociImage".to_string());
+        }
+    }
     if let Some(ref d) = input.overlay_digest {
         if !is_sha256_hex(d) {
             return Err("Invalid actual.overlayDigest".to_string());
@@ -406,6 +567,62 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
     if let Some(ref d) = input.overlay_config_digest {
         if !is_sha256_hex(d) {
             return Err("Invalid actual.overlayConfigDigest".to_string());
+        }
+    }
+    if let Some(ref d) = input.config_digest {
+        if !is_sha256_hex(d) {
+            return Err("Invalid actual.configDigest".to_string());
+        }
+    }
+    if let Some(ref sd) = input.secret_digests {
+        if !sd.is_null() {
+            let sd_obj = sd
+                .as_object()
+                .ok_or_else(|| "Invalid actual.secretDigests".to_string())?;
+            for (sk, sv) in sd_obj {
+                if sk.trim().is_empty()
+                    || sk.len() > 128
+                    || !sv.as_str().is_some_and(is_sha256_hex)
+                {
+                    return Err(format!("Invalid actual.secretDigests.{sk}"));
+                }
+            }
+        }
+    }
+    if let Some(ref ents) = input.entities {
+        if !ents.is_null() {
+            let ents_obj = ents
+                .as_object()
+                .ok_or_else(|| "Invalid actual.entities".to_string())?;
+            for (eid, ent_val) in ents_obj {
+                if !is_valid_id(eid) {
+                    return Err(format!("Invalid actual.entities.{eid}"));
+                }
+                let ent_obj = ent_val
+                    .as_object()
+                    .ok_or_else(|| format!("Invalid actual.entities.{eid}"))?;
+                for field in ["archiveDigest", "configDigest", "effectiveConfigDigest"] {
+                    if let Some(v) = ent_obj.get(field) {
+                        if !v.is_null() && !v.as_str().is_some_and(is_sha256_hex) {
+                            return Err(format!("Invalid actual.entities.{eid}.{field}"));
+                        }
+                    }
+                }
+                if let Some(sd) = ent_obj.get("secretDigests") {
+                    if !sd.is_null() {
+                        let sd_obj = sd
+                            .as_object()
+                            .ok_or_else(|| format!("Invalid actual.entities.{eid}.secretDigests"))?;
+                        for (sk, sv) in sd_obj {
+                            if sk.trim().is_empty() || !sv.as_str().is_some_and(is_sha256_hex) {
+                                return Err(format!(
+                                    "Invalid actual.entities.{eid}.secretDigests.{sk}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(ref d) = input.active_candidate_digest {
@@ -425,6 +642,10 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
     }
     let validated_prov = match input.evolve_provenance.as_ref() {
         Some(v) if !v.is_null() => Some(validate_evolve_provenance(v)?),
+        _ => None,
+    };
+    let validated_metrics = match input.metrics.as_ref() {
+        Some(v) if !v.is_null() => validate_health_metrics(v)?,
         _ => None,
     };
     if !matches!(
@@ -484,11 +705,27 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
+    if let Some(ref oci) = input.oci_image {
+        actual.insert("ociImage".to_string(), Value::String(oci.clone()));
+    }
     if let Some(ref ov) = input.overlay_digest {
         actual.insert("overlayDigest".to_string(), Value::String(ov.clone()));
     }
     if let Some(ref ovc) = input.overlay_config_digest {
         actual.insert("overlayConfigDigest".to_string(), Value::String(ovc.clone()));
+    }
+    if let Some(ref cd) = input.config_digest {
+        actual.insert("configDigest".to_string(), Value::String(cd.clone()));
+    }
+    if let Some(ref sd) = input.secret_digests {
+        if !sd.is_null() {
+            actual.insert("secretDigests".to_string(), sd.clone());
+        }
+    }
+    if let Some(ref ents) = input.entities {
+        if !ents.is_null() {
+            actual.insert("entities".to_string(), ents.clone());
+        }
     }
     if let Some(ref comps) = input.components {
         if !comps.is_null() {
@@ -508,6 +745,21 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
         actual.insert("evolve_provenance".to_string(), prov);
     }
 
+    let mut health = Map::new();
+    health.insert("status".to_string(), Value::String(input.health_status.clone()));
+    health.insert(
+        "lastVerifiedAt".to_string(),
+        input
+            .last_verified_at
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    health.insert("checks".to_string(), input.checks.clone());
+    if let Some(metrics_val) = validated_metrics {
+        health.insert("metrics".to_string(), metrics_val);
+    }
+
     let payload = json!({
         "format": FLEET_REPORT_FORMAT,
         "installationId": input.installation_id,
@@ -515,11 +767,7 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
         "stage": input.stage,
         "reportedAt": input.reported_at,
         "actual": Value::Object(actual),
-        "health": {
-            "status": input.health_status,
-            "lastVerifiedAt": input.last_verified_at,
-            "checks": input.checks,
-        },
+        "health": Value::Object(health),
         "blockedReason": input.blocked_reason,
     });
 
@@ -546,15 +794,38 @@ pub fn build_fleet_report(input: &FleetReportInput) -> Result<Value, String> {
 #[serde(untagged)]
 pub enum PublisherKeys {
     SinglePem(String),
+    Structured {
+        keys: BTreeMap<String, String>,
+        #[serde(default, rename = "revokedKeyIds")]
+        revoked_key_ids: Vec<String>,
+    },
     Keyring(BTreeMap<String, String>),
 }
 
 impl PublisherKeys {
-    pub fn resolve_key(&self, key_id: &str) -> Option<&str> {
+    pub fn resolve_key_checked(&self, key_id: &str) -> Result<&str, String> {
         match self {
-            Self::SinglePem(pem) => Some(pem.as_str()),
-            Self::Keyring(map) => map.get(key_id).map(String::as_str),
+            Self::SinglePem(pem) => Ok(pem.as_str()),
+            Self::Structured {
+                keys,
+                revoked_key_ids,
+            } => {
+                if revoked_key_ids.iter().any(|r| r == key_id) {
+                    return Err(format!("revoked_key_id:{key_id}"));
+                }
+                keys.get(key_id)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("unknown_key_id:{key_id}"))
+            }
+            Self::Keyring(map) => map
+                .get(key_id)
+                .map(String::as_str)
+                .ok_or_else(|| format!("unknown_key_id:{key_id}")),
         }
+    }
+
+    pub fn resolve_key(&self, key_id: &str) -> Option<&str> {
+        self.resolve_key_checked(key_id).ok()
     }
 }
 
@@ -577,6 +848,8 @@ pub struct RolloutStepSpec {
     pub oci_image: Option<String>,
     pub evolve_provenance: Option<Value>,
     pub release_signature: Option<Value>,
+    pub sealed: bool,
+    pub plaintext_sha256: Option<String>,
 }
 
 pub fn verify_release_attestation(
@@ -660,9 +933,7 @@ pub fn verify_release_attestation(
         .and_then(Value::as_str)
         .ok_or_else(|| "Invalid release signature block".to_string())?;
 
-    let Some(pub_pem) = publisher_keys.resolve_key(key_id) else {
-        return Err(format!("unknown_key_id:{key_id}"));
-    };
+    let pub_pem = publisher_keys.resolve_key_checked(key_id)?;
 
     let mut payload_map = obj.clone();
     payload_map.remove("signature");
@@ -681,6 +952,14 @@ pub fn verify_release_attestation(
 pub fn assert_step_matches_release_signature(
     step: &RolloutStepSpec,
     release_signature: &Value,
+) -> Result<(), String> {
+    assert_step_matches_release_signature_for_mode(step, release_signature, false)
+}
+
+pub fn assert_step_matches_release_signature_for_mode(
+    step: &RolloutStepSpec,
+    release_signature: &Value,
+    is_rollback: bool,
 ) -> Result<(), String> {
     let Some(sig_obj) = release_signature.as_object() else {
         return Err("Release signature envelope must be a JSON object".to_string());
@@ -761,7 +1040,7 @@ pub fn assert_step_matches_release_signature(
         .and_then(Value::as_object)
         .and_then(|m| m.get("reversible"))
         .and_then(Value::as_bool);
-    if sig_reversible == Some(false) && step.reversible == Some(true) {
+    if !is_rollback && sig_reversible == Some(false) && step.reversible == Some(true) {
         return Err(
             "Refusing rollout: directive reversible (true) diverges from publisher signature migration.reversible (false)"
                 .to_string(),

@@ -211,21 +211,25 @@ if [[ -n $foundry_config_path || -n ${MDN_FOUNDRY_URL:-} || ${MDN_FOUNDRY_ROLLOU
     [[ -n $archive_input ]] && foundry_args+=("$archive_input")
     foundry_args+=("$migration_mode")
     [[ -n $foundry_config_path ]] && foundry_args+=(--config "$foundry_config_path")
-    exec "$node_bin" "$foundry_engine_adapter" "${foundry_args[@]}"
+    rc=0
+    "$node_bin" "$foundry_engine_adapter" "${foundry_args[@]}" || rc=$?
+    exit "$rc"
   elif [[ ( $product_kind == solution || $product_kind == overlay || $product_kind == function ) && -n $foundry_ontology_adapter ]]; then
     foundry_args=("$op" "$target" "$digest")
     [[ -n $archive_input ]] && foundry_args+=("$archive_input")
     foundry_args+=("$migration_mode" "$product_kind")
     [[ -n $foundry_config_path ]] && foundry_args+=(--config "$foundry_config_path")
-    exec "$node_bin" "$foundry_ontology_adapter" "${foundry_args[@]}"
+    rc=0
+    "$node_bin" "$foundry_ontology_adapter" "${foundry_args[@]}" || rc=$?
+    exit "$rc"
   fi
 fi
 
 make_temp_dir() {
-  local prefix=$1 d
+  local varname=$1 prefix=$2 d
   d=$(mktemp -d "$base/$prefix.XXXXXXXX")
   cleanup_dirs+=("$d")
-  printf '%s\n' "$d"
+  printf -v "$varname" '%s' "$d"
 }
 
 role_command() {
@@ -380,7 +384,7 @@ agents_vm_agent_flow() {
   local flow_op=$1 staged_pkg=$2
   [[ -n $agents_helper ]] || { echo "Missing adapters/agents-descriptor.mjs helper" >&2; exit 1; }
   local meta_dir desc_json solution_version action unit
-  meta_dir=$(make_temp_dir ".agents-meta")
+  make_temp_dir meta_dir ".agents-meta"
   desc_json="$meta_dir/desc.json"
 
   if [[ $flow_op == apply ]]; then
@@ -660,7 +664,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
   # operates directly against the live $base/current release with ZERO service stops or restarts.
   [[ -L $base/current ]]
   active_dir=$(portable_realpath "$base/current")
-  hot_tmp=$(make_temp_dir ".hot")
+  make_temp_dir hot_tmp ".hot"
   chmod 0755 "$hot_tmp"
   extracted_pack=""
   if [[ $op == apply ]]; then
@@ -727,7 +731,7 @@ if [[ ( $op == apply || $op == verify ) && ( $product_kind == overlay || $produc
 fi
 
 if [[ $op == apply ]]; then
-  tmp=$(make_temp_dir ".stage")
+  make_temp_dir tmp ".stage"
   if [[ -n $archive_input ]]; then
     [[ -f $archive_input ]]
     cp -- "$archive_input" "$tmp/bundle"
@@ -747,7 +751,9 @@ if [[ $op == apply ]]; then
        "$node_bin" -e '
          import(process.argv[1]).then(m => process.exit(m.isFoundryEngineDir(process.argv[2]) ? 0 : 1)).catch(() => process.exit(1));
        ' "$script_dir/../foundry-descriptor.mjs" "$tmp/package" 2>/dev/null; then
-      exec "$node_bin" "$foundry_engine_adapter" apply "$target" "$digest" "$tmp/bundle" "$migration_mode"
+      rc=0
+      "$node_bin" "$foundry_engine_adapter" apply "$target" "$digest" "$tmp/bundle" "$migration_mode" || rc=$?
+      exit "$rc"
     fi
     "$node_bin" "$tmp/package/install.mjs" "$tmp/installed" >&2
     if [[ ! -d "$tmp/installed/node_modules" && -f "$tmp/installed/package.json" ]]; then
