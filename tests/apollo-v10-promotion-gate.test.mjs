@@ -295,6 +295,50 @@ for (const backend of ['sqlite', 'pg']) {
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
 
+  for (const [section, total, passed] of [
+    ['workflowsVerified', 'total', 'matchedActiveRelease'],
+    ['realExecution', 'executedCount', 'passedCount'],
+  ]) {
+    test(`${backend}: insufficient ${passed} revokes acceptance even without a valid ${total}`,
+      { skip: backend === 'pg' && !url }, async t => {
+        const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+        await prepare(registry);
+        let clock = Date.now() - 60_000;
+        const fresh = () => evidence(new Date(++clock).toISOString());
+        const submit = async report => registry.recordPlatformAcceptance(baselineId, report);
+        const latest = async () => (await registry.getPlatformBaseline(baselineId)).latestAcceptanceId;
+        const invalid = new RegExp(section);
+        for (const denominator of [undefined, '2']) {
+          for (const count of [2, 1, 0]) {
+            const green = await submit(fresh());
+            const report = fresh();
+            if (denominator === undefined) delete report[section][total];
+            else report[section][total] = denominator;
+            report[section][passed] = count;
+            await assert.rejects(submit(report), invalid);
+            // A malformed denominator alone does not revoke the current receipt.
+            assert.equal(await latest(), count === 2 ? green.id : null, `${passed}=${count}, ${total}=${denominator}`);
+            if (count < 2) {
+              await assert.rejects(submit(evidence(report.independentReadback.verifiedAt)), /verifiedAt must be newer/);
+            }
+          }
+        }
+        assert.equal((await registry.verifyAuditChain()).valid, true);
+      });
+  }
+
+  test(backend + ': the run list establishes a lower bound on passes even with a retry and missing count',
+    { skip: backend === 'pg' && !url }, async t => {
+      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+      await prepare(registry);
+      await registry.recordPlatformAcceptance(baselineId, evidence(new Date(Date.now() - 1000).toISOString()));
+      const report = evidence();
+      delete report.realExecution.executedCount;
+      report.realExecution.runs.push({ ...report.realExecution.runs[0], runId: 'again', consumerReceiptDigest: sha('again') });
+      await assert.rejects(async () => registry.recordPlatformAcceptance(baselineId, report), /realExecution/);
+      assert.equal((await registry.getPlatformBaseline(baselineId)).latestAcceptanceId, null);
+    });
+
   test(backend + ': partial identities can only account for distinct compatible workflows',
     { skip: backend === 'pg' && !url }, async t => {
       const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;

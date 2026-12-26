@@ -80,7 +80,10 @@ the rows cannot cover all workflows with a separate row for each.
 Each manifest has a single current receipt across scopes. Submit only formal
 observations here and keep partial sampling outside the acceptance endpoint.
 A malformed counter alone or a report for another digest does not invalidate
-the current receipt.
+the current receipt. Even if a total is missing or invalid, the matched
+workflow count and pass count must each cover the registered workflows.
+When an explicit list includes retries, the pass count must also cover
+every listed run.
 
 The API still rejects the negative submission. The invalidation
 and its audit event commit together before the error is returned. A fresh

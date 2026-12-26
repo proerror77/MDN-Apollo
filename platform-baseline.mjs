@@ -1030,6 +1030,9 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.
     const required = Math.max(1, manifest.workflows.length);
     const negative = hasRunCoverageGap(exec, manifest.workflows) ||
       belowCount(wf?.total, required) || belowCount(exec?.executedCount, required) ||
+      // A malformed total cannot hide a shortfall against independently known counts.
+      belowCount(wf?.matchedActiveRelease, required) || belowCount(exec?.passedCount, required) ||
+      (Array.isArray(exec?.runs) && belowCount(exec.passedCount, exec.runs.length)) ||
       positive(wf?.failed) || positive(wf?.skipped) ||
       positive(exec?.failedCount) || positive(exec?.skippedCount) ||
       (positive(exec?.executedCount) && belowCount(exec.passedCount, exec.executedCount)) ||
