@@ -5,6 +5,9 @@ permissions:
 jobs:
   unit-and-systemd:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apollo
     services:
       postgres:
         image: postgres:17
@@ -21,6 +24,16 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: apollo
+          persist-credentials: false
+      - name: Check out the upstream Agents packer outside the Apollo build context
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: proerror77/MDN-Agents
+          ref: refs/heads/main
+          path: agents
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.3
@@ -29,9 +42,14 @@ jobs:
       - run: cargo test --manifest-path spoke-rs/Cargo.toml
       - run: cargo build --manifest-path spoke-rs/Cargo.toml
       - run: npm ci --no-audit --no-fund
-      - env:
+      - name: Run unit and integration tests with the real Agents packer
+        env:
+          MDN_AGENTS_REPO: ${{ github.workspace }}/agents
           APOLLO_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/apollo_test
-        run: npm test
+        run: |
+          test -f "$MDN_AGENTS_REPO/scripts/pack-apollo-release.mjs"
+          test -x spoke-rs/target/debug/apollo-spoke
+          npm test
       - run: helm lint deploy/chart/apollo-hub
       - run: docker build -f deploy/Dockerfile.hub -t mdn-apollo-hub:ci .
       - run: docker build -f deploy/Dockerfile.spoke --build-arg INSTALL_K8S_TOOLS=true -t mdn-apollo-spoke:ci .
@@ -53,7 +71,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: apollo-release-packs
-          path: dist/packs/
+          path: apollo/dist/packs/
           if-no-files-found: error
   kubernetes:
     runs-on: ubuntu-24.04
