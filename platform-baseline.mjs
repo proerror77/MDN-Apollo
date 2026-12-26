@@ -768,16 +768,45 @@ export async function executePlatformHotCutover({ plan, steps, onPhase = null })
   };
 }
 
-// Coverage shortfalls are negative observations even if all reported work
-// passed. A missing or malformed counter alone is not such an observation.
-class IncompleteWorkflowCoverage extends Error {}
-
 function belowCount(value, expected) {
   return Number.isSafeInteger(value) && value >= 0 && value < expected;
 }
 
-function workflowPin(w) {
-  return JSON.stringify([w.ontology, w.workflowId, w.publishedRelease, w.publishedRevision, w.generation]);
+function normalizeRunPin(r) {
+  return {
+    ontology: requireNonEmptyString(r?.ontology, 'run.ontology'),
+    workflowId: requireNonEmptyString(r.workflowId, 'run.workflowId'),
+    publishedRelease: requireSha256(r.publishedRelease, 'run.publishedRelease'),
+    publishedRevision: r.publishedRevision,
+    generation: requireNonEmptyString(r.generation, 'run.generation'),
+  };
+}
+
+// Check explicit coverage independently of metrics, receipt validation and
+// other fields that can cause an earlier validation error.
+function hasRunCoverageGap(exec, workflows) {
+  if (!Array.isArray(exec?.runs)) return false;
+  const { runs, executedCount } = exec;
+  if (Number.isSafeInteger(executedCount) && executedCount >= 0 && runs.length !== executedCount) return true;
+  const pin = w => JSON.stringify([w.ontology, w.workflowId, w.publishedRelease, w.publishedRevision, w.generation]);
+  const expected = new Set(workflows.map(pin));
+  if (runs.length < expected.size) return true;
+  const covered = new Set();
+  let unknown = 0;
+  for (const run of runs) {
+    let key;
+    try {
+      key = pin(normalizeRunPin(run));
+    } catch {
+      // A malformed pin alone is not proof of failure. It can account for at
+      // most one missing workflow, and normalizeRuns still rejects the report.
+      unknown++;
+      continue;
+    }
+    if (!expected.has(key)) return true;
+    covered.add(key);
+  }
+  return covered.size + unknown < expected.size;
 }
 
 /**
@@ -833,13 +862,8 @@ export function validateBusinessAcceptance(input, expectedBaseline = null) {
   }
 
   const runs = exec.runs === undefined ? undefined : normalizeRuns(exec.runs);
-  if (expectedBaseline && runs) {
-    const expected = new Set(expectedBaseline.workflows.map(workflowPin));
-    const covered = new Set(runs.map(workflowPin));
-    if (runs.length !== exec.executedCount || covered.size !== expected.size ||
-        runs.some(run => !expected.has(workflowPin(run)))) {
-      throw new IncompleteWorkflowCoverage('realExecution.runs must cover every workflow pin and match executedCount');
-    }
+  if (expectedBaseline && hasRunCoverageGap(exec, expectedBaseline.workflows)) {
+    throw new Error('realExecution.runs must cover every workflow pin and match executedCount');
   }
 
   const cost = input.consumptionAndCost;
@@ -926,22 +950,24 @@ export function evaluateAcceptanceSubmission(input, manifest, row, nowMs = Date.
   try {
     validated = validateBusinessAcceptance(input, manifest);
   } catch (error) {
-    const wf = input?.workflowsVerified;
-    const exec = input?.realExecution;
-    const inv = input?.invariantsPreserved;
+    if ((input?.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
+        typeof input?.baselineId !== 'string' || input.baselineId.trim() !== manifest.baselineId ||
+        typeof input.baselineDigest !== 'string' || input.baselineDigest.trim() !== manifest.baselineDigest) {
+      throw error;
+    }
+    const wf = input.workflowsVerified;
+    const exec = input.realExecution;
+    const inv = input.invariantsPreserved;
     const positive = n => Number.isSafeInteger(n) && n > 0;
     const required = Math.max(1, manifest.workflows.length);
-    const negative = error instanceof IncompleteWorkflowCoverage ||
+    const negative = hasRunCoverageGap(exec, manifest.workflows) ||
       belowCount(wf?.total, required) || belowCount(exec?.executedCount, required) ||
       positive(wf?.failed) || positive(wf?.skipped) ||
       positive(exec?.failedCount) || positive(exec?.skippedCount) ||
       (positive(exec?.executedCount) && belowCount(exec.passedCount, exec.executedCount)) ||
       (positive(wf?.total) && belowCount(wf.matchedActiveRelease, wf.total)) ||
       inv?.approvalsPreserved === false || inv?.canceledTasksNotReplayed === false || inv?.rollbackVerified === false;
-    if (!negative || (input.format ?? PLATFORM_ACCEPTANCE_FORMAT) !== PLATFORM_ACCEPTANCE_FORMAT ||
-        input.baselineId?.trim?.() !== manifest.baselineId || input.baselineDigest?.trim?.() !== manifest.baselineDigest) {
-      throw error;
-    }
+    if (!negative) throw error;
     // Repeated failures advance the floor even when no active receipt remains.
     const at = parseVerifiedAtMs(input.independentReadback?.verifiedAt);
     const watermarkMs = Math.max(prior, at !== null && at <= nowMs ? at : nowMs);
@@ -991,11 +1017,7 @@ export function validateBusinessGate(gate) {
 function normalizeRuns(runs) {
   if (!Array.isArray(runs)) throw new Error('realExecution.runs must be an array');
   return runs.map(r => ({
-    ontology: requireNonEmptyString(r?.ontology, 'run.ontology'),
-    workflowId: requireNonEmptyString(r.workflowId, 'run.workflowId'),
-    publishedRelease: requireSha256(r.publishedRelease, 'run.publishedRelease'),
-    publishedRevision: r.publishedRevision,
-    generation: requireNonEmptyString(r.generation, 'run.generation'),
+    ...normalizeRunPin(r),
     runId: requireNonEmptyString(r.runId, 'run.runId'),
     consumerReceiptDigest: requireSha256(r.consumerReceiptDigest, 'run.consumerReceiptDigest'),
   }));

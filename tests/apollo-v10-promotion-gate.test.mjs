@@ -219,9 +219,24 @@ for (const backend of ['sqlite', 'pg']) {
         assert.equal(await latest(), first.id);
       }
 
+      // Malformed evidence alone does not establish a coverage gap.
+      for (const change of [
+        a => { delete a.realExecution.runs[0].consumerReceiptDigest; },
+        a => { a.realExecution.runs[0] = null; },
+        a => { delete a.realExecution.runs; delete a.realExecution.afterMetrics; },
+        a => { a.realExecution.runs[0].workflowId = ' a '; delete a.realExecution.afterMetrics; },
+        a => { a.baselineDigest = sha('other'); a.realExecution.runs.pop(); delete a.realExecution.afterMetrics; },
+      ]) {
+        const report = fresh();
+        change(report);
+        await assert.rejects(submit(report), /run\.|realExecution|does not match/, String(change));
+        assert.equal(await latest(), first.id, String(change));
+      }
+
       // A failed audit write must roll back both the revocation and its watermark.
       const interrupted = fresh();
-      interrupted.realExecution.executedCount = interrupted.realExecution.passedCount = 0;
+      interrupted.realExecution.runs.pop();
+      delete interrupted.realExecution.afterMetrics;
       const audit = t.mock.method(registry, '_emitEvent', () => { throw new Error('audit unavailable'); });
       await assert.rejects(submit(interrupted), /audit unavailable/);
       audit.mock.restore();
@@ -235,11 +250,15 @@ for (const backend of ['sqlite', 'pg']) {
         a => { a.realExecution.executedCount = a.realExecution.passedCount = 1; a.realExecution.runs.pop(); },
         a => { a.realExecution.runs[1].workflowId = 'a'; },
         a => { a.realExecution.runs.pop(); },
+        a => { a.realExecution.runs.pop(); delete a.realExecution.afterMetrics; },
+        a => { a.realExecution.runs.pop(); delete a.realExecution.runs[0].consumerReceiptDigest; },
+        a => { a.realExecution.runs[1].workflowId = 'a'; delete a.realExecution.afterMetrics; },
+        a => { a.realExecution.runs[1].generation = '4'; delete a.realExecution.runs[0].runId; },
         a => { a.scope = 'separate'; a.realExecution.executedCount = 0; delete a.realExecution.runs; },
       ]) {
         const report = fresh();
         change(report);
-        await assert.rejects(submit(report), /workflowsVerified|realExecution/, String(change));
+        await assert.rejects(submit(report), /workflowsVerified|realExecution|run\./, String(change));
         assert.equal(await latest(), null, String(change));
         const event = (await registry.listEvents({ installationId: '__platform__' }))[0];
         assert.equal(event.kind, 'platform_acceptance_invalidated');
