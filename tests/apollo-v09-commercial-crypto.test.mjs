@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, createPrivateKey, randomBytes, sign as cryptoSign } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -706,6 +706,29 @@ test('bundle-crypto CLI: keygen (0600), seal, inspect, verify, and in-memory / s
 // ============================================================================
 // 3. Commercial Stripped Packaging & Rust Hardening
 // ============================================================================
+
+for (const commercial of [false, true]) {
+  test(`${commercial ? 'commercial' : 'standard'} pack: extracted Hub and Spoke entry points load in isolation`, () => {
+    const dir = makeTempDir('mdn-apollo-runtime-');
+    try {
+      const { tarballPath } = packRelease({ commercial, distRoot: join(dir, 'dist') });
+      execFileSync('tar', ['-xzf', tarballPath, '-C', dir]);
+      const cwd = join(dir, 'package');
+      // Expose only the declared runtime dependency, never the checkout's source files.
+      const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
+      assert.ok(pkg.dependencies.pg);
+      mkdirSync(join(cwd, 'node_modules'));
+      symlinkSync(join(REPO_ROOT, 'node_modules/pg'), join(cwd, 'node_modules/pg'), 'junction');
+      execFileSync(process.execPath, ['--input-type=module', '--eval', `
+        import 'pg';
+        import { createApolloHubServer } from './hub.mjs';
+        import { startSpokeDaemon } from './spoke.mjs';
+      `], { cwd, timeout: 15_000 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('commercial pack: strips tests, .d.ts, .map, and dev docs, and supports optional envelope sealing', () => {
   const dir = makeTempDir('mdn-apollo-comm-pack-');

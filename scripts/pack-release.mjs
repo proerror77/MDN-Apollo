@@ -102,6 +102,8 @@ export function packRelease(options = {}) {
     'governance.mjs',
     'auth.mjs',
     'observability.mjs',
+    'canary-slo.mjs',
+    'secrets-vault.mjs',
     'hub.mjs',
     'reconciler.mjs',
     'spoke.mjs',
