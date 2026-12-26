@@ -136,7 +136,9 @@ node bin/apollo-seal.mjs verify --bundle ./dist/acme-apollo-0.10.0.mdn-sealed --
 ### Verification & Release Packaging
 
 CI checks out the upstream MDN Agents main branch alongside Apollo and tests
-signed archives through both VM and Kubernetes adapter harnesses. For local runs,
+signed archives through both VM and Kubernetes adapter harnesses. The test log
+records the Agents commit. After tests pass, a separate job builds and verifies
+the release candidate from a fresh Apollo-only checkout. For local runs,
 set `MDN_AGENTS_REPO` to a trusted Agents checkout. The test imports its packer.
 A missing packer fails CI and any explicitly configured run. Local runs without
 this variable check `../mandoforge` and skip the integration test if absent.
