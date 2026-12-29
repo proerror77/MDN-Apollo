@@ -1803,6 +1803,559 @@ async function runAdapterAsync(adapter, args, env, timeoutMs = DEFAULT_ADAPTER_T
   return stdout;
 }
 
+const CONTROL_CHAR_PROBE_REGEX = /[\x00-\x1f\x7f]/;
+
+function validateFoundryProbeBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim() || CONTROL_CHAR_PROBE_REGEX.test(rawUrl)) {
+    throw Object.assign(new Error(`Invalid Foundry probe URL: ${rawUrl}`), { failureCode: 'invalid_probe_url' });
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch (err) {
+    throw Object.assign(new Error(`Invalid Foundry probe URL "${rawUrl}": ${err.message}`), {
+      failureCode: 'invalid_probe_url',
+    });
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw Object.assign(new Error(`Unsupported Foundry probe protocol: ${parsed.protocol}`), {
+      failureCode: 'unsupported_probe_protocol',
+    });
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw Object.assign(
+      new Error('Foundry probe URL must not include credentials, query string, or fragment'),
+      { failureCode: 'invalid_probe_url' },
+    );
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
+function resolveFoundryProbeToken(probe, options = {}) {
+  const allowRelaxed = Boolean(
+    options?.allowRelaxedTokenFilePermissions || probe?.allowRelaxedTokenFilePermissions,
+  );
+  if (probe?.tokenFile !== undefined && probe?.tokenFile !== null && probe?.tokenFile !== '') {
+    if (typeof probe.tokenFile !== 'string' || !isAbsolute(probe.tokenFile) || CONTROL_CHAR_PROBE_REGEX.test(probe.tokenFile)) {
+      throw Object.assign(
+        new Error(`Foundry probe tokenFile must be an absolute path: ${probe.tokenFile}`),
+        { failureCode: 'token_file_invalid_path' },
+      );
+    }
+    let st;
+    try {
+      st = lstatSync(probe.tokenFile);
+    } catch (err) {
+      throw Object.assign(
+        new Error(`Unable to stat Foundry probe tokenFile (${probe.tokenFile}): ${err.message}`),
+        { failureCode: 'token_file_unreadable' },
+      );
+    }
+    if (st.isSymbolicLink()) {
+      throw Object.assign(
+        new Error(`Refusing Foundry probe tokenFile symlink: ${probe.tokenFile}`),
+        { failureCode: 'token_file_symlink' },
+      );
+    }
+    if (!st.isFile()) {
+      throw Object.assign(
+        new Error(`Refusing Foundry probe tokenFile (not a regular file): ${probe.tokenFile}`),
+        { failureCode: 'token_file_not_regular' },
+      );
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw Object.assign(
+        new Error(`Refusing Foundry probe tokenFile owned by uid ${st.uid} (expected ${process.getuid()})`),
+        { failureCode: 'token_file_uid_mismatch' },
+      );
+    }
+    if (!allowRelaxed && (st.mode & 0o077) !== 0) {
+      throw Object.assign(
+        new Error(
+          `Refusing Foundry probe tokenFile with unsafe permissions 0${(st.mode & 0o777).toString(8)} (group/other permissions must be 0)`,
+        ),
+        { failureCode: 'token_file_unsafe_permissions' },
+      );
+    }
+    const token = readFileSync(probe.tokenFile, 'utf8').trim();
+    if (!token || CONTROL_CHAR_PROBE_REGEX.test(token)) {
+      throw Object.assign(
+        new Error(`Refusing empty or malformed Foundry probe tokenFile: ${probe.tokenFile}`),
+        { failureCode: 'token_file_invalid' },
+      );
+    }
+    return token;
+  }
+  if (probe?.bearerToken !== undefined && probe?.bearerToken !== null && probe?.bearerToken !== '') {
+    const token = String(probe.bearerToken).trim();
+    if (!token || CONTROL_CHAR_PROBE_REGEX.test(token)) {
+      throw Object.assign(
+        new Error('Refusing empty or malformed Foundry probe bearerToken'),
+        { failureCode: 'bearer_token_invalid' },
+      );
+    }
+    return token;
+  }
+  return null;
+}
+
+async function foundryProbeJsonRequest(url, { method = 'GET', token = null, body = undefined, timeoutMs = 5000 } = {}) {
+  const headers = {
+    accept: 'application/json',
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...(body !== undefined ? { 'content-type': 'application/json; charset=utf-8' } : {}),
+  };
+  const res = await spokeFetch(url, {
+    method,
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(Math.max(100, Number(timeoutMs) || 5000)),
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
+    throw Object.assign(
+      new Error(`Refusing HTTP redirect (${res.status}) during Foundry probe`),
+      { failureCode: 'redirect_rejected' },
+    );
+  }
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { status: res.status, text, json };
+}
+
+export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
+  const now = typeof options?.now === 'function' ? options.now : () => new Date();
+  const startNs = process.hrtime.bigint();
+  const elapsedMs = () => Math.round((Number(process.hrtime.bigint() - startNs) / 1e6) * 1000) / 1000;
+
+  let statusCode = null;
+  let backend = null;
+  let foundryVersion = null;
+  let ontologyRelease = null;
+  let definitionDigest = null;
+  let implementationDigest = null;
+  let engineCoreDigest = null;
+  let activeCandidateDigest = null;
+  let extraSolutionsParity = null;
+  let dataHealthCounts = null;
+  let maxStalenessObservedMs = null;
+
+  const buildResult = (ok, failureCode = null, error = null) => ({
+    ok,
+    kind: 'foundry',
+    ...(statusCode !== null ? { statusCode } : {}),
+    latencyMs: elapsedMs(),
+    backend,
+    foundryVersion,
+    ontologyRelease,
+    definitionDigest,
+    implementationDigest,
+    engineCoreDigest,
+    ...(activeCandidateDigest ? { activeCandidateDigest } : {}),
+    ...(extraSolutionsParity ? { extraSolutionsParity } : {}),
+    ...(dataHealthCounts ? { dataHealthCounts } : {}),
+    ...(maxStalenessObservedMs !== null ? { maxStalenessObservedMs } : {}),
+    ...(failureCode ? { failureCode } : {}),
+    ...(error ? { error } : {}),
+  });
+
+  if (!isPlainObject(probe)) {
+    return buildResult(false, 'invalid_probe_config', 'Foundry probe entry must be a JSON object');
+  }
+
+  const timeoutMs = Math.max(100, Number(probe.timeoutMs) || 5000);
+  let baseUrl;
+  let token;
+  try {
+    baseUrl = validateFoundryProbeBaseUrl(probe.url);
+    token = resolveFoundryProbeToken(probe, options);
+  } catch (err) {
+    return buildResult(false, err.failureCode ?? 'invalid_probe_config', err.message);
+  }
+
+  try {
+    const healthRes = await foundryProbeJsonRequest(`${baseUrl}/health?strict=1`, {
+      method: 'GET',
+      token,
+      timeoutMs,
+    });
+    statusCode = healthRes.status;
+    const health = healthRes.json;
+
+    if (isPlainObject(health)) {
+      backend = nonEmptyString(health.backend ?? health.storage?.backend ?? health.database?.backend) ?? null;
+      foundryVersion = nonEmptyString(
+        health.foundryVersion ?? health.engineVersion ?? health.version ?? health.foundry?.version,
+      ) ?? null;
+      ontologyRelease = nonEmptyString(
+        health.ontologyRelease ?? health.release ?? health.ontology?.release ?? health.ontology?.version,
+      ) ?? null;
+      definitionDigest = nonEmptyString(
+        health.definitionDigest ?? health.ontology?.definitionDigest ?? health.ontology?.digest,
+      ) ?? null;
+      implementationDigest = nonEmptyString(
+        health.implementationDigest ?? health.foundry?.implementationDigest,
+      ) ?? null;
+      engineCoreDigest = nonEmptyString(
+        health.engineCoreDigest ?? health.foundry?.engineCoreDigest ?? health.engineDigest,
+      ) ?? null;
+      activeCandidateDigest = nonEmptyString(
+        health.active_candidate_digest
+          ?? health.activeCandidateDigest
+          ?? health.evolve_provenance?.candidate_digest
+          ?? health.evolveProvenance?.candidateDigest
+          ?? health.candidate_digest
+          ?? health.candidateDigest,
+      ) ?? null;
+      extraSolutionsParity = isPlainObject(health.extraSolutionsParity)
+        ? cloneJson(health.extraSolutionsParity)
+        : null;
+
+      if (isPlainObject(health.metrics) && typeof options?.onHealthMetrics === 'function') {
+        const extracted = extractSafeHealthMetrics(health.metrics);
+        if (extracted) options.onHealthMetrics(extracted);
+      }
+    }
+
+    if (healthRes.status !== 200) {
+      return buildResult(false, `HTTP_${healthRes.status}`, `HTTP ${healthRes.status}`);
+    }
+    if (!isPlainObject(health)) {
+      return buildResult(false, 'invalid_health_json', 'Foundry /health?strict=1 did not return a JSON object');
+    }
+    if (health.status !== 'ok' || health.ok === false) {
+      const reason = nonEmptyString(health.error) ?? nonEmptyString(String(health.status ?? '')) ?? 'unhealthy';
+      return buildResult(false, 'unhealthy_status', `Foundry /health status is not ok (${reason})`);
+    }
+
+    if (probe.expectBackend !== undefined && probe.expectBackend !== null && probe.expectBackend !== '') {
+      const wantBackend = String(probe.expectBackend).trim();
+      if (backend !== wantBackend) {
+        return buildResult(
+          false,
+          'backend_mismatch',
+          `backend_mismatch: expected ${wantBackend}, got ${backend ?? 'null'}`,
+        );
+      }
+    }
+
+    if (
+      probe.expectFoundryVersion !== undefined &&
+      probe.expectFoundryVersion !== null &&
+      probe.expectFoundryVersion !== ''
+    ) {
+      const wantVersion = String(probe.expectFoundryVersion).trim();
+      if (foundryVersion !== wantVersion) {
+        return buildResult(
+          false,
+          'foundry_version_mismatch',
+          `foundry_version_mismatch: expected ${wantVersion}, got ${foundryVersion ?? 'null'}`,
+        );
+      }
+    }
+
+    if (typeof probe.expectOntologyRelease === 'string' && probe.expectOntologyRelease.trim() !== '') {
+      const wantRel = probe.expectOntologyRelease.trim();
+      if (!sha256Regex.test(wantRel)) {
+        return buildResult(
+          false,
+          'invalid_expect_ontology_release',
+          `Invalid expectOntologyRelease (expected 64-hex digest): ${wantRel}`,
+        );
+      }
+      if (ontologyRelease !== wantRel) {
+        return buildResult(
+          false,
+          'ontology_release_mismatch',
+          `ontology_release_mismatch: expected ${wantRel}, got ${ontologyRelease ?? 'null'}`,
+        );
+      }
+    } else if (probe.expectOntologyRelease === true) {
+      if (!ontologyRelease || !sha256Regex.test(ontologyRelease)) {
+        return buildResult(
+          false,
+          'ontology_release_mismatch',
+          `ontology_release_mismatch: expected 64-hex ontologyRelease, got ${ontologyRelease ?? 'null'}`,
+        );
+      }
+      if (probe.bindStateOntologyRelease !== false && state?.ontologyRelease && ontologyRelease !== state.ontologyRelease) {
+        return buildResult(
+          false,
+          'ontology_release_mismatch',
+          `ontology_release_mismatch: expected ${state.ontologyRelease}, got ${ontologyRelease}`,
+        );
+      }
+    }
+
+    if (
+      probe.expectDefinitionDigest !== undefined &&
+      probe.expectDefinitionDigest !== null &&
+      probe.expectDefinitionDigest !== ''
+    ) {
+      const wantDef = String(probe.expectDefinitionDigest).trim();
+      if (!sha256Regex.test(wantDef)) {
+        return buildResult(
+          false,
+          'invalid_expect_definition_digest',
+          `Invalid expectDefinitionDigest (expected 64-hex digest): ${wantDef}`,
+        );
+      }
+      if (definitionDigest !== wantDef) {
+        return buildResult(
+          false,
+          'definition_digest_mismatch',
+          `definition_digest_mismatch: expected ${wantDef}, got ${definitionDigest ?? 'null'}`,
+        );
+      }
+    }
+
+    if (
+      probe.expectImplementationDigest !== undefined &&
+      probe.expectImplementationDigest !== null &&
+      probe.expectImplementationDigest !== ''
+    ) {
+      const wantImpl = String(probe.expectImplementationDigest).trim();
+      if (!sha256Regex.test(wantImpl)) {
+        return buildResult(
+          false,
+          'invalid_expect_implementation_digest',
+          `Invalid expectImplementationDigest (expected 64-hex digest): ${wantImpl}`,
+        );
+      }
+      if (implementationDigest !== wantImpl) {
+        return buildResult(
+          false,
+          'implementation_digest_mismatch',
+          `implementation_digest_mismatch: expected ${wantImpl}, got ${implementationDigest ?? 'null'}`,
+        );
+      }
+    }
+
+    if (
+      probe.expectEngineCoreDigest !== undefined &&
+      probe.expectEngineCoreDigest !== null &&
+      probe.expectEngineCoreDigest !== ''
+    ) {
+      const wantCore = String(probe.expectEngineCoreDigest).trim();
+      if (!sha256Regex.test(wantCore)) {
+        return buildResult(
+          false,
+          'invalid_expect_engine_core_digest',
+          `Invalid expectEngineCoreDigest (expected 64-hex digest): ${wantCore}`,
+        );
+      }
+      if (engineCoreDigest !== wantCore) {
+        return buildResult(
+          false,
+          'engine_core_digest_mismatch',
+          `engine_core_digest_mismatch: expected ${wantCore}, got ${engineCoreDigest ?? 'null'}`,
+        );
+      }
+    }
+
+    if (probe.expectExtraSolutionsParity === true) {
+      const driftedRaw = extraSolutionsParity?.driftedCount ?? 0;
+      const parityOk =
+        extraSolutionsParity?.ok === true &&
+        typeof driftedRaw === 'number' &&
+        driftedRaw === 0;
+      if (!parityOk) {
+        return buildResult(
+          false,
+          'extra_solutions_parity_drift',
+          `extra_solutions_parity_drift: ok=${String(extraSolutionsParity?.ok ?? null)}, driftedCount=${String(extraSolutionsParity?.driftedCount ?? null)}`,
+        );
+      }
+    }
+
+    if (
+      probe.expectActiveCandidateDigest !== undefined &&
+      probe.expectActiveCandidateDigest !== null &&
+      probe.expectActiveCandidateDigest !== ''
+    ) {
+      const wantCandidate = String(probe.expectActiveCandidateDigest).trim();
+      if (!sha256Regex.test(wantCandidate)) {
+        return buildResult(
+          false,
+          'invalid_expect_active_candidate_digest',
+          `Invalid expectActiveCandidateDigest (expected 64-hex digest): ${wantCandidate}`,
+        );
+      }
+      if (activeCandidateDigest !== wantCandidate) {
+        return buildResult(
+          false,
+          'active_candidate_digest_mismatch',
+          `active_candidate_digest_mismatch: expected ${wantCandidate}, got ${activeCandidateDigest ?? 'null'}`,
+        );
+      }
+    }
+
+    if (
+      (probe.bindStateActiveCandidate === true || probe.expectCandidateDigest === true) &&
+      state?.active_candidate_digest
+    ) {
+      if (activeCandidateDigest !== state.active_candidate_digest) {
+        return buildResult(
+          false,
+          'candidate_digest_mismatch',
+          `candidate_digest_mismatch: expected ${state.active_candidate_digest}, got ${activeCandidateDigest ?? 'null'}`,
+        );
+      }
+    }
+
+    if (isPlainObject(probe.dataHealthChecks) && probe.dataHealthChecks.enabled === true) {
+      const dhCfg = probe.dataHealthChecks;
+      if (!token) {
+        return buildResult(
+          false,
+          'data_health_checks_missing_token',
+          'dataHealthChecks requires tokenFile or bearerToken',
+        );
+      }
+      const remainingTimeoutMs = Math.max(100, timeoutMs - Math.floor(elapsedMs()));
+      const dhRes = await foundryProbeJsonRequest(
+        `${baseUrl}/ontology/services/list_data_health_checks`,
+        {
+          method: 'POST',
+          token,
+          body: { enabled: true, limit: 200 },
+          timeoutMs: remainingTimeoutMs,
+        },
+      );
+      statusCode = dhRes.status;
+      if (dhRes.status !== 200) {
+        return buildResult(
+          false,
+          `data_health_HTTP_${dhRes.status}`,
+          `list_data_health_checks HTTP ${dhRes.status}`,
+        );
+      }
+      const rawItems = Array.isArray(dhRes.json?.items)
+        ? dhRes.json.items
+        : (Array.isArray(dhRes.json) ? dhRes.json : null);
+      if (!rawItems) {
+        return buildResult(
+          false,
+          'invalid_data_health_payload',
+          'list_data_health_checks did not return an items array',
+        );
+      }
+
+      const wantOntology = nonEmptyString(dhCfg.ontology);
+      const enabledItems = rawItems.filter(item => isPlainObject(item) && item.enabled !== false);
+      const scopedItems = wantOntology
+        ? enabledItems.filter(item => (item.ontology ?? item.ontologyId ?? null) === wantOntology)
+        : enabledItems;
+
+      const counts = {
+        total: scopedItems.length,
+        healthy: 0,
+        warning: 0,
+        critical: 0,
+        error: 0,
+      };
+      const hasMaxStaleness = dhCfg.maxStalenessMs !== undefined && dhCfg.maxStalenessMs !== null;
+      const maxStalenessMs = hasMaxStaleness ? Number(dhCfg.maxStalenessMs) : null;
+      if (hasMaxStaleness && (!Number.isFinite(maxStalenessMs) || maxStalenessMs < 0)) {
+        return buildResult(
+          false,
+          'invalid_max_staleness_ms',
+          `Invalid dataHealthChecks.maxStalenessMs: ${dhCfg.maxStalenessMs}`,
+        );
+      }
+
+      const nowMs = now().getTime();
+      const staleDetails = [];
+      let maxObservedAgeMs = null;
+
+      for (const item of scopedItems) {
+        const rawStatus = String(
+          item.lastStatus ?? item.healthStatus ?? item.lastResult?.status ?? item.status ?? '',
+        ).trim().toLowerCase();
+        if (rawStatus === 'healthy' || rawStatus === 'ok' || rawStatus === 'pass' || rawStatus === 'passed') {
+          counts.healthy += 1;
+        } else if (rawStatus === 'warning' || rawStatus === 'warn') {
+          counts.warning += 1;
+        } else if (rawStatus === 'critical') {
+          counts.critical += 1;
+        } else {
+          counts.error += 1;
+        }
+
+        const checkLabel = nonEmptyString(item.apiName ?? item.name ?? item.id) ?? 'unnamed_check';
+        const rawEvalAt = item.lastEvaluatedAt ?? item.last_evaluated_at ?? item.lastResult?.evaluatedAt ?? null;
+        if (typeof rawEvalAt !== 'string' || !rawEvalAt.trim()) {
+          if (hasMaxStaleness) {
+            staleDetails.push(`${checkLabel}:missing_lastEvaluatedAt`);
+          }
+        } else {
+          const evalMs = Date.parse(rawEvalAt);
+          if (Number.isNaN(evalMs)) {
+            if (hasMaxStaleness) {
+              staleDetails.push(`${checkLabel}:invalid_lastEvaluatedAt`);
+            }
+          } else {
+            const ageMs = nowMs - evalMs;
+            const nonNegAge = Math.max(0, Math.round(ageMs));
+            maxObservedAgeMs = maxObservedAgeMs === null ? nonNegAge : Math.max(maxObservedAgeMs, nonNegAge);
+            if (hasMaxStaleness && ageMs > maxStalenessMs) {
+              staleDetails.push(`${checkLabel}:stale_${Math.round(ageMs)}ms`);
+            }
+          }
+        }
+      }
+
+      dataHealthCounts = counts;
+      maxStalenessObservedMs = maxObservedAgeMs;
+
+      if (dhCfg.expectCount !== undefined && dhCfg.expectCount !== null) {
+        const expectCount = Number(dhCfg.expectCount);
+        if (!Number.isInteger(expectCount) || expectCount < 0) {
+          return buildResult(
+            false,
+            'invalid_expect_count',
+            `Invalid dataHealthChecks.expectCount: ${dhCfg.expectCount}`,
+          );
+        }
+        if (scopedItems.length !== expectCount) {
+          return buildResult(
+            false,
+            'data_health_count_mismatch',
+            `data_health_count_mismatch: expected ${expectCount}, got ${scopedItems.length}`,
+          );
+        }
+      }
+
+      const allowWarning = Boolean(dhCfg.allowWarning);
+      if (counts.error > 0 || counts.critical > 0 || (!allowWarning && counts.warning > 0)) {
+        return buildResult(
+          false,
+          'data_health_unhealthy',
+          `data_health_unhealthy: healthy=${counts.healthy}, warning=${counts.warning}, critical=${counts.critical}, error=${counts.error}`,
+        );
+      }
+
+      if (hasMaxStaleness && staleDetails.length > 0) {
+        return buildResult(
+          false,
+          'data_health_stale',
+          `data_health_stale: ${staleDetails.slice(0, 5).join(', ')} (maxStalenessMs=${maxStalenessMs})`,
+        );
+      }
+    }
+
+    return buildResult(true);
+  } catch (err) {
+    return buildResult(false, err.failureCode ?? 'probe_request_failed', err.message);
+  }
+}
+
 export async function runConfiguredProbes(config, state, now = () => new Date()) {
   const probeCfg = config.healthProbes
     ?? config.probes
@@ -1810,8 +2363,9 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
   if (!probeCfg || typeof probeCfg !== 'object') return null;
 
   const httpProbes = Array.isArray(probeCfg.http) ? probeCfg.http : [];
+  const foundryProbes = Array.isArray(probeCfg.foundry) ? probeCfg.foundry : [];
   const commandProbes = Array.isArray(probeCfg.commands) ? probeCfg.commands : [];
-  if (httpProbes.length === 0 && commandProbes.length === 0) return null;
+  if (httpProbes.length === 0 && foundryProbes.length === 0 && commandProbes.length === 0) return null;
 
   const checks = {};
   const failures = [];
@@ -1909,6 +2463,35 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
       httpFailed += 1;
       checks[name] = { ok: false, kind: 'http', latencyMs, error: err.message };
       failures.push(`${name}:${err.message}`);
+    }
+  }
+
+  for (let i = 0; i < foundryProbes.length; i++) {
+    const f = foundryProbes[i];
+    const name = nonEmptyString(f?.name) ?? `foundry_${i}`;
+    httpTotal += 1;
+    const result = await runFoundryDomainProbe(f, state, {
+      now,
+      allowRelaxedTokenFilePermissions: Boolean(
+        config.allowRelaxedTokenFilePermissions ?? probeCfg.allowRelaxedTokenFilePermissions,
+      ),
+      onHealthMetrics(extracted) {
+        healthMetricsFallback = {
+          ...(healthMetricsFallback ?? {}),
+          ...extracted,
+          ...(healthMetricsFallback?.custom || extracted.custom
+            ? { custom: { ...(healthMetricsFallback?.custom ?? {}), ...(extracted.custom ?? {}) } }
+            : {}),
+        };
+      },
+    });
+    if (typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs)) {
+      httpLatenciesMs.push(result.latencyMs);
+    }
+    checks[name] = result;
+    if (!result.ok) {
+      httpFailed += 1;
+      failures.push(`${name}:${result.failureCode ?? result.error ?? 'foundry_probe_failed'}`);
     }
   }
 
@@ -5567,8 +6150,13 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
           recoveryFingerprint(verified.installation) !== request.installationSha256) {
         throw new Error('Independent recovery readback does not match the held installation');
       }
-      const http = (config.healthProbes ?? config.probes)?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
-      const health = await runConfiguredProbes({ healthProbes: { http } }, state);
+      const configuredProbes = config.healthProbes ?? config.probes;
+      const http = configuredProbes?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
+      const foundry = Array.isArray(configuredProbes?.foundry) ? configuredProbes.foundry : [];
+      const health = await runConfiguredProbes(
+        { healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) } },
+        state,
+      );
       if (!health?.ok) throw new Error('Prepared unlock requires passing configured read-only HTTP health probes');
       validatePreparedUnlock(request);
       const authorized = await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-unlock`, headers, request);
@@ -5635,8 +6223,14 @@ async function pollPreparedUnlock(config, state, pending) {
         receipt.health?.checks?.preparedRecovery?.signatureSha256 !== pending.signatureSha256) {
       return blocked('prepared unlock audit or publisher trust changed');
     }
-    const http = (config.healthProbes ?? config.probes)?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
-    const probe = await runConfiguredProbes({ healthProbes: { http } }, state, now);
+    const configuredProbes = config.healthProbes ?? config.probes;
+    const http = configuredProbes?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
+    const foundry = Array.isArray(configuredProbes?.foundry) ? configuredProbes.foundry : [];
+    const probe = await runConfiguredProbes(
+      { healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) } },
+      state,
+      now,
+    );
     let reportedAt = now().getTime();
     const heartbeat = async (fenced) => {
       const report = buildFleetReport({ ...state, installationId, customer, stage,
