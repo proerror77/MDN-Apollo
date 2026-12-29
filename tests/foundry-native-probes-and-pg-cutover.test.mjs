@@ -1458,3 +1458,32 @@ test('Foundry probes require complete authorized data health pages, including th
   };
   assert.equal((await run({}, 100)).ok, false);
 });
+
+test('Foundry probe checks freshness when the final page arrives', async t => {
+  const start = Date.parse('2026-12-29T03:00:00Z');
+  let clock = start;
+  const rows = makeFreshChecks('MDNCompany', 201, new Date(start).toISOString(), {
+    0: { lastEvaluatedAt: new Date(start - 600).toISOString() },
+  });
+  const mock = await startMockFoundryGateway({
+    health: { status: 'ok', backend: 'postgres' },
+    page({ cursor }) {
+      clock += 400;
+      return cursor ? { items: rows.slice(200), cursor: null } : { items: rows.slice(0, 200), cursor: 'last' };
+    },
+  });
+  t.after(() => closeServer(mock.server));
+  const run = maxStalenessMs => runFoundryDomainProbe({
+    name: 'freshness', url: mock.baseUrl, bearerToken: 'test-token',
+    dataHealthChecks: { enabled: true, maxStalenessMs },
+  }, {}, { now: () => new Date(clock) });
+
+  const stale = await run(1000);
+  assert.equal(stale.failureCode, 'data_health_stale');
+  assert.equal(stale.maxStalenessObservedMs, 1400);
+  assert.match(stale.error, /MDNCompanyHealthCheck1:stale_1400ms/);
+  clock = start;
+  const observed = await run();
+  assert.equal(observed.ok, true);
+  assert.equal(observed.maxStalenessObservedMs, 1400);
+});

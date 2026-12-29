@@ -2236,9 +2236,8 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
         );
       }
 
-      const nowMs = now().getTime();
       const staleDetails = [];
-      let maxObservedAgeMs = null;
+      let oldestCheck = null;
 
       const countCheck = item => {
         counts.total++;
@@ -2258,22 +2257,17 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
         const checkLabel = nonEmptyString(item.apiName ?? item.name ?? item.id) ?? 'unnamed_check';
         const rawEvalAt = item.lastEvaluatedAt ?? item.last_evaluated_at ?? item.lastResult?.evaluatedAt ?? null;
         if (typeof rawEvalAt !== 'string' || !rawEvalAt.trim()) {
-          if (hasMaxStaleness) {
+          if (hasMaxStaleness && staleDetails.length < 5) {
             staleDetails.push(`${checkLabel}:missing_lastEvaluatedAt`);
           }
         } else {
           const evalMs = Date.parse(rawEvalAt);
           if (Number.isNaN(evalMs)) {
-            if (hasMaxStaleness) {
+            if (hasMaxStaleness && staleDetails.length < 5) {
               staleDetails.push(`${checkLabel}:invalid_lastEvaluatedAt`);
             }
-          } else {
-            const ageMs = nowMs - evalMs;
-            const nonNegAge = Math.max(0, Math.round(ageMs));
-            maxObservedAgeMs = maxObservedAgeMs === null ? nonNegAge : Math.max(maxObservedAgeMs, nonNegAge);
-            if (hasMaxStaleness && ageMs > maxStalenessMs) {
-              staleDetails.push(`${checkLabel}:stale_${Math.round(ageMs)}ms`);
-            }
+          } else if (!oldestCheck || evalMs < oldestCheck.evalMs) {
+            oldestCheck = { evalMs, checkLabel };
           }
         }
       };
@@ -2328,7 +2322,13 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
 
       if (elapsedMs() > timeoutMs) return buildResult(false, 'data_health_timeout', 'Data health probe deadline exceeded');
       dataHealthCounts = counts;
-      maxStalenessObservedMs = maxObservedAgeMs;
+      // An early page can expire while the remaining checks are being fetched.
+      if (oldestCheck) {
+        maxStalenessObservedMs = Math.max(0, now().getTime() - oldestCheck.evalMs);
+        if (hasMaxStaleness && maxStalenessObservedMs > maxStalenessMs) {
+          staleDetails.push(`${oldestCheck.checkLabel}:stale_${maxStalenessObservedMs}ms`);
+        }
+      }
 
       if (dhCfg.expectCount !== undefined && dhCfg.expectCount !== null) {
         const expectCount = Number(dhCfg.expectCount);
