@@ -1929,6 +1929,21 @@ async function foundryProbeJsonRequest(url, { method = 'GET', token = null, body
   return { status: res.status, text, json };
 }
 
+const warningIdentity = ['ontology', 'id', 'name', 'kind', 'lastReasonCode'];
+
+function isPipelineTarget(target) {
+  return isPlainObject(target) && Object.keys(target).length === 2
+    && target.kind === 'pipeline' && !!nonEmptyString(target.pipelineId);
+}
+
+export function isValidFoundryWarningException(checks) {
+  const rule = checks?.allowedWarning;
+  return checks?.enabled === true && checks.allowWarning === false && isPlainObject(rule)
+    && rule.ontology === checks.ontology && Object.keys(rule).length === warningIdentity.length + 1
+    && isPipelineTarget(rule.target)
+    && warningIdentity.every(key => Object.hasOwn(rule, key) && nonEmptyString(rule[key]));
+}
+
 export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
   const now = typeof options?.now === 'function' ? options.now : () => new Date();
   const startNs = process.hrtime.bigint();
@@ -1967,6 +1982,10 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
 
   if (!isPlainObject(probe)) {
     return buildResult(false, 'invalid_probe_config', 'Foundry probe entry must be a JSON object');
+  }
+  const allowedWarning = probe.dataHealthChecks?.allowedWarning;
+  if (allowedWarning !== undefined && !isValidFoundryWarningException(probe.dataHealthChecks)) {
+    return buildResult(false, 'invalid_probe_config', 'Invalid scoped dataHealthChecks.allowedWarning');
   }
 
   const timeoutMs = Math.max(100, Number(probe.timeoutMs) || 5000);
@@ -2211,6 +2230,7 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
 
     if (isPlainObject(probe.dataHealthChecks) && probe.dataHealthChecks.enabled === true) {
       const dhCfg = probe.dataHealthChecks;
+      let matchedWarning = false;
       if (!token) {
         return buildResult(
           false,
@@ -2248,6 +2268,9 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
           counts.healthy += 1;
         } else if (rawStatus === 'warning' || rawStatus === 'warn') {
           counts.warning += 1;
+          // Foundry may retain a check ID across an upsert that changes its pipeline.
+          matchedWarning = allowedWarning && warningIdentity.every(key => item[key] === allowedWarning[key])
+            && isPipelineTarget(item.target) && item.target.pipelineId === allowedWarning.target.pipelineId;
         } else if (rawStatus === 'critical') {
           counts.critical += 1;
         } else {
@@ -2348,7 +2371,10 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
         }
       }
 
-      const allowWarning = Boolean(dhCfg.allowWarning);
+      // Legacy sites may opt into all warnings. An exact exception never widens that policy.
+      const allowWarning = allowedWarning === undefined
+        ? dhCfg.allowWarning === true
+        : counts.warning === 1 && matchedWarning;
       if (counts.error > 0 || counts.critical > 0 || (!allowWarning && counts.warning > 0)) {
         return buildResult(
           false,
