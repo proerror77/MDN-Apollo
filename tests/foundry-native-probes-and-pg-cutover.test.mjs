@@ -45,6 +45,7 @@ const sha = (label) => createHash('sha256').update(label).digest('hex');
 const warningRule = Object.freeze({
   ontology: 'MDNCompany', id: 'comm-check', name: 'freshness-comm-intake-pipeline',
   kind: 'freshness', lastReasonCode: 'STALE_DATA',
+  target: { kind: 'pipeline', pipelineId: '11111111-2222-4333-8444-555555555555' },
 });
 
 function hex64WithPrefix(prefix8, label) {
@@ -214,6 +215,12 @@ test('A scoped warning permits one exact, fresh check and preserves the reported
   for (const field of Object.keys(warningRule)) {
     assert.equal((await probe({ ...warning, [field]: 'different' })).ok, false, field);
   }
+  for (const target of [
+    undefined, { kind: 'pipeline' }, { ...warning.target, kind: 'dataset' },
+    { ...warning.target, pipelineId: '11111111-2222-4333-8444-666666666666' },
+  ]) {
+    assert.equal((await probe({ ...warning, target })).ok, false);
+  }
   for (const lastStatus of ['critical', 'error']) {
     assert.equal((await probe({ ...warning, lastStatus })).ok, false, lastStatus);
   }
@@ -225,6 +232,14 @@ test('A scoped warning permits one exact, fresh check and preserves the reported
   const strict = { ...checks, allowedWarning: undefined };
   assert.equal((await probe(warning, other, strict)).ok, false);
   assert.equal((await probe(warning, other, { ...strict, allowWarning: true })).ok, true);
+
+  state.page = ({ cursor }) => cursor
+    ? { items: [state.checks[1]], cursor: null }
+    : { items: [state.checks[0]], cursor: 'next' };
+  const paged = await probe(other, warning);
+  assert.equal(paged.ok, true);
+  assert.deepEqual(paged.dataHealthCounts, accepted.dataHealthCounts);
+  assert.equal((await probe(warning, { ...other, lastStatus: 'warning' })).ok, false);
 });
 
 test('a) Healthy multi-domain (:4780 MDNCompany + :4781 PersonalLife live shapes) pass with distinct activeCandidateDigests, asymmetric extraSolutionsParity, 15+8 read-only checks, and SLO telemetry', async (t) => {
@@ -648,12 +663,28 @@ test('c) Real site Spoke config & fail-closed validation, real base plist preser
     [0, { allowWarning: true }],
     [0, { allowedWarning: null }],
     [0, { allowedWarning: { ...warningRule, kind: ' ' } }],
+    [0, { allowedWarning: { ...warningRule, target: undefined } }],
+    [0, { allowedWarning: { ...warningRule, target: { kind: 'pipeline', pipelineId: ' ' } } }],
+    [0, { allowedWarning: { ...warningRule, target: { ...warningRule.target, kind: 'dataset' } } }],
+    [0, { allowedWarning: { ...warningRule, name: 'freshness-other-pipeline' } }],
+    [0, { allowedWarning: { ...warningRule, kind: 'volume' } }],
+    [0, { allowedWarning: { ...warningRule, lastReasonCode: 'OTHER' } }],
     [1, { allowedWarning: warningRule }],
+    [1, { allowedWarning: { ...warningRule, ontology: 'PersonalLife' } }],
     [1, { ontology: 'MDNCompany', allowedWarning: warningRule }],
   ]) {
     const invalid = structuredClone(spokeCfg);
     Object.assign(invalid.healthProbes.foundry[idx].dataHealthChecks, change);
     assert.throws(() => assertProductionSpokeConfigReady(invalid), /dataHealthChecks/);
+  }
+  for (const probe of [companyProbe, personalProbe]) {
+    const duplicate = structuredClone(spokeCfg);
+    duplicate.healthProbes.foundry.push(structuredClone(probe));
+    assert.throws(() => assertProductionSpokeConfigReady(duplicate), /Duplicate healthProbes/);
+    assert.throws(() => buildFoundrySpokeConfig({ baseSpokeConfig: duplicate }), /Duplicate healthProbes/);
+    duplicate.healthProbes.foundry.at(-1).name = 'alias';
+    assert.throws(() => assertProductionSpokeConfigReady(duplicate), /alias/);
+    assert.throws(() => buildFoundrySpokeConfig({ baseSpokeConfig: duplicate }), /alias/);
   }
 
   // Negative production validation tests:

@@ -1931,10 +1931,16 @@ async function foundryProbeJsonRequest(url, { method = 'GET', token = null, body
 
 const warningIdentity = ['ontology', 'id', 'name', 'kind', 'lastReasonCode'];
 
+function isPipelineTarget(target) {
+  return isPlainObject(target) && Object.keys(target).length === 2
+    && target.kind === 'pipeline' && !!nonEmptyString(target.pipelineId);
+}
+
 export function isValidFoundryWarningException(checks) {
   const rule = checks?.allowedWarning;
   return checks?.enabled === true && checks.allowWarning === false && isPlainObject(rule)
-    && rule.ontology === checks.ontology && Object.keys(rule).length === warningIdentity.length
+    && rule.ontology === checks.ontology && Object.keys(rule).length === warningIdentity.length + 1
+    && isPipelineTarget(rule.target)
     && warningIdentity.every(key => Object.hasOwn(rule, key) && nonEmptyString(rule[key]));
 }
 
@@ -2225,7 +2231,6 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     if (isPlainObject(probe.dataHealthChecks) && probe.dataHealthChecks.enabled === true) {
       const dhCfg = probe.dataHealthChecks;
       let matchedWarning = false;
-      let exceptionIdCount = 0;
       if (!token) {
         return buildResult(
           false,
@@ -2259,12 +2264,13 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
         const rawStatus = String(
           item.lastStatus ?? item.healthStatus ?? item.lastResult?.status ?? item.status ?? '',
         ).trim().toLowerCase();
-        if (allowedWarning && item.id === allowedWarning.id) exceptionIdCount++;
         if (rawStatus === 'healthy' || rawStatus === 'ok' || rawStatus === 'pass' || rawStatus === 'passed') {
           counts.healthy += 1;
         } else if (rawStatus === 'warning' || rawStatus === 'warn') {
           counts.warning += 1;
-          matchedWarning = allowedWarning && warningIdentity.every(key => item[key] === allowedWarning[key]);
+          // Foundry may retain a check ID across an upsert that changes its pipeline.
+          matchedWarning = allowedWarning && warningIdentity.every(key => item[key] === allowedWarning[key])
+            && isPipelineTarget(item.target) && item.target.pipelineId === allowedWarning.target.pipelineId;
         } else if (rawStatus === 'critical') {
           counts.critical += 1;
         } else {
@@ -2368,7 +2374,7 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       // Legacy sites may opt into all warnings. An exact exception never widens that policy.
       const allowWarning = allowedWarning === undefined
         ? dhCfg.allowWarning === true
-        : counts.warning === 1 && exceptionIdCount === 1 && matchedWarning;
+        : counts.warning === 1 && matchedWarning;
       if (counts.error > 0 || counts.critical > 0 || (!allowWarning && counts.warning > 0)) {
         return buildResult(
           false,

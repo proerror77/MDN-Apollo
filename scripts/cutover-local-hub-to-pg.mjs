@@ -957,6 +957,15 @@ function resolveBaseSpokeConfig(options = {}) {
   return {};
 }
 
+function uniqueDomainProbe(probes, name) {
+  const matches = probes.filter(probe => probe?.name === name);
+  if (matches.length > 1) throw new Error(`Duplicate healthProbes.foundry[${name}]`);
+  if (probes.some(probe => probe?.name !== name && probe?.dataHealthChecks?.ontology === name)) {
+    throw new Error(`Unexpected healthProbes.foundry alias for dataHealthChecks.ontology=${name}`);
+  }
+  return matches[0] ?? null;
+}
+
 /**
  * Generates a declarative `apollo-spoke` JSON configuration using first-class read-only
  * `healthProbes.foundry` for `MDNCompany` (`:4780`) and `PersonalLife` (`:4781`), preserving
@@ -982,8 +991,8 @@ export function buildFoundrySpokeConfig(options = {}) {
   const solution = String(options.solution ?? baseCfg.solution ?? 'mdn-company-workshop').trim();
 
   const existingFoundryProbes = Array.isArray(baseCfg?.healthProbes?.foundry) ? baseCfg.healthProbes.foundry : [];
-  const baseCompanyProbe = existingFoundryProbes.find(p => p?.name === 'MDNCompany') ?? null;
-  const basePersonalProbe = existingFoundryProbes.find(p => p?.name === 'PersonalLife') ?? null;
+  const baseCompanyProbe = uniqueDomainProbe(existingFoundryProbes, 'MDNCompany');
+  const basePersonalProbe = uniqueDomainProbe(existingFoundryProbes, 'PersonalLife');
 
   const companyUrl = String(options.companyUrl ?? baseCompanyProbe?.url ?? 'http://127.0.0.1:4780').trim();
   const personalUrl = String(options.personalUrl ?? basePersonalProbe?.url ?? 'http://127.0.0.1:4781').trim();
@@ -1211,8 +1220,8 @@ export function assertProductionSpokeConfigReady(spokeConfig) {
   const foundryProbes = Array.isArray(spokeConfig?.healthProbes?.foundry)
     ? spokeConfig.healthProbes.foundry
     : [];
-  const companyProbe = foundryProbes.find(p => p?.name === 'MDNCompany') ?? null;
-  const personalProbe = foundryProbes.find(p => p?.name === 'PersonalLife') ?? null;
+  const companyProbe = uniqueDomainProbe(foundryProbes, 'MDNCompany');
+  const personalProbe = uniqueDomainProbe(foundryProbes, 'PersonalLife');
 
   const requiredPaths = [
     ['spokeConfig.adapter', spokeConfig.adapter],
@@ -1236,10 +1245,14 @@ export function assertProductionSpokeConfigReady(spokeConfig) {
       continue;
     }
     const checks = probe.dataHealthChecks;
+    const rule = checks?.allowedWarning;
     if (checks?.enabled !== true || checks.ontology !== domainName ||
-        (checks.allowWarning !== undefined && checks.allowWarning !== false) ||
-        (checks.allowedWarning !== undefined && !isValidFoundryWarningException(checks))) {
+        (checks.allowWarning !== undefined && checks.allowWarning !== false)) {
       violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks requires enabled, domain-bound checks without blanket warning approval`);
+    }
+    if (rule !== undefined && (domainName !== 'MDNCompany' || !isValidFoundryWarningException(checks) ||
+        rule.name !== 'freshness-comm-intake-pipeline' || rule.kind !== 'freshness' || rule.lastReasonCode !== 'STALE_DATA')) {
+      violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks.allowedWarning is not the company communication freshness exception`);
     }
     for (const digestField of [
       'expectOntologyRelease',
