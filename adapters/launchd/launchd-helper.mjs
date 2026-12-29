@@ -213,7 +213,7 @@ export function updateEnvFileAtomic(envPath, updates) {
   return envPath;
 }
 
-export function restoreEnvFile(backupInfo) {
+export function restoreEnvFile(backupInfo, { keepBackup = false } = {}) {
   if (!backupInfo || !backupInfo.envPath) return;
   if (!backupInfo.existed) {
     rmSync(backupInfo.envPath, { force: true });
@@ -236,7 +236,7 @@ export function restoreEnvFile(backupInfo) {
     try { rmSync(tmpPath, { force: true }); } catch {}
     throw err;
   }
-  rmSync(backupInfo.backupPath, { force: true });
+  if (!keepBackup) cleanupEnvBackup(backupInfo);
 }
 
 export function cleanupEnvBackup(backupInfo) {
