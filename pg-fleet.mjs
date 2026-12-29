@@ -76,6 +76,15 @@ import {
 
 const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 
+function resolvedSecretRef(ref, version) {
+  return {
+    name: ref.name,
+    version: Number(version),
+    ...(ref.envVar ? { envVar: ref.envVar } : {}),
+    ...(ref.mountPath ? { mountPath: ref.mountPath } : {}),
+  };
+}
+
 export class PgFleetRegistry {
   constructor(databaseUrl, options = {}) {
     if (typeof databaseUrl !== 'string' || !/^postgres(?:ql)?:\/\//i.test(databaseUrl)) {
@@ -1474,12 +1483,7 @@ export class PgFleetRegistry {
         resolvedRefs.push({ ...ref, version: targetVersion });
         continue;
       }
-      resolvedRefs.push({
-        name: ref.name,
-        version: Number(verRow.version),
-        ...(ref.envVar ? { envVar: ref.envVar } : {}),
-        ...(ref.mountPath ? { mountPath: ref.mountPath } : {}),
-      });
+      resolvedRefs.push(resolvedSecretRef(ref, verRow.version));
       secretDigests[ref.name] = verRow.plaintext_sha256;
     }
     return { resolvedRefs, secretDigests };
@@ -4548,6 +4552,55 @@ export class PgFleetRegistry {
     return this._formatInstallationStatusRow(inst, latest, recalls, desiredRelMeta, actualRelMeta, entities);
   }
 
+  // Only look up references from the filtered installations. Bound both the
+  // payload size and the number of queries in flight, even for very large fleets.
+  async _statusEntityDetails(installations) {
+    const details = new Map();
+    const batch = [];
+    const flush = async () => {
+      const { rows } = await this.pool.query(
+        `SELECT r.idx, s.current_version, v.version, v.plaintext_sha256
+         FROM jsonb_to_recordset($1::jsonb) AS r(idx int, installation text, entity text, name text, version int)
+         LEFT JOIN ${this._t('fleet_secrets')} s
+           ON s.installation_id=r.installation AND s.entity_id=r.entity AND s.secret_name=r.name
+           AND s.deleted_at IS NULL
+         LEFT JOIN ${this._t('fleet_secret_versions')} v
+           ON v.installation_id=s.installation_id AND v.entity_id=s.entity_id AND v.secret_name=s.secret_name
+           AND v.version=COALESCE(r.version, s.current_version)
+         ORDER BY r.idx`,
+        [JSON.stringify(batch.map(({ entity, ref }, idx) => ({
+          idx, installation: entity.installation_id, entity: entity.entity_id, name: ref.name, version: ref.version,
+        })))],
+      );
+      // Preserve input order (including repeated names) and the same fallback
+      // for deleted secrets or missing versions as the single-installation read.
+      for (const row of rows) {
+        const { entity, ref } = batch[row.idx];
+        const { resolvedRefs, secretDigests } = details.get(entity);
+        if (row.current_version == null) resolvedRefs.push({ ...ref });
+        else if (row.version == null) resolvedRefs.push({ ...ref, version: ref.version ?? row.current_version });
+        else {
+          resolvedRefs.push(resolvedSecretRef(ref, row.version));
+          secretDigests[ref.name] = row.plaintext_sha256;
+        }
+      }
+      batch.length = 0;
+    };
+    for (const entities of installations) {
+      for (const entity of entities) {
+        const refs = parseMaybeJson(entity.secret_refs_json, []);
+        if (!Array.isArray(refs) || !refs.length) continue;
+        details.set(entity, { resolvedRefs: [], secretDigests: {} });
+        for (const ref of refs) {
+          batch.push({ entity, ref });
+          if (batch.length === 4096) await flush();
+        }
+      }
+    }
+    if (batch.length) await flush();
+    return details;
+  }
+
   async status(filter = {}) {
     const clauses = [];
     const params = [];
@@ -4594,7 +4647,12 @@ export class PgFleetRegistry {
         params,
       ),
     ]);
-    return Promise.all(res.rows.map(async row => {
+    const groups = res.rows.map(row => {
+      const raw = parseMaybeJson(row.entities_json, []);
+      return Array.isArray(raw) ? raw : [];
+    });
+    const details = await this._statusEntityDetails(groups);
+    return res.rows.map((row, index) => {
       const latest = row.latest_report_id
         ? {
           actual_json: row.latest_actual_json,
@@ -4620,10 +4678,9 @@ export class PgFleetRegistry {
           signature_json: row.actual_signature_json,
         })
         : null;
-      const rawEntities = parseMaybeJson(row.entities_json, []);
-      const entities = await this._formatEntityRows(Array.isArray(rawEntities) ? rawEntities : [], this.pool);
+      const entities = groups[index].map(entity => this._formatEntityRowSync(entity, details.get(entity)));
       return this._formatInstallationStatusRow(row, latest, recalls, desiredMeta, actualMeta, entities);
-    }));
+    });
   }
 
   async history(installationId) {
