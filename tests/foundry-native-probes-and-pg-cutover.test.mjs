@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -59,26 +59,6 @@ function makeEd25519() {
     pub: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
     priv: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
   };
-}
-
-function resolveLocalTestPgUrl() {
-  if (process.env.APOLLO_TEST_PG_URL) {
-    return process.env.APOLLO_TEST_PG_URL;
-  }
-  const companyEnvPath = join(homedir(), '.mdn-company', 'env');
-  if (existsSync(companyEnvPath)) {
-    for (const line of readFileSync(companyEnvPath, 'utf8').split(/\r?\n/)) {
-      const m = /^\s*(?:export\s+)?DATABASE_URL=(.+)$/.exec(line);
-      if (m) {
-        let val = m[1].trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.slice(1, -1);
-        }
-        if (/^postgres(?:ql)?:\/\//i.test(val)) return val;
-      }
-    }
-  }
-  return null;
 }
 
 function listenEphemeral(server) {
@@ -850,13 +830,14 @@ test('c) Real site Spoke config & fail-closed validation, real base plist preser
   assert.equal(existsSync(plannedSpokeOut), false);
 });
 
-const localTestPgUrl = resolveLocalTestPgUrl();
+// This test creates and drops schemas. Only use an explicitly supplied test database.
+const localTestPgUrl = process.env.APOLLO_TEST_DATABASE_URL || process.env.APOLLO_TEST_PG_URL;
 
 test(
-  'd) Real PostgreSQL 17 integration (127.0.0.1:5439, ephemeral schema, zero Docker): write-quiescence, snapshot immutability, rollback, divergent-row fail-closed, --reconcile-target, and deep parity',
+  'd) Real PostgreSQL 17 integration (isolated test database, ephemeral schemas): write-quiescence, snapshot immutability, rollback, divergent-row fail-closed, --reconcile-target, and deep parity',
   {
     skip: !localTestPgUrl
-      ? 'Set APOLLO_TEST_PG_URL or configure ~/.mdn-company/env DATABASE_URL to run live PG 17 cutover verification'
+      ? 'Set APOLLO_TEST_DATABASE_URL or APOLLO_TEST_PG_URL for the PostgreSQL 17 cutover test'
       : false,
   },
   async (t) => {
