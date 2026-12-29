@@ -1909,7 +1909,7 @@ async function foundryProbeJsonRequest(url, { method = 'GET', token = null, body
     method,
     headers,
     redirect: 'error',
-    signal: AbortSignal.timeout(Math.max(100, Number(timeoutMs) || 5000)),
+    signal: AbortSignal.timeout(Math.max(1, Math.floor(Number(timeoutMs) || 5000))),
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   if (res.status >= 300 && res.status < 400) {
@@ -2218,43 +2218,9 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
           'dataHealthChecks requires tokenFile or bearerToken',
         );
       }
-      const remainingTimeoutMs = Math.max(100, timeoutMs - Math.floor(elapsedMs()));
-      const dhRes = await foundryProbeJsonRequest(
-        `${baseUrl}/ontology/services/list_data_health_checks`,
-        {
-          method: 'POST',
-          token,
-          body: { enabled: true, limit: 200 },
-          timeoutMs: remainingTimeoutMs,
-        },
-      );
-      statusCode = dhRes.status;
-      if (dhRes.status !== 200) {
-        return buildResult(
-          false,
-          `data_health_HTTP_${dhRes.status}`,
-          `list_data_health_checks HTTP ${dhRes.status}`,
-        );
-      }
-      const rawItems = Array.isArray(dhRes.json?.items)
-        ? dhRes.json.items
-        : (Array.isArray(dhRes.json) ? dhRes.json : null);
-      if (!rawItems) {
-        return buildResult(
-          false,
-          'invalid_data_health_payload',
-          'list_data_health_checks did not return an items array',
-        );
-      }
-
       const wantOntology = nonEmptyString(dhCfg.ontology);
-      const enabledItems = rawItems.filter(item => isPlainObject(item) && item.enabled !== false);
-      const scopedItems = wantOntology
-        ? enabledItems.filter(item => (item.ontology ?? item.ontologyId ?? null) === wantOntology)
-        : enabledItems;
-
       const counts = {
-        total: scopedItems.length,
+        total: 0,
         healthy: 0,
         warning: 0,
         critical: 0,
@@ -2274,7 +2240,8 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       const staleDetails = [];
       let maxObservedAgeMs = null;
 
-      for (const item of scopedItems) {
+      const countCheck = item => {
+        counts.total++;
         const rawStatus = String(
           item.lastStatus ?? item.healthStatus ?? item.lastResult?.status ?? item.status ?? '',
         ).trim().toLowerCase();
@@ -2309,8 +2276,57 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
             }
           }
         }
-      }
+      };
 
+      // The same deadline covers strict health, every page and response decoding.
+      const limit = 200;
+      const cursors = new Set();
+      const ids = new Set();
+      let cursor;
+      let incomplete = false;
+      do {
+        const remaining = timeoutMs - elapsedMs();
+        if (remaining <= 0) return buildResult(false, 'data_health_timeout', 'Data health probe deadline exceeded');
+        const page = await foundryProbeJsonRequest(`${baseUrl}/ontology/services/list_data_health_checks`, {
+          method: 'POST',
+          token,
+          body: { enabled: true, limit, ...(cursor ? { cursor } : {}) },
+          timeoutMs: remaining,
+        });
+        statusCode = page.status;
+        if (statusCode !== 200) {
+          return buildResult(false, `data_health_HTTP_${statusCode}`, `list_data_health_checks HTTP ${statusCode}`);
+        }
+        const items = Array.isArray(page.json) ? page.json : page.json?.items;
+        const next = page.json?.cursor;
+        if (!Array.isArray(items) || items.length > limit || (!items.length && (cursor || next != null))) {
+          return buildResult(false, 'invalid_data_health_payload', 'Invalid data health page');
+        }
+        if (next != null && (!nonEmptyString(next) || next.length > 1024 || cursors.has(next))) {
+          return buildResult(false, 'invalid_data_health_payload', 'Invalid or repeated data health cursor');
+        }
+        for (const item of items) {
+          if (!isPlainObject(item) || (item.enabled !== undefined && typeof item.enabled !== 'boolean')) {
+            return buildResult(false, 'invalid_data_health_payload', 'Invalid data health check');
+          }
+          const id = nonEmptyString(item.id);
+          if ((!id && (cursor || next !== undefined)) || (id && ids.has(id))) {
+            return buildResult(false, 'invalid_data_health_payload', 'Missing or repeated data health check ID');
+          }
+          if (id) ids.add(id);
+          if (item.enabled === false) continue;
+          const ontology = nonEmptyString(item.ontology ?? item.ontologyId);
+          if (wantOntology && !ontology) return buildResult(false, 'invalid_data_health_payload', 'Missing check ontology');
+          if (!wantOntology || ontology === wantOntology) countCheck(item);
+        }
+        // A legacy short first page is complete. A full one without an explicit
+        // terminal cursor cannot establish health, even if expectCount is 200.
+        incomplete = next === undefined && (Boolean(cursor) || items.length === limit);
+        if (next) cursors.add(next);
+        cursor = next;
+      } while (cursor);
+
+      if (elapsedMs() > timeoutMs) return buildResult(false, 'data_health_timeout', 'Data health probe deadline exceeded');
       dataHealthCounts = counts;
       maxStalenessObservedMs = maxObservedAgeMs;
 
@@ -2323,11 +2339,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
             `Invalid dataHealthChecks.expectCount: ${dhCfg.expectCount}`,
           );
         }
-        if (scopedItems.length !== expectCount) {
+        if (counts.total !== expectCount) {
           return buildResult(
             false,
             'data_health_count_mismatch',
-            `data_health_count_mismatch: expected ${expectCount}, got ${scopedItems.length}`,
+            `data_health_count_mismatch: expected ${expectCount}, got ${counts.total}`,
           );
         }
       }
@@ -2339,6 +2355,10 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
           'data_health_unhealthy',
           `data_health_unhealthy: healthy=${counts.healthy}, warning=${counts.warning}, critical=${counts.critical}, error=${counts.error}`,
         );
+      }
+
+      if (incomplete) {
+        return buildResult(false, 'data_health_incomplete', 'Data health page has no completion marker');
       }
 
       if (hasMaxStaleness && staleDetails.length > 0) {
