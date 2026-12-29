@@ -589,7 +589,19 @@ export class FleetRegistry {
     this._pendingTxEvents = null;
   }
 
-  _transaction(fn) {
+  _transaction(fn, lease) {
+    // BEGIN IMMEDIATE prevents takeover until the write and this final check commit.
+    if (lease) {
+      const write = fn;
+      fn = () => {
+        lease.check();
+        const result = write();
+        lease.assertCurrent(this.db.prepare(
+          "SELECT holder_id, expires_at_ms FROM fleet_hub_leases WHERE lease_key='reconciler'",
+        ).get());
+        return result;
+      };
+    }
     if (this._pendingTxEvents !== null) {
       return fn();
     }
@@ -1230,7 +1242,7 @@ export class FleetRegistry {
     };
   }
 
-  createChangeRequest(input) {
+  createChangeRequest(input, lease) {
     const installationId = requireId(input.installationId, 'installationId');
     const planDigest = optionalDigest(input.planDigest, 'planDigest');
     const archiveDigest = input.archiveDigest ? requireDigest(input.archiveDigest) : (planDigest ?? requireDigest(input.archiveDigest));
@@ -1267,7 +1279,7 @@ export class FleetRegistry {
         requestedBy,
       );
       return this.getChangeRequest(id);
-    });
+    }, lease);
   }
 
   getChangeRequest(id) {
@@ -1751,7 +1763,7 @@ export class FleetRegistry {
     now = this.nowFn(),
     bypassWindow = false,
     bypassApproval = false,
-  } = {}) {
+  } = {}, lease) {
     requireId(installationId, 'installationId');
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new Error('Entity payload must be a JSON object');
@@ -1879,7 +1891,7 @@ export class FleetRegistry {
         autoTrackChannel,
       }, actor);
       return this.getEntity(installationId, entityId);
-    });
+    }, lease);
   }
 
   updateEntityConfig(installationId, entityId, input = {}, {
@@ -2272,10 +2284,10 @@ export class FleetRegistry {
     });
   }
 
-  acquireReconcilerLease(hubId, leaseTtlMs, nowMs) {
+  acquireReconcilerLease(hubId, leaseTtlMs, nowMs, previousHolder = hubId) {
     return this._transaction(() => {
       const existing = this.db.prepare("SELECT holder_id, expires_at_ms FROM fleet_hub_leases WHERE lease_key='reconciler'").get();
-      if (existing && existing.holder_id !== hubId && existing.expires_at_ms > nowMs) {
+      if (existing && existing.holder_id !== previousHolder && existing.expires_at_ms > nowMs) {
         return false;
       }
       this.db.prepare(`
@@ -2290,6 +2302,13 @@ export class FleetRegistry {
     });
   }
 
+  renewReconcilerLease(lease, nowMs, until) {
+    return this._transaction(() => this.db.prepare(`
+      UPDATE fleet_hub_leases SET expires_at_ms=?, updated_at=CURRENT_TIMESTAMP
+      WHERE lease_key='reconciler' AND holder_id=? AND expires_at_ms>?
+    `).run(until, lease.holder, nowMs).changes === 1, lease);
+  }
+
   releaseReconcilerLease(hubId) {
     try {
       this.db.prepare("DELETE FROM fleet_hub_leases WHERE lease_key='reconciler' AND holder_id=?").run(hubId);
@@ -2298,7 +2317,7 @@ export class FleetRegistry {
     }
   }
 
-  setDesired(input) {
+  setDesired(input, lease) {
     const installationId = requireId(input.installationId, 'installationId');
     if (typeof input.desiredSolutionVersion !== 'string' || !input.desiredSolutionVersion.trim()) {
       throw new Error('Invalid desiredSolutionVersion');
@@ -2334,7 +2353,7 @@ export class FleetRegistry {
         input.actor ?? 'operator',
       );
       return this.statusOne(installationId);
-    });
+    }, lease);
   }
 
   _pruneInstallationReports(installationId, nowMs) {
@@ -3718,7 +3737,7 @@ export class FleetRegistry {
     return this.db.prepare(sql).all(...params).map(row => this._formatWave(row));
   }
 
-  haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false, actor = 'operator' } = {}) {
+  haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false, actor = 'operator' } = {}, lease) {
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('haltWave requires a non-empty reason');
     return this._transaction(() => {
       const waveRow = this.db.prepare('SELECT * FROM fleet_waves WHERE id=?').get(waveId);
@@ -3736,7 +3755,7 @@ export class FleetRegistry {
         actor,
       );
       return this.getWave(waveId);
-    });
+    }, lease);
   }
 
   _evaluateWaveTargetEligibility(installationId, releaseMeta, activeFreezes, nowDate) {
@@ -3930,7 +3949,7 @@ export class FleetRegistry {
     };
   }
 
-  tickWave(waveId, { now = new Date(), prometheusMetrics = null } = {}) {
+  tickWave(waveId, { now = new Date(), prometheusMetrics = null } = {}, lease) {
     const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
     const nowMs = nowDate.getTime();
     if (Number.isNaN(nowMs)) throw new Error(`Invalid tickWave timestamp: ${now}`);
@@ -4195,7 +4214,7 @@ export class FleetRegistry {
       }
 
       return this.getWave(waveId);
-    });
+    }, lease);
   }
 
   // --- Channel Auto-Promotion, Overlay Desired State, Stale & CR Expiry ---
@@ -4291,7 +4310,7 @@ export class FleetRegistry {
     });
   }
 
-  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', actor = undefined, autoRule } = {}) {
+  promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', actor = undefined, autoRule } = {}, lease) {
     requireDigest(archiveDigest);
     const target = requireChannel(toChannel);
     const effectiveActor = actor ?? (autoRule ? 'reconciler' : 'operator');
@@ -4342,7 +4361,7 @@ export class FleetRegistry {
         effectiveActor,
       );
       return this.getRelease(archiveDigest);
-    });
+    }, lease);
   }
 
   getContinuousHealthySinceMs(installationId, archiveDigest) {
@@ -4360,17 +4379,17 @@ export class FleetRegistry {
     return null;
   }
 
-  recordStaleObservation(installationId, ageSeconds, timeoutSeconds) {
+  recordStaleObservation(installationId, ageSeconds, timeoutSeconds, lease) {
     return this._transaction(() => {
       const inst = this.db.prepare('SELECT stale_notified_at FROM fleet_installations WHERE installation_id=?').get(installationId);
       if (!inst || inst.stale_notified_at) return false;
       this.db.prepare('UPDATE fleet_installations SET stale_notified_at=CURRENT_TIMESTAMP WHERE installation_id=?').run(installationId);
       this._emitEvent(installationId, 'spoke_stale', { ageSeconds, timeoutSeconds }, 'reconciler');
       return true;
-    });
+    }, lease);
   }
 
-  expirePendingChangeRequests(nowDate = new Date()) {
+  expirePendingChangeRequests(nowDate = new Date(), lease) {
     const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.parse(nowDate);
     return this._transaction(() => {
       const pending = this.db.prepare("SELECT id, installation_id, expires_at FROM fleet_change_requests WHERE state='pending' AND expires_at IS NOT NULL").all();
@@ -4383,7 +4402,7 @@ export class FleetRegistry {
         }
       }
       return expired;
-    });
+    }, lease);
   }
 
   // --- Status & Audit Views ---

@@ -21,6 +21,10 @@ import { PromotionBlocked } from './platform-baseline.mjs';
 import { compareSemver, parseSemver } from './semver.mjs';
 import { defaultMigrationMode } from './solver.mjs';
 
+class LeaseLost extends Error {
+  constructor() { super('Reconciler lease lost'); }
+}
+
 export class ApolloReconciler {
   constructor({
     registry,
@@ -37,6 +41,7 @@ export class ApolloReconciler {
     this.allowLoopbackWebhooks = Boolean(allowLoopbackWebhooks);
     this.nowFn = nowFn;
     this._timer = null;
+    this._holder = null;
     this._inFlight = null;
   }
 
@@ -45,12 +50,19 @@ export class ApolloReconciler {
   }
 
   async acquireLease(nowMs) {
-    return await this.registry.acquireReconcilerLease(this.hubId, this.leaseTtlMs, nowMs);
+    // A hub name can be reused after a restart. Rotate on every successful
+    // acquisition so a delayed write cannot ride a later tick's lease.
+    const holder = `${this.hubId}:${randomUUID()}`;
+    const acquired = await this.registry.acquireReconcilerLease(holder, this.leaseTtlMs, nowMs, this._holder);
+    if (acquired) this._holder = holder;
+    return acquired;
   }
 
   async releaseLease() {
     try {
-      await this.registry.releaseReconcilerLease(this.hubId);
+      const holder = this._holder;
+      this._holder = null;
+      if (holder) await this.registry.releaseReconcilerLease(holder);
     } catch {
       // Ignore if DB is already closed or unlinked during teardown.
     }
@@ -72,10 +84,53 @@ export class ApolloReconciler {
   async _executeReconcileTick({ now }) {
     const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
     const nowMs = nowDate.getTime();
-    if (!(await this.acquireLease(nowMs))) {
+    // The operator-supplied evaluation timestamp must never control leadership.
+    const started = this.nowFn().getTime();
+    if (!(await this.acquireLease(started))) {
       return { skipped: true, reason: 'lease_held_by_peer', hubId: this.hubId };
     }
 
+    const holder = this._holder;
+    let expires = started + this.leaseTtlMs;
+    let active = true;
+    const lease = {
+      holder,
+      check: () => {
+        if (!active || !(this.nowFn().getTime() < expires)) throw new LeaseLost();
+        return lease;
+      },
+      assertCurrent: row => {
+        lease.check();
+        if (row?.holder_id !== holder || !(this.nowFn().getTime() < Number(row.expires_at_ms))) throw new LeaseLost();
+      },
+    };
+    let renewal;
+    const timer = setInterval(() => {
+      if (renewal || !active) return;
+      const time = this.nowFn().getTime();
+      if (time >= expires) { active = false; return; }
+      const until = time + this.leaseTtlMs;
+      renewal = Promise.resolve().then(() => this.registry.renewReconcilerLease(lease, time, until))
+        .then(ok => { if (ok) expires = until; else active = false; })
+        .catch(() => { active = false; })
+        .finally(() => { renewal = null; });
+    }, Math.max(1, Math.floor(this.leaseTtlMs / 3)));
+    timer.unref();
+    try {
+      const result = await this._runPasses(nowDate, nowMs, lease.check);
+      lease.check();
+      return result;
+    } catch (error) {
+      if (error instanceof LeaseLost) return { skipped: true, reason: 'lease_lost', hubId: this.hubId };
+      throw error;
+    } finally {
+      clearInterval(timer);
+      active = false;
+      await renewal;
+    }
+  }
+
+  async _runPasses(nowDate, nowMs, fence) {
     const summary = {
       skipped: false,
       hubId: this.hubId,
@@ -105,12 +160,12 @@ export class ApolloReconciler {
           ageSeconds: Math.round(ageSec),
           timeoutSeconds: timeoutSec,
         });
-        await this.registry.recordStaleObservation(inst.installationId, Math.round(ageSec), timeoutSec);
+        await this.registry.recordStaleObservation(inst.installationId, Math.round(ageSec), timeoutSec, fence());
       }
     }
 
     // 2. Expire overdue pending Change Requests
-    summary.expiredChangeRequests = await this.registry.expirePendingChangeRequests(nowDate);
+    summary.expiredChangeRequests = await this.registry.expirePendingChangeRequests(nowDate, fence());
 
     // 3. Advance active waves (and halt any rolling wave whose active target went stale)
     const activeWaves = await this.registry.listWaves({ states: ['pending', 'rolling', 'soaking'] });
@@ -119,7 +174,7 @@ export class ApolloReconciler {
         t => t.batchIndex === wave.currentBatch && ['rolling', 'soaking'].includes(t.state) && staleSet.has(t.installationId),
       );
       if (staleActiveTarget) {
-        const halted = await this.registry.haltWave(wave.id, `stale_spoke:${staleActiveTarget.installationId}`);
+        const halted = await this.registry.haltWave(wave.id, `stale_spoke:${staleActiveTarget.installationId}`, {}, fence());
         summary.advancedWaves.push({ id: wave.id, state: halted.state, haltReason: halted.haltReason });
         continue;
       }
@@ -135,7 +190,7 @@ export class ApolloReconciler {
           prometheusMetrics = null;
         }
       }
-      const next = await this.registry.tickWave(wave.id, { now: nowDate, prometheusMetrics });
+      const next = await this.registry.tickWave(wave.id, { now: nowDate, prometheusMetrics }, fence());
       summary.advancedWaves.push({ id: wave.id, state: next.state, currentBatch: next.currentBatch });
     }
 
@@ -168,7 +223,7 @@ export class ApolloReconciler {
               autoRule: rule,
               actor: 'reconciler',
               reason: `auto_promoted_by_rule:${rule.id} (${healthyOnChannel.length} healthy on ${rule.fromChannel} for >=${rule.soakSeconds}s)`,
-            });
+            }, fence());
           } catch (error) {
             if (!(error instanceof PromotionBlocked)) throw error;
             summary.blockedPromotions.push({
@@ -315,7 +370,7 @@ export class ApolloReconciler {
                 planDigest: solved.planDigest ?? null,
                 reason: `auto_track_channel:${subscribedChannel} (${cand.solution}@${cand.solutionVersion})`,
                 requestedBy: 'reconciler',
-              });
+              }, fence());
               summary.autoCreatedChangeRequests.push({
                 changeRequestId: createdCr.id,
                 installationId: inst.installationId,
@@ -340,14 +395,14 @@ export class ApolloReconciler {
               configOverrides: entity.configOverrides,
               ...(entity.configOverrides ? {} : { configDigest: entity.configDigest }),
               autoTrackChannel: true,
-            }, { actor: 'reconciler' });
+            }, { actor: 'reconciler' }, fence());
           } else {
             await this.registry.setDesired({
               installationId: inst.installationId,
               desiredSolutionVersion: cand.solutionVersion,
               desiredArchiveDigest: cand.archiveDigest,
               actor: 'reconciler',
-            });
+            }, fence());
           }
           summary.autoPlannedUpgrades.push({
             installationId: inst.installationId,
