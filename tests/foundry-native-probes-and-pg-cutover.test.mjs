@@ -42,6 +42,10 @@ const repoRoot = dirname(__dirname);
 const cutoverScriptPath = join(repoRoot, 'scripts', 'cutover-local-hub-to-pg.mjs');
 
 const sha = (label) => createHash('sha256').update(label).digest('hex');
+const warningRule = Object.freeze({
+  ontology: 'MDNCompany', id: 'comm-check', name: 'freshness-comm-intake-pipeline',
+  kind: 'freshness', lastReasonCode: 'STALE_DATA',
+});
 
 function hex64WithPrefix(prefix8, label) {
   const full = sha(label);
@@ -185,6 +189,43 @@ async function startMockFoundryGateway(stateRef) {
     requests,
   };
 }
+
+test('A scoped warning permits one exact, fresh check and preserves the reported counts', async (t) => {
+  const now = () => new Date('2026-12-29T03:00:00.000Z');
+  const warning = { ...warningRule, enabled: true, lastStatus: 'warning', lastEvaluatedAt: now().toISOString() };
+  const other = { ...warning, id: 'other', name: 'other', lastReasonCode: 'OK', lastStatus: 'healthy' };
+  const state = { expectedToken: 'synthetic-test-token', health: { status: 'ok' } };
+  const mock = await startMockFoundryGateway(state);
+  t.after(() => closeServer(mock.server));
+  const checks = {
+    enabled: true, ontology: warningRule.ontology, expectCount: 2, maxStalenessMs: 10000,
+    allowWarning: false, allowedWarning: warningRule,
+  };
+  const probe = (first = warning, second = other, config = checks) => {
+    state.checks = [first, second];
+    return runFoundryDomainProbe({
+      name: warningRule.ontology, url: mock.baseUrl, bearerToken: state.expectedToken, dataHealthChecks: config,
+    }, {}, { now });
+  };
+  const accepted = await probe();
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.deepEqual(accepted.dataHealthCounts, { total: 2, healthy: 1, warning: 1, critical: 0, error: 0 });
+  assert.equal((await probe({ ...warning, lastStatus: 'healthy', lastReasonCode: 'OK' })).ok, true);
+  for (const field of Object.keys(warningRule)) {
+    assert.equal((await probe({ ...warning, [field]: 'different' })).ok, false, field);
+  }
+  for (const lastStatus of ['critical', 'error']) {
+    assert.equal((await probe({ ...warning, lastStatus })).ok, false, lastStatus);
+  }
+  assert.equal((await probe({ ...warning, lastEvaluatedAt: '2026-12-29T02:00:00Z' })).ok, false);
+  assert.equal((await probe(warning, { ...other, lastStatus: 'warning' })).ok, false);
+  assert.equal((await probe(warning, warning)).ok, false);
+  assert.equal((await probe(warning, { ...other, id: warning.id })).ok, false);
+  assert.equal((await probe(warning, other, { ...checks, allowWarning: true })).ok, false);
+  const strict = { ...checks, allowedWarning: undefined };
+  assert.equal((await probe(warning, other, strict)).ok, false);
+  assert.equal((await probe(warning, other, { ...strict, allowWarning: true })).ok, true);
+});
 
 test('a) Healthy multi-domain (:4780 MDNCompany + :4781 PersonalLife live shapes) pass with distinct activeCandidateDigests, asymmetric extraSolutionsParity, 15+8 read-only checks, and SLO telemetry', async (t) => {
   const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-foundry-probes-ok-')));
@@ -591,6 +632,7 @@ test('c) Real site Spoke config & fail-closed validation, real base plist preser
   assert.equal(companyProbe.expectActiveCandidateDigest, companyCand);
   assert.equal(personalProbe.expectActiveCandidateDigest, personalCand);
   assert.equal(assertProductionSpokeConfigReady(spokeCfg), true);
+  companyProbe.dataHealthChecks.allowedWarning = warningRule;
 
   // Round-trip preservation test: pass existing fully-pinned `spokeCfg` as `baseSpokeConfig` WITHOUT `discoverLivePins`
   // or per-field overrides -> every per-domain 64-hex pin & version MUST survive byte-for-byte!
@@ -599,6 +641,20 @@ test('c) Real site Spoke config & fail-closed validation, real base plist preser
   });
   assert.deepEqual(roundTrippedCfg, spokeCfg);
   assert.equal(assertProductionSpokeConfigReady(roundTrippedCfg), true);
+  assert.equal(roundTrippedCfg.healthProbes.foundry[0].dataHealthChecks.allowWarning, false);
+  for (const [idx, change] of [
+    [0, { allowWarning: true, allowedWarning: undefined }],
+    [1, { allowWarning: true }],
+    [0, { allowWarning: true }],
+    [0, { allowedWarning: null }],
+    [0, { allowedWarning: { ...warningRule, kind: ' ' } }],
+    [1, { allowedWarning: warningRule }],
+    [1, { ontology: 'MDNCompany', allowedWarning: warningRule }],
+  ]) {
+    const invalid = structuredClone(spokeCfg);
+    Object.assign(invalid.healthProbes.foundry[idx].dataHealthChecks, change);
+    assert.throws(() => assertProductionSpokeConfigReady(invalid), /dataHealthChecks/);
+  }
 
   // Negative production validation tests:
   // (a) Missing expectActiveCandidateDigest on either domain -> MUST reject

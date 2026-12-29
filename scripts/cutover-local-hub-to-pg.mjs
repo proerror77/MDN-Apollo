@@ -27,6 +27,7 @@ import { canonicalJson } from '../fleet-report.mjs';
 import { verifyAuditRows } from '../fleet-store.mjs';
 import { FleetRegistry } from '../fleet.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
+import { isValidFoundryWarningException } from '../spoke.mjs';
 import { migrateSqliteToPostgres } from './migrate-sqlite-to-pg.mjs';
 
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -1072,9 +1073,7 @@ export function buildFoundrySpokeConfig(options = {}) {
     const maxStalenessMs = options.maxStalenessMs !== undefined
       ? Math.max(1000, Number(options.maxStalenessMs))
       : (baseObj?.maxStalenessMs !== undefined ? Math.max(1000, Number(baseObj.maxStalenessMs)) : 900_000);
-    const allowWarning = options.allowWarning !== undefined
-      ? Boolean(options.allowWarning)
-      : Boolean(baseObj?.allowWarning ?? false);
+    const allowWarning = options.allowWarning ?? baseObj?.allowWarning ?? false;
     const expectCount = Number.isInteger(explicitCount)
       ? explicitCount
       : (Number.isInteger(baseObj?.expectCount) ? baseObj.expectCount : defaultCount);
@@ -1235,6 +1234,12 @@ export function assertProductionSpokeConfigReady(spokeConfig) {
     if (!isPlainObject(probe)) {
       violations.push(`healthProbes.foundry[${domainName}] missing`);
       continue;
+    }
+    const checks = probe.dataHealthChecks;
+    if (checks?.enabled !== true || checks.ontology !== domainName ||
+        (checks.allowWarning !== undefined && checks.allowWarning !== false) ||
+        (checks.allowedWarning !== undefined && !isValidFoundryWarningException(checks))) {
+      violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks requires enabled, domain-bound checks without blanket warning approval`);
     }
     for (const digestField of [
       'expectOntologyRelease',
