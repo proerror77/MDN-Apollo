@@ -497,3 +497,68 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
     await pgMig.close();
   }
 });
+
+test('PostgreSQL fleet status batches version metadata without changing per-entity resolution', {
+  skip: !pgDatabaseUrl ? 'APOLLO_TEST_DATABASE_URL not set' : false,
+}, async t => {
+  const schema = `apollo_status_${randomUUID().slice(0, 8)}`;
+  const reg = new PgFleetRegistry(pgDatabaseUrl, { schema });
+  await reg.initialize();
+  const query = reg.pool.query.bind(reg.pool);
+  t.after(async () => {
+    try { await query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await reg.close(); }
+  });
+
+  // Same entity and reference names across installations must resolve independently.
+  await query(`
+    INSERT INTO ${schema}.fleet_installations
+      (installation_id,customer,stage,channel,desired_solution,desired_solution_version)
+    VALUES ('a','first','prod','release','sample','1'), ('b','second','prod','dev','sample','1');
+    INSERT INTO ${schema}.fleet_entities (installation_id,entity_id,product)
+      SELECT installation_id, 'svc-' || n, 'sample' FROM ${schema}.fleet_installations CROSS JOIN generate_series(1,2) n;
+    INSERT INTO ${schema}.fleet_secrets (installation_id,entity_id,secret_name,current_version,deleted_at)
+      SELECT installation_id, entity_id, name, 2, CASE WHEN name='retired' THEN now() END
+      FROM ${schema}.fleet_entities CROSS JOIN unnest(ARRAY['latest','pinned','retired','no-version']) name;
+    INSERT INTO ${schema}.fleet_secret_versions
+      (installation_id,entity_id,secret_name,version,format,salt,iv,auth_tag,ciphertext,plaintext_sha256)
+      SELECT installation_id,entity_id,secret_name,v,'synthetic','','','','not-for-status',
+        encode(sha256(convert_to(installation_id || entity_id || secret_name || v, 'UTF8')), 'hex')
+      FROM ${schema}.fleet_secrets CROSS JOIN generate_series(1,2) v WHERE secret_name <> 'no-version';
+  `);
+  const statements = [];
+  reg.pool.query = (sql, ...args) => { statements.push(sql); return query(sql, ...args); };
+  const withoutRefs = await reg.status();
+  assert.equal(withoutRefs.length, 2);
+  assert.equal(statements.length, 2);
+  const refs = [
+    { name: 'pinned', version: 1, mountPath: 'app/key' },
+    { name: 'latest', envVar: 'TOKEN' },
+    { name: 'unknown' },
+    { name: 'retired' },
+    { name: 'no-version' },
+    { name: 'pinned', version: 9 },
+  ];
+  await query(`UPDATE ${schema}.fleet_entities SET secret_refs_json=$1,
+    effective_config_digest=CASE WHEN entity_id='svc-2' THEN $2 END`, [JSON.stringify(refs), sha('stored')]);
+  const expected = await Promise.all(['a', 'b'].map(id => reg.statusOne(id)));
+  statements.length = 0;
+  const actual = await reg.status();
+  assert.deepEqual(actual, expected);
+  assert.ok(statements.length <= 3, `Expected a bounded lookup, got ${statements.length} statements`);
+  assert.doesNotMatch(statements.join(' '), /ciphertext|auth_tag|\bsalt\b|\biv\b/i);
+  assert.doesNotMatch(JSON.stringify(actual), /not-for-status/);
+  assert.deepEqual(actual[0].entities[0].secretDigests, {
+    pinned: sha('asvc-1pinned1'), latest: sha('asvc-1latest2'),
+  });
+  assert.deepEqual(actual[0].entities[0].secretRefs.map(r => r.version), [1, 2, undefined, undefined, 2, 9]);
+  assert.deepEqual(await reg.status({ customer: 'second', channel: 'dev' }), [expected[1]]);
+
+  // 682 entities x 6 refs precede installation b. Its first entity straddles
+  // the 4096-reference boundary and must keep its order and accumulated digests.
+  await query(`INSERT INTO ${schema}.fleet_entities (installation_id,entity_id,product,secret_refs_json)
+    SELECT 'a','extra-' || n,'sample',$1 FROM generate_series(1,680) n`, [JSON.stringify(refs)]);
+  statements.length = 0;
+  const multiBatch = await reg.status();
+  assert.equal(statements.length, 4);
+  assert.deepEqual(multiBatch[1], expected[1]);
+});

@@ -51,8 +51,13 @@ function writeJsonAtomic(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = join(dirname(filePath), `.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`);
   writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode: 0o644 });
-  chmodSync(tmpPath, 0o644);
-  renameSync(tmpPath, filePath);
+  try {
+    chmodSync(tmpPath, 0o644);
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
 }
 
 function readJsonSafe(filePath) {
@@ -163,6 +168,22 @@ async function verifyServiceRuntime(inst, config, env, { previousPid = null } = 
     return { active: true, state: 'active', pid };
   }
   return { active: true, state: 'unknown', pid: null };
+}
+
+function discardBackups(backups) {
+  for (const backup of backups) {
+    try { cleanupEnvBackup(backup); }
+    catch { console.warn('Foundry engine env backup cleanup failed:', backup.backupPath); }
+  }
+}
+
+function verifyRestoredEnv(backup) {
+  const { envPath, existed, backupPath, mode } = backup;
+  if (existed
+    ? (statSync(envPath).mode & 0o777) !== mode || !readFileSync(envPath).equals(readFileSync(backupPath))
+    : existsSync(envPath)) {
+    throw new Error(`Foundry engine env file was not restored: ${envPath}`);
+  }
 }
 
 function collectUniqueEnvFiles(config) {
@@ -433,20 +454,24 @@ export async function runFoundryEngineRollout({
 
   const prevTarget = existsSync(currentLink) ? realpathSync(currentLink) : null;
   const envFiles = collectUniqueEnvFiles(config);
-  const envBackups = envFiles.map(p => backupEnvFile(p));
+  const envBackups = [];
+  try {
+    for (const path of envFiles) envBackups.push(backupEnvFile(path));
+  } catch (error) {
+    discardBackups(envBackups);
+    throw error;
+  }
   const engineDirValue = config.engineDirMode === 'symlink' ? currentLink : dest;
   const migrationCommand = config.migrationCommand ?? descriptor.migrationCommand ?? null;
 
-  let servicesStopped = false;
   let switchedSymlink = false;
-  let updatedEnv = false;
+  let replaced = 0;
 
   try {
     if (migrationMode === 'maintenance') {
       for (const inst of [...orderedInstances].reverse()) {
         stopService(inst, config, env);
       }
-      servicesStopped = true;
     }
 
     // Run guarded storage migration before flipping live services (online or maintenance).
@@ -467,8 +492,8 @@ export async function runFoundryEngineRollout({
 
     for (const envPath of envFiles) {
       updateEnvFileAtomic(envPath, { [config.engineDirVar]: engineDirValue });
+      replaced++;
     }
-    updatedEnv = true;
 
     const instanceResults = {};
     for (const inst of orderedInstances) {
@@ -495,10 +520,6 @@ export async function runFoundryEngineRollout({
       };
     }
 
-    for (const bak of envBackups) {
-      cleanupEnvBackup(bak);
-    }
-
     const receipt = buildEngineReceipt({
       target: effectiveTarget,
       digest: cleanDigest,
@@ -510,55 +531,69 @@ export async function runFoundryEngineRollout({
       previousState,
     });
     writeJsonAtomic(stateFile, receipt.installation);
+    // Receipt rename commits the rollout. Cleanup errors cannot undo it.
+    discardBackups(envBackups);
     return receipt;
   } catch (applyErr) {
-    // Automatic in-adapter rollback: restore previous env files + previous engine dir + restart services + verify health.
-    let rollbackHealthy = false;
+    const failedFiles = new Set();
     let rollbackError = null;
-    try {
-      if (updatedEnv) {
-        for (const bak of envBackups) {
-          restoreEnvFile(bak);
-        }
-      } else {
-        for (const bak of envBackups) {
-          cleanupEnvBackup(bak);
-        }
+    for (const [i, backup] of envBackups.entries()) {
+      try {
+        if (i < replaced) restoreEnvFile(backup, { keepBackup: true });
+        verifyRestoredEnv(backup);
+      } catch (error) {
+        failedFiles.add(backup.envPath);
+        rollbackError ??= error;
       }
-
-      const canRestoreDir = Boolean(prevTarget && existsSync(prevTarget));
-      if (switchedSymlink && canRestoreDir) {
-        atomicSwapSymlink(prevTarget, currentLink);
-      } else if (switchedSymlink && !prevTarget) {
-        rmSync(currentLink, { force: true });
-      }
-
-      if (canRestoreDir || servicesStopped || switchedSymlink) {
-        let prevDesc = null;
-        if (canRestoreDir) {
-          try { prevDesc = parseFoundryEngineDescriptor(prevTarget); } catch {}
-        }
-        for (const inst of orderedInstances) {
-          const { previousPid } = restartService(inst, config, env);
-          await verifyServiceRuntime(inst, config, env, { previousPid });
-          if (inst.healthUrl) {
-            await pollFoundryHealth(inst.healthUrl, {
-              authToken: inst.authToken ?? config.authToken,
-              authHeader: config.authHeader,
-              timeoutMs: config.healthTimeoutMs,
-              pollIntervalMs: config.healthPollIntervalMs,
-              expectedEngineCoreDigest:
-                config.verifyImplementationDigest && inst.verifyImplementationDigest && (prevDesc?.engineCoreDigest ?? prevDesc?.implementationDigest)
-                  ? (prevDesc.engineCoreDigest ?? prevDesc.implementationDigest)
-                  : null,
-            });
-          }
-        }
-        rollbackHealthy = true;
-      }
-    } catch (rbErr) {
-      rollbackError = rbErr;
     }
+
+    // An individual file failure must not strand the current link or other services.
+    let prevDesc;
+    try {
+      if (!prevTarget) {
+        if (switchedSymlink) rmSync(currentLink, { force: true });
+        throw new Error('No previous engine release');
+      }
+      if (!existsSync(prevTarget)) throw new Error('Previous engine directory unavailable');
+      if (switchedSymlink) atomicSwapSymlink(prevTarget, currentLink);
+      if (realpathSync(currentLink) !== prevTarget) throw new Error('Previous engine link was not restored');
+      prevDesc = parseFoundryEngineDescriptor(prevTarget);
+    } catch (error) {
+      rollbackError ??= error;
+    }
+
+    for (const inst of orderedInstances) {
+      try {
+        // Never restart a service against a known bad engine or env file.
+        if (!prevDesc || failedFiles.has(inst.envFile ?? config.envFile)) {
+          if (switchedSymlink) stopService(inst, config, env);
+          continue;
+        }
+        const { previousPid } = restartService(inst, config, env);
+        await verifyServiceRuntime(inst, config, env, { previousPid });
+        if (inst.healthUrl) {
+          await pollFoundryHealth(inst.healthUrl, {
+            authToken: inst.authToken ?? config.authToken,
+            authHeader: config.authHeader,
+            timeoutMs: config.healthTimeoutMs,
+            pollIntervalMs: config.healthPollIntervalMs,
+            expectedEngineCoreDigest: config.verifyImplementationDigest && inst.verifyImplementationDigest
+              ? (prevDesc.engineCoreDigest ?? prevDesc.implementationDigest) : null,
+          });
+        }
+      } catch (error) {
+        rollbackError ??= error;
+      }
+    }
+    // Check the final pointers after restarts, before dropping the recovery copies.
+    try {
+      if (!prevTarget || realpathSync(currentLink) !== prevTarget) throw new Error('Previous engine link changed');
+      for (const backup of envBackups) verifyRestoredEnv(backup);
+    } catch (error) {
+      rollbackError ??= error;
+    }
+    const rollbackHealthy = !rollbackError;
+    if (rollbackHealthy) discardBackups(envBackups);
 
     if (!rollbackHealthy) {
       const liveDir = existsSync(currentLink) ? realpathSync(currentLink) : dest;

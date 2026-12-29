@@ -76,6 +76,15 @@ import {
 
 const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 
+function resolvedSecretRef(ref, version) {
+  return {
+    name: ref.name,
+    version: Number(version),
+    ...(ref.envVar ? { envVar: ref.envVar } : {}),
+    ...(ref.mountPath ? { mountPath: ref.mountPath } : {}),
+  };
+}
+
 export class PgFleetRegistry {
   constructor(databaseUrl, options = {}) {
     if (typeof databaseUrl !== 'string' || !/^postgres(?:ql)?:\/\//i.test(databaseUrl)) {
@@ -487,12 +496,21 @@ export class PgFleetRegistry {
     }
   }
 
-  async _withTx(fn) {
+  async _withTx(fn, lease) {
     const client = await this.pool.connect();
     const emittedEvents = [];
     try {
       await client.query('BEGIN');
+      lease?.check();
       const result = await fn(client, emittedEvents);
+      // Serialize only the commit with takeover. A stalled writer must roll back
+      // its edits and buffered events even if it once held a valid lease.
+      if (lease) {
+        const { rows } = await client.query(
+          `SELECT holder_id, expires_at_ms FROM ${this._t('fleet_hub_leases')} WHERE lease_key='reconciler' FOR UPDATE`,
+        );
+        lease.assertCurrent(rows[0]);
+      }
       await client.query('COMMIT');
       if (this.onEvent) {
         for (const ev of emittedEvents) {
@@ -543,7 +561,7 @@ export class PgFleetRegistry {
 
   // --- Multi-Hub Leader Election Lease ---
 
-  async acquireReconcilerLease(hubId, leaseTtlMs, nowMs) {
+  async acquireReconcilerLease(hubId, leaseTtlMs, nowMs, previousHolder = hubId) {
     return this._withTx(async (client) => {
       const res = await client.query(
         `INSERT INTO ${this._t('fleet_hub_leases')} (lease_key, holder_id, expires_at_ms, updated_at)
@@ -552,13 +570,24 @@ export class PgFleetRegistry {
            holder_id = EXCLUDED.holder_id,
            expires_at_ms = EXCLUDED.expires_at_ms,
            updated_at = NOW()
-         WHERE ${this._t('fleet_hub_leases')}.holder_id = $1
+         WHERE ${this._t('fleet_hub_leases')}.holder_id = $4
             OR ${this._t('fleet_hub_leases')}.expires_at_ms <= $3
          RETURNING holder_id`,
-        [hubId, nowMs + leaseTtlMs, nowMs],
+        [hubId, nowMs + leaseTtlMs, nowMs, previousHolder],
       );
       return res.rowCount === 1;
     });
+  }
+
+  async renewReconcilerLease(lease, nowMs, until) {
+    return this._withTx(async client => {
+      const res = await client.query(
+        `UPDATE ${this._t('fleet_hub_leases')} SET expires_at_ms=$1, updated_at=NOW()
+         WHERE lease_key='reconciler' AND holder_id=$2 AND expires_at_ms>$3`,
+        [until, lease.holder, nowMs],
+      );
+      return res.rowCount === 1;
+    }, lease);
   }
 
   async releaseReconcilerLease(hubId) {
@@ -1175,7 +1204,7 @@ export class PgFleetRegistry {
     return this._formatChangeRequestSync(row, approvals);
   }
 
-  async createChangeRequest(input) {
+  async createChangeRequest(input, lease) {
     const installationId = requireId(input.installationId, 'installationId');
     const planDigest = optionalDigest(input.planDigest, 'planDigest');
     const archiveDigest = input.archiveDigest ? requireDigest(input.archiveDigest) : (planDigest ?? requireDigest(input.archiveDigest));
@@ -1215,7 +1244,7 @@ export class PgFleetRegistry {
         { id, archiveDigest, ...(planDigest ? { planDigest } : {}), requestedBy, minApprovals },
         requestedBy,
       );
-    });
+    }, lease);
     return this.getChangeRequest(id);
   }
 
@@ -1454,12 +1483,7 @@ export class PgFleetRegistry {
         resolvedRefs.push({ ...ref, version: targetVersion });
         continue;
       }
-      resolvedRefs.push({
-        name: ref.name,
-        version: Number(verRow.version),
-        ...(ref.envVar ? { envVar: ref.envVar } : {}),
-        ...(ref.mountPath ? { mountPath: ref.mountPath } : {}),
-      });
+      resolvedRefs.push(resolvedSecretRef(ref, verRow.version));
       secretDigests[ref.name] = verRow.plaintext_sha256;
     }
     return { resolvedRefs, secretDigests };
@@ -1756,7 +1780,7 @@ export class PgFleetRegistry {
     now = this.nowFn(),
     bypassWindow = false,
     bypassApproval = false,
-  } = {}) {
+  } = {}, lease) {
     requireId(installationId, 'installationId');
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new Error('Entity payload must be a JSON object');
@@ -1887,7 +1911,7 @@ export class PgFleetRegistry {
         effectiveConfigDigest,
         autoTrackChannel,
       }, actor);
-    });
+    }, lease);
     return this.getEntity(installationId, entityId);
   }
 
@@ -2296,7 +2320,7 @@ export class PgFleetRegistry {
     return this.statusOne(installationId);
   }
 
-  async setDesired(input) {
+  async setDesired(input, lease) {
     const installationId = requireId(input.installationId, 'installationId');
     if (typeof input.desiredSolutionVersion !== 'string' || !input.desiredSolutionVersion.trim()) {
       throw new Error('Invalid desiredSolutionVersion');
@@ -2327,7 +2351,7 @@ export class PgFleetRegistry {
         desiredArchiveDigest,
         ...(expectedCandidateDigest ? { expected_candidate_digest: expectedCandidateDigest } : {}),
       }, input.actor ?? 'operator');
-    });
+    }, lease);
     return this.statusOne(installationId);
   }
 
@@ -3717,7 +3741,7 @@ export class PgFleetRegistry {
     return res.rows.map(r => this._formatWaveSync(r, targetsByWave.get(r.id) ?? []));
   }
 
-  async haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false, actor = 'operator' } = {}) {
+  async haltWave(waveId, reason, { restoreDesired = true, includeCompleted = false, actor = 'operator' } = {}, lease) {
     if (typeof reason !== 'string' || !reason.trim()) throw new Error('haltWave requires a non-empty reason');
     await this._withTx(async (client, events) => {
       const waveRow = (await client.query(`SELECT * FROM ${this._t('fleet_waves')} WHERE id=$1 FOR UPDATE`, [waveId])).rows[0];
@@ -3738,7 +3762,7 @@ export class PgFleetRegistry {
         { id: waveId, reason: reason.trim(), restoreDesired: Boolean(restoreDesired), restoredTargets },
         actor,
       );
-    });
+    }, lease);
     return this.getWave(waveId);
   }
 
@@ -3960,7 +3984,7 @@ export class PgFleetRegistry {
     };
   }
 
-  async tickWave(waveId, { now = new Date(), prometheusMetrics = null } = {}) {
+  async tickWave(waveId, { now = new Date(), prometheusMetrics = null } = {}, lease) {
     const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
     const nowMs = nowDate.getTime();
     if (Number.isNaN(nowMs)) throw new Error(`Invalid tickWave timestamp: ${now}`);
@@ -4235,7 +4259,7 @@ export class PgFleetRegistry {
       } else if (anySoaking) {
         await client.query(`UPDATE ${this._t('fleet_waves')} SET state='soaking', updated_at=NOW() WHERE id=$1`, [waveId]);
       }
-    });
+    }, lease);
     return this.getWave(waveId);
   }
 
@@ -4294,7 +4318,7 @@ export class PgFleetRegistry {
     return { id, deleted: true };
   }
 
-  async promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', actor = undefined, autoRule } = {}) {
+  async promoteReleaseChannel(archiveDigest, toChannel, { reason = 'operator_promotion', actor = undefined, autoRule } = {}, lease) {
     requireDigest(archiveDigest);
     const target = requireChannel(toChannel);
     const effectiveActor = actor ?? (autoRule ? 'reconciler' : 'operator');
@@ -4347,7 +4371,7 @@ export class PgFleetRegistry {
         evidence,
         reason,
       }, effectiveActor);
-    });
+    }, lease);
     return this.getRelease(archiveDigest);
   }
 
@@ -4368,17 +4392,17 @@ export class PgFleetRegistry {
     return null;
   }
 
-  async recordStaleObservation(installationId, ageSeconds, timeoutSeconds) {
+  async recordStaleObservation(installationId, ageSeconds, timeoutSeconds, lease) {
     return this._withTx(async (client, events) => {
       const res = await client.query(`SELECT stale_notified_at FROM ${this._t('fleet_installations')} WHERE installation_id=$1 FOR UPDATE`, [installationId]);
       if (!res.rows[0] || res.rows[0].stale_notified_at) return false;
       await client.query(`UPDATE ${this._t('fleet_installations')} SET stale_notified_at=NOW() WHERE installation_id=$1`, [installationId]);
       await this._emitEvent(client, events, installationId, 'spoke_stale', { ageSeconds, timeoutSeconds }, 'reconciler');
       return true;
-    });
+    }, lease);
   }
 
-  async expirePendingChangeRequests(nowDate = new Date()) {
+  async expirePendingChangeRequests(nowDate = new Date(), lease) {
     const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.parse(nowDate);
     return this._withTx(async (client, events) => {
       const res = await client.query(
@@ -4393,7 +4417,7 @@ export class PgFleetRegistry {
         }
       }
       return expired;
-    });
+    }, lease);
   }
 
   // --- Status & Audit Views (Batched Lateral Join, Zero N+1 Loops) ---
@@ -4528,6 +4552,55 @@ export class PgFleetRegistry {
     return this._formatInstallationStatusRow(inst, latest, recalls, desiredRelMeta, actualRelMeta, entities);
   }
 
+  // Only look up references from the filtered installations. Bound both the
+  // payload size and the number of queries in flight, even for very large fleets.
+  async _statusEntityDetails(installations) {
+    const details = new Map();
+    const batch = [];
+    const flush = async () => {
+      const { rows } = await this.pool.query(
+        `SELECT r.idx, s.current_version, v.version, v.plaintext_sha256
+         FROM jsonb_to_recordset($1::jsonb) AS r(idx int, installation text, entity text, name text, version int)
+         LEFT JOIN ${this._t('fleet_secrets')} s
+           ON s.installation_id=r.installation AND s.entity_id=r.entity AND s.secret_name=r.name
+           AND s.deleted_at IS NULL
+         LEFT JOIN ${this._t('fleet_secret_versions')} v
+           ON v.installation_id=s.installation_id AND v.entity_id=s.entity_id AND v.secret_name=s.secret_name
+           AND v.version=COALESCE(r.version, s.current_version)
+         ORDER BY r.idx`,
+        [JSON.stringify(batch.map(({ entity, ref }, idx) => ({
+          idx, installation: entity.installation_id, entity: entity.entity_id, name: ref.name, version: ref.version,
+        })))],
+      );
+      // Preserve input order (including repeated names) and the same fallback
+      // for deleted secrets or missing versions as the single-installation read.
+      for (const row of rows) {
+        const { entity, ref } = batch[row.idx];
+        const { resolvedRefs, secretDigests } = details.get(entity);
+        if (row.current_version == null) resolvedRefs.push({ ...ref });
+        else if (row.version == null) resolvedRefs.push({ ...ref, version: ref.version ?? row.current_version });
+        else {
+          resolvedRefs.push(resolvedSecretRef(ref, row.version));
+          secretDigests[ref.name] = row.plaintext_sha256;
+        }
+      }
+      batch.length = 0;
+    };
+    for (const entities of installations) {
+      for (const entity of entities) {
+        const refs = parseMaybeJson(entity.secret_refs_json, []);
+        if (!Array.isArray(refs) || !refs.length) continue;
+        details.set(entity, { resolvedRefs: [], secretDigests: {} });
+        for (const ref of refs) {
+          batch.push({ entity, ref });
+          if (batch.length === 4096) await flush();
+        }
+      }
+    }
+    if (batch.length) await flush();
+    return details;
+  }
+
   async status(filter = {}) {
     const clauses = [];
     const params = [];
@@ -4574,7 +4647,12 @@ export class PgFleetRegistry {
         params,
       ),
     ]);
-    return Promise.all(res.rows.map(async row => {
+    const groups = res.rows.map(row => {
+      const raw = parseMaybeJson(row.entities_json, []);
+      return Array.isArray(raw) ? raw : [];
+    });
+    const details = await this._statusEntityDetails(groups);
+    return res.rows.map((row, index) => {
       const latest = row.latest_report_id
         ? {
           actual_json: row.latest_actual_json,
@@ -4600,10 +4678,9 @@ export class PgFleetRegistry {
           signature_json: row.actual_signature_json,
         })
         : null;
-      const rawEntities = parseMaybeJson(row.entities_json, []);
-      const entities = await this._formatEntityRows(Array.isArray(rawEntities) ? rawEntities : [], this.pool);
+      const entities = groups[index].map(entity => this._formatEntityRowSync(entity, details.get(entity)));
       return this._formatInstallationStatusRow(row, latest, recalls, desiredMeta, actualMeta, entities);
-    }));
+    });
   }
 
   async history(installationId) {

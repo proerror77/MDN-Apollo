@@ -162,7 +162,7 @@ async function startMockFoundryGateway(stateRef) {
       res.writeHead(stateRef.dataHealthStatusCode ?? 200, {
         'content-type': 'application/json; charset=utf-8',
       });
-      res.end(JSON.stringify({ items: stateRef.checks }));
+      res.end(JSON.stringify(stateRef.page ? await stateRef.page(parsedBody) : { items: stateRef.checks }));
       return;
     }
 
@@ -1395,3 +1395,95 @@ test(
     }
   },
 );
+
+test('Foundry probes require complete authorized data health pages, including the 201st check', async t => {
+  const now = () => new Date('2026-12-29T03:00:00Z');
+  const rows = makeFreshChecks('MDNCompany', 401, now().toISOString());
+  const state = { health: { status: 'ok', backend: 'postgres' }, expectedToken: 'test-token' };
+  const mock = await startMockFoundryGateway(state);
+  t.after(() => closeServer(mock.server));
+  const run = (overrides = {}, timeoutMs = 5000) => runFoundryDomainProbe({
+    name: 'paged', url: mock.baseUrl, bearerToken: state.expectedToken, timeoutMs,
+    dataHealthChecks: { enabled: true, ontology: 'MDNCompany', maxStalenessMs: 60_000, ...overrides },
+  }, {}, { now });
+
+  let count = 201;
+  state.page = ({ cursor }) => {
+    const start = Number(cursor ?? 0);
+    return { items: rows.slice(start, Math.min(start + 200, count)), cursor: start + 200 < count ? String(start + 200) : null };
+  };
+  rows[200].lastStatus = 'critical';
+  const critical = await run();
+  assert.equal(critical.failureCode, 'data_health_unhealthy');
+  assert.deepEqual(critical.dataHealthCounts, { total: 201, healthy: 200, warning: 0, critical: 1, error: 0 });
+  assert.deepEqual(mock.requests.slice(1).map(r => r.body), [
+    { enabled: true, limit: 200 },
+    { enabled: true, limit: 200, cursor: '200' },
+  ]);
+  rows[200].lastStatus = 'warning';
+  assert.equal((await run()).failureCode, 'data_health_unhealthy');
+  assert.equal((await run({ allowWarning: true })).ok, true);
+  rows[200].lastStatus = 'healthy';
+  rows[200].lastEvaluatedAt = '2026-12-29T02:58:00Z';
+  assert.equal((await run()).failureCode, 'data_health_stale');
+  rows[200].lastEvaluatedAt = now().toISOString();
+  for (count of [200, 400, 401]) {
+    const result = await run({ expectCount: count });
+    assert.equal(result.ok, true);
+    assert.equal(result.dataHealthCounts.total, count);
+  }
+  assert.equal((await run({ expectCount: 400 })).failureCode, 'data_health_count_mismatch');
+
+  const full = rows.slice(0, 200);
+  state.page = () => ({ items: full });
+  assert.equal((await run({ expectCount: 200 })).failureCode, 'data_health_incomplete');
+  state.page = () => rows.slice(0, 15);
+  assert.equal((await run({ expectCount: 15 })).ok, true);
+  for (const bad of [
+    { items: [rows[200]], cursor: 'again' },
+    { items: [rows[0]], cursor: null },
+    { items: [rows[200]] },
+    { items: [rows[200]], cursor: '' },
+    { items: [null], cursor: null },
+    { items: [], cursor: null },
+    { items: rows, cursor: null },
+  ]) {
+    state.page = ({ cursor }) => cursor ? bad : { items: full, cursor: 'again' };
+    assert.equal((await run()).ok, false);
+  }
+  state.page = async ({ cursor }) => {
+    if (!cursor) return { items: full, cursor: 'last' };
+    await new Promise(resolve => setTimeout(resolve, 250));
+    return { items: [rows[200]], cursor: null };
+  };
+  assert.equal((await run({}, 100)).ok, false);
+});
+
+test('Foundry probe checks freshness when the final page arrives', async t => {
+  const start = Date.parse('2026-12-29T03:00:00Z');
+  let clock = start;
+  const rows = makeFreshChecks('MDNCompany', 201, new Date(start).toISOString(), {
+    0: { lastEvaluatedAt: new Date(start - 600).toISOString() },
+  });
+  const mock = await startMockFoundryGateway({
+    health: { status: 'ok', backend: 'postgres' },
+    page({ cursor }) {
+      clock += 400;
+      return cursor ? { items: rows.slice(200), cursor: null } : { items: rows.slice(0, 200), cursor: 'last' };
+    },
+  });
+  t.after(() => closeServer(mock.server));
+  const run = maxStalenessMs => runFoundryDomainProbe({
+    name: 'freshness', url: mock.baseUrl, bearerToken: 'test-token',
+    dataHealthChecks: { enabled: true, maxStalenessMs },
+  }, {}, { now: () => new Date(clock) });
+
+  const stale = await run(1000);
+  assert.equal(stale.failureCode, 'data_health_stale');
+  assert.equal(stale.maxStalenessObservedMs, 1400);
+  assert.match(stale.error, /MDNCompanyHealthCheck1:stale_1400ms/);
+  clock = start;
+  const observed = await run();
+  assert.equal(observed.ok, true);
+  assert.equal(observed.maxStalenessObservedMs, 1400);
+});
