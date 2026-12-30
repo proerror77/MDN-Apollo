@@ -50,6 +50,8 @@ pub struct CommandProbeConfig {
 #[serde(rename_all = "camelCase")]
 pub struct HealthProbesConfig {
     #[serde(default)]
+    pub foundry: Vec<Value>,
+    #[serde(default)]
     pub http: Vec<HttpProbeConfig>,
     #[serde(default)]
     pub commands: Vec<CommandProbeConfig>,
@@ -611,6 +613,7 @@ pub async fn run_configured_probes(
     } else {
         let url = config.health_url.as_ref()?;
         HealthProbesConfig {
+            foundry: Vec::new(),
             http: vec![HttpProbeConfig {
                 name: Some("default".to_string()),
                 url: url.clone(),
@@ -624,7 +627,10 @@ pub async fn run_configured_probes(
         }
     };
 
-    if effective_cfg.http.is_empty() && effective_cfg.commands.is_empty() {
+    if effective_cfg.foundry.is_empty()
+        && effective_cfg.http.is_empty()
+        && effective_cfg.commands.is_empty()
+    {
         return None;
     }
 
@@ -634,6 +640,29 @@ pub async fn run_configured_probes(
     let mut probe_total: usize = 0;
     let mut probe_failures: usize = 0;
     let mut health_metrics_fallback_map = Map::new();
+
+    for (i, f) in effective_cfg.foundry.iter().enumerate() {
+        let name = f
+            .as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("foundry_{i}"));
+        probe_total += 1;
+        probe_failures += 1;
+        checks.insert(
+            name.clone(),
+            json!({
+                "ok": false,
+                "kind": "foundry",
+                "failureCode": "unsupported_probe_kind",
+                "error": "healthProbes.foundry requires the Node apollo-spoke runtime (unsupported in spoke-rs)",
+            }),
+        );
+        failures.push(format!("{name}:unsupported_foundry_probe_in_spoke_rs"));
+    }
 
     for (i, p) in effective_cfg.http.iter().enumerate() {
         let name = p.name.clone().unwrap_or_else(|| format!("http_{i}"));
