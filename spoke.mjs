@@ -1277,18 +1277,33 @@ function extractReceiptEngineCoreDigest(obj) {
 
 function extractReceiptCandidateBundleDigest(obj) {
   if (!isPlainObject(obj)) return null;
-  return nonEmptyString(
+  const target = isPlainObject(obj.installation) ? obj.installation : obj;
+  const explicit = nonEmptyString(
     obj.active_candidate_digest
       ?? obj.activeCandidateDigest
-      ?? obj.alignment?.bundleDigest
-      ?? obj.workshop?.bundleDigest
       ?? obj.evolve_provenance?.candidate_digest
-      ?? obj.installation?.active_candidate_digest
-      ?? obj.installation?.activeCandidateDigest
-      ?? obj.installation?.alignment?.bundleDigest
-      ?? obj.installation?.workshop?.bundleDigest
-      ?? obj.installation?.evolve_provenance?.candidate_digest,
+      ?? target.active_candidate_digest
+      ?? target.activeCandidateDigest
+      ?? target.evolve_provenance?.candidate_digest,
   );
+  if (explicit) return explicit;
+  const workshop = isPlainObject(target.workshop)
+    ? target.workshop
+    : (isPlainObject(obj.workshop) ? obj.workshop : null);
+  if (!workshop) return null;
+  const activeRel = nonEmptyString(
+    target.release
+      ?? target.ontologyRelease
+      ?? target.resident?.release
+      ?? obj.release
+      ?? obj.ontologyRelease
+      ?? obj.resident?.release,
+  );
+  const workshopRel = nonEmptyString(workshop.release);
+  if (activeRel && (!workshopRel || workshopRel !== activeRel)) {
+    return null;
+  }
+  return nonEmptyString(workshop.bundleDigest);
 }
 
 function resolveRolloutManagedFoundryDomains(config, primaryOntology = null) {

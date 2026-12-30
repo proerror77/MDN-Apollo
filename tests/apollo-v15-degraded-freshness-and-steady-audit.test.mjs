@@ -1232,6 +1232,49 @@ test('[P1 Review Regressions] preferReceiptBindings handles live startup without
   assert.equal(startupProbes.ok, true, JSON.stringify(startupProbes));
   assert.equal(startupProbes.healthStatus, 'healthy');
 
+  // --- Regression 1A-bis: Exact live-host aligned split receipt shape ---
+  // spoke-receipt.json has `release: coV1.rel`, `resident: { release: coV1.rel, runtimeId: coV1.impl }`,
+  // `alignment: { bundleDigest: DRAFT_ALIGN }` (draft lineage bundle NEVER served by /health?strict=1),
+  // `workshop: { version: '0.8.4', release: coV0.rel, bundleDigest: coV0.cand }` (`coV0.rel !== coV1.rel`),
+  // NO `domains`, and NO `active_candidate_digest`, while spoke-config.json pins `expectActiveCandidateDigest: coV1.cand`.
+  const draftAlignBundle = sha('draft-alignment-lineage-bundle-never-served');
+  const liveSplitReceiptFile = join(workDir, 'live-split-receipt.json');
+  writeFileSync(
+    liveSplitReceiptFile,
+    JSON.stringify({
+      solution: 'mdn-company-workshop',
+      solutionVersion: '0.10.8',
+      digest: sha('startup-split-v1'),
+      release: coV1.rel,
+      definitionDigest: coV1.def,
+      runtimeId: coV1.impl,
+      resident: { version: '0.10.8', release: coV1.rel, definitionDigest: coV1.def, runtimeId: coV1.impl },
+      alignment: {
+        owner: 'sonic',
+        version: '0.10.8',
+        ontology: 'MDNCompany',
+        runtimeId: coV1.impl,
+        ontologyRelease: coV1.rel,
+        originalRelease: coV0.rel,
+        definitionDigest: coV1.def,
+        bundleDigest: draftAlignBundle,
+        originalBundleDigest: coV0.cand,
+      },
+      workshop: { id: 'b61bd48b-f2b8-4ed1-a605-63e06f70aa4c', version: '0.8.4', release: coV0.rel, bundleDigest: coV0.cand },
+      foundry: { version: '0.20.2+git.90aaa7a', engineDigest: engineCore },
+    }),
+    { mode: 0o600 },
+  );
+  const splitStartupState = readLocalState({ ...liveStartupCfg, receiptFile: liveSplitReceiptFile });
+  assert.equal(splitStartupState.ontologyRelease, coV1.rel);
+  assert.equal(splitStartupState.implementationDigest, coV1.impl);
+  // MUST be null (ignoring both draft alignment.bundleDigest and mismatched workshop.bundleDigest)!
+  assert.equal(splitStartupState.foundryCandidateDigest, null);
+  const splitStartupProbes = await runConfiguredProbes(liveStartupCfg, splitStartupState);
+  assert.equal(splitStartupProbes.ok, true, JSON.stringify(splitStartupProbes));
+  assert.equal(splitStartupProbes.healthStatus, 'healthy');
+  assert.equal(splitStartupProbes.checks.MDNCompany.activeCandidateDigest, coV1.cand);
+
   // --- Regression 1B: Post-engine-promotion (spoke-receipt.json has domains.{MDNCompany: V1, PersonalLife: V1},
   //     spoke-config.json still has older static V0 pins!), followed by REAL mdn-company-rollout.mjs upgrade (online, rollback, & offline)! ---
   hub = createApolloHubServer({
@@ -1317,10 +1360,10 @@ test('[P1 Review Regressions] preferReceiptBindings handles live startup without
   const adapterCtxFile = join(workDir, 'real-adapter-ctx.json');
   writeFileSync(
     adapterCtxFile,
-    JSON.stringify({ v1: pkgV1.digest, v2: pkgV2.digest, v3: pkgV3BadProbe.digest, coV1, coV2, coV3 }),
+    JSON.stringify({ v1: pkgV1.digest, v2: pkgV2.digest, v3: pkgV3BadProbe.digest, coV1, coV2, coV3, draftAlignBundle }),
   );
-  // Emits the EXACT `adapters/foundry/mdn-company-rollout.mjs:759-763` receipt shape (NO installation.domains,
-  // nested resident.runtimeId, nested workshop.bundleDigest)!
+  // Emits the EXACT aligned `adapters/foundry/mdn-company-rollout.mjs` receipt shape (NO installation.domains,
+  // nested resident.runtimeId, draft `alignment.bundleDigest` from superseded parent, AND activated `workshop.bundleDigest` matching `release`)!
   writeFileSync(
     realRolloutAdapter,
     `#!/usr/bin/env node
@@ -1347,6 +1390,7 @@ console.log(JSON.stringify({
     definitionDigest: p.def,
     anchorInstallationId: 'b61bd48b-f2b8-4ed1-a605-63e06f70aa4c',
     resident: { version: solVer, release: p.rel, definitionDigest: p.def, runtimeId: p.impl },
+    alignment: { ontology: 'MDNCompany', ontologyRelease: p.rel, definitionDigest: p.def, runtimeId: p.impl, bundleDigest: ctx.draftAlignBundle },
     workshop: { id: 'b61bd48b-f2b8-4ed1-a605-63e06f70aa4c', version: solVer, release: p.rel, bundleDigest: p.cand },
   },
 }));
