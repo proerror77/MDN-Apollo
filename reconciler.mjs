@@ -172,11 +172,17 @@ export class ApolloReconciler {
       staleInstallations: [],
       expiredChangeRequests: [],
       advancedWaves: [],
-      prometheusFailures: failures,
+      prometheusFailures: [],
+      planningFailures: [],
       autoPromotedReleases: [],
       blockedPromotions: [],
       autoPlannedUpgrades: [],
       autoCreatedChangeRequests: [],
+    };
+    const recordFailure = (entries, context, error) => {
+      const failure = { ...context, ...failureDetails(error) };
+      entries.push(failure);
+      failures.push(failure);
     };
 
     // 1. Stale Spoke Detection
@@ -223,7 +229,7 @@ export class ApolloReconciler {
           );
         } catch (error) {
           prometheusMetrics = error.partialMetrics ?? null;
-          summary.prometheusFailures.push({ waveId: wave.id, ...failureDetails(error) });
+          recordFailure(summary.prometheusFailures, { waveId: wave.id }, error);
         }
       }
       const next = await this.registry.tickWave(wave.id, { now: nowDate, prometheusMetrics }, fence());
@@ -331,8 +337,15 @@ export class ApolloReconciler {
               channel: subscribedChannel,
             });
           } catch (error) {
+            if (error instanceof LeaseLost) throw error;
+            fence();
             if (error instanceof TargetUnavailable || planningRefusals.has(error?.code)) continue;
-            throw error;
+            // Feasibility is unknown. Leave this target unchanged and plan the next one.
+            recordFailure(summary.planningFailures, {
+              installationId: inst.installationId,
+              ...(entity ? { entityId: entity.entityId } : {}),
+            }, error);
+            return;
           }
           // Verify runtime compatibility (foundry/agents/node/postgres/apollo) across the solved plan.
           const plannedVersions = new Map();

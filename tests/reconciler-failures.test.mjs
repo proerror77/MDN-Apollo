@@ -176,7 +176,74 @@ for (const backend of ['sqlite', 'postgres']) {
     assert.equal((await registry.tickWave(wave.id, { now })).state, 'halted');
   });
 
-  test(backend + ': planning retries a conflict but fails the tick on storage and solver errors', options, async t => {
+  test(backend + ': planning failures leave the first installation unchanged and upgrade the second', options, async t => {
+    const { registry, reconciler, logs, metrics } = await startHub(t, backend);
+    await seed(registry, true);
+    await registry.registerInstallation({
+      ...site, installationId: 'second', desiredSolution: old.solution, desiredSolutionVersion: old.solutionVersion,
+      desiredArchiveDigest: old.archiveDigest, autoTrackChannel: true,
+    });
+    const latest = { ...old, solutionVersion: '3.0.0', archiveDigest: 'c'.repeat(64) };
+    await registry.registerRelease(latest);
+    const solve = registry.solvePlan.bind(registry);
+    const attempts = [];
+    registry.solvePlan = (id, input) => {
+      attempts.push([id, input.targetDigest]);
+      if (id === site.installationId) throw Object.assign(new Error('budget exhausted'), { code: 'SOLVER_STEP_LIMIT' });
+      return solve(id, input);
+    };
+    const tick = await reconciler.reconcileTick();
+    assert.deepEqual(attempts, [[site.installationId, latest.archiveDigest], ['second', latest.archiveDigest]]);
+    assert.deepEqual(tick.planningFailures, [
+      { installationId: site.installationId, errorName: 'Error', message: 'budget exhausted' },
+    ]);
+    assert.deepEqual(tick.prometheusFailures, []);
+    assert.equal((await registry.statusOne(site.installationId)).desired.archiveDigest, old.archiveDigest);
+    assert.equal((await registry.statusOne('second')).desired.archiveDigest, latest.archiveDigest);
+    assert.equal(tick.autoPlannedUpgrades[0].installationId, 'second');
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].installationId, site.installationId);
+    const counters = await metrics();
+    assert.equal(counters['apollo_reconciler_ticks_total{outcome="error"}'], '1');
+    assert.equal(counters['apollo_reconciler_ticks_total{outcome="ok"}'], '0');
+    assert.equal(counters.apollo_reconciler_last_success_timestamp_seconds, '0');
+    registry.solvePlan = solve;
+    registry.setDesired = () => { throw new Error('write failed'); };
+    await assert.rejects(reconciler.reconcileTick(), /write failed/);
+    await registry.registerInstallation({
+      ...site, desiredSolution: old.solution, desiredSolutionVersion: old.solutionVersion,
+      desiredArchiveDigest: old.archiveDigest, autoTrackChannel: true, requireApproval: true,
+    });
+    registry.createChangeRequest = () => { throw new Error('approval write failed'); };
+    await assert.rejects(reconciler.reconcileTick(), /approval write failed/);
+  });
+
+  test(backend + ': planning failures identify each failed entity and count once per tick', options, async t => {
+    const { registry, reconciler, logs, metrics } = await startHub(t, backend);
+    await seed(registry, false);
+    for (const entityId of ['a', 'b', 'c']) {
+      await registry.upsertEntity(site.installationId, {
+        entityId, product: old.solution, desiredVersion: old.solutionVersion, autoTrackChannel: true,
+      });
+    }
+    const solve = registry.solvePlan.bind(registry);
+    let attempts = 0;
+    registry.solvePlan = (...args) => {
+      if (++attempts < 3) throw new Error('password=private');
+      return solve(...args);
+    };
+    const tick = await reconciler.reconcileTick();
+    assert.deepEqual(tick.planningFailures.map(f => f.entityId), ['a', 'b']);
+    assert.deepEqual(tick.autoPlannedUpgrades.map(u => u.entityId), ['c']);
+    assert.deepEqual(logs.map(l => [l.installationId, l.entityId, l.consecutiveFailures]),
+      [[site.installationId, 'a', 1], [site.installationId, 'b', 1]]);
+    assert.doesNotMatch(JSON.stringify([tick, logs]), /private/);
+    assert.equal((await metrics())['apollo_reconciler_ticks_total{outcome="error"}'], '1');
+    registry.upsertEntity = () => { throw new Error('entity write failed'); };
+    await assert.rejects(reconciler.reconcileTick(), /entity write failed/);
+  });
+
+  test(backend + ': planning retries a conflict but reports storage and solver errors', options, async t => {
     const { registry, reconciler, logs, metrics } = await startHub(t, backend);
     const report = await seed(registry, true);
     await report(old);
@@ -188,16 +255,17 @@ for (const backend of ['sqlite', 'postgres']) {
       if (input.targetDigest === broken.archiveDigest) throw failure;
       return solve(id, input);
     };
-    await assert.rejects(reconciler.reconcileTick(), failure);
+    const partial = await reconciler.reconcileTick();
+    assert.deepEqual(partial.planningFailures, [
+      { installationId: site.installationId, errorName: 'Error', message: '[redacted]' },
+    ]);
     assert.equal((await registry.statusOne(site.installationId)).desired.archiveDigest, old.archiveDigest);
     assert.doesNotMatch(JSON.stringify(logs), /db\.example|bob|private/);
     assert.equal((await metrics())['apollo_reconciler_ticks_total{outcome="error"}'], '1');
-    registry.solvePlan = () => { throw Object.assign(new Error('budget exhausted'), { code: 'SOLVER_STEP_LIMIT' }); };
-    await assert.rejects(reconciler.reconcileTick(), { code: 'SOLVER_STEP_LIMIT' });
     registry.solvePlan = () => { throw new Error('unexpected solver error'); };
-    await assert.rejects(reconciler.reconcileTick(), /unexpected solver error/);
-    assert.equal(logs.length, 3);
-    assert.equal((await metrics()).apollo_reconciler_consecutive_failures, '3');
+    assert.equal((await reconciler.reconcileTick()).planningFailures[0].message, 'unexpected solver error');
+    assert.equal(logs.length, 2);
+    assert.equal((await metrics()).apollo_reconciler_consecutive_failures, '2');
     const cycle = { ...old, solutionVersion: '3.1.0', archiveDigest: 'e'.repeat(64), dependencies: { example: '*' } };
     const blocked = { ...old, solutionVersion: '3.2.0', archiveDigest: 'f'.repeat(64), migration: { minFromVersion: '3.1.5' } };
     await registry.registerRelease(cycle);
@@ -219,7 +287,7 @@ for (const backend of ['sqlite', 'postgres']) {
       return solve(id, input);
     };
     assert.deepEqual((await reconciler.reconcileTick()).autoPlannedUpgrades, []);
-    assert.equal(logs.length, 3);
+    assert.equal(logs.length, 2);
   });
 
   test(backend + ': missing Prometheus data holds pending and healthy waves until every query recovers', options, async t => {

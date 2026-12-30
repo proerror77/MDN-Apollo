@@ -118,6 +118,11 @@ A failed or empty PromQL query adds a `prometheusFailures` entry with the wave I
 Other waves can still run. The affected wave requires all configured query results to launch or complete a batch.
 The Hub keeps valid results from the other queries. Recalls, unhealthy targets and observed breaches can still halt the wave.
 
+An unexpected `solvePlan` error leaves that installation or entity unchanged. The Hub skips its remaining candidates and continues with other targets.
+The tick summary records `planningFailures` with `installationId`, optional `entityId`, `errorName` and a sanitized `message`.
+Each failure produces one log line. The tick counts as one error even if other targets upgrade successfully.
+Lease loss and write failures still stop the tick.
+
 ---
 
 ## 6. Air-Gapped Offline Bundle (`mdn-apollo-airgap-v1`)
