@@ -12,10 +12,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseEnv } from 'node:util';
 
 import { isAllowedCompanyRuntimeFilePath } from '../adapters/foundry/mdn-company-rollout.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
@@ -115,21 +114,6 @@ async function startMockFoundryGateway(stateRef) {
   });
   const port = await listenEphemeral(server);
   return { server, baseUrl: `http://127.0.0.1:${port}` };
-}
-
-function resolveSilentTestPgUrl() {
-  if (process.env.APOLLO_TEST_DATABASE_URL) return process.env.APOLLO_TEST_DATABASE_URL;
-  if (process.env.APOLLO_TEST_PG_URL) return process.env.APOLLO_TEST_PG_URL;
-  const companyEnvPath = join(homedir(), '.mdn-company', 'env');
-  if (existsSync(companyEnvPath)) {
-    try {
-      const parsed = parseEnv(readFileSync(companyEnvPath, 'utf8'));
-      return parsed.FOUNDRY_DATABASE_URL || parsed.EIGOS_DATABASE_URL || parsed.DATABASE_URL || null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }
 
 test('[P0-1 / Item 3A] Foundry dataHealthChecks.allowedDegradedChecks: pinned MDNCompany freshness STALE_DATA degrades cleanly while unpinned/PersonalLife/hard/build/evaluator failures stay unhealthy', async (t) => {
@@ -1094,17 +1078,18 @@ test('[P1-3] SQLite FleetRegistry isSteadyStateUnchanged suppresses steady degra
   await runSteadyStateAuditSuite(reg, false);
 });
 
-const silentPgUrl = resolveSilentTestPgUrl();
+// This test creates and drops a schema. Only use a deliberately configured test database.
+const testPgUrl = process.env.APOLLO_TEST_DATABASE_URL || process.env.APOLLO_TEST_PG_URL;
 
 test(
   '[P1-3] PostgreSQL 17 PgFleetRegistry isSteadyStateUnchanged suppresses steady degraded/unhealthy/blocked heartbeats and audits all transitions + 1h checkpoints',
-  { skip: !silentPgUrl ? 'PostgreSQL 17 test URL not configured' : false },
+  { skip: !testPgUrl ? 'PostgreSQL 17 test URL not configured' : false },
   async () => {
     const schema = `apollo_test_w1_${process.pid}`;
     const pgMod = await import('pg');
     const Pool = pgMod.Pool ?? pgMod.default?.Pool;
-    const adminPool = new Pool({ connectionString: silentPgUrl, max: 1 });
-    const reg = new PgFleetRegistry(silentPgUrl, {
+    const adminPool = new Pool({ connectionString: testPgUrl, max: 1 });
+    const reg = new PgFleetRegistry(testPgUrl, {
       schema,
       heartbeatAuditCheckpointMs: 3_600_000,
     });

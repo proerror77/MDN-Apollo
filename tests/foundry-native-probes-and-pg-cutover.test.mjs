@@ -1555,3 +1555,79 @@ test('Foundry probe checks freshness when the final page arrives', async t => {
   assert.equal(observed.ok, true);
   assert.equal(observed.maxStalenessObservedMs, 1400);
 });
+
+test('Independent Foundry reads overlap but failures and metrics follow configuration order', async t => {
+  const release = Promise.withResolvers();
+  const first = createServer(async (_req, res) => {
+    await release.promise;
+    res.writeHead(503);
+    res.end(JSON.stringify({ metrics: { cpuPct: 11, custom: { first: 1, common: 1 } } }));
+  });
+  const firstPort = await listenEphemeral(first);
+  t.after(() => { release.resolve(); return closeServer(first); });
+  const second = await startMockFoundryGateway({
+    health: { status: 'ok', metrics: { cpuPct: 22, custom: { second: 2, common: 2 } } },
+    page() {
+      // The second domain has consumed its strict health response before the first can finish.
+      release.resolve();
+      return { items: makeFreshChecks('PersonalLife', 1, new Date().toISOString(), { 0: { lastStatus: 'critical' } }) };
+    },
+  });
+  t.after(() => closeServer(second.server));
+  const foundry = [
+    { name: 'MDNCompany', url: 'http://127.0.0.1:' + firstPort, timeoutMs: 1500 },
+    { name: 'PersonalLife', url: second.baseUrl, bearerToken: 'test-token', dataHealthChecks: { enabled: true } },
+  ];
+  const result = await runConfiguredProbes({ healthProbes: { foundry } }, {});
+  assert.equal(result.ok, false);
+  assert.equal(result.blockedReason, 'health_probe_failed: MDNCompany:HTTP_503; PersonalLife:data_health_unhealthy');
+  assert.deepEqual(Object.keys(result.checks), ['MDNCompany', 'PersonalLife']);
+  assert.equal(result.metrics.errorRate, 1);
+  assert.equal(result.metrics.cpuPct, 22);
+  assert.deepEqual(result.metrics.custom, { first: 1, second: 2, common: 2 });
+});
+
+test('Foundry reads sharing an origin stay serial, including the data health page', async t => {
+  const mock = await startMockFoundryGateway({
+    health: { status: 'ok' },
+    checks: makeFreshChecks('MDNCompany', 1, new Date().toISOString()),
+  });
+  t.after(() => closeServer(mock.server));
+  const foundry = [mock.baseUrl, mock.baseUrl + '/'].map(url => ({
+    url, bearerToken: 'test-token', dataHealthChecks: { enabled: true },
+  }));
+  const result = await runConfiguredProbes({ healthProbes: { foundry } }, {});
+  assert.equal(result.ok, true, result.blockedReason);
+  assert.deepEqual(mock.requests.map(r => r.method), ['GET', 'POST', 'GET', 'POST']);
+});
+
+test('A fast Foundry response must still be fresh when its peer completes', async t => {
+  const start = Date.parse('2026-12-29T03:00:00Z');
+  const fastRead = Promise.withResolvers();
+  const health = { status: 'ok' };
+  const checks = makeFreshChecks('MDNCompany', 1, new Date(start).toISOString());
+  const fast = await startMockFoundryGateway({ health, checks });
+  t.after(() => closeServer(fast.server));
+  let clock = start;
+  const slow = await startMockFoundryGateway({
+    health,
+    async page() {
+      await fastRead.promise;
+      clock += 1200;
+      return { items: makeFreshChecks('PersonalLife', 1, new Date(clock).toISOString()) };
+    },
+  });
+  t.after(() => { fastRead.resolve(); return closeServer(slow.server); });
+  const foundry = [fast, slow].map(mock => ({
+    url: mock.baseUrl, bearerToken: 'test-token', dataHealthChecks: { enabled: true, maxStalenessMs: 1000 },
+  }));
+  const result = await runConfiguredProbes({ healthProbes: { foundry } }, {}, () => {
+    fastRead.resolve();
+    return new Date(clock);
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.checks.foundry_0.failureCode, 'data_health_stale');
+  assert.equal(result.checks.foundry_0.maxStalenessObservedMs, 1200);
+  assert.equal(result.checks.foundry_1.ok, true);
+  assert.equal(result.lastVerifiedAt, null);
+});

@@ -2159,6 +2159,10 @@ export function isValidFoundryDegradedChecks(checks) {
 }
 
 export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
+  return readFoundryDomain(probe, state, options);
+}
+
+async function readFoundryDomain(probe, state, options, observation = {}) {
   const now = typeof options?.now === 'function' ? options.now : () => new Date();
   const startNs = process.hrtime.bigint();
   const elapsedMs = () => Math.round((Number(process.hrtime.bigint() - startNs) / 1e6) * 1000) / 1000;
@@ -2687,6 +2691,7 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       dataHealthCounts = counts;
       // An early page can expire while the remaining checks are being fetched.
       if (oldestCheck) {
+        if (hasMaxStaleness) observation.freshness = { ...oldestCheck, maxStalenessMs };
         maxStalenessObservedMs = Math.max(0, now().getTime() - oldestCheck.evalMs);
         if (hasMaxStaleness && maxStalenessObservedMs > maxStalenessMs) {
           staleDetails.push(`${oldestCheck.checkLabel}:stale_${maxStalenessObservedMs}ms`);
@@ -2773,6 +2778,16 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
   let httpTotal = 0;
   let httpFailed = 0;
   let healthMetricsFallback = null;
+  function mergeHealthMetrics(extracted) {
+    if (!extracted) return;
+    healthMetricsFallback = {
+      ...healthMetricsFallback,
+      ...extracted,
+      ...(healthMetricsFallback?.custom || extracted.custom
+        ? { custom: { ...healthMetricsFallback?.custom, ...extracted.custom } }
+        : {}),
+    };
+  }
 
   for (let i = 0; i < httpProbes.length; i++) {
     const p = httpProbes[i];
@@ -2794,16 +2809,7 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
         parsed = null;
       }
       if (parsed && isPlainObject(parsed.metrics)) {
-        const extracted = extractSafeHealthMetrics(parsed.metrics);
-        if (extracted) {
-          healthMetricsFallback = {
-            ...(healthMetricsFallback ?? {}),
-            ...extracted,
-            ...(healthMetricsFallback?.custom || extracted.custom
-              ? { custom: { ...(healthMetricsFallback?.custom ?? {}), ...(extracted.custom ?? {}) } }
-              : {}),
-          };
-        }
+        mergeHealthMetrics(extractSafeHealthMetrics(parsed.metrics));
       }
       if (!res.ok) {
         checks[name] = { ok: false, kind: 'http', statusCode: res.status, latencyMs, error: `HTTP ${res.status}` };
@@ -2866,29 +2872,50 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
     }
   }
 
-  for (let i = 0; i < foundryProbes.length; i++) {
-    const f = foundryProbes[i];
-    const name = nonEmptyString(f?.name) ?? `foundry_${i}`;
-    httpTotal += 1;
-    const result = await runFoundryDomainProbe(f, state, {
+  async function readDomain(domainIndex) {
+    const probe = foundryProbes[domainIndex];
+    const name = nonEmptyString(probe?.name) ?? `foundry_${domainIndex}`;
+    const observation = {};
+    const result = await readFoundryDomain(probe, state, {
       now,
-      domainIndex: i,
+      domainIndex,
       allowRelaxedTokenFilePermissions: Boolean(
         config.allowRelaxedTokenFilePermissions ?? probeCfg.allowRelaxedTokenFilePermissions,
       ),
-      onHealthMetrics(extracted) {
-        healthMetricsFallback = {
-          ...(healthMetricsFallback ?? {}),
-          ...extracted,
-          ...(healthMetricsFallback?.custom || extracted.custom
-            ? { custom: { ...(healthMetricsFallback?.custom ?? {}), ...(extracted.custom ?? {}) } }
-            : {}),
-        };
-      },
-    });
-    if (typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs)) {
-      httpLatenciesMs.push(result.latencyMs);
+      onHealthMetrics(metrics) { observation.metrics = metrics; },
+    }, observation);
+    return { name, result, ...observation };
+  }
+
+  // Overlap at most two distinct origins. Keep page reads and same-origin probes serial.
+  const origin = probe => typeof probe?.url === 'string' ? URL.parse(probe.url)?.origin : null;
+  const results = [];
+  for (let i = 0; i < foundryProbes.length;) {
+    const first = origin(foundryProbes[i]);
+    const next = origin(foundryProbes[i + 1]);
+    const batch = [readDomain(i++)];
+    if (first && next && first !== next) batch.push(readDomain(i++));
+    results.push(...await Promise.all(batch));
+  }
+
+  // Aggregate in configuration order, even when the second domain responded first.
+  const completedAt = results.length ? now().getTime() : null;
+  for (const { name, result, metrics, freshness } of results) {
+    // A fast domain's oldest row may expire while its peer is still reading.
+    if (result.ok && freshness) {
+      const age = Math.max(0, completedAt - freshness.evalMs);
+      result.maxStalenessObservedMs = age;
+      if (age > freshness.maxStalenessMs) {
+        result.ok = false;
+        result.failureCode = 'data_health_stale';
+        result.error = `data_health_stale: ${freshness.checkLabel}:stale_${age}ms (maxStalenessMs=${freshness.maxStalenessMs})`;
+        delete result.degraded;
+        delete result.degradedReason;
+      }
     }
+    mergeHealthMetrics(metrics);
+    httpTotal += 1;
+    if (Number.isFinite(result.latencyMs)) httpLatenciesMs.push(result.latencyMs);
     checks[name] = result;
     if (!result.ok) {
       httpFailed += 1;
