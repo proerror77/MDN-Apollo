@@ -451,7 +451,8 @@ test('[P0-1] Hub + Spoke E2E under STALE_DATA degraded health: permits apply_con
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  const fixedEvalNow = () => new Date();
+  let simulatedLagMs = 0;
+  const fixedEvalNow = () => new Date(Date.now() + simulatedLagMs);
   const spokeKey = makeEd25519();
   const pubKey = makeEd25519();
   const opToken = 'op-tok-p01-e2e-1234567890';
@@ -502,7 +503,9 @@ test('[P0-1] Hub + Spoke E2E under STALE_DATA degraded health: permits apply_con
       extraSolutionsParity: { ok: true, count: 0, driftedCount: 0, driftedOntologies: [] },
     },
     get checks() {
-      return makeFreshChecks('MDNCompany', 15, new Date().toISOString(), {
+      const evaluatedAt = fixedEvalNow().toISOString();
+      simulatedLagMs += 100; // The response arrives after the evaluation, including post-apply probes.
+      return makeFreshChecks('MDNCompany', 15, evaluatedAt, {
         0: { ...warningRule, lastStatus: 'critical', lastReasonCode: 'STALE_DATA' },
       });
     },
@@ -771,6 +774,7 @@ console.log(JSON.stringify({ target, digest, status: 'ok' }));
   const tickCfg = await reconcileOnce(spokeCfg);
   assert.equal(tickCfg.action, 'applied_config');
   assert.equal(tickCfg.postReport.health.status, 'degraded');
+  assert.ok(tickCfg.postReport.health.checks.MDNCompany.maxStalenessObservedMs >= 100);
   assert.equal(tickCfg.postReport.blockedReason, null);
 
   // Step 3: Overlay hot update MUST be permitted while healthStatus === 'degraded'

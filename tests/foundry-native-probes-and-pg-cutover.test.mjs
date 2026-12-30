@@ -1631,3 +1631,30 @@ test('A fast Foundry response must still be fresh when its peer completes', asyn
   assert.equal(result.checks.foundry_1.ok, true);
   assert.equal(result.lastVerifiedAt, null);
 });
+
+test('An evaluation that expires during metrics collection cannot renew the verified binding', async t => {
+  let clock = Date.parse('2026-12-29T03:00:00Z');
+  const mock = await startMockFoundryGateway({
+    health: { status: 'ok' },
+    checks: makeFreshChecks('MDNCompany', 1, new Date(clock).toISOString()),
+  });
+  t.after(() => closeServer(mock.server));
+  const metrics = createServer((_req, res) => {
+    clock += 1200;
+    res.end(JSON.stringify({ cpuPct: 16 }));
+  });
+  const port = await listenEphemeral(metrics);
+  t.after(() => closeServer(metrics));
+  const foundry = [{
+    url: mock.baseUrl, bearerToken: 'test-token', dataHealthChecks: { enabled: true, maxStalenessMs: 1000 },
+  }];
+  const result = await runConfiguredProbes({
+    healthProbes: { foundry }, metricsUrl: 'http://127.0.0.1:' + port,
+  }, {}, () => new Date(clock));
+  assert.equal(result.ok, false);
+  assert.equal(result.checks.foundry_0.failureCode, 'data_health_stale');
+  assert.equal(result.checks._binding, undefined);
+  assert.equal(result.lastVerifiedAt, null);
+  assert.equal(result.metrics.errorRate, 1);
+  assert.equal(result.metrics.cpuPct, 16);
+});

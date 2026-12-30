@@ -1866,6 +1866,28 @@ function resolveMetricsEndpoint(config) {
 }
 
 export async function collectSloMetrics(config, probeTelemetry = null) {
+  return mergeSloMetrics(probeTelemetry, await readEndpointMetrics(config));
+}
+
+async function readEndpointMetrics(config) {
+  const endpoint = resolveMetricsEndpoint(config);
+  if (!endpoint) return null;
+  try {
+    const res = await httpGetProbe(
+      endpoint.url,
+      endpoint.timeoutMs,
+      'application/json, text/plain;version=0.0.4;q=0.9, */*;q=0.8',
+    );
+    if (!res.ok || !res.text?.trim()) return null;
+    const text = res.text.trim();
+    return text.startsWith('{') ? extractSafeHealthMetrics(JSON.parse(text)) : parsePrometheusMetrics(text);
+  } catch {
+    // Telemetry collection is best-effort and never breaks probe evaluation.
+    return null;
+  }
+}
+
+function mergeSloMetrics(probeTelemetry, endpointMetrics) {
   const merged = {};
   // Priority 1 (lowest): real measured HTTP probe telemetry
   if (probeTelemetry && typeof probeTelemetry === 'object') {
@@ -1890,36 +1912,11 @@ export async function collectSloMetrics(config, probeTelemetry = null) {
   }
 
   // Priority 3 (highest): explicit metricsUrl (JSON or Prometheus text exposition)
-  const endpoint = resolveMetricsEndpoint(config);
-  if (endpoint) {
-    try {
-      const res = await httpGetProbe(
-        endpoint.url,
-        endpoint.timeoutMs,
-        'application/json, text/plain;version=0.0.4;q=0.9, */*;q=0.8',
-      );
-      if (res.ok && res.text && res.text.trim()) {
-        const trimmed = res.text.trim();
-        let parsedMetrics = null;
-        if (trimmed.startsWith('{')) {
-          try {
-            parsedMetrics = extractSafeHealthMetrics(JSON.parse(trimmed));
-          } catch {
-            parsedMetrics = null;
-          }
-        } else {
-          parsedMetrics = parsePrometheusMetrics(trimmed);
-        }
-        if (parsedMetrics) {
-          const prevCustom = isPlainObject(merged.custom) ? merged.custom : null;
-          Object.assign(merged, parsedMetrics);
-          if (prevCustom && parsedMetrics.custom) {
-            merged.custom = { ...prevCustom, ...parsedMetrics.custom };
-          }
-        }
-      }
-    } catch {
-      // Telemetry collection is best-effort and never breaks probe evaluation.
+  if (endpointMetrics) {
+    const prevCustom = merged.custom;
+    Object.assign(merged, endpointMetrics);
+    if (prevCustom && endpointMetrics.custom) {
+      merged.custom = { ...prevCustom, ...endpointMetrics.custom };
     }
   }
 
@@ -2898,12 +2895,30 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
     results.push(...await Promise.all(batch));
   }
 
-  // Aggregate in configuration order, even when the second domain responded first.
-  const completedAt = results.length ? now().getTime() : null;
+  for (let i = 0; i < commandProbes.length; i++) {
+    const c = commandProbes[i];
+    const name = c.name ?? `command_${i}`;
+    try {
+      await execCommandAsync(c.command, Array.isArray(c.args) ? c.args : [], {
+        timeoutMs: Math.max(100, Number(c.timeoutMs) || 5000),
+      });
+      results.push({ name, result: { ok: true, kind: 'command' } });
+    } catch (err) {
+      results.push({ name, result: { ok: false, kind: 'command', error: err.message } });
+    }
+  }
+
+  const endpointMetrics = await readEndpointMetrics(config);
+  // Finalize in configuration order at the verification time, after all I/O.
+  const completedAt = now();
   for (const { name, result, metrics, freshness } of results) {
-    // A fast domain's oldest row may expire while its peer is still reading.
+    checks[name] = result;
+    if (result.kind === 'command') {
+      if (!result.ok) failures.push(`${name}:${result.error}`);
+      continue;
+    }
     if (result.ok && freshness) {
-      const age = Math.max(0, completedAt - freshness.evalMs);
+      const age = Math.max(0, completedAt.getTime() - freshness.evalMs);
       result.maxStalenessObservedMs = age;
       if (age > freshness.maxStalenessMs) {
         result.ok = false;
@@ -2916,35 +2931,20 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
     mergeHealthMetrics(metrics);
     httpTotal += 1;
     if (Number.isFinite(result.latencyMs)) httpLatenciesMs.push(result.latencyMs);
-    checks[name] = result;
     if (!result.ok) {
       httpFailed += 1;
       failures.push(`${name}:${result.failureCode ?? result.error ?? 'foundry_probe_failed'}`);
     }
   }
 
-  for (let i = 0; i < commandProbes.length; i++) {
-    const c = commandProbes[i];
-    const name = c.name ?? `command_${i}`;
-    try {
-      await execCommandAsync(c.command, Array.isArray(c.args) ? c.args : [], {
-        timeoutMs: Math.max(100, Number(c.timeoutMs) || 5000),
-      });
-      checks[name] = { ok: true, kind: 'command' };
-    } catch (err) {
-      checks[name] = { ok: false, kind: 'command', error: err.message };
-      failures.push(`${name}:${err.message}`);
-    }
-  }
-
-  const metrics = await collectSloMetrics(config, {
+  const metrics = mergeSloMetrics({
     latenciesMs: httpLatenciesMs,
     totalChecks: httpTotal,
     failedChecks: httpFailed,
     healthMetrics: healthMetricsFallback,
-  });
+  }, endpointMetrics);
 
-  const probeAt = now().toISOString();
+  const probeAt = completedAt.toISOString();
   if (failures.length === 0) {
     const hasDegradedProbe = Object.entries(checks).some(
       ([key, val]) => key !== '_binding' && isPlainObject(val) && val.degraded === true,
@@ -4192,6 +4192,8 @@ export async function reconcileOnce(config) {
     lastReportedMs = Math.max(lastReportedMs + 1, candidateMs);
     return new Date(lastReportedMs);
   };
+  // Read a live clock throughout verification without advancing the report sequence per domain.
+  const probeClock = () => new Date(Math.max(lastReportedMs + 1, now().getTime()));
   const heartbeatAt = initialDate.toISOString();
 
   let effectiveHealthStatus;
@@ -4513,8 +4515,8 @@ export async function reconcileOnce(config) {
         secretDigests: nextSecretDigests,
         entities: Object.keys(nextEntities).length > 0 ? nextEntities : null,
       };
+      const postProbe = await runConfiguredProbes(config, nextState, probeClock);
       const postTime = advanceClock(now().getTime());
-      const postProbe = await runConfiguredProbes(config, nextState, () => postTime);
       const postMetrics = postProbe
         ? (postProbe.metrics ?? null)
         : (resolveMetricsEndpoint(config) ? await collectSloMetrics(config, null) : effectiveMetrics);
@@ -5552,7 +5554,6 @@ export async function reconcileOnce(config) {
       }
 
       await stopKeepalive();
-      const postTime = advanceClock(now().getTime());
       const postProbe = await runConfiguredProbes(
         config,
         {
@@ -5568,8 +5569,9 @@ export async function reconcileOnce(config) {
           active_candidate_digest: reportedActiveCandidateDigest,
           lastVerifiedAt: effectiveLastVerifiedAt ?? null,
         },
-        () => postTime,
+        probeClock,
       );
+      const postTime = advanceClock(now().getTime());
       const postMetrics = postProbe
         ? (postProbe.metrics ?? null)
         : (resolveMetricsEndpoint(config) ? await collectSloMetrics(config, null) : effectiveMetrics);
@@ -6118,7 +6120,6 @@ export async function reconcileOnce(config) {
         lastResumeGeneration: state.lastResumeGeneration ?? 0,
       };
 
-      const failTime = advanceClock(now().getTime());
       let fullRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
       const partialRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
       let rollbackProbe = null;
@@ -6139,7 +6140,7 @@ export async function reconcileOnce(config) {
             active_candidate_digest: activeAfterFailure.active_candidate_digest,
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
           },
-          () => failTime,
+          probeClock,
         );
         if (rollbackProbe && !rollbackProbe.ok) {
           rollbackProbeFailed = true;
@@ -6147,6 +6148,7 @@ export async function reconcileOnce(config) {
         }
       }
 
+      const failTime = advanceClock(now().getTime());
       const rollbackStatus = foundryRecovery?.status ?? (isRollbackDirective
         ? 'failed'
         : (!rollbackOnFailure
