@@ -686,6 +686,7 @@ apollo_custom_cache_hit_ratio 0.94
             commands: Vec::new(),
             metrics_url: None,
             metrics_timeout_ms: None,
+            ..HealthProbesConfig::default()
         }),
         ..SpokeRuntimeConfig::default()
     };
@@ -757,6 +758,7 @@ apollo_custom_cache_hit_ratio 0.94
             commands: Vec::new(),
             metrics_url: None,
             metrics_timeout_ms: None,
+            ..HealthProbesConfig::default()
         }),
         ..SpokeRuntimeConfig::default()
     };

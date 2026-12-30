@@ -260,9 +260,41 @@ export function computeDrift(installation, latestReport, activeRecalls) {
     return 'overlay_outdated';
   }
   if (latestReport.health_status === 'unknown') return 'unknown';
+  if (latestReport.health_status === 'degraded') return 'degraded';
   if (latestReport.health_status !== 'healthy') return 'unhealthy';
   if (!latestReport.last_verified_at) return 'unknown';
   return 'in_sync';
+}
+
+export function isSameReportedActual(prevActual, nextActual) {
+  if (!prevActual || !nextActual) return false;
+  const scalarKeys = [
+    'solution',
+    'solutionVersion',
+    'archiveDigest',
+    'ociImage',
+    'foundryVersion',
+    'ontologyRelease',
+    'projectionFingerprint',
+    'overlayDigest',
+    'overlayConfigDigest',
+    'configDigest',
+    'active_candidate_digest',
+    'active_proposal_id',
+    'active_eval_run_id',
+  ];
+  for (const k of scalarKeys) {
+    if ((prevActual[k] ?? null) !== (nextActual[k] ?? null)) return false;
+  }
+  if (canonicalJson(prevActual.pipelineDigests ?? {}) !== canonicalJson(nextActual.pipelineDigests ?? {})) {
+    return false;
+  }
+  for (const objKey of ['secretDigests', 'entities', 'components', 'evolve_provenance']) {
+    if (canonicalJson(prevActual[objKey] ?? null) !== canonicalJson(nextActual[objKey] ?? null)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function resolveInstalledAgentsVersion(entry, plannedVersions = null) {

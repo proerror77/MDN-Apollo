@@ -1,0 +1,961 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { parseEnv } from 'node:util';
+
+import { isAllowedCompanyRuntimeFilePath } from '../adapters/foundry/mdn-company-rollout.mjs';
+import { buildFleetReport } from '../fleet-report.mjs';
+import { FleetRegistry } from '../fleet.mjs';
+import { createApolloHubServer } from '../hub.mjs';
+import { PgFleetRegistry } from '../pg-fleet.mjs';
+import {
+  assertProductionSpokeConfigReady,
+  buildFoundrySpokeConfig,
+} from '../scripts/cutover-local-hub-to-pg.mjs';
+import { signReleaseAttestation } from '../signing.mjs';
+import { reconcileOnce, runConfiguredProbes, runFoundryDomainProbe } from '../spoke.mjs';
+
+const sha = (input) => createHash('sha256').update(input).digest('hex');
+
+const warningRule = Object.freeze({
+  ontology: 'MDNCompany',
+  id: 'bf653f92-5385-4a84-9d19-cf9ac540d40f',
+  name: 'freshness-comm-intake-pipeline',
+  kind: 'freshness',
+  lastReasonCode: 'STALE_DATA',
+  target: { kind: 'pipeline', pipelineId: 'ca743d39-4db8-42da-9bc1-2a11b2d184cb' },
+});
+
+function makeEd25519() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  return {
+    pub: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    priv: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+  };
+}
+
+function listenEphemeral(server) {
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+}
+
+function closeServer(server) {
+  if (!server) return Promise.resolve();
+  return new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  });
+}
+
+function makeFreshChecks(ontology, count, evaluatedAtIso, overrides = {}) {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: overrides[idx]?.id ?? `${ontology.toLowerCase()}-check-${idx + 1}`,
+    name: overrides[idx]?.name ?? `${ontology}HealthCheck${idx + 1}`,
+    kind: overrides[idx]?.kind ?? 'freshness',
+    ontology,
+    enabled: true,
+    lastStatus: overrides[idx]?.lastStatus ?? 'healthy',
+    lastReasonCode: overrides[idx]?.lastReasonCode ?? 'OK',
+    target: overrides[idx]?.target ?? { kind: 'pipeline', pipelineId: `pipe-${idx + 1}` },
+    lastEvaluatedAt:
+      overrides[idx] && Object.prototype.hasOwnProperty.call(overrides[idx], 'lastEvaluatedAt')
+        ? overrides[idx].lastEvaluatedAt
+        : evaluatedAtIso,
+  }));
+}
+
+async function startMockFoundryGateway(stateRef) {
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    if (req.method === 'GET' && req.url === '/health?strict=1') {
+      res.writeHead(stateRef.healthStatusCode ?? 200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(stateRef.health));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/ontology/services/list_data_health_checks') {
+      if (stateRef.expectedToken && req.headers.authorization !== `Bearer ${stateRef.expectedToken}`) {
+        res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      res.writeHead(stateRef.dataHealthStatusCode ?? 200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(stateRef.payload ?? { items: stateRef.checks, cursor: null }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  const port = await listenEphemeral(server);
+  return { server, baseUrl: `http://127.0.0.1:${port}` };
+}
+
+function resolveSilentTestPgUrl() {
+  if (process.env.APOLLO_TEST_DATABASE_URL) return process.env.APOLLO_TEST_DATABASE_URL;
+  if (process.env.APOLLO_TEST_PG_URL) return process.env.APOLLO_TEST_PG_URL;
+  const companyEnvPath = join(homedir(), '.mdn-company', 'env');
+  if (existsSync(companyEnvPath)) {
+    try {
+      const parsed = parseEnv(readFileSync(companyEnvPath, 'utf8'));
+      return parsed.FOUNDRY_DATABASE_URL || parsed.EIGOS_DATABASE_URL || parsed.DATABASE_URL || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+test('[P0-1] Foundry dataHealthChecks.degradeOnReasonCodes: STALE_DATA degrades cleanly while hard/build/evaluator failures stay unhealthy', async (t) => {
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p01-degrade-')));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const fixedNowIso = '2026-12-30T03:00:00.000Z';
+  const freshEvalIso = '2026-12-30T02:58:00.000Z';
+  const nowFn = () => new Date(fixedNowIso);
+
+  const companyToken = 'tok-company-degrade-test';
+  const personalToken = 'tok-personal-degrade-test';
+  const companyTokenFile = join(workDir, 'company.token');
+  const personalTokenFile = join(workDir, 'personal.token');
+  writeFileSync(companyTokenFile, `${companyToken}\n`, { mode: 0o600 });
+  writeFileSync(personalTokenFile, `${personalToken}\n`, { mode: 0o600 });
+
+  const engineCore = sha('engine-core-90aaa7a');
+  const companyRel = sha('company-rel-1');
+  const companyDef = sha('company-def-1');
+  const companyImpl = sha('company-impl-1');
+  const companyCand = sha('company-cand-1');
+  const personalRel = sha('personal-rel-1');
+  const personalDef = sha('personal-def-1');
+  const personalImpl = sha('personal-impl-1');
+  const personalCand = sha('personal-cand-1');
+
+  const companyState = {
+    expectedToken: companyToken,
+    health: {
+      status: 'ok',
+      backend: 'postgres',
+      foundryVersion: '0.20.2',
+      engineCoreDigest: engineCore,
+      ontologyRelease: companyRel,
+      definitionDigest: companyDef,
+      implementationDigest: companyImpl,
+      activeCandidateDigest: companyCand,
+      extraSolutionsParity: { ok: true, count: 0, driftedCount: 0, driftedOntologies: [] },
+    },
+    checks: makeFreshChecks('MDNCompany', 15, freshEvalIso, {
+      0: {
+        ...warningRule,
+        lastStatus: 'critical',
+        lastReasonCode: 'STALE_DATA',
+      },
+    }),
+  };
+  const personalState = {
+    expectedToken: personalToken,
+    health: {
+      status: 'ok',
+      backend: 'postgres',
+      foundryVersion: '0.20.2',
+      engineCoreDigest: engineCore,
+      ontologyRelease: personalRel,
+      definitionDigest: personalDef,
+      implementationDigest: personalImpl,
+      activeCandidateDigest: personalCand,
+    },
+    checks: makeFreshChecks('PersonalLife', 8, freshEvalIso),
+  };
+
+  const companyMock = await startMockFoundryGateway(companyState);
+  const personalMock = await startMockFoundryGateway(personalState);
+  t.after(async () => {
+    await closeServer(companyMock.server);
+    await closeServer(personalMock.server);
+  });
+
+  // buildFoundrySpokeConfig enables degradeOnReasonCodes: ['STALE_DATA'] & preferReceiptBindings: true by default
+  const cfg = buildFoundrySpokeConfig({
+    useDefaultSiteConfig: false,
+    companyUrl: companyMock.baseUrl,
+    personalUrl: personalMock.baseUrl,
+    companyTokenFile,
+    personalTokenFile,
+    foundryVersion: '0.20.2',
+    engineCoreDigest: engineCore,
+    companyExpectOntologyRelease: companyRel,
+    companyDefinitionDigest: companyDef,
+    companyImplementationDigest: companyImpl,
+    companyActiveCandidateDigest: companyCand,
+    personalExpectOntologyRelease: personalRel,
+    personalDefinitionDigest: personalDef,
+    personalImplementationDigest: personalImpl,
+    personalActiveCandidateDigest: personalCand,
+  });
+  cfg.healthProbes.foundry[0].dataHealthChecks.allowedWarning = warningRule;
+  assert.deepEqual(cfg.healthProbes.foundry[0].dataHealthChecks.degradeOnReasonCodes, ['STALE_DATA']);
+  assert.deepEqual(cfg.healthProbes.foundry[1].dataHealthChecks.degradeOnReasonCodes, ['STALE_DATA']);
+  assert.equal(cfg.healthProbes.foundry[0].preferReceiptBindings, true);
+  assert.equal(cfg.healthProbes.foundry[1].preferReceiptBindings, true);
+
+  // Explicit override to [] is honored
+  const strictNoDegradeCfg = buildFoundrySpokeConfig({
+    baseSpokeConfig: cfg,
+    degradeOnReasonCodes: [],
+  });
+  assert.deepEqual(strictNoDegradeCfg.healthProbes.foundry[0].dataHealthChecks.degradeOnReasonCodes, []);
+  assert.deepEqual(strictNoDegradeCfg.healthProbes.foundry[1].dataHealthChecks.degradeOnReasonCodes, []);
+
+  // 1. Critical STALE_DATA -> degraded (ok: true, healthStatus: 'degraded', blockedReason: null, errorRate: 0)
+  const archiveV1 = sha('workshop-archive-v1');
+  const degradedRes = await runConfiguredProbes(
+    cfg,
+    { archiveDigest: archiveV1, ontologyRelease: companyRel, lastVerifiedAt: null },
+    nowFn,
+  );
+  assert.equal(degradedRes.ok, true);
+  assert.equal(degradedRes.healthStatus, 'degraded');
+  assert.equal(degradedRes.blockedReason, null);
+  assert.equal(degradedRes.lastVerifiedAt, null);
+  assert.equal(degradedRes.metrics.errorRate, 0);
+  assert.equal(degradedRes.checks.MDNCompany.ok, true);
+  assert.equal(degradedRes.checks.MDNCompany.degraded, true);
+  assert.match(degradedRes.checks.MDNCompany.degradedReason, /^data_health_degraded: .*STALE_DATA/);
+  assert.equal(degradedRes.checks.PersonalLife.ok, true);
+  assert.equal(degradedRes.checks.PersonalLife.degraded, undefined);
+
+  // Prior verified timestamp on the SAME (archiveDigest, ontologyRelease) is preserved, never fabricated on a new release
+  const priorVerifiedIso = '2026-12-29T21:05:26.026Z';
+  const preservedVerifiedRes = await runConfiguredProbes(
+    cfg,
+    {
+      archiveDigest: archiveV1,
+      ontologyRelease: companyRel,
+      lastVerifiedAt: priorVerifiedIso,
+      checks: { _binding: { verifiedAt: priorVerifiedIso, verifiedDigest: archiveV1, verifiedRelease: companyRel } },
+    },
+    nowFn,
+  );
+  assert.equal(preservedVerifiedRes.healthStatus, 'degraded');
+  assert.equal(preservedVerifiedRes.lastVerifiedAt, priorVerifiedIso);
+
+  const differentReleaseRes = await runConfiguredProbes(
+    cfg,
+    {
+      archiveDigest: sha('workshop-archive-v2'),
+      ontologyRelease: companyRel,
+      lastVerifiedAt: priorVerifiedIso,
+      checks: { _binding: { verifiedAt: priorVerifiedIso, verifiedDigest: archiveV1, verifiedRelease: companyRel } },
+    },
+    nowFn,
+  );
+  assert.equal(differentReleaseRes.healthStatus, 'degraded');
+  assert.equal(differentReleaseRes.lastVerifiedAt, null);
+
+  // 2. Backward compatibility with PR #37 allowedWarning: when comm-intake-pipeline is merely warning, probe is healthy!
+  companyState.checks = makeFreshChecks('MDNCompany', 15, freshEvalIso, {
+    0: {
+      ...warningRule,
+      lastStatus: 'warning',
+      lastReasonCode: 'STALE_DATA',
+    },
+  });
+  const allowedWarnRes = await runConfiguredProbes(cfg, { archiveDigest: archiveV1, ontologyRelease: companyRel }, nowFn);
+  assert.equal(allowedWarnRes.ok, true);
+  assert.equal(allowedWarnRes.healthStatus, 'healthy');
+  assert.equal(allowedWarnRes.checks.MDNCompany.degraded, undefined);
+
+  // 3. Another pipeline warning with STALE_DATA degrades (instead of blocking)
+  companyState.checks = makeFreshChecks('MDNCompany', 15, freshEvalIso, {
+    0: { ...warningRule, lastStatus: 'warning', lastReasonCode: 'STALE_DATA' },
+    3: { lastStatus: 'warning', lastReasonCode: 'STALE_DATA' },
+  });
+  const secondStaleWarnRes = await runConfiguredProbes(cfg, { archiveDigest: archiveV1, ontologyRelease: companyRel }, nowFn);
+  assert.equal(secondStaleWarnRes.ok, true);
+  assert.equal(secondStaleWarnRes.healthStatus, 'degraded');
+  assert.equal(secondStaleWarnRes.blockedReason, null);
+
+  // 4. Hard reason codes MUST STILL fail closed (ok: false, healthStatus: 'unhealthy') even alongside STALE_DATA
+  for (const hardReasonCode of [
+    'LAST_BUILD_FAILED',
+    'STUCK_BUILD',
+    'QUARANTINE_THRESHOLD_EXCEEDED',
+    'SCHEDULE_PAUSED',
+    'NEVER_SYNCED',
+    '',
+  ]) {
+    for (const status of ['critical', 'warning']) {
+      companyState.checks = makeFreshChecks('MDNCompany', 15, freshEvalIso, {
+        0: { ...warningRule, lastStatus: 'critical', lastReasonCode: 'STALE_DATA' },
+        2: { lastStatus: status, lastReasonCode: hardReasonCode },
+      });
+      const hardFail = await runConfiguredProbes(cfg, { archiveDigest: archiveV1, ontologyRelease: companyRel }, nowFn);
+      assert.equal(hardFail.ok, false, `Expected ok=false for ${status}:${hardReasonCode}`);
+      assert.equal(hardFail.healthStatus, 'unhealthy');
+      assert.equal(hardFail.checks.MDNCompany.failureCode, 'data_health_unhealthy');
+    }
+  }
+
+  // 5. counts.error > 0 MUST fail closed even if lastReasonCode === 'STALE_DATA'
+  companyState.checks = makeFreshChecks('MDNCompany', 15, freshEvalIso, {
+    0: { lastStatus: 'error', lastReasonCode: 'STALE_DATA' },
+  });
+  const errStatusRes = await runConfiguredProbes(cfg, { archiveDigest: archiveV1, ontologyRelease: companyRel }, nowFn);
+  assert.equal(errStatusRes.ok, false);
+  assert.equal(errStatusRes.healthStatus, 'unhealthy');
+  assert.equal(errStatusRes.checks.MDNCompany.failureCode, 'data_health_unhealthy');
+
+  // 6. Evaluator staleness (lastEvaluatedAt stopped advancing > maxStalenessMs) MUST fail closed even when STALE_DATA
+  companyState.checks = makeFreshChecks('MDNCompany', 15, freshEvalIso, {
+    0: {
+      ...warningRule,
+      lastStatus: 'critical',
+      lastReasonCode: 'STALE_DATA',
+      lastEvaluatedAt: '2026-12-30T02:00:00.000Z',
+    },
+  });
+  const staleEvalRes = await runConfiguredProbes(cfg, { archiveDigest: archiveV1, ontologyRelease: companyRel }, nowFn);
+  assert.equal(staleEvalRes.ok, false);
+  assert.equal(staleEvalRes.healthStatus, 'unhealthy');
+  assert.equal(staleEvalRes.checks.MDNCompany.failureCode, 'data_health_stale');
+
+  // 7. Invalid degradeOnReasonCodes config fails closed
+  const badDegradeProbe = await runFoundryDomainProbe(
+    {
+      ...cfg.healthProbes.foundry[1],
+      dataHealthChecks: { ...cfg.healthProbes.foundry[1].dataHealthChecks, degradeOnReasonCodes: [''] },
+    },
+    {},
+    { now: nowFn },
+  );
+  assert.equal(badDegradeProbe.ok, false);
+  assert.equal(badDegradeProbe.failureCode, 'invalid_probe_config');
+
+  // Production spoke config validator checks degradeOnReasonCodes format
+  const dummyFiles = ['adapter', 'receipt.json', 'priv.pem', 'pub.pem'].map((f) => {
+    const p = join(workDir, f);
+    writeFileSync(p, 'x\n', { mode: 0o600 });
+    return p;
+  });
+  const prodCfg = buildFoundrySpokeConfig({
+    baseSpokeConfig: {
+      ...cfg,
+      adapter: dummyFiles[0],
+      receiptFile: dummyFiles[1],
+      privateKeyFile: dummyFiles[2],
+      publisherPublicKeyFile: dummyFiles[3],
+    },
+  });
+  assert.equal(assertProductionSpokeConfigReady(prodCfg), true);
+  const badProdCfg = structuredClone(prodCfg);
+  badProdCfg.healthProbes.foundry[0].dataHealthChecks.degradeOnReasonCodes = [' STALE_DATA '];
+  assert.throws(() => assertProductionSpokeConfigReady(badProdCfg), /degradeOnReasonCodes/);
+});
+
+test('[P0-1] Hub + Spoke E2E under STALE_DATA degraded health: permits apply_config, overlay, base rollout with dynamic receipt-bound pins, and safe rollback without circuit-breaker lock', async (t) => {
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p01-e2e-')));
+  let hub = null;
+  t.after(async () => {
+    if (hub) await hub.close();
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  const fixedEvalNow = () => new Date();
+  const spokeKey = makeEd25519();
+  const pubKey = makeEd25519();
+  const opToken = 'op-tok-p01-e2e-1234567890';
+  const artifactDir = join(workDir, 'artifacts');
+  mkdirSync(artifactDir, { recursive: true });
+
+  const companyToken = 'tok-co-e2e';
+  const personalToken = 'tok-pe-e2e';
+  const companyTokenFile = join(workDir, 'company.token');
+  const personalTokenFile = join(workDir, 'personal.token');
+  writeFileSync(companyTokenFile, `${companyToken}\n`, { mode: 0o600 });
+  writeFileSync(personalTokenFile, `${personalToken}\n`, { mode: 0o600 });
+
+  const pinsV1 = {
+    engineCore: sha('engine-v1'),
+    companyRel: sha('co-rel-v1'),
+    companyDef: sha('co-def-v1'),
+    companyImpl: sha('co-impl-v1'),
+    companyCand: sha('co-cand-v1'),
+    personalRel: sha('pe-rel-v1'),
+    personalDef: sha('pe-def-v1'),
+    personalImpl: sha('pe-impl-v1'),
+    personalCand: sha('pe-cand-v1'),
+  };
+  const pinsV2 = {
+    engineCore: sha('engine-v2'),
+    companyRel: sha('co-rel-v2'),
+    companyDef: sha('co-def-v2'),
+    companyImpl: sha('co-impl-v2'),
+    companyCand: sha('co-cand-v2'),
+    personalRel: sha('pe-rel-v2'),
+    personalDef: sha('pe-def-v2'),
+    personalImpl: sha('pe-impl-v2'),
+    personalCand: sha('pe-cand-v2'),
+  };
+
+  const companyState = {
+    expectedToken: companyToken,
+    health: {
+      status: 'ok',
+      backend: 'postgres',
+      foundryVersion: '0.20.2',
+      engineCoreDigest: pinsV1.engineCore,
+      ontologyRelease: pinsV1.companyRel,
+      definitionDigest: pinsV1.companyDef,
+      implementationDigest: pinsV1.companyImpl,
+      activeCandidateDigest: pinsV1.companyCand,
+      extraSolutionsParity: { ok: true, count: 0, driftedCount: 0, driftedOntologies: [] },
+    },
+    get checks() {
+      return makeFreshChecks('MDNCompany', 15, new Date().toISOString(), {
+        0: { ...warningRule, lastStatus: 'critical', lastReasonCode: 'STALE_DATA' },
+      });
+    },
+  };
+  const personalState = {
+    expectedToken: personalToken,
+    health: {
+      status: 'ok',
+      backend: 'postgres',
+      foundryVersion: '0.20.2',
+      engineCoreDigest: pinsV1.engineCore,
+      ontologyRelease: pinsV1.personalRel,
+      definitionDigest: pinsV1.personalDef,
+      implementationDigest: pinsV1.personalImpl,
+      activeCandidateDigest: pinsV1.personalCand,
+    },
+    get checks() {
+      return makeFreshChecks('PersonalLife', 8, new Date().toISOString());
+    },
+  };
+
+  const companyMock = await startMockFoundryGateway(companyState);
+  const personalMock = await startMockFoundryGateway(personalState);
+  t.after(async () => {
+    await closeServer(companyMock.server);
+    await closeServer(personalMock.server);
+  });
+
+  hub = createApolloHubServer({
+    dbPath: join(workDir, 'hub.sqlite'),
+    artifactDir,
+    operatorToken: opToken,
+    requireSignature: true,
+    publisherPublicKeys: { 'publisher-default': pubKey.pub },
+  });
+  const listened = await hub.start(0, '127.0.0.1');
+  const hubUrl = `http://127.0.0.1:${listened.port}`;
+  const hubApi = async (path, method = 'GET', body = undefined) => {
+    const res = await fetch(`${hubUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${opToken}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  const makeSignedTar = (name, meta) => {
+    const stageDir = mkdtempSync(join(workDir, `tar-${name}-`));
+    writeFileSync(join(stageDir, 'payload.json'), JSON.stringify({ name, ...meta }));
+    const tarPath = join(artifactDir, `${name}.tmp.tar.gz`);
+    execFileSync('tar', ['-czf', tarPath, '-C', stageDir, 'payload.json']);
+    const digest = sha(readFileSync(tarPath));
+    const finalPath = join(artifactDir, `${digest}.tar.gz`);
+    writeFileSync(finalPath, readFileSync(tarPath));
+    rmSync(tarPath, { force: true });
+    const releaseMeta = {
+      solution: meta.solution,
+      solutionVersion: meta.solutionVersion,
+      kind: meta.kind ?? 'solution',
+      archiveDigest: digest,
+      channel: 'release',
+      migration: { mode: 'online', reversible: true },
+    };
+    const signatureEnvelope = signReleaseAttestation(releaseMeta, pubKey.priv, 'publisher-default');
+    return { digest, releaseMeta, signatureEnvelope };
+  };
+
+  const v1Pkg = makeSignedTar('v1', { solution: 'mdn-company-workshop', solutionVersion: '0.10.8' });
+  const v2Pkg = makeSignedTar('v2', { solution: 'mdn-company-workshop', solutionVersion: '0.10.9' });
+  const v3FailPkg = makeSignedTar('v3-fail', { solution: 'mdn-company-workshop', solutionVersion: '0.10.10' });
+  const ovPkg = makeSignedTar('ov1', { solution: 'mdn-company-overlay', solutionVersion: '1.0.0', kind: 'overlay' });
+
+  for (const pkg of [v1Pkg, v2Pkg, v3FailPkg, ovPkg]) {
+    const r = await hubApi('/api/v1/releases', 'POST', {
+      ...pkg.releaseMeta,
+      signatureEnvelope: pkg.signatureEnvelope,
+    });
+    assert.equal(r.status, 201);
+  }
+
+  const regInst = await hubApi('/api/v1/installations', 'POST', {
+    installationId: 'mdn-company-local',
+    customer: 'mdn-company',
+    stage: 'production',
+    channel: 'release',
+    desiredSolution: 'mdn-company-workshop',
+    desiredSolutionVersion: '0.10.8',
+    desiredArchiveDigest: v1Pkg.digest,
+    publicKeyPem: spokeKey.pub,
+    autoPauseOnUnhealthy: true,
+  });
+  assert.equal(regInst.status, 201);
+
+  // Adapter simulator: switches mock Foundry gateways between v1 and v2 pins (and fails on v3FailPkg!)
+  const stateMarkerPath = join(workDir, 'adapter-mode.json');
+  writeFileSync(
+    stateMarkerPath,
+    JSON.stringify({ v1Digest: v1Pkg.digest, v2Digest: v2Pkg.digest, v3Digest: v3FailPkg.digest, ovDigest: ovPkg.digest, pinsV1, pinsV2 }),
+  );
+  const gatewayControlServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    const p = body.version === 'v2' ? pinsV2 : pinsV1;
+    Object.assign(companyState.health, {
+      engineCoreDigest: p.engineCore,
+      ontologyRelease: p.companyRel,
+      definitionDigest: p.companyDef,
+      implementationDigest: p.companyImpl,
+      activeCandidateDigest: p.companyCand,
+    });
+    Object.assign(personalState.health, {
+      engineCoreDigest: p.engineCore,
+      ontologyRelease: p.personalRel,
+      definitionDigest: p.personalDef,
+      implementationDigest: p.personalImpl,
+      activeCandidateDigest: p.personalCand,
+    });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const ctlPort = await listenEphemeral(gatewayControlServer);
+  t.after(() => closeServer(gatewayControlServer));
+
+  const adapterPath = join(workDir, 'adapter.mjs');
+  writeFileSync(
+    adapterPath,
+    `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+const [op, target, digest] = process.argv.slice(2);
+const ctx = JSON.parse(readFileSync(${JSON.stringify(stateMarkerPath)}, 'utf8'));
+if (op === 'apply' && digest === ctx.v3Digest) {
+  console.error('simulated_v3_apply_failure');
+  process.exit(1);
+}
+if (op === 'apply' && (digest === ctx.v2Digest || digest === ctx.v1Digest)) {
+  const isV2 = digest === ctx.v2Digest;
+  const p = isV2 ? ctx.pinsV2 : ctx.pinsV1;
+  await fetch('http://127.0.0.1:${ctlPort}', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ version: isV2 ? 'v2' : 'v1' }),
+  });
+  console.log(JSON.stringify({
+    target,
+    digest,
+    status: 'applied',
+    installation: {
+      release: p.companyRel,
+      definitionDigest: p.companyDef,
+      runtimeId: p.companyImpl,
+      active_candidate_digest: p.companyCand,
+      foundry: { version: '0.20.2+git.' + (isV2 ? '2222222' : '1111111'), engineDigest: p.engineCore },
+      domains: {
+        MDNCompany: {
+          foundryVersion: '0.20.2',
+          ontologyRelease: p.companyRel,
+          definitionDigest: p.companyDef,
+          implementationDigest: p.companyImpl,
+          engineCoreDigest: p.engineCore,
+          activeCandidateDigest: p.companyCand,
+        },
+        PersonalLife: {
+          foundryVersion: '0.20.2',
+          ontologyRelease: p.personalRel,
+          definitionDigest: p.personalDef,
+          implementationDigest: p.personalImpl,
+          engineCoreDigest: p.engineCore,
+          activeCandidateDigest: p.personalCand,
+        },
+      },
+    },
+  }));
+  process.exit(0);
+}
+if (op === 'apply' && digest === ctx.ovDigest) {
+  console.log(JSON.stringify({
+    target,
+    digest,
+    status: 'applied',
+    installation: { overlayDigest: digest },
+  }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ target, digest, status: 'ok' }));
+`,
+    { mode: 0o755 },
+  );
+  chmodSync(adapterPath, 0o755);
+
+  const receiptFile = join(workDir, 'spoke-receipt.json');
+  writeFileSync(
+    receiptFile,
+    JSON.stringify({
+      solution: 'mdn-company-workshop',
+      solutionVersion: '0.10.8',
+      digest: v1Pkg.digest,
+      release: pinsV1.companyRel,
+      definitionDigest: pinsV1.companyDef,
+      runtimeId: pinsV1.companyImpl,
+      active_candidate_digest: pinsV1.companyCand,
+      foundry: { version: '0.20.2+git.1111111', engineDigest: pinsV1.engineCore },
+    }),
+    { mode: 0o600 },
+  );
+
+  // Static spokeConfig stays pinned to V1 digests throughout the entire test!
+  const spokeCfg = {
+    ...buildFoundrySpokeConfig({
+      useDefaultSiteConfig: false,
+      hubUrl,
+      installationId: 'mdn-company-local',
+      customer: 'mdn-company',
+      stage: 'production',
+      solution: 'mdn-company-workshop',
+      adapter: adapterPath,
+      receiptFile,
+      archiveCacheDir: join(workDir, 'cache'),
+      companyUrl: companyMock.baseUrl,
+      personalUrl: personalMock.baseUrl,
+      companyTokenFile,
+      personalTokenFile,
+      foundryVersion: '0.20.2',
+      engineCoreDigest: pinsV1.engineCore,
+      companyExpectOntologyRelease: pinsV1.companyRel,
+      companyDefinitionDigest: pinsV1.companyDef,
+      companyImplementationDigest: pinsV1.companyImpl,
+      companyActiveCandidateDigest: pinsV1.companyCand,
+      personalExpectOntologyRelease: pinsV1.personalRel,
+      personalDefinitionDigest: pinsV1.personalDef,
+      personalImplementationDigest: pinsV1.personalImpl,
+      personalActiveCandidateDigest: pinsV1.personalCand,
+      rollbackOnFailure: true,
+    }),
+    configDir: join(workDir, 'spoke-etc'),
+    secretsDir: join(workDir, 'spoke-secrets'),
+    privateKeyPem: spokeKey.priv,
+    publisherPublicKeys: { 'publisher-default': pubKey.pub },
+    requirePublisherSignature: true,
+    now: fixedEvalNow,
+  };
+  spokeCfg.healthProbes.foundry[0].dataHealthChecks.allowedWarning = warningRule;
+
+  // Step 1: Steady heartbeat while STALE_DATA critical -> degraded, drift='degraded', NOT paused, NOT blocked!
+  const tick1 = await reconcileOnce(spokeCfg);
+  assert.equal(tick1.action, 'noop');
+  assert.equal(tick1.reason, 'in_sync');
+  const st1 = (await hubApi('/api/v1/installations/mdn-company-local')).body;
+  assert.equal(st1.healthStatus, 'degraded');
+  assert.equal(st1.blockedReason, null);
+  assert.equal(st1.drift, 'degraded');
+  assert.equal(st1.paused, false);
+
+  // Step 2: Config update (apply_config) MUST be permitted while healthStatus === 'degraded'
+  const entRes = await hubApi('/api/v1/installations/mdn-company-local/entities', 'POST', {
+    entityId: 'mdn-omcp-config',
+    product: 'mdn-omcp',
+    kind: 'solution',
+    configOverrides: { logLevel: 'info', watermarkCacheTtlMs: 5000 },
+  });
+  assert.ok(entRes.status === 200 || entRes.status === 201);
+  const tickCfg = await reconcileOnce(spokeCfg);
+  assert.equal(tickCfg.action, 'applied_config');
+  assert.equal(tickCfg.postReport.health.status, 'degraded');
+  assert.equal(tickCfg.postReport.blockedReason, null);
+
+  // Step 3: Overlay hot update MUST be permitted while healthStatus === 'degraded'
+  const ovRes = await hubApi('/api/v1/installations/mdn-company-local/overlay', 'PUT', {
+    overlayDigest: ovPkg.digest,
+  });
+  assert.equal(ovRes.status, 200);
+  const tickOv = await reconcileOnce(spokeCfg);
+  assert.equal(tickOv.action, 'applied');
+  const stOv = (await hubApi('/api/v1/installations/mdn-company-local')).body;
+  assert.equal(stOv.actual.overlayDigest, ovPkg.digest);
+  assert.equal(stOv.healthStatus, 'degraded');
+  assert.equal(stOv.blockedReason, null);
+  assert.equal(stOv.paused, false);
+
+  // Step 4: Base Solution upgrade (v1 -> v2) while STALE_DATA is critical AND spokeCfg still holds static v1 expect* pins!
+  const setV2 = await hubApi('/api/v1/installations/mdn-company-local/desired', 'PUT', {
+    desiredSolutionVersion: '0.10.9',
+    desiredArchiveDigest: v2Pkg.digest,
+  });
+  assert.equal(setV2.status, 200);
+  const tickV2 = await reconcileOnce(spokeCfg);
+  assert.equal(tickV2.action, 'applied');
+  const stV2 = (await hubApi('/api/v1/installations/mdn-company-local')).body;
+  assert.equal(stV2.actual.solutionVersion, '0.10.9');
+  assert.equal(stV2.actual.archiveDigest, v2Pkg.digest);
+  assert.equal(stV2.actual.ontologyRelease, pinsV2.companyRel);
+  assert.equal(stV2.healthStatus, 'degraded');
+  assert.equal(stV2.blockedReason, null);
+  assert.equal(stV2.paused, false);
+  assert.equal(stV2.failedTargetDigest, null);
+
+  // Subsequent steady tick reads receipt-updated v2 pins from spoke-receipt.json and stays converged!
+  const tickV2Steady = await reconcileOnce(spokeCfg);
+  assert.equal(tickV2Steady.action, 'noop');
+  assert.equal(tickV2Steady.reason, 'in_sync');
+
+  // Verify dynamic receipt pins are STILL strictly enforced (live drift from v2 receipt fails closed!)
+  companyState.health.implementationDigest = sha('rogue-unapproved-runtime');
+  const tickRogue = await reconcileOnce(spokeCfg);
+  assert.equal(tickRogue.report.health.status, 'unhealthy');
+  assert.match(tickRogue.report.blockedReason, /MDNCompany:implementation_digest_mismatch/);
+  companyState.health.implementationDigest = pinsV2.companyImpl;
+  await hubApi('/api/v1/installations/mdn-company-local/resume', 'POST', {});
+  const tickRecoveredToDegraded = await reconcileOnce(spokeCfg);
+  assert.equal(tickRecoveredToDegraded.report.health.status, 'degraded');
+  assert.equal(tickRecoveredToDegraded.report.blockedReason, null);
+
+  // Step 5: Failed v3 apply rolls back to v2; rollbackProbe sees STALE_DATA degraded (ok: true) -> auto_rolled_back, NEVER rollback_probe_failed!
+  await hubApi('/api/v1/installations/mdn-company-local/desired', 'PUT', {
+    desiredSolutionVersion: '0.10.10',
+    desiredArchiveDigest: v3FailPkg.digest,
+  });
+  const tickV3Fail = await reconcileOnce(spokeCfg);
+  assert.equal(tickV3Fail.action, 'rolled_back');
+  const stAfterRollback = (await hubApi('/api/v1/installations/mdn-company-local')).body;
+  assert.equal(stAfterRollback.actual.archiveDigest, v2Pkg.digest);
+  assert.match(stAfterRollback.blockedReason, /^auto_rolled_back:/);
+  assert.doesNotMatch(stAfterRollback.blockedReason, /^rollback_probe_failed:/);
+});
+
+async function runSteadyStateAuditSuite(reg, isAsync) {
+  const call = (val) => (isAsync ? val : Promise.resolve(val));
+  const sk = makeEd25519();
+  const d1 = sha('audit-dedup-v1');
+  const d2 = sha('audit-dedup-v2');
+
+  await call(reg.registerRelease({ archiveDigest: d1, solution: 'workshop', solutionVersion: '1.0.0', channel: 'release' }));
+  await call(reg.registerRelease({ archiveDigest: d2, solution: 'workshop', solutionVersion: '2.0.0', channel: 'release' }));
+  await call(
+    reg.registerInstallation({
+      installationId: 'inst-audit-1',
+      customer: 'mdn',
+      stage: 'production',
+      channel: 'release',
+      desiredSolution: 'workshop',
+      desiredSolutionVersion: '1.0.0',
+      desiredArchiveDigest: d1,
+      publicKeyPem: sk.pub,
+    }),
+  );
+
+  let tMs = Date.parse('2026-12-30T00:00:00.000Z');
+  const ingest = async (overrides = {}) => {
+    const rep = buildFleetReport({
+      installationId: 'inst-audit-1',
+      customer: 'mdn',
+      stage: 'production',
+      solution: 'workshop',
+      solutionVersion: overrides.solutionVersion ?? '1.0.0',
+      archiveDigest: overrides.archiveDigest ?? d1,
+      components: overrides.components,
+      entities: overrides.entities,
+      healthStatus: overrides.healthStatus ?? 'healthy',
+      blockedReason: overrides.blockedReason ?? null,
+      checks: overrides.checks ?? {},
+      reportedAt: new Date(tMs).toISOString(),
+      lastVerifiedAt:
+        overrides.lastVerifiedAt !== undefined
+          ? overrides.lastVerifiedAt
+          : ((overrides.healthStatus ?? 'healthy') === 'healthy' ? new Date(tMs).toISOString() : null),
+      privateKeyPem: sk.priv,
+    });
+    return call(reg.ingestReport(rep, { requireSignature: true, nowMs: tMs }));
+  };
+
+  // 1. Initial healthy report -> audited immediately
+  const r0 = await ingest({ healthStatus: 'healthy' });
+  assert.equal(r0.auditRecorded, true);
+
+  // 2. Steady healthy -> suppressed
+  tMs += 30_000;
+  assert.equal((await ingest({ healthStatus: 'healthy' })).auditRecorded, false);
+
+  // 3. Transition healthy -> degraded (blockedReason: null) -> audited immediately!
+  tMs += 30_000;
+  const rDeg0 = await ingest({ healthStatus: 'degraded', blockedReason: null });
+  assert.equal(rDeg0.auditRecorded, true);
+
+  // 4. 40 steady degraded heartbeats every 30s (20 min < 1h checkpoint) -> ALL 40 suppressed!
+  for (let i = 0; i < 40; i++) {
+    tMs += 30_000;
+    const r = await ingest({ healthStatus: 'degraded', blockedReason: null });
+    assert.equal(r.auditRecorded, false, `Expected degraded steady tick #${i} suppressed`);
+  }
+
+  // 5. Advance past 1h checkpoint while still degraded -> emits 1 checkpoint report_ingested!
+  tMs += 45 * 60_000;
+  const rDegCp = await ingest({ healthStatus: 'degraded', blockedReason: null });
+  assert.equal(rDegCp.auditRecorded, true);
+
+  // 6. Transition degraded -> unhealthy -> audited immediately!
+  tMs += 30_000;
+  const rUnh0 = await ingest({
+    healthStatus: 'unhealthy',
+    blockedReason: 'health_probe_failed: MDNCompany:data_health_unhealthy',
+  });
+  assert.equal(rUnh0.auditRecorded, true);
+
+  // 7. 40 steady unhealthy/blocked heartbeats every 30s -> ALL 40 suppressed!
+  for (let i = 0; i < 40; i++) {
+    tMs += 30_000;
+    const r = await ingest({
+      healthStatus: 'unhealthy',
+      blockedReason: 'health_probe_failed: MDNCompany:data_health_unhealthy',
+    });
+    assert.equal(r.auditRecorded, false, `Expected unhealthy steady tick #${i} suppressed`);
+  }
+
+  // 8. Advance past 1h checkpoint while still unhealthy -> emits 1 checkpoint report_ingested!
+  tMs += 45 * 60_000;
+  const rUnhCp = await ingest({
+    healthStatus: 'unhealthy',
+    blockedReason: 'health_probe_failed: MDNCompany:data_health_unhealthy',
+  });
+  assert.equal(rUnhCp.auditRecorded, true);
+
+  // 9. blockedReason change while still unhealthy -> audited immediately!
+  tMs += 30_000;
+  const rUnhDiffReason = await ingest({
+    healthStatus: 'unhealthy',
+    blockedReason: 'health_probe_failed: MDNCompany:HTTP_503',
+  });
+  assert.equal(rUnhDiffReason.auditRecorded, true);
+
+  // 10. components change while still unhealthy -> audited immediately!
+  tMs += 30_000;
+  const rCompChange = await ingest({
+    healthStatus: 'unhealthy',
+    blockedReason: 'health_probe_failed: MDNCompany:HTTP_503',
+    components: { 'mdn-foundry': { kind: 'engine', version: '0.20.2+git.90aaa7a' } },
+  });
+  assert.equal(rCompChange.auditRecorded, true);
+
+  // 11. Transition unhealthy -> healthy -> audited immediately!
+  tMs += 30_000;
+  const rRec = await ingest({
+    healthStatus: 'healthy',
+    components: { 'mdn-foundry': { kind: 'engine', version: '0.20.2+git.90aaa7a' } },
+  });
+  assert.equal(rRec.auditRecorded, true);
+
+  // 12. _rolloutInProgress false -> true and true -> false -> audited immediately!
+  tMs += 30_000;
+  const rRollStart = await ingest({
+    healthStatus: 'healthy',
+    components: { 'mdn-foundry': { kind: 'engine', version: '0.20.2+git.90aaa7a' } },
+    checks: { _rolloutInProgress: { targetDigest: d2 } },
+  });
+  assert.equal(rRollStart.auditRecorded, true);
+
+  tMs += 30_000;
+  const rRollEnd = await ingest({
+    healthStatus: 'healthy',
+    solutionVersion: '2.0.0',
+    archiveDigest: d2,
+    components: { 'mdn-foundry': { kind: 'engine', version: '0.20.2+git.90aaa7a' } },
+    checks: {},
+  });
+  assert.equal(rRollEnd.auditRecorded, true);
+
+  const events = await call(reg.listEvents({ installationId: 'inst-audit-1', limit: 100 }));
+  const reportEvents = events.filter((e) => e.kind === 'report_ingested');
+  assert.equal(reportEvents.length, 10);
+  const checkpointEvents = reportEvents.filter((e) => e.detail?.checkpoint === true);
+  assert.equal(checkpointEvents.length, 2);
+
+  const chain = await call(reg.verifyAuditChain({ full: true }));
+  assert.equal(chain.valid, true);
+}
+
+test('[P1-3] SQLite FleetRegistry isSteadyStateUnchanged suppresses steady degraded/unhealthy/blocked heartbeats and audits all transitions + 1h checkpoints', async (t) => {
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p13-sqlite-')));
+  const reg = new FleetRegistry(join(workDir, 'fleet.sqlite'), {
+    heartbeatAuditCheckpointMs: 3_600_000,
+  });
+  t.after(() => {
+    reg.close();
+    rmSync(workDir, { recursive: true, force: true });
+  });
+  await runSteadyStateAuditSuite(reg, false);
+});
+
+const silentPgUrl = resolveSilentTestPgUrl();
+
+test(
+  '[P1-3] PostgreSQL 17 PgFleetRegistry isSteadyStateUnchanged suppresses steady degraded/unhealthy/blocked heartbeats and audits all transitions + 1h checkpoints',
+  { skip: !silentPgUrl ? 'PostgreSQL 17 test URL not configured' : false },
+  async () => {
+    const schema = `apollo_test_w1_${process.pid}`;
+    const pgMod = await import('pg');
+    const Pool = pgMod.Pool ?? pgMod.default?.Pool;
+    const adminPool = new Pool({ connectionString: silentPgUrl, max: 1 });
+    const reg = new PgFleetRegistry(silentPgUrl, {
+      schema,
+      heartbeatAuditCheckpointMs: 3_600_000,
+    });
+    try {
+      await reg.initialize();
+      await runSteadyStateAuditSuite(reg, true);
+    } finally {
+      await reg.close().catch(() => {});
+      try {
+        await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      } finally {
+        await adminPool.end();
+      }
+    }
+  },
+);
+
+test('[P0-1 / P0-5] Company runtime file path validator permits runtime/lib/*.mjs alongside runtime/sync/*.mjs and rejects traversal/unknown paths', () => {
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/lib/atomic-store.mjs'), true);
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/lib/contact-routing-vault.mjs'), true);
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/sync/extract-pipeline-inputs.mjs'), true);
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/mcp-permissions-matrix.json'), true);
+  assert.equal(isAllowedCompanyRuntimeFilePath('omcp/runtime/gateway.mjs'), true);
+  assert.equal(isAllowedCompanyRuntimeFilePath('omcp/runtime/app-scopes.json'), true);
+  assert.equal(isAllowedCompanyRuntimeFilePath('omcp/runtime/oauth21.mjs'), true);
+
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/lib/../evil.mjs'), false);
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/lib/sub/nested.mjs'), false);
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/lib/script.sh'), false);
+  assert.equal(isAllowedCompanyRuntimeFilePath('runtime/other/foo.mjs'), false);
+  assert.equal(isAllowedCompanyRuntimeFilePath('/etc/passwd'), false);
+});

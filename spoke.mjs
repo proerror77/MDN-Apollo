@@ -1285,10 +1285,25 @@ function buildPersistedReceipt(
     doc.foundry = {
       ...(isPlainObject(doc.foundry) ? doc.foundry : {}),
       version: activeState.foundryVersion,
+      ...(activeState.foundryEngineDigest ? { engineDigest: activeState.foundryEngineDigest } : {}),
     };
+  } else if (activeState.foundryEngineDigest && isPlainObject(doc.foundry)) {
+    doc.foundry = { ...doc.foundry, engineDigest: activeState.foundryEngineDigest };
   } else {
     delete doc.foundryVersion;
     delete doc.foundry;
+  }
+  if (activeState.definitionDigest !== undefined) {
+    if (activeState.definitionDigest) doc.definitionDigest = activeState.definitionDigest;
+    else delete doc.definitionDigest;
+  }
+  if (activeState.implementationDigest !== undefined) {
+    if (activeState.implementationDigest) doc.runtimeId = activeState.implementationDigest;
+    else delete doc.runtimeId;
+  }
+  if (activeState.domains !== undefined) {
+    if (isPlainObject(activeState.domains)) doc.domains = cloneJson(activeState.domains);
+    else delete doc.domains;
   }
   if (activeState.active_candidate_digest) {
     doc.active_candidate_digest = activeState.active_candidate_digest;
@@ -1397,7 +1412,28 @@ export function readLocalState(config) {
       ?? receipt.foundry?.version
       ?? release.foundry?.version
       ?? null,
+    foundryEngineDigest: receipt.foundryEngineDigest
+      ?? receipt.engineCoreDigest
+      ?? receipt.foundry?.engineDigest
+      ?? receipt.installation?.foundry?.engineDigest
+      ?? receipt.installation?.engineCoreDigest
+      ?? release.foundry?.engineDigest
+      ?? null,
     ontologyRelease: receipt.release ?? receipt.installation?.release ?? null,
+    definitionDigest: receipt.definitionDigest
+      ?? receipt.resident?.definitionDigest
+      ?? receipt.installation?.definitionDigest
+      ?? null,
+    implementationDigest: receipt.implementationDigest
+      ?? receipt.runtimeId
+      ?? receipt.resident?.runtimeId
+      ?? receipt.installation?.implementationDigest
+      ?? receipt.installation?.runtimeId
+      ?? null,
+    primaryOntology: nonEmptyString(receipt.alignment?.ontology ?? receipt.ontology ?? receipt.installation?.ontology) ?? null,
+    domains: isPlainObject(receipt.domains)
+      ? cloneJson(receipt.domains)
+      : (isPlainObject(receipt.installation?.domains) ? cloneJson(receipt.installation.domains) : null),
     projectionFingerprint: receipt.projection ?? receipt.installation?.projection ?? null,
     overlayDigest: extractHotPackageDigest(receipt)
       ?? extractHotPackageDigest(receipt.installation)
@@ -1961,7 +1997,7 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
   let dataHealthCounts = null;
   let maxStalenessObservedMs = null;
 
-  const buildResult = (ok, failureCode = null, error = null) => ({
+  const buildResult = (ok, failureCode = null, error = null, extra = null) => ({
     ok,
     kind: 'foundry',
     ...(statusCode !== null ? { statusCode } : {}),
@@ -1976,6 +2012,9 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     ...(extraSolutionsParity ? { extraSolutionsParity } : {}),
     ...(dataHealthCounts ? { dataHealthCounts } : {}),
     ...(maxStalenessObservedMs !== null ? { maxStalenessObservedMs } : {}),
+    ...(extra?.degraded === true
+      ? { degraded: true, ...(extra.degradedReason ? { degradedReason: extra.degradedReason } : {}) }
+      : {}),
     ...(failureCode ? { failureCode } : {}),
     ...(error ? { error } : {}),
   });
@@ -1987,6 +2026,16 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
   if (allowedWarning !== undefined && !isValidFoundryWarningException(probe.dataHealthChecks)) {
     return buildResult(false, 'invalid_probe_config', 'Invalid scoped dataHealthChecks.allowedWarning');
   }
+  const rawDegradeReasonCodes = probe.dataHealthChecks?.degradeOnReasonCodes;
+  if (
+    rawDegradeReasonCodes !== undefined &&
+    (!Array.isArray(rawDegradeReasonCodes) || rawDegradeReasonCodes.some(code => !nonEmptyString(code)))
+  ) {
+    return buildResult(false, 'invalid_probe_config', 'Invalid dataHealthChecks.degradeOnReasonCodes');
+  }
+  const degradeReasonCodesSet = new Set(
+    Array.isArray(rawDegradeReasonCodes) ? rawDegradeReasonCodes.map(code => code.trim()) : [],
+  );
 
   const timeoutMs = Math.max(100, Number(probe.timeoutMs) || 5000);
   let baseUrl;
@@ -2053,6 +2102,73 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       return buildResult(false, 'unhealthy_status', `Foundry /health status is not ok (${reason})`);
     }
 
+    const probeName = nonEmptyString(probe.name);
+    const domainReceipt = probeName && isPlainObject(state?.domains?.[probeName])
+      ? state.domains[probeName]
+      : null;
+    const useReceiptBindings = Boolean(domainReceipt || probe.preferReceiptBindings === true);
+    const isPrimaryReceiptDomain = Boolean(
+      probe.preferReceiptBindings === true && (
+        probe.primaryReceiptDomain === true ||
+        (probe.primaryReceiptDomain !== false && (
+          state?.primaryOntology
+            ? state.primaryOntology === probeName
+            : probeName === 'MDNCompany'
+        ))
+      ),
+    );
+    const hasConfiguredPin = val => val !== undefined && val !== null && val !== '' && val !== false;
+    const pickReceiptPin = (domainVal, primaryVal, configuredVal) => {
+      if (!useReceiptBindings) return configuredVal;
+      if (domainVal !== undefined && domainVal !== null && domainVal !== '') return domainVal;
+      if (hasConfiguredPin(configuredVal) && primaryVal !== undefined && primaryVal !== null && primaryVal !== '') {
+        return primaryVal;
+      }
+      return configuredVal;
+    };
+
+    const effectiveExpectFoundryVersion = (() => {
+      if (!useReceiptBindings) return probe.expectFoundryVersion;
+      if (domainReceipt?.foundryVersion !== undefined && domainReceipt?.foundryVersion !== null && domainReceipt?.foundryVersion !== '') {
+        return domainReceipt.foundryVersion;
+      }
+      if (
+        probe.preferReceiptBindings === true &&
+        hasConfiguredPin(probe.expectFoundryVersion) &&
+        typeof state?.foundryVersion === 'string' &&
+        state.foundryVersion.trim()
+      ) {
+        const rawVer = state.foundryVersion.trim();
+        return !String(probe.expectFoundryVersion).includes('+') ? rawVer.split('+')[0] : rawVer;
+      }
+      return probe.expectFoundryVersion;
+    })();
+    const effectiveExpectOntologyRelease = pickReceiptPin(
+      domainReceipt?.ontologyRelease ?? domainReceipt?.release,
+      isPrimaryReceiptDomain ? state?.ontologyRelease : undefined,
+      probe.expectOntologyRelease,
+    );
+    const effectiveExpectDefinitionDigest = pickReceiptPin(
+      domainReceipt?.definitionDigest,
+      isPrimaryReceiptDomain ? state?.definitionDigest : undefined,
+      probe.expectDefinitionDigest,
+    );
+    const effectiveExpectImplementationDigest = pickReceiptPin(
+      domainReceipt?.implementationDigest ?? domainReceipt?.runtimeId,
+      isPrimaryReceiptDomain ? state?.implementationDigest : undefined,
+      probe.expectImplementationDigest,
+    );
+    const effectiveExpectEngineCoreDigest = pickReceiptPin(
+      domainReceipt?.engineCoreDigest ?? domainReceipt?.foundryEngineDigest,
+      probe.preferReceiptBindings === true ? (state?.foundryEngineDigest ?? state?.engineCoreDigest) : undefined,
+      probe.expectEngineCoreDigest,
+    );
+    const effectiveExpectActiveCandidateDigest = pickReceiptPin(
+      domainReceipt?.activeCandidateDigest ?? domainReceipt?.active_candidate_digest,
+      isPrimaryReceiptDomain ? (state?.active_candidate_digest ?? state?.activeCandidateDigest) : undefined,
+      probe.expectActiveCandidateDigest,
+    );
+
     if (probe.expectBackend !== undefined && probe.expectBackend !== null && probe.expectBackend !== '') {
       const wantBackend = String(probe.expectBackend).trim();
       if (backend !== wantBackend) {
@@ -2065,11 +2181,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     }
 
     if (
-      probe.expectFoundryVersion !== undefined &&
-      probe.expectFoundryVersion !== null &&
-      probe.expectFoundryVersion !== ''
+      effectiveExpectFoundryVersion !== undefined &&
+      effectiveExpectFoundryVersion !== null &&
+      effectiveExpectFoundryVersion !== ''
     ) {
-      const wantVersion = String(probe.expectFoundryVersion).trim();
+      const wantVersion = String(effectiveExpectFoundryVersion).trim();
       if (foundryVersion !== wantVersion) {
         return buildResult(
           false,
@@ -2079,8 +2195,8 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       }
     }
 
-    if (typeof probe.expectOntologyRelease === 'string' && probe.expectOntologyRelease.trim() !== '') {
-      const wantRel = probe.expectOntologyRelease.trim();
+    if (typeof effectiveExpectOntologyRelease === 'string' && effectiveExpectOntologyRelease.trim() !== '') {
+      const wantRel = effectiveExpectOntologyRelease.trim();
       if (!sha256Regex.test(wantRel)) {
         return buildResult(
           false,
@@ -2095,7 +2211,7 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
           `ontology_release_mismatch: expected ${wantRel}, got ${ontologyRelease ?? 'null'}`,
         );
       }
-    } else if (probe.expectOntologyRelease === true) {
+    } else if (effectiveExpectOntologyRelease === true) {
       if (!ontologyRelease || !sha256Regex.test(ontologyRelease)) {
         return buildResult(
           false,
@@ -2113,11 +2229,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     }
 
     if (
-      probe.expectDefinitionDigest !== undefined &&
-      probe.expectDefinitionDigest !== null &&
-      probe.expectDefinitionDigest !== ''
+      effectiveExpectDefinitionDigest !== undefined &&
+      effectiveExpectDefinitionDigest !== null &&
+      effectiveExpectDefinitionDigest !== ''
     ) {
-      const wantDef = String(probe.expectDefinitionDigest).trim();
+      const wantDef = String(effectiveExpectDefinitionDigest).trim();
       if (!sha256Regex.test(wantDef)) {
         return buildResult(
           false,
@@ -2135,11 +2251,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     }
 
     if (
-      probe.expectImplementationDigest !== undefined &&
-      probe.expectImplementationDigest !== null &&
-      probe.expectImplementationDigest !== ''
+      effectiveExpectImplementationDigest !== undefined &&
+      effectiveExpectImplementationDigest !== null &&
+      effectiveExpectImplementationDigest !== ''
     ) {
-      const wantImpl = String(probe.expectImplementationDigest).trim();
+      const wantImpl = String(effectiveExpectImplementationDigest).trim();
       if (!sha256Regex.test(wantImpl)) {
         return buildResult(
           false,
@@ -2157,11 +2273,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     }
 
     if (
-      probe.expectEngineCoreDigest !== undefined &&
-      probe.expectEngineCoreDigest !== null &&
-      probe.expectEngineCoreDigest !== ''
+      effectiveExpectEngineCoreDigest !== undefined &&
+      effectiveExpectEngineCoreDigest !== null &&
+      effectiveExpectEngineCoreDigest !== ''
     ) {
-      const wantCore = String(probe.expectEngineCoreDigest).trim();
+      const wantCore = String(effectiveExpectEngineCoreDigest).trim();
       if (!sha256Regex.test(wantCore)) {
         return buildResult(
           false,
@@ -2194,11 +2310,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
     }
 
     if (
-      probe.expectActiveCandidateDigest !== undefined &&
-      probe.expectActiveCandidateDigest !== null &&
-      probe.expectActiveCandidateDigest !== ''
+      effectiveExpectActiveCandidateDigest !== undefined &&
+      effectiveExpectActiveCandidateDigest !== null &&
+      effectiveExpectActiveCandidateDigest !== ''
     ) {
-      const wantCandidate = String(probe.expectActiveCandidateDigest).trim();
+      const wantCandidate = String(effectiveExpectActiveCandidateDigest).trim();
       if (!sha256Regex.test(wantCandidate)) {
         return buildResult(
           false,
@@ -2257,10 +2373,14 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       }
 
       const staleDetails = [];
+      const nonHealthyUnallowed = [];
       let oldestCheck = null;
+      const blanketAllowWarning = allowedWarning === undefined && dhCfg.allowWarning === true;
 
       const countCheck = item => {
         counts.total++;
+        const checkLabel = nonEmptyString(item.apiName ?? item.name ?? item.id) ?? 'unnamed_check';
+        const reasonCode = nonEmptyString(item.lastReasonCode ?? item.last_reason_code ?? item.lastResult?.reasonCode);
         const rawStatus = String(
           item.lastStatus ?? item.healthStatus ?? item.lastResult?.status ?? item.status ?? '',
         ).trim().toLowerCase();
@@ -2269,15 +2389,22 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
         } else if (rawStatus === 'warning' || rawStatus === 'warn') {
           counts.warning += 1;
           // Foundry may retain a check ID across an upsert that changes its pipeline.
-          matchedWarning = allowedWarning && warningIdentity.every(key => item[key] === allowedWarning[key])
-            && isPipelineTarget(item.target) && item.target.pipelineId === allowedWarning.target.pipelineId;
+          const isExactAllowed = Boolean(
+            allowedWarning && warningIdentity.every(key => item[key] === allowedWarning[key])
+              && isPipelineTarget(item.target) && item.target.pipelineId === allowedWarning.target.pipelineId,
+          );
+          matchedWarning = isExactAllowed;
+          if (!blanketAllowWarning && !isExactAllowed) {
+            nonHealthyUnallowed.push({ checkLabel, status: 'warning', reasonCode });
+          }
         } else if (rawStatus === 'critical') {
           counts.critical += 1;
+          nonHealthyUnallowed.push({ checkLabel, status: 'critical', reasonCode });
         } else {
           counts.error += 1;
+          nonHealthyUnallowed.push({ checkLabel, status: 'error', reasonCode });
         }
 
-        const checkLabel = nonEmptyString(item.apiName ?? item.name ?? item.id) ?? 'unnamed_check';
         const rawEvalAt = item.lastEvaluatedAt ?? item.last_evaluated_at ?? item.lastResult?.evaluatedAt ?? null;
         if (typeof rawEvalAt !== 'string' || !rawEvalAt.trim()) {
           if (hasMaxStaleness && staleDetails.length < 5) {
@@ -2375,7 +2502,10 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       const allowWarning = allowedWarning === undefined
         ? dhCfg.allowWarning === true
         : counts.warning === 1 && matchedWarning;
-      if (counts.error > 0 || counts.critical > 0 || (!allowWarning && counts.warning > 0)) {
+      const hasHardUnhealthy = counts.error > 0 || nonHealthyUnallowed.some(
+        c => c.status === 'error' || !c.reasonCode || !degradeReasonCodesSet.has(c.reasonCode),
+      );
+      if (hasHardUnhealthy || (degradeReasonCodesSet.size === 0 && (counts.critical > 0 || (!allowWarning && counts.warning > 0)))) {
         return buildResult(
           false,
           'data_health_unhealthy',
@@ -2393,6 +2523,16 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
           'data_health_stale',
           `data_health_stale: ${staleDetails.slice(0, 5).join(', ')} (maxStalenessMs=${maxStalenessMs})`,
         );
+      }
+
+      if (nonHealthyUnallowed.length > 0) {
+        const summaries = nonHealthyUnallowed
+          .slice(0, 5)
+          .map(c => `${c.checkLabel}:${c.status}:${c.reasonCode}`);
+        return buildResult(true, null, null, {
+          degraded: true,
+          degradedReason: `data_health_degraded: ${summaries.join(', ')} (healthy=${counts.healthy}, warning=${counts.warning}, critical=${counts.critical}, error=${counts.error})`,
+        });
       }
     }
 
@@ -2564,6 +2704,28 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
 
   const probeAt = now().toISOString();
   if (failures.length === 0) {
+    const hasDegradedProbe = Object.entries(checks).some(
+      ([key, val]) => key !== '_binding' && isPlainObject(val) && val.degraded === true,
+    );
+    if (hasDegradedProbe) {
+      const sameBinding = Boolean(
+        state?.lastVerifiedAt &&
+        isPlainObject(state?.checks?._binding) &&
+        state.checks._binding.verifiedDigest === (state.archiveDigest ?? null) &&
+        state.checks._binding.verifiedRelease === (state.ontologyRelease ?? null),
+      );
+      if (sameBinding) {
+        checks._binding = cloneJson(state.checks._binding);
+      }
+      return {
+        ok: true,
+        healthStatus: 'degraded',
+        lastVerifiedAt: sameBinding ? state.lastVerifiedAt : null,
+        checks,
+        metrics,
+        blockedReason: null,
+      };
+    }
     checks._binding = {
       verifiedAt: probeAt,
       verifiedDigest: state.archiveDigest ?? null,
@@ -3291,7 +3453,7 @@ async function reconcileOfflineFromCache(config, {
   const needsSelfHeal = Boolean(
     targetDigest &&
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
-    (effectiveHealthStatus === 'unhealthy' || effectiveHealthStatus === 'degraded'),
+    (effectiveHealthStatus === 'unhealthy' || (effectiveHealthStatus === 'degraded' && Boolean(state.blockedReason))),
   );
   const needsArchiveAction = hasDigestDrift || needsSelfHeal;
 
@@ -3357,9 +3519,9 @@ async function reconcileOfflineFromCache(config, {
       const postProbe = await runConfiguredProbes(config, state, now);
       const hasSecretDrift = secretDrift.length > 0;
       const probeOk = postProbe ? postProbe.ok : true;
-      const postHealthStatus = !probeOk ? 'unhealthy' : (hasSecretDrift ? 'degraded' : 'healthy');
+      const postHealthStatus = !probeOk ? 'unhealthy' : (hasSecretDrift ? 'degraded' : (postProbe?.healthStatus ?? 'healthy'));
       const postVerifiedAt = probeOk && !hasSecretDrift
-        ? (postProbe?.lastVerifiedAt ?? now().toISOString())
+        ? (postProbe ? postProbe.lastVerifiedAt : now().toISOString())
         : (effectiveLastVerifiedAt ?? null);
       const postBlockedReason = !probeOk
         ? (postProbe?.blockedReason ?? 'offline_probe_failed')
@@ -3636,7 +3798,19 @@ async function reconcileOfflineFromCache(config, {
       plaintextSha256: isHotSmall ? (state.plaintextSha256 ?? null) : (plaintextSha256 ?? null),
       ociImage: isHotSmall ? (state.ociImage ?? null) : (ociImage ?? receipt?.installation?.ociImage ?? null),
       foundryVersion: updatedComponents['mdn-foundry']?.version ?? receipt?.installation?.foundry?.version ?? state.foundryVersion ?? null,
+      foundryEngineDigest: receipt?.installation?.foundry?.engineDigest
+        ?? receipt?.installation?.engineCoreDigest
+        ?? state.foundryEngineDigest
+        ?? null,
       ontologyRelease: receipt?.installation?.release ?? state.ontologyRelease ?? null,
+      definitionDigest: receipt?.installation?.definitionDigest ?? state.definitionDigest ?? null,
+      implementationDigest: receipt?.installation?.implementationDigest
+        ?? receipt?.installation?.runtimeId
+        ?? state.implementationDigest
+        ?? null,
+      domains: isPlainObject(receipt?.installation?.domains)
+        ? cloneJson(receipt.installation.domains)
+        : (state.domains ?? null),
       projectionFingerprint: receipt?.installation?.projection ?? state.projectionFingerprint ?? null,
       overlayDigest: isHotSmall
         ? (extractHotPackageDigest(receipt?.installation, productKind) ?? targetDigest)
@@ -3656,13 +3830,18 @@ async function reconcileOfflineFromCache(config, {
     const postProbe = await runConfiguredProbes(config, {
       ...state,
       archiveDigest: appliedState.archiveDigest,
+      foundryVersion: appliedState.foundryVersion,
+      foundryEngineDigest: appliedState.foundryEngineDigest,
       ontologyRelease: appliedState.ontologyRelease,
+      definitionDigest: appliedState.definitionDigest,
+      implementationDigest: appliedState.implementationDigest,
+      domains: appliedState.domains,
       active_candidate_digest: appliedState.active_candidate_digest,
       lastVerifiedAt: effectiveLastVerifiedAt ?? null,
     }, now);
     const probeOk = postProbe ? postProbe.ok : true;
-    const postHealthStatus = probeOk ? (secretDrift.length > 0 ? 'degraded' : 'healthy') : 'unhealthy';
-    const postVerifiedAt = probeOk ? (postProbe?.lastVerifiedAt ?? now().toISOString()) : (effectiveLastVerifiedAt ?? null);
+    const postHealthStatus = probeOk ? (secretDrift.length > 0 ? 'degraded' : (postProbe?.healthStatus ?? 'healthy')) : 'unhealthy';
+    const postVerifiedAt = probeOk ? (postProbe ? postProbe.lastVerifiedAt : now().toISOString()) : (effectiveLastVerifiedAt ?? null);
     const postBlockedReason = probeOk ? (secretDrift.length > 0 ? 'offline_secret_drift_requires_hub' : null) : (postProbe?.blockedReason ?? 'offline_probe_failed');
     const postChecks = {
       ...(postProbe?.checks ?? { adapterApplyVerified: true }),
@@ -4074,7 +4253,8 @@ export async function reconcileOnce(config) {
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const verifiedAtIso = postProbe?.lastVerifiedAt ?? postTime.toISOString();
+      const postHealthStatus = postProbe?.healthStatus ?? 'healthy';
+      const verifiedAtIso = postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
       const verifiedChecks = {
         ...(postProbe?.checks ?? effectiveChecks ?? {}),
         configApply: {
@@ -4091,7 +4271,7 @@ export async function reconcileOnce(config) {
           config.receiptFile,
           buildPersistedReceipt(prevRec, {}, nextState, {
             lastVerifiedAt: verifiedAtIso,
-            healthStatus: 'healthy',
+            healthStatus: postHealthStatus,
             checks: verifiedChecks,
             metrics: postMetrics ?? undefined,
             blockedReason: null,
@@ -4120,7 +4300,7 @@ export async function reconcileOnce(config) {
         active_proposal_id: nextState.active_proposal_id ?? null,
         active_eval_run_id: nextState.active_eval_run_id ?? null,
         evolve_provenance: nextState.evolve_provenance ?? null,
-        healthStatus: 'healthy',
+        healthStatus: postHealthStatus,
         checks: verifiedChecks,
         metrics: postMetrics ?? undefined,
         blockedReason: null,
@@ -4996,6 +5176,19 @@ export async function reconcileOnce(config) {
       }
 
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
+      const postFoundryEngineDigest = finalReceipt?.installation?.foundry?.engineDigest
+        ?? finalReceipt?.installation?.engineCoreDigest
+        ?? state.foundryEngineDigest
+        ?? undefined;
+      const postDefinitionDigest = finalReceipt?.installation?.definitionDigest
+        ?? (isHotSmallPackage ? state.definitionDigest : undefined);
+      const postImplementationDigest = finalReceipt?.installation?.implementationDigest
+        ?? finalReceipt?.installation?.runtimeId
+        ?? (isHotSmallPackage ? state.implementationDigest : undefined);
+      const postDomains = isPlainObject(finalReceipt?.installation?.domains)
+        ? cloneJson(finalReceipt.installation.domains)
+        : (isHotSmallPackage ? state.domains : undefined);
+
       appliedState = {
         solution: directive.solution,
         solutionVersion: reportedSolutionVersion,
@@ -5003,7 +5196,11 @@ export async function reconcileOnce(config) {
         plaintextSha256: reportedPlaintextSha256,
         ociImage: reportedOciImage,
         foundryVersion: postFoundryVersion,
+        ...(postFoundryEngineDigest !== undefined ? { foundryEngineDigest: postFoundryEngineDigest } : {}),
         ontologyRelease: postOntologyRelease,
+        ...(postDefinitionDigest !== undefined ? { definitionDigest: postDefinitionDigest } : {}),
+        ...(postImplementationDigest !== undefined ? { implementationDigest: postImplementationDigest } : {}),
+        ...(postDomains !== undefined ? { domains: postDomains } : {}),
         projectionFingerprint: postProjection,
         overlayDigest: reportedOverlayDigest,
         overlayConfigDigest: reportedOverlayConfigDigest,
@@ -5042,7 +5239,12 @@ export async function reconcileOnce(config) {
         {
           ...state,
           archiveDigest: reportedArchiveDigest,
+          foundryVersion: postFoundryVersion,
+          ...(postFoundryEngineDigest !== undefined ? { foundryEngineDigest: postFoundryEngineDigest } : {}),
           ontologyRelease: postOntologyRelease,
+          ...(postDefinitionDigest !== undefined ? { definitionDigest: postDefinitionDigest } : {}),
+          ...(postImplementationDigest !== undefined ? { implementationDigest: postImplementationDigest } : {}),
+          ...(postDomains !== undefined ? { domains: postDomains } : {}),
           active_candidate_digest: reportedActiveCandidateDigest,
           lastVerifiedAt: effectiveLastVerifiedAt ?? null,
         },
@@ -5057,8 +5259,10 @@ export async function reconcileOnce(config) {
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const verifiedAtIso = postProbe?.lastVerifiedAt
-        ?? (isRollbackDirective ? (effectiveLastVerifiedAt ?? null) : postTime.toISOString());
+      const postHealthStatus = postProbe?.healthStatus ?? 'healthy';
+      const verifiedAtIso = postProbe
+        ? postProbe.lastVerifiedAt
+        : (isRollbackDirective ? (effectiveLastVerifiedAt ?? null) : postTime.toISOString());
       const verifiedChecks = postProbe?.checks ?? { adapterApplyVerified: true };
 
       if (config.receiptFile && finalReceipt) {
@@ -5066,7 +5270,7 @@ export async function reconcileOnce(config) {
           config.receiptFile,
           buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
             lastVerifiedAt: verifiedAtIso,
-            healthStatus: 'healthy',
+            healthStatus: postHealthStatus,
             checks: verifiedChecks,
             metrics: postMetrics ?? undefined,
             blockedReason: null,
@@ -5097,7 +5301,7 @@ export async function reconcileOnce(config) {
         active_proposal_id: appliedState.active_proposal_id ?? null,
         active_eval_run_id: appliedState.active_eval_run_id ?? null,
         evolve_provenance: appliedState.evolve_provenance ?? null,
-        healthStatus: 'healthy',
+        healthStatus: postHealthStatus,
         checks: verifiedChecks,
         metrics: postMetrics ?? undefined,
         blockedReason: null,

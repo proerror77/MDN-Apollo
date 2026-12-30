@@ -572,3 +572,89 @@ async fn pull_sha256_error_reports_signed_blocked_reason_heartbeat_in_rust_spoke
         .starts_with("artifact_pull_failed:"));
     assert!(last_hb["signature"]["value"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn foundry_probes_fail_closed_in_rust_spoke() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (spoke_priv, _spoke_pub) = deterministic_keypair(91);
+    let priv_path = dir.join("spoke-private.pem");
+    fs::write(&priv_path, &spoke_priv).unwrap();
+    fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let hub = FlexibleMockHub::start(
+        json!({ "action": "noop", "reason": "in_sync" }),
+        BTreeMap::new(),
+        None,
+    );
+
+    let receipt = dir.join("receipt.json");
+    fs::write(
+        &receipt,
+        serde_json::to_string(&json!({
+            "solution": "mdn-company-workshop",
+            "solutionVersion": "0.10.8",
+            "digest": sha256_hex(b"workshop-v1"),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg_file = dir.join("spoke-config.json");
+    fs::write(
+        &cfg_file,
+        serde_json::to_string_pretty(&json!({
+            "hubUrl": hub.url,
+            "installationId": "mdn-company-local",
+            "customer": "mdn-company",
+            "stage": "production",
+            "solution": "mdn-company-workshop",
+            "receiptFile": receipt,
+            "privateKeyFile": priv_path,
+            "healthProbes": {
+                "foundry": [
+                    { "name": "MDNCompany", "url": "http://127.0.0.1:4780" },
+                    { "name": "PersonalLife", "url": "http://127.0.0.1:4781" }
+                ],
+                "http": [],
+                "commands": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let flags = apollo_spoke::config::parse_flags(&[
+        "--config".to_string(),
+        cfg_file.to_string_lossy().into_owned(),
+    ]);
+    let loaded_cfg =
+        apollo_spoke::config::load_spoke_runtime_config(&flags, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        loaded_cfg
+            .health_probes
+            .as_ref()
+            .map(|p| p.foundry.len())
+            .unwrap_or(0),
+        2
+    );
+
+    let client = build_spoke_http_client().unwrap();
+    let _ = reconcile_once(&client, &loaded_cfg).await.unwrap();
+
+    let hbs = hub.captured_heartbeats();
+    assert_eq!(hbs.len(), 1);
+    let hb = &hbs[0];
+    assert_eq!(hb["health"]["status"].as_str(), Some("unhealthy"));
+    let blocked = hb["blockedReason"].as_str().unwrap_or("");
+    assert!(
+        blocked.contains("MDNCompany:unsupported_foundry_probe_in_spoke_rs")
+            && blocked.contains("PersonalLife:unsupported_foundry_probe_in_spoke_rs"),
+        "Expected fail-closed blockedReason for foundry probes, got: {blocked}"
+    );
+    assert_eq!(hb["health"]["checks"]["MDNCompany"]["ok"].as_bool(), Some(false));
+    assert_eq!(
+        hb["health"]["checks"]["MDNCompany"]["failureCode"].as_str(),
+        Some("unsupported_probe_kind")
+    );
+}

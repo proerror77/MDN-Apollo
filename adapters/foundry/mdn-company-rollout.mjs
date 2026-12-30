@@ -12,6 +12,11 @@ import { extractTarGzSafe, foundryHttpJson, unwrapPackageRoot, validateSha256 } 
 const protocol = 'mdn-company-rollout-v1';
 const solutionId = 'mdn-company-workshop';
 const ontologyId = 'MDNCompany';
+export const COMPANY_RUNTIME_FILE_PATH_REGEX =
+  /^(?:runtime\/(?:(?:sync|lib)\/[\w.-]+\.mjs|mcp-permissions-matrix\.json)|omcp\/runtime\/(?:gateway\.mjs|app-scopes\.json|oauth21\.mjs))$/u;
+export function isAllowedCompanyRuntimeFilePath(relPath) {
+  return typeof relPath === 'string' && COMPANY_RUNTIME_FILE_PATH_REGEX.test(relPath);
+}
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const jsonFile = path => JSON.parse(readFileSync(path, 'utf8'));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -603,6 +608,13 @@ export async function runMdnCompanyRollout({ op, target, digest, archivePath, co
       requireMatch(runtime.format === 'mdn-company-runtime-files-v1' &&
         validateSha256(runtime.overlaySha256, 'signed overlay') === sha256(overlayPath),
       'Local Foundry overlay does not match the signed runtime input');
+      if (runtime.files !== undefined) {
+        requireMatch(
+          runtime.files && typeof runtime.files === 'object' && !Array.isArray(runtime.files) &&
+            Object.keys(runtime.files).every(isAllowedCompanyRuntimeFilePath),
+          'INVALID_RUNTIME_FILE_PATH',
+        );
+      }
       resolvedProof = await resolveProof(config, api, candidate.alignmentProof);
       await requireMaintenancePointer(config, api, baseline.resident);
       alignment = await readAlignment(config, api, observed.row, split ? resolvedProof : null);

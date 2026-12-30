@@ -1076,7 +1076,7 @@ export function buildFoundrySpokeConfig(options = {}) {
     'personalExpectOntologyRelease',
   );
 
-  const buildDomainDataHealthChecks = (explicitCfg, baseDhCfg, ontologyName, explicitCount, defaultCount) => {
+  const buildDomainDataHealthChecks = (explicitCfg, baseDhCfg, ontologyName, explicitCount, defaultCount, explicitDegradeCodes) => {
     if (explicitCfg !== undefined) return explicitCfg;
     const baseObj = isPlainObject(baseDhCfg) ? structuredClone(baseDhCfg) : null;
     const maxStalenessMs = options.maxStalenessMs !== undefined
@@ -1086,6 +1086,15 @@ export function buildFoundrySpokeConfig(options = {}) {
     const expectCount = Number.isInteger(explicitCount)
       ? explicitCount
       : (Number.isInteger(baseObj?.expectCount) ? baseObj.expectCount : defaultCount);
+    const rawDegradeCodes = explicitDegradeCodes !== undefined
+      ? explicitDegradeCodes
+      : (options.degradeOnReasonCodes !== undefined
+        ? options.degradeOnReasonCodes
+        : (baseObj?.degradeOnReasonCodes !== undefined ? baseObj.degradeOnReasonCodes : ['STALE_DATA']));
+    if (!Array.isArray(rawDegradeCodes) || rawDegradeCodes.some(c => typeof c !== 'string' || !c.trim())) {
+      throw new Error(`Invalid dataHealthChecks.degradeOnReasonCodes for ${ontologyName}: expected array of non-empty strings`);
+    }
+    const degradeOnReasonCodes = rawDegradeCodes.map(c => c.trim());
     return {
       ...(baseObj ?? {}),
       enabled: baseObj?.enabled !== undefined ? Boolean(baseObj.enabled) : true,
@@ -1093,6 +1102,7 @@ export function buildFoundrySpokeConfig(options = {}) {
       expectCount,
       allowWarning,
       maxStalenessMs,
+      degradeOnReasonCodes,
     };
   };
 
@@ -1102,6 +1112,7 @@ export function buildFoundrySpokeConfig(options = {}) {
     'MDNCompany',
     options.companyExpectDataHealthCount,
     15,
+    options.companyDegradeOnReasonCodes,
   );
   const personalDataHealthChecks = buildDomainDataHealthChecks(
     options.personalDataHealthChecks,
@@ -1109,7 +1120,23 @@ export function buildFoundrySpokeConfig(options = {}) {
     'PersonalLife',
     options.personalExpectDataHealthCount,
     8,
+    options.personalDegradeOnReasonCodes,
   );
+
+  const companyPreferReceiptBindings = options.companyPreferReceiptBindings !== undefined
+    ? Boolean(options.companyPreferReceiptBindings)
+    : (options.preferReceiptBindings !== undefined
+      ? Boolean(options.preferReceiptBindings)
+      : (baseCompanyProbe?.preferReceiptBindings !== undefined
+        ? Boolean(baseCompanyProbe.preferReceiptBindings)
+        : true));
+  const personalPreferReceiptBindings = options.personalPreferReceiptBindings !== undefined
+    ? Boolean(options.personalPreferReceiptBindings)
+    : (options.preferReceiptBindings !== undefined
+      ? Boolean(options.preferReceiptBindings)
+      : (basePersonalProbe?.preferReceiptBindings !== undefined
+        ? Boolean(basePersonalProbe.preferReceiptBindings)
+        : true));
 
   const companyProbe = {
     name: 'MDNCompany',
@@ -1128,6 +1155,7 @@ export function buildFoundrySpokeConfig(options = {}) {
       : (baseCompanyProbe?.expectExtraSolutionsParity !== undefined
         ? Boolean(baseCompanyProbe.expectExtraSolutionsParity)
         : true),
+    preferReceiptBindings: companyPreferReceiptBindings,
     dataHealthChecks: companyDataHealthChecks,
   };
 
@@ -1153,6 +1181,7 @@ export function buildFoundrySpokeConfig(options = {}) {
       : (basePersonalProbe?.expectExtraSolutionsParity !== undefined
         ? Boolean(basePersonalProbe.expectExtraSolutionsParity)
         : false),
+    preferReceiptBindings: personalPreferReceiptBindings,
     dataHealthChecks: personalDataHealthChecks,
   };
 
@@ -1253,6 +1282,13 @@ export function assertProductionSpokeConfigReady(spokeConfig) {
     if (rule !== undefined && (domainName !== 'MDNCompany' || !isValidFoundryWarningException(checks) ||
         rule.name !== 'freshness-comm-intake-pipeline' || rule.kind !== 'freshness' || rule.lastReasonCode !== 'STALE_DATA')) {
       violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks.allowedWarning is not the company communication freshness exception`);
+    }
+    if (
+      checks?.degradeOnReasonCodes !== undefined &&
+      (!Array.isArray(checks.degradeOnReasonCodes) ||
+        checks.degradeOnReasonCodes.some(c => typeof c !== 'string' || !c.trim() || c.trim() !== c))
+    ) {
+      violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks.degradeOnReasonCodes must be an array of trimmed non-empty strings`);
     }
     for (const digestField of [
       'expectOntologyRelease',

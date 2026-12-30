@@ -14,6 +14,7 @@ import {
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
+  isSameReportedActual,
   DEFAULT_APOLLO_VERSION,
   evaluateCompatibility,
   extractExpectedCandidateDigest,
@@ -2472,7 +2473,7 @@ export class PgFleetRegistry {
       }
 
       const prevRes = await client.query(
-        `SELECT reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason FROM ${this._t('fleet_reports')}
+        `SELECT reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json FROM ${this._t('fleet_reports')}
          WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 1`,
         [report.installationId],
       );
@@ -2510,23 +2511,17 @@ export class PgFleetRegistry {
         blocked_reason: report.blockedReason ?? null,
       };
       const prevActual = prev ? parseMaybeJson(prev.actual_json, {}) : null;
+      const prevChecks = prev ? parseMaybeJson(prev.health_checks_json, null) : null;
       const prevDrift = prev ? computeDrift(inst, prev, activeRecalls) : null;
       const nextDrift = computeDrift(inst, nextReportRow, activeRecalls);
-      const isSteadyStateInSync = Boolean(
+      const isSteadyStateUnchanged = Boolean(
         prev &&
-        prevDrift === 'in_sync' &&
-        nextDrift === 'in_sync' &&
         !inst.stale_notified_at &&
+        prevDrift === nextDrift &&
         prev.health_status === report.health.status &&
         (prev.blocked_reason ?? null) === (report.blockedReason ?? null) &&
-        (prevActual?.solution ?? null) === (report.actual.solution ?? null) &&
-        (prevActual?.solutionVersion ?? null) === (report.actual.solutionVersion ?? null) &&
-        (prevActual?.archiveDigest ?? null) === (report.actual.archiveDigest ?? null) &&
-        (prevActual?.overlayDigest ?? null) === (report.actual.overlayDigest ?? null) &&
-        (prevActual?.overlayConfigDigest ?? null) === (report.actual.overlayConfigDigest ?? null) &&
-        (prevActual?.active_candidate_digest ?? null) === (report.actual.active_candidate_digest ?? null) &&
-        (prevActual?.active_proposal_id ?? null) === (report.actual.active_proposal_id ?? null) &&
-        (prevActual?.active_eval_run_id ?? null) === (report.actual.active_eval_run_id ?? null) &&
+        isSameReportedActual(prevActual, report.actual) &&
+        !prevChecks?._rolloutInProgress &&
         !report.health.checks?._rolloutInProgress,
       );
       const lastAuditMs = inst.last_audit_event_at_ms !== null && inst.last_audit_event_at_ms !== undefined
@@ -2534,7 +2529,7 @@ export class PgFleetRegistry {
         : null;
       const checkpointDue = this.heartbeatAuditCheckpointMs > 0 &&
         (lastAuditMs === null || (reportedAtMs - lastAuditMs) >= this.heartbeatAuditCheckpointMs);
-      const shouldAudit = !isSteadyStateInSync || checkpointDue;
+      const shouldAudit = !isSteadyStateUnchanged || checkpointDue;
 
       const id = randomUUID();
       const healthChecksJson = report.health?.checks && typeof report.health.checks === 'object'
@@ -2625,7 +2620,7 @@ export class PgFleetRegistry {
           digest,
           healthStatus: report.health.status,
           blockedReason: report.blockedReason ?? null,
-          ...(isSteadyStateInSync ? { checkpoint: true } : {}),
+          ...(isSteadyStateUnchanged ? { checkpoint: true } : {}),
         }, 'spoke');
         auditRecorded = true;
       }
@@ -2673,7 +2668,7 @@ export class PgFleetRegistry {
       );
       const nextFailedTargetDigest = isFailedDesiredTarget
         ? inst.desired_archive_digest
-        : (inst.desired_archive_digest && report.actual.archiveDigest === inst.desired_archive_digest && report.health.status === 'healthy' && !report.blockedReason
+        : (inst.desired_archive_digest && report.actual.archiveDigest === inst.desired_archive_digest && (report.health.status === 'healthy' || report.health.status === 'degraded') && !report.blockedReason
           ? null
           : (inst.failed_target_digest ?? null));
 
