@@ -6603,11 +6603,79 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         });
       }
       if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed during recovery');
-      const active = { ...old, solution: preparedRecoveryProduct, solutionVersion: releaseSignature.solutionVersion,
-        archiveDigest: request.digest, ontologyRelease: result.installation.release,
-        components: { ...old.components, [preparedRecoveryProduct]: {
-          kind: 'solution', version: releaseSignature.solutionVersion, archiveDigest: request.digest,
-        } } };
+      const recoveredInst = isPlainObject(result.installation) ? result.installation : {};
+      const recFoundryVersion = nonEmptyString(recoveredInst.foundryVersion ?? recoveredInst.foundry?.version)
+        ?? old.foundryVersion
+        ?? null;
+      const recFoundryEngineDigest = extractReceiptEngineCoreDigest(recoveredInst)
+        ?? old.foundryEngineDigest
+        ?? undefined;
+      const recOntologyRelease = extractReceiptOntologyRelease(recoveredInst) ?? recoveredInst.release;
+      const recDefinitionDigest = extractReceiptDefinitionDigest(recoveredInst);
+      const recImplementationDigest = extractReceiptImplementationDigest(recoveredInst);
+      const recActiveCandidateDigest = nonEmptyString(
+        recoveredInst.active_candidate_digest ?? recoveredInst.activeCandidateDigest,
+      ) ?? null;
+      const recActiveProposalId = nonEmptyString(
+        recoveredInst.active_proposal_id ?? recoveredInst.activeProposalId,
+      ) ?? null;
+      const recActiveEvalRunId = nonEmptyString(
+        recoveredInst.active_eval_run_id ?? recoveredInst.activeEvalRunId,
+      ) ?? null;
+      const recEvolveProvenance = isPlainObject(recoveredInst.evolve_provenance)
+        ? cloneJson(recoveredInst.evolve_provenance)
+        : null;
+      const recFoundryCandidateDigest = extractReceiptCandidateBundleDigest(recoveredInst)
+        ?? recActiveCandidateDigest
+        ?? null;
+      const recProjection = nonEmptyString(recoveredInst.projection ?? recoveredInst.projectionFingerprint)
+        ?? old.projectionFingerprint
+        ?? null;
+      const recDomains = mergeReceiptDomains({
+        config,
+        priorDomains: old.domains,
+        inst: recoveredInst,
+        isMainMutation: true,
+        primaryOntology: nonEmptyString(recoveredInst?.alignment?.ontology ?? recoveredInst?.ontology)
+          ?? old.primaryOntology
+          ?? null,
+        resolvedPrimaryPins: {
+          foundryVersion: typeof recFoundryVersion === 'string' && recFoundryVersion.trim()
+            ? recFoundryVersion.trim().split('+')[0]
+            : null,
+          ontologyRelease: recOntologyRelease,
+          definitionDigest: recDefinitionDigest,
+          implementationDigest: recImplementationDigest,
+          engineCoreDigest: recFoundryEngineDigest ?? null,
+          activeCandidateDigest: recFoundryCandidateDigest,
+        },
+      });
+      const active = {
+        ...old,
+        solution: preparedRecoveryProduct,
+        solutionVersion: releaseSignature.solutionVersion,
+        archiveDigest: request.digest,
+        foundryVersion: recFoundryVersion,
+        ...(recFoundryEngineDigest !== undefined ? { foundryEngineDigest: recFoundryEngineDigest } : {}),
+        ontologyRelease: recOntologyRelease,
+        definitionDigest: recDefinitionDigest,
+        implementationDigest: recImplementationDigest,
+        foundryCandidateDigest: recFoundryCandidateDigest,
+        domains: recDomains,
+        projectionFingerprint: recProjection,
+        active_candidate_digest: recActiveCandidateDigest,
+        active_proposal_id: recActiveProposalId,
+        active_eval_run_id: recActiveEvalRunId,
+        evolve_provenance: recEvolveProvenance,
+        components: {
+          ...old.components,
+          [preparedRecoveryProduct]: {
+            kind: 'solution',
+            version: releaseSignature.solutionVersion,
+            archiveDigest: request.digest,
+          },
+        },
+      };
       const blockedReason = preparedVerifiedHold;
       const marker = { id: request.requestId, applied: true, signatureSha256: request.signatureSha256,
         ...(request.successor && { successorSha256: recoveryFingerprint(request.successor) }),
@@ -6658,13 +6726,15 @@ function preparedUnlockAuditPath(receiptFile, id) {
   return receiptFile + '.prepared-unlock-' + id + '.json';
 }
 
+function isValidIsoVerifiedAt(val) {
+  return typeof val === 'string' && val.trim() !== '' && Number.isFinite(Date.parse(val));
+}
+
 function isVerifiedHealthyProbeResult(probe) {
   return Boolean(
     probe?.ok === true &&
       probe.healthStatus === 'healthy' &&
-      typeof probe.lastVerifiedAt === 'string' &&
-      probe.lastVerifiedAt.trim() !== '' &&
-      Number.isFinite(Date.parse(probe.lastVerifiedAt)),
+      isValidIsoVerifiedAt(probe.lastVerifiedAt),
   );
 }
 
@@ -6688,6 +6758,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
       const prior = readPreparedRequest(audit);
       const actor = await preparedHubJson(baseUrl, '/api/v1/whoami', headers);
       if (!actor.permissions?.includes('approve') || !isNamedApprovalActor(actor.id) || actor.id !== prior.actor || prior.hubUrl !== baseUrl ||
+          !isValidIsoVerifiedAt(prior.verifiedAt) ||
           canonicalJson(prior.request) !== canonicalJson(request)) throw new Error('Committed prepared unlock audit does not match');
       return { action: 'already_prepared_unlock_verified', hubResumeRequired: true };
     }
@@ -6777,7 +6848,9 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         writeJsonAtomic0600(audit, localApproval, true);
       } else {
         const prior = readPreparedRequest(audit);
-        if (prior.actor !== localApproval.actor || prior.hubUrl !== baseUrl || canonicalJson(prior.request) !== canonicalJson(request) ||
+        if (prior.actor !== localApproval.actor || prior.hubUrl !== baseUrl ||
+            !isValidIsoVerifiedAt(prior.verifiedAt) ||
+            canonicalJson(prior.request) !== canonicalJson(request) ||
             prior.heldReceiptBase64 !== localApproval.heldReceiptBase64) throw new Error('Existing prepared unlock audit does not match');
       }
       writeJsonAtomic0600(receiptFile, {
@@ -6814,7 +6887,7 @@ async function pollPreparedUnlock(config, state, pending) {
     const recovery = readPreparedRequest(request.anchorInstallationId ?
       preparedForwardAuditPath(receiptFile, request.recoveryId) : preparedAuditPath(receiptFile, request.recoveryId));
     if (!closedPreparedRecoveryAudit(recovery, marker) || !isNamedApprovalActor(audit.actor) ||
-        !Number.isFinite(Date.parse(audit.verifiedAt)) ||
+        !isValidIsoVerifiedAt(audit.verifiedAt) ||
         createHash('sha256').update(Buffer.from(audit.heldReceiptBase64 ?? '', 'base64')).digest('hex') !== request.receiptSha256 ||
         baseUrl !== audit.hubUrl || !requirePublisherSignature || !publisherPublicKeys || canonicalJson(preparedUnlockMarker(request)) !== canonicalJson(pending) ||
         request.target !== target || request.installationId !== installationId ||
@@ -6841,10 +6914,9 @@ async function pollPreparedUnlock(config, state, pending) {
     );
     const probeHealthyVerified = isVerifiedHealthyProbeResult(probe);
     const probeDegraded = Boolean(probe?.ok === true && probe.healthStatus === 'degraded');
-    const validProbeVerifiedAt =
-      typeof probe?.lastVerifiedAt === 'string' && probe.lastVerifiedAt.trim() !== '' && Number.isFinite(Date.parse(probe.lastVerifiedAt))
-        ? probe.lastVerifiedAt
-        : null;
+    const validProbeVerifiedAt = isValidIsoVerifiedAt(probe?.lastVerifiedAt)
+      ? probe.lastVerifiedAt
+      : null;
     let reportedAt = now().getTime();
     const heartbeat = async (fenced) => {
       const report = buildFleetReport({ ...state, installationId, customer, stage,

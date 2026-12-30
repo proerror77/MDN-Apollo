@@ -1946,3 +1946,365 @@ console.log(JSON.stringify({
   assert.equal(finalReceipt.health.status, 'healthy');
   assert.equal(Number.isFinite(Date.parse(finalReceipt.lastVerifiedAt)), true);
 });
+
+test('[Item 4 & 5] recoverPreparedOnce refreshes MDNCompany receipt pins while preserving PersonalLife and clearing stale Evolve candidate digest, and preparedUnlock rejects non-string audit.verifiedAt', async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-prepared-prefer-receipt-')));
+  let hub = null;
+  t.after(async () => {
+    if (hub) await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const publisher = makeEd25519();
+  const spokeKey = makeEd25519();
+  const adminToken = 'prep4-admin-tok-123456';
+  const approverToken = 'prep4-approver-tok-123456';
+  const confirmerToken = 'prep4-confirmer-tok-123456';
+  const artifactDir = join(dir, 'artifacts');
+  mkdirSync(artifactDir, { recursive: true });
+
+  hub = createApolloHubServer({
+    dbPath: join(dir, 'hub.sqlite'),
+    artifactDir,
+    requireSignature: true,
+    operatorToken: adminToken,
+    publisherPublicKeys: { publisher: publisher.pub },
+    principals: [
+      { id: 'reviewer', role: 'approver', token: approverToken },
+      { id: 'confirmer', role: 'approver', token: confirmerToken },
+    ],
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  const hubUrl = `http://127.0.0.1:${port}`;
+  const call = async (path, method = 'GET', body = undefined, token = adminToken) => {
+    const res = await fetch(`${hubUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body !== undefined && !Buffer.isBuffer(body) ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  const coToken = 'tok-prep4-co';
+  const peToken = 'tok-prep4-pe';
+  const coTokenFile = join(dir, 'co.token');
+  const peTokenFile = join(dir, 'pe.token');
+  writeFileSync(coTokenFile, `${coToken}\n`, { mode: 0o600 });
+  writeFileSync(peTokenFile, `${peToken}\n`, { mode: 0o600 });
+
+  const coreDigest = sha('prep4-shared-core');
+  const oldCo = {
+    digest: sha('prep4-old-co-archive'),
+    rel: sha('prep4-old-co-rel'),
+    def: sha('prep4-old-co-def'),
+    impl: sha('prep4-old-co-impl'),
+    cand: sha('prep4-old-co-cand'),
+  };
+  const newCo = {
+    rel: sha('prep4-new-co-rel'),
+    def: sha('prep4-new-co-def'),
+    impl: sha('prep4-new-co-impl'),
+    cand: sha('prep4-new-co-cand'),
+  };
+  const plPins = {
+    rel: sha('prep4-pl-rel'),
+    def: sha('prep4-pl-def'),
+    impl: sha('prep4-pl-impl'),
+    cand: sha('prep4-pl-cand'),
+  };
+  const cfgStalePl = {
+    rel: sha('prep4-cfg-stale-pl-rel'),
+    def: sha('prep4-cfg-stale-pl-def'),
+    impl: sha('prep4-cfg-stale-pl-impl'),
+    cand: sha('prep4-cfg-stale-pl-cand'),
+  };
+
+  const companyMock = await startMockFoundryGateway({
+    expectedToken: coToken,
+    health: {
+      status: 'ok',
+      backend: 'postgres',
+      foundryVersion: '0.20.2',
+      engineCoreDigest: coreDigest,
+      ontologyRelease: newCo.rel,
+      definitionDigest: newCo.def,
+      implementationDigest: newCo.impl,
+      activeCandidateDigest: newCo.cand,
+      extraSolutionsParity: { ok: true, count: 0, driftedCount: 0, driftedOntologies: [] },
+    },
+    get checks() {
+      return makeFreshChecks('MDNCompany', 15, new Date().toISOString());
+    },
+  });
+  const personalMock = await startMockFoundryGateway({
+    expectedToken: peToken,
+    health: {
+      status: 'ok',
+      backend: 'postgres',
+      foundryVersion: '0.20.2',
+      engineCoreDigest: coreDigest,
+      ontologyRelease: plPins.rel,
+      definitionDigest: plPins.def,
+      implementationDigest: plPins.impl,
+      activeCandidateDigest: plPins.cand,
+    },
+    get checks() {
+      return makeFreshChecks('PersonalLife', 8, new Date().toISOString());
+    },
+  });
+  t.after(async () => {
+    await closeServer(companyMock.server);
+    await closeServer(personalMock.server);
+  });
+
+  const bytes = Buffer.from('prep4-new-solution-archive');
+  const digest = sha(bytes);
+  assert.equal((await call(`/api/v1/artifacts/${digest}`, 'PUT', bytes)).status, 201);
+  const signatureEnvelope = signReleaseAttestation(
+    {
+      solution: 'mdn-company-workshop',
+      solutionVersion: '0.10.9',
+      archiveDigest: digest,
+      channel: 'release',
+      kind: 'solution',
+      migration: { mode: 'maintenance', reversible: true },
+    },
+    publisher.priv,
+    'publisher',
+  );
+  assert.equal((await call('/api/v1/releases', 'POST', { signatureEnvelope })).status, 201);
+
+  const installationId = 'mdn-company-local';
+  const customer = 'mdn-company';
+  const stage = 'production';
+  const target = 'mdn-company-local';
+  assert.equal(
+    (await call('/api/v1/installations', 'POST', {
+      installationId,
+      customer,
+      stage,
+      channel: 'release',
+      desiredSolution: 'mdn-company-workshop',
+      desiredSolutionVersion: '0.10.9',
+      desiredArchiveDigest: digest,
+      publicKeyPem: spokeKey.pub,
+    })).status,
+    201,
+  );
+
+  const anchorInstallationId = randomUUID();
+  const preparedInstId = randomUUID();
+  const checks = { foundryDiagnostics: { apply: { phase: 'apply', reason: 'FORGE_PROCESS_FAILED' } } };
+  const receiptFile = join(dir, 'spoke-receipt.json');
+
+  // Seed heldReceipt with OLD_CO pins + top-level active_candidate_digest + domains.{MDNCompany: OLD_CO, PersonalLife: PL}!
+  writeFileSync(
+    receiptFile,
+    JSON.stringify({
+      solution: 'mdn-company-workshop',
+      solutionVersion: '0.10.8',
+      digest: oldCo.digest,
+      release: oldCo.rel,
+      definitionDigest: oldCo.def,
+      runtimeId: oldCo.impl,
+      active_candidate_digest: oldCo.cand,
+      foundry: { version: '0.20.2+git.90aaa7a', engineDigest: coreDigest },
+      domains: {
+        MDNCompany: {
+          foundryVersion: '0.20.2',
+          ontologyRelease: oldCo.rel,
+          definitionDigest: oldCo.def,
+          implementationDigest: oldCo.impl,
+          engineCoreDigest: coreDigest,
+          activeCandidateDigest: oldCo.cand,
+        },
+        PersonalLife: {
+          foundryVersion: '0.20.2',
+          ontologyRelease: plPins.rel,
+          definitionDigest: plPins.def,
+          implementationDigest: plPins.impl,
+          engineCoreDigest: coreDigest,
+          activeCandidateDigest: plPins.cand,
+        },
+      },
+      failedTargetDigest: digest,
+      health: { status: 'unhealthy', checks },
+      blockedReason: preparedRecoveryHold,
+    }),
+    { mode: 0o600 },
+  );
+  const heldBytes = readFileSync(receiptFile);
+  const heldReport = buildFleetReport({
+    installationId,
+    stage,
+    customer,
+    solution: 'mdn-company-workshop',
+    solutionVersion: '0.10.8',
+    archiveDigest: oldCo.digest,
+    ontologyRelease: oldCo.rel,
+    active_candidate_digest: oldCo.cand,
+    healthStatus: 'unhealthy',
+    checks,
+    blockedReason: preparedRecoveryHold,
+    privateKeyPem: spokeKey.priv,
+  });
+  assert.equal((await call('/spoke/v1/heartbeat', 'POST', heldReport)).status, 200);
+
+  // Real mdn-company-rollout.mjs installation shape (NO installation.domains, nested resident.runtimeId & workshop.bundleDigest)!
+  const installationPayload = {
+    anchorInstallationId,
+    release: newCo.rel,
+    definitionDigest: newCo.def,
+    resident: { version: '0.10.9', release: newCo.rel, definitionDigest: newCo.def, runtimeId: newCo.impl },
+    workshop: { id: preparedInstId, version: '0.10.9', release: newCo.rel, bundleDigest: newCo.cand },
+  };
+  const adapter = join(dir, 'prepared4-adapter.mjs');
+  writeFileSync(
+    adapter,
+    `#!/usr/bin/env node
+const [, , , target, digest] = process.argv;
+console.log(JSON.stringify({
+  protocol: 'mdn-company-rollout-v1',
+  status: 'verified',
+  target,
+  digest,
+  recovery: ${JSON.stringify({ installationId: preparedInstId, release: newCo.rel, bundleDigest: newCo.cand })},
+  installation: ${JSON.stringify(installationPayload)},
+}));
+`,
+    { mode: 0o700 },
+  );
+
+  // Static spokeConfig holds OLD_CO pins and older cfgStalePl pins with preferReceiptBindings: true on BOTH domains!
+  const spokeConfig = {
+    ...buildFoundrySpokeConfig({
+      useDefaultSiteConfig: false,
+      hubUrl,
+      installationId,
+      customer,
+      stage,
+      target,
+      solution: 'mdn-company-workshop',
+      receiptFile,
+      adapter,
+      companyUrl: companyMock.baseUrl,
+      personalUrl: personalMock.baseUrl,
+      companyTokenFile: coTokenFile,
+      personalTokenFile: peTokenFile,
+      foundryVersion: '0.20.2',
+      engineCoreDigest: coreDigest,
+      companyExpectOntologyRelease: oldCo.rel,
+      companyDefinitionDigest: oldCo.def,
+      companyImplementationDigest: oldCo.impl,
+      companyActiveCandidateDigest: oldCo.cand,
+      personalExpectOntologyRelease: cfgStalePl.rel,
+      personalDefinitionDigest: cfgStalePl.def,
+      personalImplementationDigest: cfgStalePl.impl,
+      personalActiveCandidateDigest: cfgStalePl.cand,
+    }),
+    privateKeyPem: spokeKey.priv,
+    publisherPublicKeys: { publisher: publisher.pub },
+    requirePublisherSignature: true,
+  };
+
+  const forwardRequest = {
+    requestId: randomUUID(),
+    approvalName: 'Prepared forward preferReceiptBindings pin refresh',
+    customer,
+    stage,
+    anchorInstallationId,
+    installationId,
+    target,
+    digest,
+    receiptSha256: sha(heldBytes),
+    baselineRelease: oldCo.rel,
+    prepared: { installationId: preparedInstId, release: newCo.rel, bundleDigest: newCo.cand },
+    signatureSha256: recoveryFingerprint(signatureEnvelope),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  assert.equal(
+    (await call(`/api/v1/installations/${installationId}/authorize-prepared-forward`, 'POST', forwardRequest, approverToken)).status,
+    201,
+  );
+  const forwardReqFile = join(dir, 'forward4.json');
+  const approverTokFile = join(dir, 'approver4.tok');
+  writeFileSync(forwardReqFile, JSON.stringify(forwardRequest), { mode: 0o600 });
+  writeFileSync(approverTokFile, approverToken, { mode: 0o600 });
+
+  const recovered = await recoverPreparedOnce(spokeConfig, {
+    requestFile: forwardReqFile,
+    approvalTokenFile: approverTokFile,
+    forward: true,
+  });
+  assert.equal(recovered.action, 'recovered_prepared');
+
+  const postRecoverBytes = readFileSync(receiptFile);
+  const postRecoverDoc = JSON.parse(postRecoverBytes.toString('utf8'));
+  assert.equal(postRecoverDoc.release, newCo.rel);
+  assert.equal(postRecoverDoc.definitionDigest, newCo.def);
+  assert.equal(postRecoverDoc.runtimeId, newCo.impl);
+  assert.equal(postRecoverDoc.active_candidate_digest, undefined);
+  assert.equal(postRecoverDoc.domains.MDNCompany.ontologyRelease, newCo.rel);
+  assert.equal(postRecoverDoc.domains.MDNCompany.definitionDigest, newCo.def);
+  assert.equal(postRecoverDoc.domains.MDNCompany.implementationDigest, newCo.impl);
+  assert.equal(postRecoverDoc.domains.MDNCompany.activeCandidateDigest, newCo.cand);
+  assert.deepEqual(postRecoverDoc.domains.PersonalLife, {
+    foundryVersion: '0.20.2',
+    ontologyRelease: plPins.rel,
+    definitionDigest: plPins.def,
+    implementationDigest: plPins.impl,
+    engineCoreDigest: coreDigest,
+    activeCandidateDigest: plPins.cand,
+  });
+
+  const unlockRequest = {
+    ...forwardRequest,
+    requestId: randomUUID(),
+    recoveryId: forwardRequest.requestId,
+    receiptSha256: sha(postRecoverBytes),
+    installationSha256: recoveryFingerprint(installationPayload),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const unlockReqFile = join(dir, 'unlock4.json');
+  const confirmerTokFile = join(dir, 'confirmer4.tok');
+  writeFileSync(unlockReqFile, JSON.stringify(unlockRequest), { mode: 0o600 });
+  writeFileSync(confirmerTokFile, confirmerToken, { mode: 0o600 });
+
+  // unlockPreparedOnce MUST pass both MDNCompany (NEW_*) and PersonalLife (PL_*) probes via refreshed receipt bindings!
+  const unlocked = await unlockPreparedOnce(spokeConfig, {
+    requestFile: unlockReqFile,
+    approvalTokenFile: confirmerTokFile,
+  });
+  assert.equal(unlocked.action, 'prepared_unlock_verified');
+
+  // [Item 5 / P2]: Non-string verifiedAt (e.g. numeric 0 or array [1], where V8 Date.parse(0) is finite!) MUST be rejected!
+  const unlockAuditPath = `${receiptFile}.prepared-unlock-${unlockRequest.requestId}.json`;
+  const validAuditRaw = readFileSync(unlockAuditPath, 'utf8');
+  const validAuditDoc = JSON.parse(validAuditRaw);
+  for (const badVerifiedAt of [0, [1], '', '   ', null]) {
+    writeFileSync(unlockAuditPath, JSON.stringify({ ...validAuditDoc, verifiedAt: badVerifiedAt }), { mode: 0o600 });
+    await assert.rejects(
+      () => unlockPreparedOnce(spokeConfig, { requestFile: unlockReqFile, approvalTokenFile: confirmerTokFile }),
+      /audit does not match|verifiedAt/i,
+    );
+    const badPoll = await reconcileOnce(spokeConfig);
+    assert.equal(badPoll.action, 'blocked');
+    assert.match(badPoll.reason, /prepared unlock audit/);
+  }
+
+  // Restore valid audit, send fenced preparedUnlock heartbeat, authorize resume, and complete unlock cleanly!
+  writeFileSync(unlockAuditPath, validAuditRaw, { mode: 0o600 });
+  const preResumeTick = await reconcileOnce(spokeConfig);
+  assert.equal(preResumeTick.action, 'blocked');
+  assert.equal(
+    (await call(`/api/v1/installations/${installationId}/resume-prepared`, 'POST', { requestId: unlockRequest.requestId }, confirmerToken)).status,
+    201,
+  );
+  const doneTick = await reconcileOnce(spokeConfig);
+  assert.equal(doneTick.action, 'noop');
+  assert.equal(doneTick.reason, 'in_sync');
+  assert.equal(doneTick.report.health.status, 'healthy');
+});
