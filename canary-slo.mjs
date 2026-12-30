@@ -425,19 +425,24 @@ function pinnedHttpGetJson(urlObj, pinnedRecords, timeoutMs = 3000) {
   });
 }
 
+function numericSample(value) {
+  if (typeof value === 'number') return value;
+  return typeof value === 'string' && value.trim() ? Number(value) : NaN;
+}
+
 function extractPrometheusNumericValue(payload) {
   if (!isPlainObject(payload) || payload.status !== 'success' || !isPlainObject(payload.data)) {
     return null;
   }
   const { resultType, result } = payload.data;
   if (resultType === 'scalar' && Array.isArray(result) && result.length >= 2) {
-    const n = Number(result[1]);
+    const n = numericSample(result[1]);
     return Number.isFinite(n) ? n : null;
   }
   if (resultType === 'vector' && Array.isArray(result) && result.length > 0) {
     const vals = [];
     for (const item of result) {
-      const rawVal = Array.isArray(item?.value) ? Number(item.value[1]) : NaN;
+      const rawVal = Array.isArray(item?.value) ? numericSample(item.value[1]) : NaN;
       if (Number.isFinite(rawVal)) vals.push(rawVal);
     }
     if (vals.length === 0) return null;
@@ -467,7 +472,7 @@ export async function queryPrometheusMetrics(
     qUrl.searchParams.set('query', queryStr);
     const body = await pinnedHttpGetJson(qUrl, resolved.pinnedRecords, timeoutMs);
     const val = extractPrometheusNumericValue(body);
-    if (val === null) continue;
+    if (val === null) throw new Error('Prometheus query returned no numeric value');
     if (STANDARD_METRIC_KEYS.includes(metricKey)) {
       out[metricKey] = val;
     } else {
@@ -476,6 +481,13 @@ export async function queryPrometheusMetrics(
   }
   if (Object.keys(custom).length > 0) out.custom = custom;
   return validateHealthMetrics(Object.keys(out).length > 0 ? out : null);
+}
+
+export function missingPrometheusMetrics(policy, metrics) {
+  if (!policy?.prometheusUrl || !policy.promqlQueries) return false;
+  return Object.keys(policy.promqlQueries).some(key =>
+    !Number.isFinite(STANDARD_METRIC_KEYS.includes(key) ? metrics?.[key] : metrics?.custom?.[key]),
+  );
 }
 
 /**
@@ -501,10 +513,12 @@ export function evaluateCanarySlo({
   const minSampleCount = Number(policy?.minSampleCount ?? 1);
   const evaluatedAt = evaluatedAtInput ?? (now instanceof Date ? now : new Date(now)).toISOString();
 
+  const missingPrometheus = missingPrometheusMetrics(policy, validatedProm);
   if (canary.sampleCount < minSampleCount) {
     return {
       verdict: 'insufficient_data',
       status: 'insufficient_samples',
+      ...(missingPrometheus ? { reason: 'missing_prometheus_metrics' } : {}),
       passed: false,
       breached: false,
       ready: false,
@@ -637,11 +651,13 @@ export function evaluateCanarySlo({
     );
   }
 
-  if (checks.length === 0) {
+  // Never substitute a healthy Spoke sample for a configured external check.
+  // A breach we already observed must still halt the wave.
+  if (checks.length === 0 || (missingPrometheus && breaches.length === 0)) {
     return {
       verdict: 'insufficient_data',
       status: 'insufficient_samples',
-      reason: 'no_slo_checks_evaluated',
+      reason: missingPrometheus ? 'missing_prometheus_metrics' : 'no_slo_checks_evaluated',
       passed: false,
       breached: false,
       ready: false,

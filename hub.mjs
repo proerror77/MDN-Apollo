@@ -1277,6 +1277,7 @@ export function createApolloHubServer({
       installations,
       waves,
       changeRequests,
+      reconciler: reconciler.metrics,
       auditChain: getCachedAuditChain(),
     };
   }

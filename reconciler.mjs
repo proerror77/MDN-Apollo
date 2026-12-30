@@ -6,7 +6,7 @@
 // 4. Release Channel auto-promotion rules (dev -> rc -> release after healthy soak & optional pinned business gate)
 // 5. Autonomous Channel Auto-Planning for autoTrackChannel installations & entities
 import { randomUUID } from 'node:crypto';
-import { queryPrometheusMetrics } from './canary-slo.mjs';
+import { missingPrometheusMetrics, queryPrometheusMetrics } from './canary-slo.mjs';
 import {
   CHANNEL_ORDER,
   evaluateCompatibility,
@@ -19,7 +19,19 @@ import {
 } from './governance.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { compareSemver, parseSemver } from './semver.mjs';
-import { defaultMigrationMode } from './solver.mjs';
+import { defaultMigrationMode, TargetUnavailable } from './solver.mjs';
+
+// Exhausting the search budget does not establish that a candidate is infeasible.
+const planningRefusals = new Set(['SOLVER_CONFLICT', 'SOLVER_CYCLE', 'SOLVER_MIGRATION_BLOCKED']);
+
+function failureDetails(error) {
+  const errorName = typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name) ? error.name : 'Error';
+  const message = typeof error?.message === 'string' ? error.message : '';
+  // Drop the whole message for URLs, connection parameters, credentials and
+  // quoted payloads. Never serialize the error, its cause or the request.
+  const sensitive = /[:=@'"\r\n]|password|passwd|secret|token|bearer|authorization|basic\s|api[_ -]?key|private key/i;
+  return { errorName, message: !message || sensitive.test(message) ? '[redacted]' : message.slice(0, 512) };
+}
 
 class LeaseLost extends Error {
   constructor() { super('Reconciler lease lost'); }
@@ -43,6 +55,7 @@ export class ApolloReconciler {
     this._timer = null;
     this._holder = null;
     this._inFlight = null;
+    this.metrics = { ticks: { ok: 0, skipped: 0, error: 0 }, consecutiveFailures: 0, lastSuccessTimestampSeconds: 0 };
   }
 
   get inFlight() {
@@ -68,20 +81,41 @@ export class ApolloReconciler {
     }
   }
 
-  async reconcileTick({ now = this.nowFn() } = {}) {
+  async reconcileTick({ now } = {}) {
     if (this._inFlight) {
+      this.metrics.ticks.skipped++;
       return { skipped: true, reason: 'tick_in_flight', hubId: this.hubId };
     }
-    const runPromise = this._executeReconcileTick({ now }).finally(() => {
-      if (this._inFlight === runPromise) {
-        this._inFlight = null;
+    const failures = [];
+    this._inFlight = this._executeReconcileTick({ now, failures });
+    try {
+      const result = await this._inFlight;
+      if (!failures.length) {
+        if (result.skipped) {
+          this.metrics.ticks.skipped++;
+        } else {
+          this.metrics.lastSuccessTimestampSeconds = this.nowFn().getTime() / 1000;
+          this.metrics.ticks.ok++;
+          this.metrics.consecutiveFailures = 0;
+        }
       }
-    });
-    this._inFlight = runPromise;
-    return await runPromise;
+      return result;
+    } catch (error) {
+      failures.push(failureDetails(error));
+      throw error;
+    } finally {
+      this._inFlight = null;
+      if (failures.length) {
+        this.metrics.ticks.error++;
+        const consecutiveFailures = ++this.metrics.consecutiveFailures;
+        for (const failure of failures) {
+          console.error(JSON.stringify({ event: 'reconciler_failure', hubId: this.hubId, ...failure, consecutiveFailures }));
+        }
+      }
+    }
   }
 
-  async _executeReconcileTick({ now }) {
+  async _executeReconcileTick({ now = this.nowFn(), failures }) {
     const nowDate = now instanceof Date ? now : new Date(Date.parse(now));
     const nowMs = nowDate.getTime();
     // The operator-supplied evaluation timestamp must never control leadership.
@@ -117,7 +151,7 @@ export class ApolloReconciler {
     }, Math.max(1, Math.floor(this.leaseTtlMs / 3)));
     timer.unref();
     try {
-      const result = await this._runPasses(nowDate, nowMs, lease.check);
+      const result = await this._runPasses(nowDate, nowMs, lease.check, failures);
       lease.check();
       return result;
     } catch (error) {
@@ -130,7 +164,7 @@ export class ApolloReconciler {
     }
   }
 
-  async _runPasses(nowDate, nowMs, fence) {
+  async _runPasses(nowDate, nowMs, fence, failures) {
     const summary = {
       skipped: false,
       hubId: this.hubId,
@@ -138,6 +172,7 @@ export class ApolloReconciler {
       staleInstallations: [],
       expiredChangeRequests: [],
       advancedWaves: [],
+      prometheusFailures: failures,
       autoPromotedReleases: [],
       blockedPromotions: [],
       autoPlannedUpgrades: [],
@@ -186,11 +221,12 @@ export class ApolloReconciler {
             wave.sloPolicy.promqlQueries,
             { allowLoopback: this.allowLoopbackWebhooks || Boolean(this.registry?.allowLoopbackWebhooks) },
           );
-        } catch {
-          prometheusMetrics = null;
+        } catch (error) {
+          summary.prometheusFailures.push({ waveId: wave.id, ...failureDetails(error) });
         }
       }
       const next = await this.registry.tickWave(wave.id, { now: nowDate, prometheusMetrics }, fence());
+      if (next.state !== 'halted' && missingPrometheusMetrics(wave.sloPolicy, prometheusMetrics)) continue;
       summary.advancedWaves.push({ id: wave.id, state: next.state, currentBatch: next.currentBatch });
     }
 
@@ -293,8 +329,9 @@ export class ApolloReconciler {
               targetDigest: cand.archiveDigest,
               channel: subscribedChannel,
             });
-          } catch {
-            continue;
+          } catch (error) {
+            if (error instanceof TargetUnavailable || planningRefusals.has(error?.code)) continue;
+            throw error;
           }
           // Verify runtime compatibility (foundry/agents/node/postgres/apollo) across the solved plan.
           const plannedVersions = new Map();
@@ -462,9 +499,8 @@ export class ApolloReconciler {
   start(intervalMs = 15_000) {
     if (this._timer) return;
     this._timer = setInterval(() => {
-      if (this._inFlight) return;
       void this.reconcileTick().catch(() => {
-        // Reconciler errors are non-fatal to the Hub process; next tick retries.
+        // reconcileTick already counted and logged this failure. Retry on the next interval.
       });
     }, Math.max(50, intervalMs));
     this._timer.unref?.();
