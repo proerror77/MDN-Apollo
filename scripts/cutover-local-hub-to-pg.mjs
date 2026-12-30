@@ -27,7 +27,7 @@ import { canonicalJson } from '../fleet-report.mjs';
 import { verifyAuditRows } from '../fleet-store.mjs';
 import { FleetRegistry } from '../fleet.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
-import { isValidFoundryWarningException } from '../spoke.mjs';
+import { isValidFoundryDegradedChecks, isValidFoundryWarningException } from '../spoke.mjs';
 import { migrateSqliteToPostgres } from './migrate-sqlite-to-pg.mjs';
 
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -1076,9 +1076,12 @@ export function buildFoundrySpokeConfig(options = {}) {
     'personalExpectOntologyRelease',
   );
 
-  const buildDomainDataHealthChecks = (explicitCfg, baseDhCfg, ontologyName, explicitCount, defaultCount, explicitDegradeCodes) => {
+  const buildDomainDataHealthChecks = (explicitCfg, baseDhCfg, ontologyName, explicitCount, defaultCount, explicitAllowedDegradedChecks) => {
     if (explicitCfg !== undefined) return explicitCfg;
     const baseObj = isPlainObject(baseDhCfg) ? structuredClone(baseDhCfg) : null;
+    if (baseObj) {
+      delete baseObj.degradeOnReasonCodes;
+    }
     const maxStalenessMs = options.maxStalenessMs !== undefined
       ? Math.max(1000, Number(options.maxStalenessMs))
       : (baseObj?.maxStalenessMs !== undefined ? Math.max(1000, Number(baseObj.maxStalenessMs)) : 900_000);
@@ -1086,24 +1089,23 @@ export function buildFoundrySpokeConfig(options = {}) {
     const expectCount = Number.isInteger(explicitCount)
       ? explicitCount
       : (Number.isInteger(baseObj?.expectCount) ? baseObj.expectCount : defaultCount);
-    const rawDegradeCodes = explicitDegradeCodes !== undefined
-      ? explicitDegradeCodes
-      : (options.degradeOnReasonCodes !== undefined
-        ? options.degradeOnReasonCodes
-        : (baseObj?.degradeOnReasonCodes !== undefined ? baseObj.degradeOnReasonCodes : ['STALE_DATA']));
-    if (!Array.isArray(rawDegradeCodes) || rawDegradeCodes.some(c => typeof c !== 'string' || !c.trim())) {
-      throw new Error(`Invalid dataHealthChecks.degradeOnReasonCodes for ${ontologyName}: expected array of non-empty strings`);
-    }
-    const degradeOnReasonCodes = rawDegradeCodes.map(c => c.trim());
-    return {
+    const allowedDegradedChecks = ontologyName === 'MDNCompany'
+      ? (explicitAllowedDegradedChecks !== undefined ? explicitAllowedDegradedChecks : baseObj?.allowedDegradedChecks)
+      : undefined;
+    const nextChecks = {
       ...(baseObj ?? {}),
       enabled: baseObj?.enabled !== undefined ? Boolean(baseObj.enabled) : true,
       ontology: baseObj?.ontology ?? ontologyName,
       expectCount,
       allowWarning,
       maxStalenessMs,
-      degradeOnReasonCodes,
     };
+    if (allowedDegradedChecks !== undefined) {
+      nextChecks.allowedDegradedChecks = structuredClone(allowedDegradedChecks);
+    } else {
+      delete nextChecks.allowedDegradedChecks;
+    }
+    return nextChecks;
   };
 
   const companyDataHealthChecks = buildDomainDataHealthChecks(
@@ -1112,7 +1114,7 @@ export function buildFoundrySpokeConfig(options = {}) {
     'MDNCompany',
     options.companyExpectDataHealthCount,
     15,
-    options.companyDegradeOnReasonCodes,
+    options.companyAllowedDegradedChecks,
   );
   const personalDataHealthChecks = buildDomainDataHealthChecks(
     options.personalDataHealthChecks,
@@ -1120,7 +1122,7 @@ export function buildFoundrySpokeConfig(options = {}) {
     'PersonalLife',
     options.personalExpectDataHealthCount,
     8,
-    options.personalDegradeOnReasonCodes,
+    undefined,
   );
 
   const companyPreferReceiptBindings = options.companyPreferReceiptBindings !== undefined
@@ -1283,12 +1285,21 @@ export function assertProductionSpokeConfigReady(spokeConfig) {
         rule.name !== 'freshness-comm-intake-pipeline' || rule.kind !== 'freshness' || rule.lastReasonCode !== 'STALE_DATA')) {
       violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks.allowedWarning is not the company communication freshness exception`);
     }
-    if (
-      checks?.degradeOnReasonCodes !== undefined &&
-      (!Array.isArray(checks.degradeOnReasonCodes) ||
-        checks.degradeOnReasonCodes.some(c => typeof c !== 'string' || !c.trim() || c.trim() !== c))
-    ) {
-      violations.push(`healthProbes.foundry[${domainName}].dataHealthChecks.degradeOnReasonCodes must be an array of trimmed non-empty strings`);
+    if (checks?.degradeOnReasonCodes !== undefined) {
+      violations.push(
+        `healthProbes.foundry[${domainName}].dataHealthChecks.degradeOnReasonCodes is forbidden in production; use pinned allowedDegradedChecks on MDNCompany only`,
+      );
+    }
+    if (checks?.allowedDegradedChecks !== undefined) {
+      if (domainName !== 'MDNCompany') {
+        violations.push(
+          `healthProbes.foundry[${domainName}].dataHealthChecks.allowedDegradedChecks is forbidden on ${domainName}`,
+        );
+      } else if (!isValidFoundryDegradedChecks(checks)) {
+        violations.push(
+          `healthProbes.foundry[${domainName}].dataHealthChecks.allowedDegradedChecks requires pinned freshness pipeline rules with lastReasonCode="STALE_DATA"`,
+        );
+      }
     }
     for (const digestField of [
       'expectOntologyRelease',

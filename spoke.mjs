@@ -2136,6 +2136,28 @@ export function isValidFoundryWarningException(checks) {
     && warningIdentity.every(key => Object.hasOwn(rule, key) && nonEmptyString(rule[key]));
 }
 
+export function isValidFoundryDegradedCheckRule(rule, expectedOntology = null) {
+  if (!isPlainObject(rule) || Object.keys(rule).length !== warningIdentity.length + 1) return false;
+  if (!warningIdentity.every(key => Object.hasOwn(rule, key) && nonEmptyString(rule[key]))) return false;
+  if (expectedOntology && rule.ontology !== expectedOntology) return false;
+  if (rule.kind !== 'freshness' || rule.lastReasonCode !== 'STALE_DATA') return false;
+  return isPipelineTarget(rule.target);
+}
+
+export function isValidFoundryDegradedChecks(checks) {
+  const rules = checks?.allowedDegradedChecks;
+  if (checks?.enabled !== true || (checks.allowWarning !== undefined && checks.allowWarning !== false)) return false;
+  if (!Array.isArray(rules)) return false;
+  const expectedOntology = nonEmptyString(checks.ontology);
+  const seenIds = new Set();
+  for (const rule of rules) {
+    if (!isValidFoundryDegradedCheckRule(rule, expectedOntology)) return false;
+    if (seenIds.has(rule.id)) return false;
+    seenIds.add(rule.id);
+  }
+  return true;
+}
+
 export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
   const now = typeof options?.now === 'function' ? options.now : () => new Date();
   const startNs = process.hrtime.bigint();
@@ -2182,16 +2204,18 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
   if (allowedWarning !== undefined && !isValidFoundryWarningException(probe.dataHealthChecks)) {
     return buildResult(false, 'invalid_probe_config', 'Invalid scoped dataHealthChecks.allowedWarning');
   }
-  const rawDegradeReasonCodes = probe.dataHealthChecks?.degradeOnReasonCodes;
-  if (
-    rawDegradeReasonCodes !== undefined &&
-    (!Array.isArray(rawDegradeReasonCodes) || rawDegradeReasonCodes.some(code => !nonEmptyString(code)))
-  ) {
-    return buildResult(false, 'invalid_probe_config', 'Invalid dataHealthChecks.degradeOnReasonCodes');
+  if (probe.dataHealthChecks?.degradeOnReasonCodes !== undefined) {
+    return buildResult(
+      false,
+      'invalid_probe_config',
+      'Unpinned dataHealthChecks.degradeOnReasonCodes is forbidden; use pinned dataHealthChecks.allowedDegradedChecks',
+    );
   }
-  const degradeReasonCodesSet = new Set(
-    Array.isArray(rawDegradeReasonCodes) ? rawDegradeReasonCodes.map(code => code.trim()) : [],
-  );
+  const rawAllowedDegradedChecks = probe.dataHealthChecks?.allowedDegradedChecks;
+  if (rawAllowedDegradedChecks !== undefined && !isValidFoundryDegradedChecks(probe.dataHealthChecks)) {
+    return buildResult(false, 'invalid_probe_config', 'Invalid pinned dataHealthChecks.allowedDegradedChecks');
+  }
+  const allowedDegradedRules = Array.isArray(rawAllowedDegradedChecks) ? rawAllowedDegradedChecks : [];
 
   const timeoutMs = Math.max(100, Number(probe.timeoutMs) || 5000);
   let baseUrl;
@@ -2548,9 +2572,15 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       }
 
       const staleDetails = [];
-      const nonHealthyUnallowed = [];
+      const hardFailures = [];
+      const degradedMatches = [];
       let oldestCheck = null;
       const blanketAllowWarning = allowedWarning === undefined && dhCfg.allowWarning === true;
+      const matchesPinnedDegradedRule = item =>
+        allowedDegradedRules.some(
+          rule => warningIdentity.every(key => item[key] === rule[key])
+            && isPipelineTarget(item.target) && item.target.pipelineId === rule.target.pipelineId,
+        );
 
       const countCheck = item => {
         counts.total++;
@@ -2568,16 +2598,24 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
             allowedWarning && warningIdentity.every(key => item[key] === allowedWarning[key])
               && isPipelineTarget(item.target) && item.target.pipelineId === allowedWarning.target.pipelineId,
           );
-          matchedWarning = isExactAllowed;
+          if (isExactAllowed) matchedWarning = true;
           if (!blanketAllowWarning && !isExactAllowed) {
-            nonHealthyUnallowed.push({ checkLabel, status: 'warning', reasonCode });
+            if (matchesPinnedDegradedRule(item)) {
+              degradedMatches.push({ checkLabel, status: 'warning', reasonCode });
+            } else {
+              hardFailures.push({ checkLabel, status: 'warning', reasonCode });
+            }
           }
         } else if (rawStatus === 'critical') {
           counts.critical += 1;
-          nonHealthyUnallowed.push({ checkLabel, status: 'critical', reasonCode });
+          if (matchesPinnedDegradedRule(item)) {
+            degradedMatches.push({ checkLabel, status: 'critical', reasonCode });
+          } else {
+            hardFailures.push({ checkLabel, status: 'critical', reasonCode });
+          }
         } else {
           counts.error += 1;
-          nonHealthyUnallowed.push({ checkLabel, status: 'error', reasonCode });
+          hardFailures.push({ checkLabel, status: 'error', reasonCode });
         }
 
         const rawEvalAt = item.lastEvaluatedAt ?? item.last_evaluated_at ?? item.lastResult?.evaluatedAt ?? null;
@@ -2677,10 +2715,11 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
       const allowWarning = allowedWarning === undefined
         ? dhCfg.allowWarning === true
         : counts.warning === 1 && matchedWarning;
-      const hasHardUnhealthy = counts.error > 0 || nonHealthyUnallowed.some(
-        c => c.status === 'error' || !c.reasonCode || !degradeReasonCodesSet.has(c.reasonCode),
-      );
-      if (hasHardUnhealthy || (degradeReasonCodesSet.size === 0 && (counts.critical > 0 || (!allowWarning && counts.warning > 0)))) {
+      const hasHardUnhealthy =
+        counts.error > 0 ||
+        hardFailures.length > 0 ||
+        (allowedDegradedRules.length === 0 && (counts.critical > 0 || (!allowWarning && counts.warning > 0)));
+      if (hasHardUnhealthy) {
         return buildResult(
           false,
           'data_health_unhealthy',
@@ -2700,8 +2739,8 @@ export async function runFoundryDomainProbe(probe, state = {}, options = {}) {
         );
       }
 
-      if (nonHealthyUnallowed.length > 0) {
-        const summaries = nonHealthyUnallowed
+      if (degradedMatches.length > 0) {
+        const summaries = degradedMatches
           .slice(0, 5)
           .map(c => `${c.checkLabel}:${c.status}:${c.reasonCode}`);
         return buildResult(true, null, null, {
@@ -6619,6 +6658,16 @@ function preparedUnlockAuditPath(receiptFile, id) {
   return receiptFile + '.prepared-unlock-' + id + '.json';
 }
 
+function isVerifiedHealthyProbeResult(probe) {
+  return Boolean(
+    probe?.ok === true &&
+      probe.healthStatus === 'healthy' &&
+      typeof probe.lastVerifiedAt === 'string' &&
+      probe.lastVerifiedAt.trim() !== '' &&
+      Number.isFinite(Date.parse(probe.lastVerifiedAt)),
+  );
+}
+
 function closedPreparedRecoveryAudit(audit, marker) {
   return audit.action === 'recovered_prepared' && isNamedApprovalActor(audit.actor) &&
     Number.isFinite(Date.parse(audit.finishedAt)) && Boolean(marker) && canonicalJson(audit.marker ?? null) === canonicalJson(marker);
@@ -6702,10 +6751,18 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
       const http = configuredProbes?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
       const foundry = Array.isArray(configuredProbes?.foundry) ? configuredProbes.foundry : [];
       const health = await runConfiguredProbes(
-        { healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) } },
+        {
+          allowRelaxedTokenFilePermissions: config.allowRelaxedTokenFilePermissions,
+          healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) },
+        },
         state,
       );
       if (!health?.ok) throw new Error('Prepared unlock requires passing configured read-only HTTP health probes');
+      if (!isVerifiedHealthyProbeResult(health)) {
+        throw new Error(
+          `Prepared unlock requires healthy (non-degraded) read-only health probes with a verified timestamp (got status=${health.healthStatus ?? 'unknown'}, lastVerifiedAt=${health.lastVerifiedAt ?? 'null'})`,
+        );
+      }
       validatePreparedUnlock(request);
       const authorized = await preparedHubJson(baseUrl, `/api/v1/installations/${encodeURIComponent(installationId)}/authorize-prepared-unlock`, headers, request);
       if (authorized.actor !== actor.id || authorized.stage !== stage || authorized.customer !== customer ||
@@ -6775,17 +6832,26 @@ async function pollPreparedUnlock(config, state, pending) {
     const http = configuredProbes?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
     const foundry = Array.isArray(configuredProbes?.foundry) ? configuredProbes.foundry : [];
     const probe = await runConfiguredProbes(
-      { healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) } },
+      {
+        allowRelaxedTokenFilePermissions: config.allowRelaxedTokenFilePermissions,
+        healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) },
+      },
       state,
       now,
     );
+    const probeHealthyVerified = isVerifiedHealthyProbeResult(probe);
+    const probeDegraded = Boolean(probe?.ok === true && probe.healthStatus === 'degraded');
+    const validProbeVerifiedAt =
+      typeof probe?.lastVerifiedAt === 'string' && probe.lastVerifiedAt.trim() !== '' && Number.isFinite(Date.parse(probe.lastVerifiedAt))
+        ? probe.lastVerifiedAt
+        : null;
     let reportedAt = now().getTime();
     const heartbeat = async (fenced) => {
       const report = buildFleetReport({ ...state, installationId, customer, stage,
-        healthStatus: probe?.ok ? 'healthy' : 'unhealthy',
+        healthStatus: probeHealthyVerified ? 'healthy' : (probeDegraded ? 'degraded' : 'unhealthy'),
         checks: { ...receipt.health.checks, ...probe?.checks, preparedUnlock: pending,
           preparedUnlockAuditClosed: pending.approvalSha256 },
-        blockedReason: fenced ? preparedUnlockFence : null, lastVerifiedAt: probe?.lastVerifiedAt ?? null,
+        blockedReason: fenced ? preparedUnlockFence : null, lastVerifiedAt: validProbeVerifiedAt,
         reportedAt: new Date(reportedAt++).toISOString(), privateKeyPem, keyId });
       const response = await spokeFetch(baseUrl + '/spoke/v1/heartbeat', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
@@ -6795,7 +6861,7 @@ async function pollPreparedUnlock(config, state, pending) {
       if (!response.ok) throw new Error(`Hub prepared unlock heartbeat failed (HTTP ${response.status})`);
       return { report, directive };
     };
-    let result = await heartbeat(!receipt.preparedUnlockReady || !probe?.ok);
+    let result = await heartbeat(!receipt.preparedUnlockReady || !probeHealthyVerified);
     const permitted = reason => {
       const signed = result.directive?.releaseSignature;
       return result.directive?.action === 'noop' && result.directive.reason === reason &&
@@ -6803,7 +6869,12 @@ async function pollPreparedUnlock(config, state, pending) {
         signed?.archiveDigest === pending.digest && signed.solution === state.solution && signed.solutionVersion === state.solutionVersion &&
         recoveryFingerprint(signed) === pending.signatureSha256 && verifyReleaseAttestationWithKeyring(signed, publisherPublicKeys).valid;
     };
-    if (!probe?.ok) return { ...blocked('prepared unlock health probe failed'), ...result };
+    if (!probeHealthyVerified) {
+      return {
+        ...blocked(probeDegraded ? 'prepared unlock requires healthy non-degraded health probe' : 'prepared unlock health probe failed'),
+        ...result,
+      };
+    }
     if (!receipt.preparedUnlockReady) {
       if (!permitted('prepared_resume_permitted')) return { ...blocked(result.directive?.reason ?? 'prepared resume not authorized'), ...result };
       receipt.preparedUnlockReady = true;
