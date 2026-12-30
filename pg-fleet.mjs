@@ -14,6 +14,7 @@ import {
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
+  isSameControlHealthChecks,
   isSameReportedActual,
   DEFAULT_APOLLO_VERSION,
   evaluateCompatibility,
@@ -2521,8 +2522,7 @@ export class PgFleetRegistry {
         prev.health_status === report.health.status &&
         (prev.blocked_reason ?? null) === (report.blockedReason ?? null) &&
         isSameReportedActual(prevActual, report.actual) &&
-        !prevChecks?._rolloutInProgress &&
-        !report.health.checks?._rolloutInProgress,
+        isSameControlHealthChecks(prevChecks, report.health?.checks),
       );
       const lastAuditMs = inst.last_audit_event_at_ms !== null && inst.last_audit_event_at_ms !== undefined
         ? Number(inst.last_audit_event_at_ms)

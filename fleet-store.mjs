@@ -297,6 +297,25 @@ export function isSameReportedActual(prevActual, nextActual) {
   return true;
 }
 
+export function isSameControlHealthChecks(prevChecks, nextChecks) {
+  if (Boolean(prevChecks?._rolloutInProgress) || Boolean(nextChecks?._rolloutInProgress)) {
+    return false;
+  }
+  if ((prevChecks?._resumeGeneration ?? null) !== (nextChecks?._resumeGeneration ?? null)) {
+    return false;
+  }
+  if (canonicalJson(prevChecks?.preparedUnlock ?? null) !== canonicalJson(nextChecks?.preparedUnlock ?? null)) {
+    return false;
+  }
+  if (canonicalJson(prevChecks?.preparedRecovery ?? null) !== canonicalJson(nextChecks?.preparedRecovery ?? null)) {
+    return false;
+  }
+  if ((prevChecks?.preparedUnlockAuditClosed ?? null) !== (nextChecks?.preparedUnlockAuditClosed ?? null)) {
+    return false;
+  }
+  return true;
+}
+
 export function resolveInstalledAgentsVersion(entry, plannedVersions = null) {
   if (plannedVersions) {
     if (plannedVersions.has('mdn-agents')) return plannedVersions.get('mdn-agents');

@@ -12,10 +12,19 @@ import { extractTarGzSafe, foundryHttpJson, unwrapPackageRoot, validateSha256 } 
 const protocol = 'mdn-company-rollout-v1';
 const solutionId = 'mdn-company-workshop';
 const ontologyId = 'MDNCompany';
+// Host-allowlisted Forge/OMCP runtime payload paths for `mdn-company-runtime-files-v1`:
+//   - runtime/sync/*.mjs, runtime/lib/*.mjs
+//   - runtime/sync/comm-intake-archive.required.json, runtime/sync/*.swift
+//   - runtime/mcp-permissions-matrix.json
+//   - omcp/runtime/{gateway.mjs,app-scopes.json,oauth21.mjs}
 export const COMPANY_RUNTIME_FILE_PATH_REGEX =
-  /^(?:runtime\/(?:(?:sync|lib)\/[\w.-]+\.mjs|mcp-permissions-matrix\.json)|omcp\/runtime\/(?:gateway\.mjs|app-scopes\.json|oauth21\.mjs))$/u;
+  /^(?:runtime\/(?:(?:sync|lib)\/[\w.-]+\.mjs|sync\/(?:comm-intake-archive\.required\.json|[\w.-]+\.swift)|mcp-permissions-matrix\.json)|omcp\/runtime\/(?:gateway\.mjs|app-scopes\.json|oauth21\.mjs))$/u;
 export function isAllowedCompanyRuntimeFilePath(relPath) {
-  return typeof relPath === 'string' && COMPANY_RUNTIME_FILE_PATH_REGEX.test(relPath);
+  return (
+    typeof relPath === 'string' &&
+    COMPANY_RUNTIME_FILE_PATH_REGEX.test(relPath) &&
+    !relPath.split('/').some(seg => seg === '.' || seg === '..')
+  );
 }
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const jsonFile = path => JSON.parse(readFileSync(path, 'utf8'));
