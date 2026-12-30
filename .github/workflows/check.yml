@@ -1,5 +1,11 @@
 name: Apollo
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -34,17 +40,31 @@ jobs:
           ref: refs/heads/main
           path: agents
           persist-credentials: false
+      - name: Check out the Foundry engine for the live rollout test
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: proerror77/MDN-Foundry
+          ref: f9630120c8ccf65b7cfe14d17a2dfa15229a3370
+          path: foundry
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.3
-      - run: bash -n adapters/vm/mdn-rollout kubernetes/mdn-kubernetes
+      - run: bash -n adapters/vm/mdn-rollout
+      - run: bash -n kubernetes/mdn-kubernetes
       - run: cargo clippy --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path spoke-rs/Cargo.toml
       - run: cargo build --manifest-path spoke-rs/Cargo.toml
       - run: npm ci --no-audit --no-fund
-      - name: Run unit and integration tests with the real Agents packer
+      - name: Build Foundry
+        working-directory: foundry
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Run unit and integration tests with Agents and Foundry
         env:
           MDN_AGENTS_REPO: ${{ github.workspace }}/agents
+          APOLLO_TEST_FOUNDRY_DIR: ${{ github.workspace }}/foundry
           APOLLO_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:5432/apollo_test
         run: |
           git -C "$MDN_AGENTS_REPO" log -1 --format='MDN-Agents %H'

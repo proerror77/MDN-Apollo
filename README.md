@@ -143,6 +143,12 @@ set `MDN_AGENTS_REPO` to a trusted Agents checkout. The test imports its packer.
 A missing packer fails CI and any explicitly configured run. Local runs without
 this variable check `../mandoforge` and skip the integration test if absent.
 
+CI builds the Foundry commit pinned in `.github/workflows/check.yml` for the
+live rollout test. To run it locally, build that checkout with `npm ci && npm run build`,
+set `APOLLO_TEST_FOUNDRY_DIR` to its root and point `APOLLO_TEST_DATABASE_URL`
+at a disposable PostgreSQL 17 database. Unset `EIGOS_TEST_DATABASE_URL` because
+it takes precedence in this test.
+
 ```sh
 cargo build --manifest-path spoke-rs/Cargo.toml
 MDN_AGENTS_REPO=/path/to/MDN-Agents npm test
