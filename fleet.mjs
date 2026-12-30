@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isDeepStrictEqual } from 'node:util';
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
   preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
   samePreparedUnlock, successorTarget, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
@@ -2359,33 +2360,37 @@ export class FleetRegistry {
     }, lease);
   }
 
-  _pruneInstallationReports(installationId, nowMs) {
-    if (this.maxReportsPerInstallation > 0) {
-      this.db.prepare(`
+  _pruneInstallationReports(installationId, nowMs, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs) {
+    let deleted = 0;
+    if (maxPerInstallation > 0) {
+      const result = this.db.prepare(`
         DELETE FROM fleet_reports
         WHERE installation_id = ?
-          AND id NOT IN (
-            SELECT id FROM fleet_reports
+          AND rowid IN (
+            SELECT rowid FROM fleet_reports
             WHERE installation_id = ?
             ORDER BY reported_at_ms DESC, rowid DESC
-            LIMIT ?
+            LIMIT -1 OFFSET ?
           )
-      `).run(installationId, installationId, this.maxReportsPerInstallation);
+      `).run(installationId, installationId, Math.max(1, Math.floor(maxPerInstallation)));
+      deleted += Number(result.changes);
     }
-    if (this.reportRetentionMs > 0) {
-      const cutoffMs = nowMs - this.reportRetentionMs;
-      this.db.prepare(`
+    if (olderThanMs > 0) {
+      const cutoffMs = nowMs - olderThanMs;
+      const result = this.db.prepare(`
         DELETE FROM fleet_reports
         WHERE installation_id = ?
           AND reported_at_ms < ?
-          AND id NOT IN (
-            SELECT id FROM fleet_reports
+          AND rowid <> (
+            SELECT rowid FROM fleet_reports
             WHERE installation_id = ?
             ORDER BY reported_at_ms DESC, rowid DESC
             LIMIT 1
           )
       `).run(installationId, cutoffMs, installationId);
+      deleted += Number(result.changes);
     }
+    return deleted;
   }
 
   pruneReports({ installationId = null, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs, nowMs = this.nowFn().getTime() } = {}) {
@@ -2395,34 +2400,7 @@ export class FleetRegistry {
         : this.db.prepare('SELECT installation_id FROM fleet_installations').all().map(r => r.installation_id);
       let deleted = 0;
       for (const id of ids) {
-        if (maxPerInstallation > 0) {
-          const res = this.db.prepare(`
-            DELETE FROM fleet_reports
-            WHERE installation_id = ?
-              AND id NOT IN (
-                SELECT id FROM fleet_reports
-                WHERE installation_id = ?
-                ORDER BY reported_at_ms DESC, rowid DESC
-                LIMIT ?
-              )
-          `).run(id, id, Math.max(1, Math.floor(maxPerInstallation)));
-          deleted += Number(res.changes ?? 0);
-        }
-        if (olderThanMs > 0) {
-          const cutoffMs = nowMs - olderThanMs;
-          const res = this.db.prepare(`
-            DELETE FROM fleet_reports
-            WHERE installation_id = ?
-              AND reported_at_ms < ?
-              AND id NOT IN (
-                SELECT id FROM fleet_reports
-                WHERE installation_id = ?
-                ORDER BY reported_at_ms DESC, rowid DESC
-                LIMIT 1
-              )
-          `).run(id, cutoffMs, id);
-          deleted += Number(res.changes ?? 0);
-        }
+        deleted += this._pruneInstallationReports(id, nowMs, maxPerInstallation, olderThanMs);
       }
       return { deleted };
     });
@@ -2665,11 +2643,10 @@ export class FleetRegistry {
           : (inst.failed_target_digest ?? null));
 
       // Merge reported component versions & clear stale marker
-      const mergedComponents = {
-        ...(inst.components_json ? JSON.parse(inst.components_json) : {}),
-        ...(report.actual.components ?? {}),
-      };
-      const hasMergedComponents = Object.keys(mergedComponents).length > 0;
+      const currentComponents = inst.components_json ? JSON.parse(inst.components_json) : {};
+      const reportedComponents = report.actual.components;
+      const componentsChanged = reportedComponents && Object.keys(reportedComponents)
+        .some(key => !isDeepStrictEqual(currentComponents[key], reportedComponents[key]));
       this.db.prepare(`
         UPDATE fleet_installations
         SET stale_notified_at = NULL,
@@ -2684,7 +2661,7 @@ export class FleetRegistry {
             updated_at = CURRENT_TIMESTAMP
         WHERE installation_id = ?
       `).run(
-        hasMergedComponents ? JSON.stringify(mergedComponents) : null,
+        componentsChanged ? JSON.stringify({ ...currentComponents, ...reportedComponents }) : null,
         nextContinuousDigest,
         nextContinuousSinceMs,
         normalizedReportedAt,
