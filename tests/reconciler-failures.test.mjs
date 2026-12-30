@@ -120,6 +120,44 @@ test('scheduled failures log once, skips preserve the streak, and the next succe
 
 for (const backend of ['sqlite', 'postgres']) {
   const options = { skip: backend === 'postgres' && !url };
+  for (const failureMode of ['empty', 'http']) {
+    test(backend + ': preserve an observed breach alongside a query failure (' + failureMode + ')', options, async t => {
+      const { registry, reconciler, logs } = await startHub(t, backend);
+      const report = await seed(registry, false);
+      const server = createServer((req, res) => {
+        if (req.url.includes('errors')) {
+          res.end(JSON.stringify({ status: 'success', data: { resultType: 'scalar', result: [1, '0.9'] } }));
+        } else if (failureMode === 'empty') {
+          res.end(JSON.stringify({ status: 'success', data: { resultType: 'vector', result: [] } }));
+        } else {
+          res.writeHead(503);
+          res.end();
+        }
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      t.after(() => new Promise(resolve => server.close(resolve)));
+      const wave = await registry.createWave({
+        ...next, soakSeconds: 0, sloPolicy: {
+          maxErrorRate: 0.1, maxLatencyP95Ms: 100, prometheusUrl: 'http://127.0.0.1:' + server.address().port,
+          promqlQueries: failureMode === 'empty'
+            ? { errorRate: 'errors', latencyP95Ms: 'latency' }
+            : { latencyP95Ms: 'latency', errorRate: 'errors' },
+        },
+      });
+      await registry.tickWave(wave.id, { now: new Date(clock), prometheusMetrics: { errorRate: 0, latencyP95Ms: 10 } });
+      await report(next);
+      const tick = await reconciler.reconcileTick();
+      const halted = await registry.getWave(wave.id);
+      assert.equal(halted.state, 'halted');
+      assert.equal(halted.sloEvaluation.prometheusMetrics.errorRate, 0.9);
+      assert.equal(halted.sloEvaluation.verdict, 'breach');
+      assert.equal((await registry.getRelease(next.archiveDigest)).recalled, true);
+      assert.equal((await registry.statusOne(site.installationId)).desired.archiveDigest, old.archiveDigest);
+      assert.equal(tick.prometheusFailures?.[0]?.waveId, wave.id);
+      assert.equal(logs.length, 1);
+    });
+  }
+
   test(backend + ': healthy Spoke samples alone cannot complete a wave with a missing PromQL result', options, async t => {
     const { registry } = await startHub(t, backend);
     const report = await seed(registry, false);

@@ -116,7 +116,7 @@ The Hub exposes three process-local metrics for scheduled and operator-requested
 Each failure writes one JSON line to stderr with the Hub ID, error name, sanitized message and failure count.
 A failed or empty PromQL query adds a `prometheusFailures` entry with the wave ID and counts the tick as an error.
 Other waves can still run. The affected wave requires all configured query results to launch or complete a batch.
-Recalls, unhealthy targets and observed breaches can still halt it.
+The Hub keeps valid results from the other queries. Recalls, unhealthy targets and observed breaches can still halt the wave.
 
 ---
 

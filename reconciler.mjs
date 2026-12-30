@@ -222,6 +222,7 @@ export class ApolloReconciler {
             { allowLoopback: this.allowLoopbackWebhooks || Boolean(this.registry?.allowLoopbackWebhooks) },
           );
         } catch (error) {
+          prometheusMetrics = error.partialMetrics ?? null;
           summary.prometheusFailures.push({ waveId: wave.id, ...failureDetails(error) });
         }
       }

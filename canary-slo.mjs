@@ -467,20 +467,28 @@ export async function queryPrometheusMetrics(
   const baseStr = resolved.url.toString().replace(/\/+$/, '');
   const out = {};
   const custom = {};
+  let firstError;
   for (const [metricKey, queryStr] of Object.entries(promqlQueries)) {
-    const qUrl = new URL(`${baseStr}/api/v1/query`);
-    qUrl.searchParams.set('query', queryStr);
-    const body = await pinnedHttpGetJson(qUrl, resolved.pinnedRecords, timeoutMs);
-    const val = extractPrometheusNumericValue(body);
-    if (val === null) throw new Error('Prometheus query returned no numeric value');
-    if (STANDARD_METRIC_KEYS.includes(metricKey)) {
-      out[metricKey] = val;
-    } else {
-      custom[metricKey] = val;
+    try {
+      const qUrl = new URL(`${baseStr}/api/v1/query`);
+      qUrl.searchParams.set('query', queryStr);
+      const body = await pinnedHttpGetJson(qUrl, resolved.pinnedRecords, timeoutMs);
+      const val = extractPrometheusNumericValue(body);
+      if (val === null) throw new Error('Prometheus query returned no numeric value');
+      if (STANDARD_METRIC_KEYS.includes(metricKey)) {
+        Object.assign(out, validateHealthMetrics({ [metricKey]: val }));
+      } else {
+        custom[metricKey] = val;
+      }
+    } catch (error) {
+      // Another query may still prove a breach. Collect all usable results.
+      firstError ??= error;
     }
   }
   if (Object.keys(custom).length > 0) out.custom = custom;
-  return validateHealthMetrics(Object.keys(out).length > 0 ? out : null);
+  const metrics = validateHealthMetrics(out);
+  if (firstError) throw Object.assign(firstError, { partialMetrics: metrics });
+  return metrics;
 }
 
 export function missingPrometheusMetrics(policy, metrics) {
