@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease, assertPreparedResume, assertPreparedUnlock,
   preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
   samePreparedUnlock, successorTarget, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
@@ -2372,27 +2373,29 @@ export class PgFleetRegistry {
     return this.statusOne(installationId);
   }
 
-  async _pruneInstallationReports(client, installationId, nowMs) {
-    if (this.maxReportsPerInstallation > 0) {
-      await client.query(
+  async _pruneInstallationReports(client, installationId, nowMs, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs) {
+    let deleted = 0;
+    if (maxPerInstallation > 0) {
+      const result = await client.query(
         `DELETE FROM ${this._t('fleet_reports')}
          WHERE installation_id = $1
-           AND id NOT IN (
+           AND id IN (
              SELECT id FROM ${this._t('fleet_reports')}
              WHERE installation_id = $1
              ORDER BY reported_at_ms DESC, received_at DESC
-             LIMIT $2
+             OFFSET $2
            )`,
-        [installationId, Math.max(1, Math.floor(this.maxReportsPerInstallation))],
+        [installationId, Math.max(1, Math.floor(maxPerInstallation))],
       );
+      deleted += result.rowCount;
     }
-    if (this.reportRetentionMs > 0) {
-      const cutoffMs = nowMs - this.reportRetentionMs;
-      await client.query(
+    if (olderThanMs > 0) {
+      const cutoffMs = nowMs - olderThanMs;
+      const result = await client.query(
         `DELETE FROM ${this._t('fleet_reports')}
          WHERE installation_id = $1
            AND reported_at_ms < $2
-           AND id NOT IN (
+           AND id <> (
              SELECT id FROM ${this._t('fleet_reports')}
              WHERE installation_id = $1
              ORDER BY reported_at_ms DESC, received_at DESC
@@ -2400,7 +2403,9 @@ export class PgFleetRegistry {
            )`,
         [installationId, cutoffMs],
       );
+      deleted += result.rowCount;
     }
+    return deleted;
   }
 
   async pruneReports({ installationId = null, maxPerInstallation = this.maxReportsPerInstallation, olderThanMs = this.reportRetentionMs, nowMs = this.nowFn().getTime() } = {}) {
@@ -2410,36 +2415,7 @@ export class PgFleetRegistry {
         : (await client.query(`SELECT installation_id FROM ${this._t('fleet_installations')}`)).rows.map(r => r.installation_id);
       let deleted = 0;
       for (const id of ids) {
-        if (maxPerInstallation > 0) {
-          const res = await client.query(
-            `DELETE FROM ${this._t('fleet_reports')}
-             WHERE installation_id = $1
-               AND id NOT IN (
-                 SELECT id FROM ${this._t('fleet_reports')}
-                 WHERE installation_id = $1
-                 ORDER BY reported_at_ms DESC, received_at DESC
-                 LIMIT $2
-               )`,
-            [id, Math.max(1, Math.floor(maxPerInstallation))],
-          );
-          deleted += Number(res.rowCount ?? 0);
-        }
-        if (olderThanMs > 0) {
-          const cutoffMs = nowMs - olderThanMs;
-          const res = await client.query(
-            `DELETE FROM ${this._t('fleet_reports')}
-             WHERE installation_id = $1
-               AND reported_at_ms < $2
-               AND id NOT IN (
-                 SELECT id FROM ${this._t('fleet_reports')}
-                 WHERE installation_id = $1
-                 ORDER BY reported_at_ms DESC, received_at DESC
-                 LIMIT 1
-               )`,
-            [id, cutoffMs],
-          );
-          deleted += Number(res.rowCount ?? 0);
-        }
+        deleted += await this._pruneInstallationReports(client, id, nowMs, maxPerInstallation, olderThanMs);
       }
       return { deleted };
     });
@@ -2672,11 +2648,10 @@ export class PgFleetRegistry {
           ? null
           : (inst.failed_target_digest ?? null));
 
-      const mergedComponents = {
-        ...parseMaybeJson(inst.components_json, {}),
-        ...(report.actual.components ?? {}),
-      };
-      const hasMerged = Object.keys(mergedComponents).length > 0;
+      const currentComponents = parseMaybeJson(inst.components_json, {});
+      const reportedComponents = report.actual.components;
+      const componentsChanged = reportedComponents && Object.keys(reportedComponents)
+        .some(key => !isDeepStrictEqual(currentComponents[key], reportedComponents[key]));
       await client.query(
         `UPDATE ${this._t('fleet_installations')}
          SET stale_notified_at = NULL,
@@ -2691,7 +2666,7 @@ export class PgFleetRegistry {
              updated_at = NOW()
          WHERE installation_id = $8`,
         [
-          hasMerged ? JSON.stringify(mergedComponents) : null,
+          componentsChanged ? JSON.stringify({ ...currentComponents, ...reportedComponents }) : null,
           nextContinuousDigest,
           nextContinuousSinceMs,
           normalizedReportedAt,

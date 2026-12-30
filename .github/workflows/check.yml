@@ -50,17 +50,25 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.22.3
+          cache: npm
+          cache-dependency-path: |
+            apollo/package-lock.json
+            foundry/package-lock.json
       - run: bash -n adapters/vm/mdn-rollout
       - run: bash -n kubernetes/mdn-kubernetes
-      - run: cargo clippy --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path spoke-rs/Cargo.toml
-      - run: cargo build --manifest-path spoke-rs/Cargo.toml
-      - run: npm ci --no-audit --no-fund
-      - name: Build Foundry
-        working-directory: foundry
+      - name: Check Rust and build the integration dependencies
+        shell: bash
         run: |
+          # Only the integration tests depend on both builds. Keep one Cargo target directory.
+          (
+            cargo clippy --locked --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
+            cargo test --locked --manifest-path spoke-rs/Cargo.toml
+            cargo build --locked --manifest-path spoke-rs/Cargo.toml
+          ) &
+          rust=$!
           npm ci --no-audit --no-fund
-          npm run build
+          (cd ../foundry && npm ci --no-audit --no-fund && npm run build)
+          wait "$rust"
       - name: Run unit and integration tests with Agents and Foundry
         env:
           MDN_AGENTS_REPO: ${{ github.workspace }}/agents

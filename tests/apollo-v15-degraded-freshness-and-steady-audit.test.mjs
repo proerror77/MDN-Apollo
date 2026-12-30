@@ -1066,6 +1066,32 @@ async function runSteadyStateAuditSuite(reg, isAsync) {
     assert.ok(ingestedIds.has(ev.detail?.reportId), `auto_paused reportId ${ev.detail?.reportId} must be audited in report_ingested`);
   }
 
+  // Every heartbeat is retained up to the cap, even when its audit event is suppressed.
+  const installationId = 'inst-audit-1';
+  reg.maxReportsPerInstallation = 3;
+  for (const components of [
+    { collector: { version: '2', active: true } },
+    { collector: { active: true, version: '2' } },
+    { collector: { version: '3' } },
+    undefined,
+  ]) {
+    tMs += 1000;
+    await ingest({ components });
+  }
+  const before = await reg.statusOne(installationId);
+  assert.equal(before.components.collector.version, '3');
+  assert.equal(before.components['mdn-foundry'].version, '0.20.2+git.90aaa7a');
+  assert.equal(before.lastHeartbeatAt, new Date(tMs).toISOString());
+  assert.deepEqual(await reg.pruneReports({ installationId, maxPerInstallation: 2, olderThanMs: 0 }), { deleted: 1 });
+  assert.deepEqual(await reg.pruneReports({
+    installationId, maxPerInstallation: 0, olderThanMs: 1000, nowMs: tMs,
+  }), { deleted: 0 }, 'the cutoff timestamp is inclusive for retention');
+  // An expired installation must still expose its latest report for drift and recovery.
+  const expire = { installationId, maxPerInstallation: 0, olderThanMs: 1, nowMs: tMs + 5000 };
+  assert.deepEqual(await reg.pruneReports(expire), { deleted: 1 });
+  assert.deepEqual(await reg.pruneReports(expire), { deleted: 0 });
+  assert.equal((await reg.statusOne(installationId)).lastHeartbeatAt, before.lastHeartbeatAt);
+
   const chain = await call(reg.verifyAuditChain({ full: true }));
   assert.equal(chain.valid, true);
 }
