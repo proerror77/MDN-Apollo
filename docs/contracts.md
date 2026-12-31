@@ -201,8 +201,15 @@ Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
 Installing a different version requires an outstanding `apply`, `apply_plan`
 or `rollback` for that target. A `noop` can retain delivery details for
 repair of the installed version. A block or recall revokes that permission.
-An `apply_config` reply or a block for an unrelated entity with a different
-digest leaves the main binary decision in place.
+A block for settings (`effectiveConfigDigest`) or an `apply_config`
+reply leaves the binary decision in place. A version block for an entity
+applies to a step for that entity or a product-wide step for its product.
+The Hub can repeat the site's archive digest in an unrelated settings reply.
+
+After a block the Spoke can repair a file whose configuration digest is
+already in the entity receipt. Unapplied settings from the blocked rollout
+wait for fresh permission. An `apply_config` for one entity grants permission
+only for that entity.
 
 Keepalive replies apply even without a cache file. Before the first
 adapter starts, a `blocked` or `recalled` reply for a step stops the rollout.
@@ -226,7 +233,9 @@ attempted steps, so a dependency failure can leave the target out of the list.
 
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across
-a process restart. Subsequent heartbeats report current probe health.
+a process restart. A successful HTTP response without a directive object
+and a string action stops the tick and leaves the failure pending.
+Subsequent heartbeats after acceptance report current probe health.
 The failed target remains protected by the circuit breaker until resume.
 An installed digest keeps its quarantine through configuration changes,
 failed delivery and automatic rollback to that digest. The Spoke clears it

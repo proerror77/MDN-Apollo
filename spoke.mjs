@@ -1070,13 +1070,21 @@ function lastBinaryAction(cache) {
   return !last || last === 'apply_config' ? cache?.directive?.action : last;
 }
 
+// A settings gate can carry the site's archive digest. Match the Hub's
+// entity first, or its product for a product-wide step.
+function isBinaryDecision(directive, rollout) {
+  if (directive.action === 'apply_config') return false;
+  if (directive.action !== 'blocked') return true;
+  if (Object.hasOwn(directive, 'effectiveConfigDigest')) return false;
+  if (!directive.entityId) return true;
+  return isRolloutDirective(rollout) && rolloutSteps(rollout).some(step =>
+    stepTargetsEntity(step, directive.entityId, directive.product));
+}
+
 function cacheBinaryDecision(existing, directive) {
   const prior = existing.directive;
-  const { action, entityId, archiveDigest } = directive;
-  const otherEntityBlocked = action === 'blocked' && entityId && validSha256(archiveDigest) &&
-    entityId !== prior?.entityId && archiveDigest !== prior?.archiveDigest &&
-    !prior?.steps?.some(s => s.entityId === entityId || s.archiveDigest === archiveDigest);
-  if (action === 'apply_config' || otherEntityBlocked) {
+  const { action, archiveDigest } = directive;
+  if (!isBinaryDecision(directive, prior)) {
     return { directive: prior ?? null, lastBinaryAction: lastBinaryAction(existing) ?? 'noop' };
   }
   if (action === 'noop' && isRolloutDirective(prior) && (!archiveDigest || archiveDigest === prior.archiveDigest) &&
@@ -1108,6 +1116,17 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
     // Preserve and merge per-entity desired state ONLY on authorized directives (NEVER on blocked/recalled
     // or unhealthy_on_desired_digest, and NEVER persist secret plaintext; only configOverrides + digests).
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
+    const binary = cacheBinaryDecision(existing, directive);
+    // An unapplied rollout cannot leave its settings authorized once the
+    // Hub withdraws or replaces it. Independent settings have their own grant.
+    const withdrawn = ['blocked', 'recalled'].includes(binary.lastBinaryAction) ||
+      binary.directive?.archiveDigest !== existing.directive?.archiveDigest;
+    for (const [id, entity] of Object.entries(cachedEntities)) {
+      if (!isPlainObject(entity)) continue;
+      const blocked = directive.action === 'blocked' && directive.entityId === id;
+      const fromRollout = entity.configAction !== 'apply_config' && entity.configAction !== 'noop';
+      if (blocked || (fromRollout && withdrawn)) entity.configAction = 'blocked';
+    }
     const incomingSpecs = isAuthorizedForEntityCache(directive)
       ? scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null))
       : [];
@@ -1138,7 +1157,10 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
         ...(spec.kind ?? prev.kind ? { kind: spec.kind ?? prev.kind } : {}),
         ...(spec.channel ?? prev.channel ? { channel: spec.channel ?? prev.channel } : {}),
         ...(spec.archiveDigest ?? validSha256(prev.archiveDigest) ? { archiveDigest: spec.archiveDigest ?? validSha256(prev.archiveDigest) } : {}),
-        ...(nextConfigOverrides !== undefined ? { configOverrides: nextConfigOverrides } : {}),
+        ...(nextConfigOverrides !== undefined ? {
+          configOverrides: nextConfigOverrides,
+          configAction: spec.configOverrides != null ? directive.action : prev.configAction,
+        } : {}),
         ...(nextConfigDigest ? { configDigest: nextConfigDigest } : {}),
         ...(nextSecretDigests ? { secretDigests: nextSecretDigests } : {}),
         ...(nextEffectiveDigest ? { effectiveConfigDigest: nextEffectiveDigest } : {}),
@@ -1152,7 +1174,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       format: 'mdn-apollo-spoke-desired-cache-v1',
       installationId,
       cachedAt,
-      ...cacheBinaryDecision(existing, directive),
+      ...binary,
       ...(Object.keys(cachedEntities).length > 0 ? { entities: cachedEntities } : {}),
       lastDirectiveAction: directive?.action ?? null,
       lastArchiveDigest: directive?.archiveDigest ?? existing.lastArchiveDigest ?? null,
@@ -3567,7 +3589,10 @@ function buildSpokeReport(config, options) {
 }
 
 function rememberHubReply(config, report, body) {
-  const directive = body?.directive ?? { action: 'noop' };
+  const directive = body?.directive;
+  if (!isPlainObject(directive) || typeof directive.action !== 'string') {
+    throw new Error('Invalid Hub heartbeat: expected a directive with a string action');
+  }
   const { decisions, receiptFile } = config;
   persistDesiredStateCache(config, {
     installationId: config.installationId, directive, hbBody: body, cachedAt: report.reportedAt,
@@ -3575,7 +3600,7 @@ function rememberHubReply(config, report, body) {
   // A standalone prepared recovery refreshes the cache outside a rollout.
   // Its verified receipt stays under the prepared hold until unlock.
   if (!decisions) return;
-  decisions.latest = directive;
+  if (isBinaryDecision(directive, decisions.rollout)) decisions.latest = directive;
   const recalled = directive.action === 'recalled';
   const changed = new Set();
   if (recalled) {
@@ -3700,7 +3725,7 @@ function startRolloutKeepalive({
   };
 }
 
-function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir }) {
+function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, entities, binaryAction }) {
   const driftedConfigs = [];
   const secretDrift = [];
   if (!isPlainObject(cachedEntities)) return { driftedConfigs, secretDrift };
@@ -3708,7 +3733,11 @@ function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir }) {
   for (const [eid, ent] of Object.entries(cachedEntities)) {
     if (!SAFE_ENTITY_ID_REGEX.test(eid) || !isPlainObject(ent)) continue;
 
-    if (ent.configOverrides !== undefined && ent.configOverrides !== null && configDir) {
+    // A previously applied digest can always be repaired. Older caches
+    // have only the last binary decision, with no per-entity grants.
+    const blocked = (ent.configAction ?? binaryAction) === 'blocked';
+    const installed = validSha256(entities?.[eid]?.configDigest);
+    if (ent.configOverrides != null && configDir && (!blocked || (installed && installed === ent.configDigest))) {
       const expectedDigest = validSha256(ent.configDigest) ?? computeConfigDigest(ent.configOverrides);
       const cfgPath = resolveSafeChildPath(configDir, eid, 'config.json');
       if (!existsSync(cfgPath)) {
@@ -3921,7 +3950,9 @@ async function selectOfflineRollout(config, {
   ];
   const configDir = resolveConfigDir(config);
   const secretsDir = resolveSecretsDir(config);
-  const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir });
+  const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cachedEntities, {
+    configDir, secretsDir, entities: state.entities, binaryAction,
+  });
 
   const source = airgapCandidate ? 'local_airgap_bundle' : 'desired_cache';
   if (airgapCandidate) {
@@ -4352,9 +4383,6 @@ export async function reconcileOnce(config) {
   }
   const directive = offline?.directive ?? hbBody?.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
-  if (!directive) {
-    return { action: 'noop', reason: 'none', report: initialReport, directive };
-  }
 
   // Hub resume() circuit-breaker unlock protocol: clear local failedTargetDigest whenever Hub advances
   // `resumeGeneration` past our persisted `lastResumeGeneration` (or explicitly clears our failed target).
@@ -4834,6 +4862,7 @@ export async function reconcileOnce(config) {
   const secondaryOnly = !isHotSmallPackage && !steps.some(step => stepMutatesMainSolution(step, directive, state));
   const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
+  config.decisions.rollout = directive;
   const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
     config,
     advanceClock,
@@ -4881,12 +4910,11 @@ export async function reconcileOnce(config) {
     const answer = recalled ? { ...recalled, action: 'recalled' } : latest;
     if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
     const archiveDigest = answer.recalledDigest ?? answer.archiveDigest;
-    if (!archiveDigest || !steps.some(step => step.archiveDigest === archiveDigest &&
-        (!answer.entityId || !step.entityId || answer.entityId === step.entityId))) return null;
+    if (answer.action === 'recalled' && !steps.some(step => step.archiveDigest === archiveDigest)) return null;
     const decision = {
       action: answer.action,
       reason: truncateChars(answer.reason ?? 'rollout_withdrawn', 480),
-      archiveDigest,
+      archiveDigest: archiveDigest ?? directive.archiveDigest,
     };
     if (!started) return decision;
     // Start gates cannot leave dependencies half-upgraded. A recall of
