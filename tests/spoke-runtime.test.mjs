@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -265,26 +265,7 @@ test('the launcher proxies a signed poll, respects NO_PROXY for health, and pres
   }));
   const poll = `localhost:${port}`;
   const health = `127.0.0.1:${port}`;
-  const targets = [];
-  // Restrict both HTTP forwarding and CONNECT to this fixture's loopback server.
-  const proxy = createServer((req, res) => {
-    const url = new URL(req.url);
-    targets.push(url.host);
-    const upstream = request({ host: '127.0.0.1', port, method: req.method, path: url.pathname, headers: req.headers, agent: false },
-      response => response.pipe(res));
-    req.pipe(upstream);
-  });
-  proxy.on('connect', (req, socket, head) => {
-    targets.push(req.url);
-    const upstream = connect(port, '127.0.0.1', () => {
-      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head.length) upstream.write(head);
-      socket.pipe(upstream).pipe(socket);
-    });
-    socket.on('error', () => upstream.destroy());
-    upstream.on('error', () => socket.destroy());
-  });
-  const proxyPort = await listen(t, proxy);
+  const { targets, proxyPort } = await loopbackProxy(t, port);
   const { config, pem } = fixture(t, { hubUrl: 'http://' + poll, healthUrl: 'http://' + health + '/health', solution: 'workshop' });
   const run = async overrides => {
     targets.length = 0;
@@ -374,4 +355,112 @@ test('nested probe timers use the same bounded parsing and identify the offendin
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /APOLLO_HEALTH_PROBES\.http\[0\]\.timeoutMs/);
   assert.doesNotMatch(warnings[0], /private-example/);
+});
+
+async function loopbackProxy(t, port) {
+  const targets = [];
+  // Restrict both HTTP forwarding and CONNECT to this fixture's loopback server.
+  const proxy = createServer((req, res) => {
+    const url = new URL(req.url);
+    targets.push(url.host);
+    const upstream = request({ host: '127.0.0.1', port, method: req.method, path: url.pathname, headers: req.headers, agent: false },
+      response => response.pipe(res));
+    req.pipe(upstream);
+  });
+  proxy.on('connect', (req, socket, head) => {
+    targets.push(req.url);
+    const upstream = connect(port, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      socket.pipe(upstream).pipe(socket);
+    });
+    socket.on('error', () => upstream.destroy());
+    upstream.on('error', () => socket.destroy());
+  });
+  const proxyPort = await listen(t, proxy);
+  return { targets, proxyPort };
+}
+
+test('only an operator-supplied proxy choice reaches a real adapter calling a local service', async t => {
+  const bytes = Buffer.from('adapter-proxy-fixture');
+  const archiveDigest = createHash('sha256').update(bytes).digest('hex');
+  let polls = 0;
+  const adapterSettings = [];
+  const port = await listen(t, createServer(async (req, res) => {
+    if (req.url === '/local') {
+      adapterSettings.push(req.headers['x-proxy-choice']);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/spoke/v1/artifacts/' + archiveDigest) {
+      res.end(bytes);
+      return;
+    }
+    assert.equal(req.url, '/spoke/v1/heartbeat');
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    assert.ok(verifyFleetReportSignature(JSON.parse(body), pem));
+    const directive = ++polls === 1 ? {
+      action: 'apply', solution: 'workshop', solutionVersion: '2.0.0', kind: 'solution',
+      archiveDigest, artifactPath: '/spoke/v1/artifacts/' + archiveDigest, migrationMode: 'online',
+    } : { action: 'noop', reason: 'in_sync' };
+    res.end(JSON.stringify({ ok: true, directive }));
+  }));
+  const { targets, proxyPort } = await loopbackProxy(t, port);
+  const { config, dir, pem } = fixture(t, { hubUrl: `http://localhost:${port}`, solution: 'workshop' });
+  const adapter = join(dir, 'adapter.mjs');
+  writeFileSync(adapter, `#!/usr/bin/env node
+import { get } from 'node:http';
+const [, , , target, digest] = process.argv;
+get('http://127.0.0.1:${port}/local', {
+  headers: { 'x-proxy-choice': process.env.NODE_USE_ENV_PROXY ?? 'unset' },
+}, res => {
+  res.resume();
+  res.on('end', () => console.log(JSON.stringify({ target, digest, installation: { instance: target } })));
+});
+`, { mode: 0o700 });
+  for (const choice of [undefined, '1', '0']) {
+    polls = 0;
+    targets.length = 0;
+    const env = { PATH: process.env.PATH, HTTP_PROXY: 'http://127.0.0.1:' + proxyPort, APOLLO_ADAPTER: adapter };
+    if (choice !== undefined) env.NODE_USE_ENV_PROXY = choice;
+    const { stdout } = await promisify(execFile)(launcher, ['--once', '--config', config], { env, timeout: 10000 });
+    assert.equal(JSON.parse(stdout).action, 'applied');
+    assert.equal(adapterSettings.at(-1), choice ?? 'unset');
+    assert.equal(targets.includes(`127.0.0.1:${port}`), choice === '1');
+    assert.equal(targets.includes(`localhost:${port}`), choice !== '0');
+  }
+  assert.equal(adapterSettings.length, 3);
+});
+
+test('offline opt-out keeps an explicit cache current for later recovery', async t => {
+  const { dir, config } = fixture(t, { solution: 'workshop' });
+  const desiredStateCacheFile = join(dir, 'desired.json');
+  writeFileSync(desiredStateCacheFile, readFileSync(new URL('./fixtures/spoke-desired-state-cache.json', import.meta.url)));
+  const cachedValue = () => JSON.parse(readFileSync(desiredStateCacheFile)).entities.worker.configOverrides.concurrency;
+  let firstUpdate;
+  let polls = 0;
+  const port = await listen(t, createServer((req, res) => {
+    req.resume();
+    if (++polls > 2) { res.writeHead(503); res.end('{}'); return; }
+    if (polls === 2) firstUpdate = cachedValue();
+    const configOverrides = { concurrency: polls + 3 };
+    const configDigest = createHash('sha256').update(JSON.stringify(configOverrides)).digest('hex');
+    res.end(JSON.stringify({ ok: true, directive: {
+      action: 'apply_config', product: 'workshop', kind: 'solution',
+      entities: [{ entityId: 'worker', product: 'worker', kind: 'agent-pack', migrationMode: 'online', configOverrides, configDigest }],
+    } }));
+  }));
+  const options = {
+    ...loadSpokeRuntimeConfig({ config }, { APOLLO_OFFLINE_RECONCILE: 'false' }),
+    hubUrl: `http://127.0.0.1:${port}`, receiptFile: join(dir, 'receipt.json'), desiredStateCacheFile,
+  };
+  assert.equal((await reconcileOnce(options)).action, 'applied_config');
+  assert.equal(firstUpdate, 4);
+  assert.equal(cachedValue(), 5);
+  const current = () => JSON.parse(readFileSync(join(dir, 'config', 'worker', 'config.json'))).concurrency;
+  await assert.rejects(reconcileOnce(options), /Hub heartbeat failed \(503\)/);
+  assert.equal(current(), 4);
+  assert.equal((await reconcileOnce({ ...options, offlineReconcile: true })).action, 'offline_config_applied');
+  assert.equal(current(), 5);
 });
