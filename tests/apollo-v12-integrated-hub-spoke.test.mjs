@@ -1498,7 +1498,7 @@ async function checkConvergence(s, identity, version, digest) {
 }
 
 for (const product of ['App', 'Pack']) {
-  test(`a ${product} wave keeps its own candidate after retargeting`, async t => {
+  test(`the ${product} wave keeps its own candidate after retargeting`, async t => {
     const s = await addonSite(t);
     const appWave = product === 'App';
     const release = await s.release(product, '3.0.0', appWave ? 'solution' : 'agent-pack', null, catalogIdentity(s.identity));

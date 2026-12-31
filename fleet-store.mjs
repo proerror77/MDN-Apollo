@@ -254,19 +254,25 @@ export function validateMigration(migration) {
   return out;
 }
 
-// A hot package can be the installation target while the main solution
-// stays in place. The named component wins even when overlayDigest
-// disagrees, since the latter may describe a different hot package.
-export function installedReleaseRecord(actual, release) {
-  if (!ADDON_PRODUCT_KINDS.has(release?.kind)) return actual ?? null;
-  const component = actual?.components?.[release.solution];
-  const digest = component?.archiveDigest ?? component?.digest;
-  if (typeof digest !== 'string' || !sha256Regex.test(digest)) return null;
-  return { ...component, archiveDigest: digest, solutionVersion: component.version ?? component.solutionVersion };
+// Select the product before resolving any of its identity fields. Only the
+// main report may use catalog provenance, keyed by the archive it reports.
+export function installedReleaseRecord(actual, release, mainCatalog = null) {
+  let record = actual ?? null;
+  if (ADDON_PRODUCT_KINDS.has(release?.kind)) {
+    const component = actual?.components?.[release.solution];
+    const digest = component?.archiveDigest ?? component?.digest;
+    record = typeof digest === 'string' && sha256Regex.test(digest)
+      ? { ...component, archiveDigest: digest, solutionVersion: component.version ?? component.solutionVersion ?? null }
+      : null;
+    mainCatalog = null;
+  } else if (actual?.archiveDigest && actual.archiveDigest === release?.archiveDigest) {
+    mainCatalog = release;
+  }
+  return { actual: record, ...resolveActiveEvolveReadback(record, mainCatalog) };
 }
 
 export function installedReleaseDigest(actual, release) {
-  return installedReleaseRecord(actual, release)?.archiveDigest ?? null;
+  return installedReleaseRecord(actual, release).actual?.archiveDigest ?? null;
 }
 
 // Use only this signed report. The registry's accumulated component map may

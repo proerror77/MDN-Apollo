@@ -21,7 +21,7 @@ import {
 import { canonicalJson } from './fleet-report.mjs';
 import {
   ADDON_PRODUCT_KINDS, installedReleaseDigest, installedReleaseRecord, reportedReleases,
-  optionalIsoTimestamp, rejectLegacyFleetSettings, resolveActiveEvolveReadback,
+  optionalIsoTimestamp, rejectLegacyFleetSettings,
 } from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
@@ -1909,19 +1909,16 @@ export function createApolloHubServer({
         if (method === 'POST' && instVerifyConv) {
           if (!requirePerm(principal, 'read', res)) return;
           const body = await readJsonBody(req);
-          let installationStatus = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
+          const status = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
           const expected = body.expectedArchiveDigest ?? body.expected_archive_digest;
-          if (typeof expected === 'string' && sha256Regex.test(expected)) {
-            // An overlay can be delivered independently of the main target.
-            // Pin archive, version and candidate to one signed readback.
-            const release = await registry.getRelease(expected);
-            const actual = installedReleaseRecord(installationStatus.actual, release);
-            const catalog = !ADDON_PRODUCT_KINDS.has(release?.kind) && actual?.archiveDigest === expected ? release : null;
-            installationStatus = { ...installationStatus, actual, ...resolveActiveEvolveReadback(actual, catalog) };
-          }
+          const digest = typeof expected === 'string' && sha256Regex.test(expected) ? expected : status.desired.archiveDigest;
+          const release = digest ? await registry.getRelease(digest) : null;
+          const mainDigest = status.actual?.archiveDigest;
+          const mainCatalog = !ADDON_PRODUCT_KINDS.has(release?.kind) && mainDigest && mainDigest !== digest
+            ? await registry.getRelease(mainDigest) : null;
           return sendJson(res, 200, verifyCandidateDeliveryConvergence({
             ...body,
-            installationStatus,
+            installationStatus: { ...status, ...installedReleaseRecord(status.actual, release, mainCatalog) },
           }));
         }
 
