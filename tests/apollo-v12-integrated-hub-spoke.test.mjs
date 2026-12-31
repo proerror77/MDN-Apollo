@@ -1588,11 +1588,21 @@ test('solution convergence preserves the complete live response on a match and m
   const app = await s.release('App', '3.0.0', 'solution', null, catalogIdentity(s.identity));
   await targetRelease(s, app);
   const report = await reportProducts(s, app, s.old);
+  const status = await s.registry.statusOne(s.installationId);
+  const legacy = { ...status };
+  delete legacy.active_product;
   // These are the full responses from the main-only Hub, including the
   // catalog identity of the reported App on an archive mismatch.
   for (const digest of [app.archiveDigest, s.main.archiveDigest, 'd'.repeat(64)]) {
     const match = digest === app.archiveDigest;
-    assert.deepEqual(await checkConvergence(s, s.identity, app.version, digest), {
+    const http = await checkConvergence(s, s.identity, app.version, digest);
+    for (const installationStatus of [status, legacy]) {
+      assert.deepEqual(verifyCandidateDeliveryConvergence({
+        installationStatus, expectedCandidateDigest: s.identity.active_candidate_digest, expectedReleaseVersion: app.version,
+        expectedProposalId: s.identity.active_proposal_id, expectedEvalRunId: s.identity.active_eval_run_id, expectedArchiveDigest: digest,
+      }), http);
+    }
+    assert.deepEqual(http, {
       matched: match, reasons: match ? [] : ['archive_digest_mismatch'],
       expected: {
         candidate_digest: s.identity.active_candidate_digest, release_version: app.version,
@@ -1604,6 +1614,7 @@ test('solution convergence preserves the complete live response on a match and m
       },
     });
   }
+  assert.equal(status.active_product, 'App');
 });
 
 for (const phase of ['read after upgrade', 'next report']) {
@@ -1716,6 +1727,11 @@ for (const interruption of ['unhealthy', 'prior Pack', 'none']) {
     await send(4, interruption === 'prior Pack' ? s.old : s.pack, interruption === 'unhealthy' ? 'unhealthy' : 'healthy');
     await send(8, s.pack);
     assert.equal(await tick(11), interruption === 'none' ? 'completed' : 'rolling');
+    if (interruption === 'prior Pack') {
+      // A missing clock cannot prove continuity. Retarget to track Pack again.
+      await targetRelease(s, s.pack);
+      await send(12, s.pack);
+    }
     assert.equal(await tick(22), 'completed');
   });
 }
@@ -1726,19 +1742,32 @@ test('the exported convergence check keeps identity and version on the same prod
   await reportProducts(s, { ...s.main, ...s.oldIdentity }, { ...s.pack, ...s.identity, ontologyRelease: 'pack-ontology' });
   const status = await opApi(s.hubUrl, s.operatorToken, `/api/v1/installations/${s.installationId}`);
   assert.equal(status.status, 200);
-  for (const [product, identity, digest, expected] of [
-    [s.main, s.identity, s.main.archiveDigest, false],
-    [s.pack, s.identity, s.pack.archiveDigest, true],
-    [s.pack, s.identity, undefined, true],
-    [s.main, s.oldIdentity, s.main.archiveDigest, true],
-  ]) {
-    const http = await checkConvergence(s, identity, product.version, digest);
-    assert.equal(http.matched, expected);
-    const direct = verifyCandidateDeliveryConvergence({
-      installationStatus: status.body, expectedArchiveDigest: digest, expectedReleaseVersion: product.version,
-      expectedCandidateDigest: identity.active_candidate_digest, expectedProposalId: identity.active_proposal_id,
-      expectedEvalRunId: identity.active_eval_run_id,
-    });
+  const verify = (record, version, digest) => verifyCandidateDeliveryConvergence({
+    installationStatus: record, expectedArchiveDigest: digest, expectedReleaseVersion: version,
+    expectedCandidateDigest: s.identity.active_candidate_digest, expectedProposalId: s.identity.active_proposal_id,
+    expectedEvalRunId: s.identity.active_eval_run_id,
+  });
+  const direct = verify(status.body, s.pack.version, s.pack.archiveDigest);
+  assert.equal(direct.matched, true);
+  assert.equal(status.body.active_product, 'Pack');
+  assert.equal(status.body.actual.archiveDigest, s.main.archiveDigest);
+  assert.equal((await s.registry.status())[0].active_product, 'Pack');
+  assert.deepEqual(verify(status.body, s.main.version, s.pack.archiveDigest).reasons, ['release_version_mismatch']);
+  assert.deepEqual(verify(status.body, s.pack.version, s.main.archiveDigest).reasons, ['archive_digest_mismatch']);
+  for (const digest of [undefined, s.pack.archiveDigest]) {
+    const http = await checkConvergence(s, s.identity, s.pack.version, digest);
+    const direct = verify(status.body, s.pack.version, digest);
     assert.deepEqual(direct, http);
   }
+  const component = status.body.actual.components.Pack;
+  component.digest = component.archiveDigest;
+  component.solutionVersion = component.version;
+  delete component.archiveDigest;
+  delete component.version;
+  assert.deepEqual(verify(status.body, s.pack.version, s.pack.archiveDigest), direct);
+  delete status.body.actual.components.Pack;
+  const missing = verify(status.body, s.pack.version, s.pack.archiveDigest);
+  assert.equal(missing.matched, false);
+  assert.equal(missing.observed.archive_digest, null);
+  assert.equal(missing.observed.active_candidate_digest, null);
 });
