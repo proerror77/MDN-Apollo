@@ -265,16 +265,117 @@ for (const point of ['before rollback', 'saved rollback']) {
     s.cache(apply(app));
     const extra = { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) };
     await cut(point, extra);
-    const calls = s.calls();
+    const calls = s.calls().length;
     await onceInNewProcess({ ...s.config, ...extra });
-    assert.deepEqual(s.calls(), calls);
+    const retried = s.calls().slice(calls);
+    assert.deepEqual(retried.map(c => c.digest), point === 'saved rollback' ? [] : [old.archiveDigest]);
+    assert.ok(retried.every(c => c.rollback === 'true'));
     assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
-    assert.equal(s.receipt().digest, point === 'saved rollback' ? old.archiveDigest : app.archiveDigest);
+    assert.equal(s.receipt().digest, old.archiveDigest);
     assert.notEqual(s.receipt().health.status, 'healthy');
     s.live({ action: 'blocked', archiveDigest: app.archiveDigest });
     await onceInNewProcess({ ...s.config, ...extra });
     assert.match(s.reports.at(-1).blockedReason, /rollback|rolled_back/);
     assert.equal(s.reports.at(-1).health.checks.rollback.targetArchiveDigest, app.archiveDigest);
+  });
+}
+
+for (const [mode, signal, stopAt, next] of [
+  ['--once', 'SIGTERM', 'Engine', 'same'],
+  ['--daemon', 'SIGTERM', 'Engine', 'same'],
+  ['--once', 'SIGTERM', 'App', 'same'],
+  ['--daemon', 'SIGTERM', 'App', 'offline'],
+  ['--once', 'SIGKILL', 'App', 'same'],
+  ['--once', 'SIGKILL', 'App', 'offline'],
+  ['--once', 'SIGTERM', 'Engine', 'failed undo'],
+  ['--once', 'SIGTERM', 'App', 'new target'],
+]) {
+  test(`resume rollback at ${stopAt} after ${signal} in ${mode}, next=${next}`, async t => {
+    const { s, old, engine, app, directive, live, cut } = await interruptedPlan(t);
+    const original = read(live);
+    const flag = join(s.config.archiveCacheDir, 'undo-started');
+    const config = { rollbackOnFailure: true, shutdownGraceMs: 100 };
+    // App fails after changing the live files. Stop before a reverse step
+    // updates them. A retry must use the cached old archive.
+    const adapter = readFileSync(s.config.adapter, 'utf8')
+      .replace('current[product] =', `
+const flag = ${JSON.stringify(flag)};
+if (rollback === 'true' && product === '${stopAt}' && '${signal}' === 'SIGTERM') {
+  if (!fs.existsSync(flag)) {
+    fs.writeFileSync(flag, 'ready');
+    setTimeout(() => process.exit(3), 15000);
+    return;
+  }
+  if ('${next}' === 'failed undo') process.exit(4);
+}
+current[product] =`)
+      .replace('const sha =', `
+if (product === 'App' && version === '2.0.0') {
+  console.error('App failed after publication');
+  process.exit(2);
+}
+const sha =`);
+    writeFileSync(s.config.adapter, adapter);
+    s.live(directive);
+    if (signal === 'SIGKILL') {
+      // Kill at the first rollback spawn, without leaving an orphan adapter.
+      await cut('before rollback', config);
+    } else {
+      const child = spawn(process.execPath, [cli, mode, '--config', configFile(s, config)], { stdio: 'ignore' });
+      t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); });
+      const exited = once(child, 'exit');
+      const deadline = Date.now() + 10000;
+      while (!existsSync(flag) && Date.now() < deadline) await delay(15);
+      assert.ok(existsSync(flag));
+      const before = readFileSync(s.config.receiptFile);
+      const sent = s.reports.length;
+      child.kill(signal);
+      assert.equal((await exited)[0], 1);
+      assert.deepEqual(readFileSync(s.config.receiptFile), before);
+      assert.equal(s.reports.length, sent);
+    }
+    assert.equal(s.receipt().rolloutProgress?.phase, 'rollingBack');
+    assert.equal(read(live).App.archiveDigest, stopAt === 'Engine' ? old.archiveDigest : app.archiveDigest);
+    const count = s.calls().length;
+    const reportCount = s.reports.length;
+    const replacement = s.release('App', 'online', '3.0.0');
+    if (next === 'offline') s.disconnect();
+    else s.live(next === 'new target' ? apply(replacement) : directive);
+    rmSync(join(s.config.archiveCacheDir, app.archiveDigest + '.tar.gz'));
+    const result = await onceInNewProcess({ ...s.config, ...config });
+    const after = s.calls().slice(count);
+    const receipt = s.receipt();
+    assert.equal(receipt.rolloutProgress, undefined);
+    if (next === 'new target') {
+      assert.equal(result.action, 'applied');
+      assert.deepEqual(after.map(c => c.digest), [replacement.archiveDigest]);
+      assert.equal(receipt.digest, replacement.archiveDigest);
+      assert.equal(read(live).App.archiveDigest, replacement.archiveDigest);
+      return;
+    }
+    const partial = next === 'failed undo';
+    assert.equal(result.action, next === 'offline' ? 'offline_failed' : partial ? 'partial_rollback' : 'rolled_back');
+    const expected = partial ? [] : stopAt === 'App' ? ['App', 'Engine'] : ['Engine'];
+    assert.deepEqual(after.map(c => c.product), expected);
+    assert.ok(after.every(c => c.rollback === 'true'));
+    assert.equal(receipt.digest, old.archiveDigest);
+    assert.equal(receipt.failedTargetDigest, app.archiveDigest);
+    assert.match(receipt.blockedReason, partial ? /^partial_rollback:.*Engine@2\.0\.0/ : /^auto_rolled_back:/);
+    assert.match(receipt.blockedReason, /App failed after publication/);
+    const disk = read(live);
+    assert.equal(disk.App.archiveDigest, old.archiveDigest);
+    assert.equal(disk.Engine.archiveDigest, partial ? engine.archiveDigest : original.Engine.archiveDigest);
+    assert.equal(receipt.components.Engine.archiveDigest, disk.Engine.archiveDigest);
+    if (next === 'offline') {
+      assert.equal(receipt.offlineFailurePending, true);
+      s.live({ action: 'noop' });
+      await onceInNewProcess(s.config);
+    }
+    const failures = s.reports.slice(reportCount).filter(r => r.blockedReason === receipt.blockedReason);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].actual.archiveDigest, receipt.digest);
+    assert.equal(failures[0].actual.components.Engine.archiveDigest, disk.Engine.archiveDigest);
+    assert.deepEqual(failures[0].health.checks.rollback.revertedProducts, partial ? ['App'] : ['App', 'Engine']);
   });
 }
 
