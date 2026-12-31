@@ -228,7 +228,7 @@ for (const [name, products, failure] of [
     const pins = (engineVersion, appVersion) => ({
       foundryVersion: engineVersion, engineCoreDigest: pin('core', engineVersion),
       implementationDigest: pin('impl', engineVersion), definitionDigest: pin('def', appVersion),
-      ontologyRelease: 'onto-' + appVersion[0],
+      ontologyRelease: pin('ontology', appVersion),
     });
     const prior = pins('1.0.0', '1.0.0');
     const managed = name !== 'missing ontology';
@@ -299,7 +299,10 @@ if (product === 'mdn-foundry') {
       : { ...apply(steps[0]), solution: 'App', productVersion: '2.0.0', solutionVersion: '1.0.0' });
     const result = s.tick({ healthProbes, rollbackOnFailure: failure !== 'probe' });
     if (failure === 'probe') await assert.rejects(result, /health_probe_failed/);
-    else assert.equal((await result).action, failure ? 'rolled_back' : app ? 'applied_plan' : 'applied');
+    else {
+      const tick = await result;
+      assert.equal(tick.action, failure ? 'rolled_back' : app ? 'applied_plan' : 'applied', tick.error);
+    }
     const rolledBack = failure && failure !== 'probe';
     const expected = pins(engine && !rolledBack ? '2.0.0' : '1.0.0', app && !rolledBack ? '2.0.0' : '1.0.0');
     function checkPins(receipt, expectedPins) {
