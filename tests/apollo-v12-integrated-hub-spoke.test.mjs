@@ -1104,8 +1104,8 @@ for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].
     await hub.registry.resume(installationId);
     await requestApp();
     writeFileSync(failFlagFile, '1');
-    const rollback = await reconcileOnce({ ...config, adapter: adapterFor(upgrade.archiveDigest), healthProbes: null });
-    assert.equal(rollback.action, 'rolled_back');
+    const rollback = await reconcileOnce({ ...config, adapter: adapterFor(upgrade.archiveDigest) });
+    assert.equal(rollback.action, 'rolled_back', rollback.directive?.reason);
     assert.deepEqual(calls().slice(-2), [
       [upgrade.archiveDigest, '0', 'App', upgrade.version],
       [main.archiveDigest, 'true', 'App', main.version],
