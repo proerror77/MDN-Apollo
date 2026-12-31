@@ -25,6 +25,7 @@ import {
   SEALED_BUNDLE_FORMAT,
   SEALED_BUNDLE_MAGIC,
 } from '../bundle-crypto.mjs';
+import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
@@ -122,7 +123,7 @@ console.log(JSON.stringify({
   target,
   digest,
   installation: {
-    ...readbacks?.[product],
+    ...(readbacks?.[digest] ?? readbacks?.[product]),
     solution: product || 'eigos',
     solutionVersion: process.env.MDN_PRODUCT_VERSION || '1.0.0',
     digest,
@@ -982,12 +983,13 @@ test('Integrated (d): Cross-tenant GET /spoke/v1/artifacts/:digest returns 403 a
   assert.deepEqual(bOvOk.buf, betaOverlay.bytes);
 });
 
-async function entitySite(t, withDependency = false) {
+async function productSite(t, { channel = 'release', mainVersion = '1.0.0' } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-entity-')));
   const node = makeEd25519();
   const pub = makeEd25519();
+  const addon = makeEd25519();
   const operatorToken = 'op-entity-test-12345678';
-  const publisherPublicKeys = { fixture: pub.pub };
+  const publisherPublicKeys = { fixture: pub.pub, addon: addon.pub };
   const hub = createApolloHubServer({
     ...testDatabase(t), artifactDir: join(dir, 'registry'), operatorToken, publisherPublicKeys, requireSignature: true,
   });
@@ -997,31 +999,269 @@ async function entitySite(t, withDependency = false) {
     await hub.close();
     rmSync(dir, { recursive: true, force: true });
   });
+  await hub.registry.addPublisherKey({ keyId: 'addon', publicKeyPem: addon.pub });
   const archiveCacheDir = join(dir, 'cache');
   mkdirSync(archiveCacheDir);
-  async function release(solution, solutionVersion, kind) {
+  async function release(solution, solutionVersion, kind, dependencies) {
     const bytes = Buffer.from(`${solution} ${solutionVersion}`);
     const archiveDigest = sha(bytes);
+    const pack = solution === 'Pack';
     const signatureEnvelope = signReleaseAttestation({
-      ...(withDependency && solutionVersion === '3.0.0' && { dependencies: { Worker: '>=2.0.0' } }),
-      solution, solutionVersion, kind, archiveDigest, channel: 'release', migration: { mode: 'online', reversible: true },
-    }, pub.priv, 'fixture');
+      ...(dependencies && { dependencies }),
+      solution, solutionVersion, kind, archiveDigest, channel, migration: { mode: 'online', reversible: true },
+    }, pack ? addon.priv : pub.priv, pack ? 'addon' : 'fixture');
     const uploaded = await opApi(hubUrl, operatorToken, `/api/v1/artifacts/${archiveDigest}`, { method: 'PUT', body: bytes });
     assert.equal(uploaded.status, 201);
     await hub.registry.registerRelease({ signatureEnvelope });
-    if (solutionVersion === '1.0.0' || solution === 'App' && solutionVersion === '2.0.0') writeFileSync(join(archiveCacheDir, `${archiveDigest}.tar.gz`), bytes);
+    if (solutionVersion === '1.0.0' || (solution === 'App' && solutionVersion === mainVersion)) {
+      writeFileSync(join(archiveCacheDir, `${archiveDigest}.tar.gz`), bytes);
+    }
     return { product: solution, version: solutionVersion, kind, archiveDigest };
   }
-  const main = await release('App', '2.0.0', 'solution');
-  const upgrade = await release('App', '3.0.0', 'solution');
-  const prior = await release('Worker', '1.0.0', 'engine');
-  const next = await release('Worker', '2.0.0', 'engine');
+  const main = await release('App', mainVersion, 'solution');
   const installationId = 'entity-node';
   await hub.registry.registerInstallation({
-    installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+    installationId, customer: 'acme', stage: 'production', channel, publicKeyPem: node.pub,
     desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
   });
-  return { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, upgrade, prior, next, installationId };
+  return { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release };
+}
+
+async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release', replacement = true } = {}) {
+  const site = await productSite(t, { channel });
+  const { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release } = site;
+  const prior = await release('Worker', '1.0.0', 'engine');
+  const next = await release('Worker', '2.0.0', 'engine');
+  const old = await release('Pack', '1.0.0', kind);
+  const pack = replacement ? await release('Pack', '2.0.0', kind, plan && { Worker: '>=2.0.0' }) : null;
+  const receiptFile = join(dir, 'receipt.json');
+  const logFile = join(dir, 'calls.log');
+  const failFlagFile = join(dir, 'fail');
+  const oldIdentity = { active_candidate_digest: 'a'.repeat(64), active_proposal_id: 'app', active_eval_run_id: 'app-run' };
+  const identity = { active_candidate_digest: 'b'.repeat(64), active_proposal_id: 'pack', active_eval_run_id: 'pack-run' };
+  writeFileSync(receiptFile, JSON.stringify({
+    solution: main.product, solutionVersion: main.version, digest: main.archiveDigest, ...oldIdentity,
+    overlayDigest: old.archiveDigest, components: { App: { ...main, ...oldIdentity }, Worker: prior, Pack: old },
+  }));
+  const adapter = makeAdapter(dir, 'adapter.mjs', {
+    logFile, failFlagFile, failDigest: pack?.archiveDigest,
+    productReadbacks: pack ? { [pack.archiveDigest]: { overlayDigest: pack.archiveDigest, ...identity } } : {},
+  });
+  const config = { hubUrl, installationId, customer: 'acme', solution: 'App', privateKeyPem: node.priv,
+    publisherPublicKeys, requirePublisherSignature: true, archiveCacheDir, adapter, receiptFile,
+    offlineReconcile: true, desiredStateCacheFile: join(dir, 'desired.json'), rollbackOnFailure: true,
+    healthProbes: { http: [{ url: hubUrl + '/health' }] } };
+  const calls = () => readFileSync(logFile, 'utf8').trim().split('\n').map(line => line.split('|').slice(4).join(' '));
+  const target = { solution: 'App', archiveDigest: pack?.archiveDigest, batchSizes: [1], soakSeconds: 0,
+    sloPolicy: { minSampleCount: 1, maxErrorRate: 0.05 } };
+  const receipt = () => JSON.parse(readFileSync(receiptFile));
+  const registry = hub.registry;
+  async function startWave() {
+    assert.equal((await reconcileOnce(config)).action, 'noop');
+    const wave = await registry.createWave(target);
+    assert.equal((await registry.tickWave(wave.id)).state, 'rolling');
+    return wave.id;
+  }
+  return { ...site, registry, prior, next, old, pack, oldIdentity, identity, failFlagFile, config, calls, receipt, target, startWave };
+}
+
+for (const plan of [false, true]) {
+  test(`a real add-on wave installs ${plan ? 'Worker then Pack' : 'Pack'} once and completes`, async t => {
+    const s = await addonSite(t, { plan, kind: plan ? 'overlay' : 'agent-pack' });
+    const { registry, config, pack, installationId } = s;
+    if (!plan) {
+      // The site-level overlay digest and another package can both match.
+      // Only the named product proves that the target is installed.
+      const current = s.receipt();
+      current.overlayDigest = pack.archiveDigest;
+      current.components.Another = { ...pack, product: 'Another' };
+      writeFileSync(config.receiptFile, JSON.stringify(current));
+    }
+    const waveId = await s.startWave();
+    assert.equal((await registry.statusOne(installationId)).drift, 'outdated');
+    if (plan) {
+      const unrelated = await s.release('Another', '2.0.0', 'function');
+      for (const [release, expected] of [[s.next, 200], [unrelated, 403]]) {
+        const headers = signSpokeArtifactHeaders(installationId, release.archiveDigest, config.privateKeyPem);
+        const res = await fetch(`${s.hubUrl}/spoke/v1/artifacts/${release.archiveDigest}`, { headers });
+        await res.arrayBuffer();
+        assert.equal(res.status, expected, release.product);
+      }
+    }
+    const actions = [];
+    for (let i = 0; i < 3; i++) actions.push((await reconcileOnce(config)).action);
+    assert.deepEqual(actions, [plan ? 'applied_plan' : 'applied', 'noop', 'noop']);
+    assert.deepEqual(s.calls(), plan ? ['Worker 2.0.0', 'Pack 2.0.0'] : ['Pack 2.0.0']);
+    const entry = await registry.statusOne(installationId);
+    assert.equal(entry.actual.components.Pack.archiveDigest, pack.archiveDigest);
+    assert.equal(entry.drift, 'in_sync');
+    assert.equal((await registry.status())[0].drift, 'in_sync');
+    assert.ok(await registry.getContinuousHealthySinceMs(installationId, pack.archiveDigest));
+    const completed = await registry.tickWave(waveId);
+    assert.equal(completed.state, 'completed');
+    assert.equal(completed.sloEvaluation.verdict, 'pass');
+    const slo = await registry.getWaveSloReport(waveId);
+    assert.equal(slo.liveEvaluation.verdict, 'pass');
+    assert.ok(slo.canaryDigestMetrics[0].rollingMetrics?.sampleCount > 0);
+    assert.equal((await registry.planWave(s.target)).skipped[0]?.reason, 'already_in_sync');
+  });
+}
+
+test('a failed add-on install records its digest and halts the canary wave', async t => {
+  const s = await addonSite(t);
+  const waveId = await s.startWave();
+  writeFileSync(s.failFlagFile, 'fail');
+  assert.equal((await reconcileOnce(s.config)).action, 'rolled_back');
+  const failed = await s.registry.statusOne(s.installationId);
+  assert.equal(failed.failedTargetDigest, s.pack.archiveDigest);
+  assert.equal(failed.paused, true);
+  assert.equal(failed.actual.components.Pack.archiveDigest, s.old.archiveDigest);
+  assert.equal((await s.registry.tickWave(waveId)).state, 'halted');
+  assert.equal((await s.registry.getRelease(s.pack.archiveDigest)).recalled, true);
+});
+
+for (const reason of ['recall', 'revoked key']) {
+  test(`the Hub reports an installed add-on affected by a ${reason}`, async t => {
+    const { config, registry, installationId, pack, main, calls, receipt } = await addonSite(t, { kind: 'function' });
+    await registry.setDesired({ installationId, desiredArchiveDigest: pack.archiveDigest, desiredSolutionVersion: main.version });
+    assert.equal((await reconcileOnce(config)).action, 'applied');
+    if (reason === 'recall') await registry.recallRelease({ archiveDigest: pack.archiveDigest, reason });
+    else await registry.revokePublisherKey('addon');
+    const answer = await reconcileOnce(config);
+    assert.equal(answer.action, 'recalled');
+    assert.equal(answer.directive.archiveDigest, pack.archiveDigest);
+    assert.equal((await registry.statusOne(installationId)).drift, 'recalled');
+    assert.equal((await registry.status())[0].drift, 'recalled');
+    assert.deepEqual(calls(), ['Pack 2.0.0']);
+    assert.equal(receipt().digest, main.archiveDigest);
+    assert.equal(receipt().components.Pack.archiveDigest, pack.archiveDigest);
+    assert.equal(JSON.parse(readFileSync(config.desiredStateCacheFile)).directive.action, 'recalled');
+  });
+}
+
+test('an add-on channel rule counts a healthy installation of the add-on on another solution', async t => {
+  const { hub, registry, installationId, main, pack, config } = await addonSite(t, { channel: 'dev' });
+  await registry.setDesired({ installationId, desiredArchiveDigest: pack.archiveDigest, desiredSolutionVersion: main.version });
+  assert.equal((await reconcileOnce(config)).action, 'applied');
+  await registry.setChannelRule({ solution: 'Pack', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 0 });
+  const tick = await hub.reconciler.reconcileTick({ now: new Date() });
+  assert.deepEqual(tick.autoPromotedReleases.map(r => r.archiveDigest), [pack.archiveDigest]);
+});
+
+for (const mode of ['component', 'entity', 'overlay', 'revoked key']) {
+  test(`a secondary recall reaches the Spoke on every poll for ${mode}`, async t => {
+    const s = await addonSite(t);
+    const { registry, installationId, config, main } = s;
+    const overlay = mode === 'overlay' || mode === 'revoked key';
+    const installed = overlay ? s.old : s.prior;
+    const next = overlay ? s.pack : s.next;
+    const entityId = 'worker-a';
+    const setTarget = release => overlay
+      ? registry.setDesiredOverlay({ installationId, overlayDigest: release.archiveDigest })
+      : registry.upsertEntity(installationId, {
+        entityId, product: release.product, kind: release.kind, channel: 'release',
+        desiredVersion: release.version, desiredDigest: release.archiveDigest,
+      });
+    const local = s.receipt();
+    if (mode === 'entity') local.entities = { [entityId]: { ...installed, status: 'converged' } };
+    if (mode === 'overlay') delete local.components.Pack;
+    writeFileSync(config.receiptFile, JSON.stringify(local));
+    if (mode !== 'component') await setTarget(installed);
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    if (mode === 'revoked key') await registry.revokePublisherKey('addon');
+    else await registry.recallRelease({ archiveDigest: installed.archiveDigest, reason: 'withdrawn' });
+    for (let i = 0; i < 2; i++) {
+      const result = await reconcileOnce(config);
+      assert.equal(result.action, 'recalled');
+      assert.equal(result.quarantined, false);
+      assert.equal(result.directive.product, installed.product);
+      assert.equal(result.directive.entityId, mode === 'entity' ? entityId : undefined);
+      assert.equal(result.directive.archiveDigest, installed.archiveDigest);
+      assert.match(result.directive.reason, mode === 'revoked key' ? /revoked/ : /withdrawn/);
+      assert.equal(result.directive.quarantine, undefined);
+      const status = await registry.statusOne(installationId);
+      assert.equal(status.paused, false);
+      assert.equal(status.drift, 'recalled');
+      assert.equal((await registry.status())[0].drift, 'recalled');
+      assert.equal(s.receipt().digest, main.archiveDigest);
+      assert.equal(s.receipt().blockedReason ?? null, null);
+    }
+    if (mode === 'revoked key') return;
+    await setTarget(next);
+    const updated = await reconcileOnce(config);
+    assert.equal(updated.action, 'applied', updated.directive.reason);
+    assert.equal(updated.directive.archiveDigest, next.archiveDigest);
+    assert.equal(s.receipt().components[next.product].archiveDigest, next.archiveDigest);
+    assert.equal(s.receipt().digest, main.archiveDigest);
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    assert.equal((await registry.statusOne(installationId)).drift, 'in_sync');
+  });
+}
+
+for (const mode of ['replacement', 'no replacement', 'overlay only']) {
+  test(`a pending App update respects the recalled Pack with ${mode}`, async t => {
+    const s = await addonSite(t, { replacement: mode === 'replacement' });
+    const { registry, release, installationId, old, config, calls } = s;
+    const app = await release('App', '2.0.0', 'solution');
+    if (mode === 'overlay only') {
+      const current = s.receipt();
+      delete current.components.Pack;
+      writeFileSync(config.receiptFile, JSON.stringify(current));
+    }
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await registry.recallRelease({ archiveDigest: old.archiveDigest, reason: 'withdrawn' });
+    await registry.setDesired({ installationId, desiredSolutionVersion: app.version, desiredArchiveDigest: app.archiveDigest });
+    assert.equal((await registry.statusOne(installationId)).drift, 'outdated');
+    const updated = await reconcileOnce(config);
+    if (mode === 'no replacement') {
+      assert.equal(updated.action, 'blocked');
+      assert.match(updated.directive.reason, /Pack@1\.0\.0/);
+      assert.ok(updated.directive.reason.includes(old.archiveDigest));
+      assert.equal(s.receipt().digest, s.main.archiveDigest);
+    } else if (mode === 'replacement') {
+      assert.equal(updated.action, 'applied_plan');
+      assert.deepEqual(calls().sort(), ['App 2.0.0', 'Pack 2.0.0']);
+      assert.equal(s.receipt().components.Pack.archiveDigest, s.pack.archiveDigest);
+      assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    } else {
+      assert.equal(updated.action, 'applied', updated.directive.reason);
+      assert.deepEqual(calls(), ['App 2.0.0']);
+      const next = await reconcileOnce(config);
+      assert.equal(next.action, 'recalled');
+      assert.equal(next.directive.archiveDigest, old.archiveDigest);
+      assert.equal(next.quarantined, false);
+    }
+  });
+}
+
+test('an add-on wave compares metrics only with sites running another version of that product', async t => {
+  const { registry, node, main, pack, old, startWave } = await addonSite(t);
+  const waveId = await startWave();
+  for (const [installationId, installed] of [['prior', old], ['updated', pack], ['absent', null]]) {
+    await registry.registerInstallation({
+      installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+      desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: pack.archiveDigest,
+    });
+    const report = buildFleetReport({
+      installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv,
+      solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
+      healthStatus: 'healthy', metrics: { errorRate: 0.002 },
+      components: { App: main, ...(installed && { Pack: installed }) },
+    });
+    await registry.ingestReport(report, { requireSignature: true });
+  }
+  const slo = await registry.getWaveSloReport(waveId);
+  assert.deepEqual(slo.liveEvaluation.baselineInstallations, ['prior']);
+  assert.ok(await registry.getContinuousHealthySinceMs('prior', old.archiveDigest));
+  assert.equal(await registry.getContinuousHealthySinceMs('absent', pack.archiveDigest), null);
+});
+
+async function entitySite(t, withDependency = false) {
+  const site = await productSite(t, { mainVersion: '2.0.0' });
+  const upgrade = await site.release('App', '3.0.0', 'solution', withDependency && { Worker: '>=2.0.0' });
+  const prior = await site.release('Worker', '1.0.0', 'engine');
+  const next = await site.release('Worker', '2.0.0', 'engine');
+  return { ...site, upgrade, prior, next };
 }
 
 const outcomes = ['success', 'adapter failure', 'probe failure', 'failed App step', 'unreverted probe failure'];
@@ -1117,6 +1357,36 @@ for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].
       [main.archiveDigest, 'true', 'App', main.version],
     ]);
     assert.equal(JSON.parse(readFileSync(receiptFile)).digest, main.archiveDigest);
+  });
+}
+
+for (const rollback of [false, true]) {
+  test(`a secondary-only add-on plan preserves App and reports live identity after ${rollback ? 'rollback' : 'success'}`, async t => {
+    const s = await addonSite(t, { plan: true });
+    const { config, registry, main, installationId, pack, old, prior, next } = s;
+    await registry.setDesired({ installationId, desiredArchiveDigest: pack.archiveDigest, desiredSolutionVersion: main.version });
+    const probe = rollback
+      ? `if (require(${JSON.stringify(config.receiptFile)}).overlayDigest === '${pack.archiveDigest}') process.exit(1)`
+      : 'process.exit(0)';
+    config.healthProbes = { commands: [{ command: process.execPath, args: ['-e', probe] }] };
+    const first = await reconcileOnce(config);
+    assert.equal(first.action, rollback ? 'rolled_back' : 'applied_plan');
+    const expectedCalls = ['Worker 2.0.0', 'Pack 2.0.0', ...(rollback ? ['Pack 1.0.0', 'Worker 1.0.0'] : [])];
+    assert.deepEqual(s.calls(), expectedCalls);
+    const entry = await registry.statusOne(installationId);
+    for (const actual of [s.receipt(), entry.actual]) {
+      assert.equal(actual.digest ?? actual.archiveDigest, main.archiveDigest);
+      assert.equal(actual.solutionVersion, main.version);
+      assert.equal(actual.components.Worker.archiveDigest, (rollback ? prior : next).archiveDigest);
+      assert.equal(actual.components.Pack.archiveDigest, (rollback ? old : pack).archiveDigest);
+      assert.equal(actual.overlayDigest, actual.components.Pack.archiveDigest);
+      for (const [key, value] of Object.entries(rollback ? s.oldIdentity : s.identity)) assert.equal(actual[key], value, key);
+    }
+    if (rollback) return;
+    for (let n = 0; n < 2; n++) assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await new Promise(resolve => s.hub.server.close(resolve));
+    for (let n = 0; n < 2; n++) assert.equal((await reconcileOnce(config)).action, 'offline_noop');
+    assert.deepEqual(s.calls(), expectedCalls);
   });
 }
 

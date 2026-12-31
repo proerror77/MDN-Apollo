@@ -8,7 +8,9 @@
 import { randomUUID } from 'node:crypto';
 import { missingPrometheusMetrics, queryPrometheusMetrics } from './canary-slo.mjs';
 import {
+  ADDON_PRODUCT_KINDS,
   CHANNEL_ORDER,
+  installedReleaseDigest,
   evaluateCompatibility,
   freezeTargetFromEntry,
 } from './fleet-store.mjs';
@@ -249,9 +251,13 @@ export class ApolloReconciler {
       for (const rel of candidates) {
         const healthyOnChannel = [];
         for (const inst of installations) {
-          if (inst.desired.solution !== rule.solution || inst.channel !== rule.fromChannel) continue;
+          const targeted = ADDON_PRODUCT_KINDS.has(rel.kind)
+            ? inst.desired.archiveDigest === rel.archiveDigest
+            : inst.desired.solution === rule.solution;
+          if (!targeted || inst.channel !== rule.fromChannel) continue;
           if (inst.paused || staleSet.has(inst.installationId)) continue;
-          if (inst.actual?.archiveDigest !== rel.archiveDigest || inst.healthStatus !== 'healthy') continue;
+          if (installedReleaseDigest(inst.actual, rel) !== rel.archiveDigest || inst.healthStatus !== 'healthy' ||
+              inst.drift === 'recalled') continue;
           if (!inst.lastVerifiedAt) continue;
           const healthySinceMs = await this.registry.getContinuousHealthySinceMs(inst.installationId, rel.archiveDigest);
           if (!healthySinceMs) continue;
