@@ -1197,7 +1197,16 @@ function truncateChars(value, maxLen) {
 }
 
 function stepMutatesMainSolution(step, directive, state) {
-  return !isHotSmallPackageKind(step.kind) && step.product === (state.solution ?? directive.solution);
+  return !isHotSmallPackageKind(step.kind) && step.product === (directive.solution ?? state.solution);
+}
+
+function installedProductDigest(step, directive, state) {
+  const named = step.entityId ? state.entities?.[step.entityId] : null;
+  if (named?.archiveDigest) return named.archiveDigest;
+  if (stepMutatesMainSolution(step, directive, state)) return state.archiveDigest;
+  if (isHotSmallPackageKind(step.kind)) return state.overlayDigest;
+  const component = state.components?.[step.product];
+  return component?.archiveDigest ?? component?.digest;
 }
 
 const PROTECTED_COMPONENT_STRING_FIELDS = new Set(['version', 'archiveDigest', 'kind', 'ociImage']);
@@ -3792,26 +3801,14 @@ async function selectOfflineRollout(config, {
   const steps = isRolloutDirective(directive) ? rolloutSteps(directive) : [];
   const targetDigest = steps.length ? validSha256(directive.archiveDigest) : null;
   if (steps.length && !targetDigest) throw new Error('Invalid cached rollout archiveDigest');
-  function installedProductDigest(step) {
-    const component = state.components?.[step.product];
-    const entity = step.entityId ? state.entities?.[step.entityId] : null;
-    return entity?.archiveDigest ?? component?.archiveDigest ?? component?.digest;
-  }
-  const single = directive?.action !== 'apply_plan' && steps[0];
-  const currentDigest = single && single.product !== state.solution && !isHotSmallPackageKind(single.kind)
-    ? installedProductDigest(single)
-    : state.entities?.[directive?.entityId]?.archiveDigest
-      ?? (isHotSmallPackageKind(directive?.kind) ? state.overlayDigest : state.archiveDigest);
   // A bridge plan may update the same product twice. Only its final version
   // should remain installed, though every intermediate step must be verified.
   const targets = new Map();
-  if (directive?.action === 'apply_plan') {
-    for (const step of steps) {
-      targets.set(step.entityId ? `entity:${step.entityId}` : `product:${step.product}`, step);
-    }
+  for (const step of steps) {
+    targets.set(step.entityId ? `entity:${step.entityId}` : `product:${step.product}`, step);
   }
-  const componentDrift = [...targets.values()].some(step => installedProductDigest(step) !== step.archiveDigest);
-  const hasDigestDrift = Boolean(targetDigest && (currentDigest !== targetDigest || componentDrift));
+  const hasDigestDrift = [...targets.values()].some(step =>
+    installedProductDigest(step, directive, state) !== step.archiveDigest);
   const needsSelfHeal = Boolean(
     targetDigest &&
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
