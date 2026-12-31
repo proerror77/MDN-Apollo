@@ -184,33 +184,27 @@ For example, this window allows maintenance every Sunday from 01:00 to 02:00 UTC
 
 ### Stopping and restarting the Node Spoke
 
-Send SIGTERM or SIGINT to stop polling and let the current tick finish. The
-default grace period is 10 seconds. Keep `shutdownGraceMs` below the service
-manager's kill deadline, including the 20-second default for launchd. Leave
-time for the Spoke to stop the adapter's process group and wait for its exit.
-An adapter must keep its children in that group.
+Send SIGTERM or SIGINT to stop polling. The Node Spoke gives the current
+tick 10 seconds by default. Allow time after `shutdownGraceMs` for the
+adapter group to stop, including two seconds between SIGTERM and SIGKILL.
+Keep the total below the service manager's deadline (20 seconds for launchd
+by default).
 
-Keep the receipt and archive cache together across restarts. The Spoke
-keeps the signed delivery and rollback details in the receipt for both
-single steps and plans. It checks the remaining signed steps and skips
-completed steps. A closed window stops a fresh rollout. After the Spoke
-records `applying`, the rollout finishes on restart even if the window has
-closed. A block for settings or an unrelated entity cannot stop a binary
-rollout. A new rollout for a different target replaces the saved plan.
-A recall of any step sends the plan through
-the same reverse rollback as a failure. This includes a Hub rollback that
-names the recalled release in `recalledDigest`.
+Keep the receipt and archive cache across restarts. The receipt records
+what changed and how to undo it. The current Hub order decides what runs.
+If it covers the unfinished product and entity, the Spoke runs that order
+from the beginning. Offline it needs an eligible cached order or local
+bundle. After the final apply, only the health check remains.
 
-After an interrupted adapter call, the Spoke asks the adapter to `verify`
-the requested digest. A matching receipt completes the step. Otherwise
-the Spoke runs `apply` again to repair the installation. A failed retry
-uses the normal rollback policy. A Foundry recovery hold retains its
-diagnostics through restart. After the last successful step the Spoke
-finishes verification. After an interrupted automatic rollback, the Spoke
-uses cached archives to finish the remaining steps in reverse order, even
-without the Hub. It skips steps already recorded as restored and reports
-the original failure. The failed target stays blocked until the Hub allows
-a retry.
+If the Hub withdraws an order, the Spoke goes back to the last settled
+versions when automatic rollback is enabled and safe. A recall triggers
+best-effort undo. With rollback disabled or unsafe, the unfinished rollout
+stays `unknown` until the Hub orders that product again. An undo already
+under way continues even offline, unless a new Hub order covers the open
+step and passes the circuit breaker.
+
+Before returning to an older Spoke, finish recovery and confirm that the
+receipt has no `rolloutProgress` field.
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 

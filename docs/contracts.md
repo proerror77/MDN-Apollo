@@ -273,21 +273,23 @@ All adapters share a common CLI invocation contract:
 <adapter> <apply|verify> <target> <archive-sha256> [archive-path] [migration-mode] [product-kind]
 ```
 
-The adapter succeeds at `verify` only when the requested digest is active
-on the named target. It returns that target and digest in the receipt.
-After an interruption, the Spoke retries `apply` unless `verify` confirms
-the step. The adapter must support repeated `apply` calls and prevent
-overlapping runs on the same target.
+After an interruption, the Spoke never uses `verify` to decide whether to
+skip an activation. A staged release can pass that check. Adapters must
+allow repeated `apply` calls in either direction and serialize work on
+the same target.
 
-When a receipt file is configured, the Spoke records `applying` before
-starting the adapter. If it cannot write the marker, it stops that step
-and runs the failure path. Later checkpoint errors do not prevent rollback
-or a report to the Hub. A successful adapter can leave a service running.
-A failed exit, timeout or shutdown deadline stops the adapter process group.
-At the shutdown deadline the Spoke leaves the last checkpoint intact.
-After a restart, `rollingBack` resumes from the cache in reverse order.
-The adapter may receive the same rollback again if the Spoke stopped
-before it recorded the result. Steps marked `reverted` are skipped.
+With a receipt file configured, the Spoke records the step before calling
+`apply`. After restart it must save a marker before starting either forward
+work or undo. Once work has started, a later write error does not prevent
+undo or an attempt to report the result. A `verifying` marker needs only
+the health check.
+
+Keep adapter children in the adapter's process group. On POSIX, the Spoke
+sends SIGTERM to the group at the shutdown deadline or command timeout.
+Exit within two seconds so cleanup can run before SIGKILL. A failed adapter
+loses the rest of its group. Once the adapter exits successfully, shutdown
+leaves its service alone. The command timeout still applies while a child
+holds the output pipes open.
 
 ### Environment Variables
 - `MDN_MIGRATION_MODE=maintenance|online` — controls maintenance vs zero-downtime rolling upgrades.

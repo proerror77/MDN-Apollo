@@ -2210,15 +2210,29 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     const stdoutChunks = [];
     const stderrChunks = [];
     const closed = Promise.withResolvers();
-    const killGroup = () => {
+    const signalGroup = signal => {
       if (!useProcessGroup || !child.pid) return false;
-      try { return process.kill(-child.pid, 'SIGKILL'); } catch { return false; }
+      try { return process.kill(-child.pid, signal); } catch { return false; }
     };
-    const cancel = (reason = 'Spoke shutdown deadline reached') => {
-      stopped ??= new Error(reason);
-      if (!killGroup()) child.kill('SIGKILL');
+    let stopping;
+    async function terminate() {
+      // Give the VM wrapper time to run its EXIT trap, even when a child
+      // holds the output pipes or ignores SIGTERM.
+      if (!signalGroup('SIGTERM')) child.kill('SIGTERM');
+      const deadline = Date.now() + 2000;
+      while (signalGroup(0) || (child.exitCode === null && child.signalCode === null)) {
+        if (Date.now() >= deadline) {
+          if (!signalGroup('SIGKILL')) child.kill('SIGKILL');
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
       child.stdout.destroy();
       child.stderr.destroy();
+    }
+    const cancel = (reason = 'Spoke shutdown deadline reached') => {
+      stopped ??= new Error(reason);
+      stopping ??= terminate();
       return closed.promise;
     };
     scope?.active.add(cancel);
@@ -2229,9 +2243,13 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     child.stderr.on('data', chunk => stderrChunks.push(chunk));
     child.on('error', err => { stopped ??= err; });
     // A successful adapter may have started a long-lived service.
-    child.once('exit', code => { if (code !== 0) killGroup(); });
-    child.once('close', (code, signal) => {
+    child.once('exit', code => {
+      if (code === 0) scope?.active.delete(cancel);
+      else if (!stopping) signalGroup('SIGKILL');
+    });
+    child.once('close', async (code, signal) => {
       clearTimeout(timer);
+      if (stopping) await stopping;
       scope?.active.delete(cancel);
       closed.resolve();
       if (scope?.cancelled) return;
@@ -3972,9 +3990,9 @@ function markEntitiesSecretDrift(baseEntities, secretDrift) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-class RolloutRecalled extends Error {
+class RolloutWithdrawn extends Error {
   constructor(decision) {
-    super(`recalled: ${decision.reason}`);
+    super(`${decision.action}: ${decision.reason}`);
     this.decision = decision;
   }
 }
@@ -4015,48 +4033,37 @@ function rolloutSteps(directive) {
   }];
 }
 
-// Keep delivery and undo details until the plan finishes or the Hub
-// replaces its target. Never save configs, secrets or adapter output here.
-function interruptedPlanDirective(directive, steps) {
-  const delivery = steps.map(step => ({
-    order: step.order, product: step.product, kind: step.kind, entityId: step.entityId,
-    toVersion: step.toVersion, archiveDigest: step.archiveDigest, artifactPath: step.artifactPath,
-    migrationMode: step.migrationMode, reversible: step.reversible, ociImage: step.ociImage,
-    sealed: step.sealed, plaintextSha256: step.plaintextSha256,
-    evolve_provenance: step.evolve_provenance, releaseSignature: step.releaseSignature,
-  }));
-  return {
-    action: directive.action, solution: directive.solution, solutionVersion: directive.solutionVersion,
-    archiveDigest: directive.archiveDigest,
-    ...(directive.action === 'apply_plan' ? { steps: delivery } : {
-      ...delivery[0], productVersion: delivery[0].toVersion,
-      forceIrreversibleRollback: directive.forceIrreversibleRollback,
-      allowIrreversibleRollback: directive.allowIrreversibleRollback,
-    }),
-  };
+function sameDestination(a, b) {
+  return a.product === b.product && (a.entityId ?? null) === (b.entityId ?? null);
 }
 
-function rolloutStepIds(steps, installationId, target, isRollback) {
-  return steps.map(step => recoveryFingerprint([
-    installationId, target, isRollback, step.product, step.kind ?? 'solution', step.entityId ?? null,
-    step.toVersion ?? null, step.archiveDigest,
-  ]));
+// The receipt identifies work to undo. Only the current order supplies steps to install.
+function coversOpenStep(progress, steps) {
+  const open = progress.undo.findLast(step => progress.phase === 'rollingBack' ? !step.reverted : !step.applied);
+  return !open || steps.some(step => sameDestination(step, open));
 }
 
-function interruptedPlan(progress, installationId, target) {
-  if (!['applying', 'ready', 'rollingBack'].includes(progress?.phase) || !progress.directive) return null;
-  const { directive, completed, undo } = progress;
-  const rollingBack = progress.phase === 'rollingBack';
-  const steps = rolloutSteps(directive);
-  const ids = rolloutStepIds(steps, installationId, target, directive.action === 'rollback');
-  if (!isRolloutDirective(directive) || progress.planId !== recoveryFingerprint(ids) ||
-      !Array.isArray(undo) || undo.length !== completed || completed > steps.length ||
-      (rollingBack ? !completed || typeof progress.failure !== 'string' : completed === steps.length) ||
-      progress.targetDigest !== directive.archiveDigest ||
-      (progress.phase === 'applying' && progress.stepId !== ids[completed])) {
-    throw new Error('Interrupted rollout does not match this installation or plan');
+async function priorDelivery(step, archiveCacheDir, localAirgapDir) {
+  const digest = step.priorArchiveDigest;
+  const priorArchive = findCachedArchiveFile(archiveCacheDir, digest) ?? findCachedArchiveFile(localAirgapDir, digest);
+  const hasPriorOci = Boolean(digest && step.priorOciImage && ociImageRegex.test(step.priorOciImage));
+  let hasPriorArchive = false;
+  if (priorArchive) {
+    try { hasPriorArchive = await fileSha256(priorArchive) === digest; } catch { /* unavailable */ }
   }
-  return progress;
+  return { priorArchive, hasPriorOci, hasPriorArchive, corruptedArchive: Boolean(priorArchive && !hasPriorArchive) };
+}
+
+async function canWithdraw(progress, config) {
+  if (!config.rollbackOnFailure || progress.action === 'rollback') return false;
+  const { quarantines } = config.decisions;
+  if (quarantines.has(progress.targetDigest) || progress.undo.some(step => quarantines.has(step.archiveDigest))) return true;
+  for (const step of progress.undo) {
+    if (!step.reversible || !step.priorArchiveDigest || quarantines.has(step.priorArchiveDigest)) return false;
+    const { hasPriorOci, hasPriorArchive } = await priorDelivery(step, config.archiveCacheDir, config.localAirgapDir);
+    if (!hasPriorOci && !hasPriorArchive) return false;
+  }
+  return true;
 }
 
 // Resolve the local target and configuration drift. Binary work always goes through
@@ -4082,12 +4089,6 @@ async function selectOfflineRollout(config, {
     } catch {
       cached = null;
     }
-  }
-
-  if (interrupted) {
-    config.decisions.latest = rolloutDecision(cached?.directive);
-    return { directive: interrupted.directive, localAirgapDir, source: 'receipt', hubError: hubError.message,
-      reason: 'interrupted_plan', secretDrift: [] };
   }
 
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
@@ -4196,7 +4197,9 @@ async function selectOfflineRollout(config, {
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
     (effectiveHealthStatus === 'unhealthy' || (effectiveHealthStatus === 'degraded' && Boolean(state.blockedReason))),
   );
-  const needsArchiveAction = !awaitingHub && (hasDigestDrift || needsSelfHeal);
+  const needsArchiveAction = !awaitingHub && (hasDigestDrift || needsSelfHeal || Boolean(interrupted));
+  if (interrupted && (!targetDigest || !needsArchiveAction || !coversOpenStep(interrupted, steps) ||
+      targetDigest === state.failedTargetDigest)) return null;
 
   // A binary step can be permitted while another product's config is frozen.
   const deferredConfigs = new Map();
@@ -4387,7 +4390,7 @@ function acknowledgeOfflineFailure(config, state, probe) {
 }
 
 // A completed apply only needs its health check.
-function finishInterruptedRollout(config, state, probe, now) {
+function finishInterruptedRollout(config, state, probe) {
   const progress = state.rolloutProgress;
   if (!config.receiptFile || progress?.phase !== 'verifying') return;
   const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
@@ -4400,7 +4403,7 @@ function finishInterruptedRollout(config, state, probe, now) {
   } else {
     delete receipt.failedTargetDigest;
     receipt.blockedReason = null;
-    receipt.lastVerifiedAt = probe?.lastVerifiedAt ?? now().toISOString();
+    receipt.lastVerifiedAt = probe?.lastVerifiedAt ?? progress.verifiedAt ?? state.lastVerifiedAt ?? null;
   }
   receipt.health = {
     status: failed ? 'unhealthy' : probe?.healthStatus ?? 'healthy',
@@ -4411,8 +4414,12 @@ function finishInterruptedRollout(config, state, probe, now) {
     } : probe?.checks ?? { adapterApplyVerified: true },
     ...(probe?.metrics && { metrics: probe.metrics }),
   };
-  writeSpokeReceipt(config, receipt);
-  Object.assign(state, readLocalState(config), { healthStatus: receipt.health.status });
+  tryWriteSpokeReceipt(config, receipt);
+  Object.assign(state, {
+    rolloutProgress: null, healthStatus: receipt.health.status, lastVerifiedAt: receipt.health.lastVerifiedAt,
+    checks: receipt.health.checks, blockedReason: receipt.blockedReason, offlineFailurePending: failed,
+    failedTargetDigest: receipt.failedTargetDigest,
+  });
 }
 
 export async function reconcileOnce(config) {
@@ -4454,10 +4461,14 @@ export async function reconcileOnce(config) {
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
-  let interrupted = interruptedPlan(state.rolloutProgress, installationId, target);
-  config.decisions.rollout = interrupted?.directive;
+  const progress = state.rolloutProgress;
+  if (progress && (progress.installationId !== installationId || progress.target !== target)) {
+    throw new Error('Interrupted rollout does not match this installation or target');
+  }
+  const verifying = progress?.phase === 'verifying';
+  const interrupted = verifying ? null : progress;
   const probeResult = recoveryHold || interrupted ? null : await runConfiguredProbes(config, state, now);
-  if (!recoveryHold) finishInterruptedRollout(config, state, probeResult, now);
+  if (!recoveryHold && verifying) finishInterruptedRollout(config, state, probeResult);
   const initialDate = now();
   let lastReportedMs = initialDate.getTime();
   const advanceClock = (candidateMs) => {
@@ -4475,7 +4486,7 @@ export async function reconcileOnce(config) {
   let effectiveMetrics = null;
 
   const preserveDecision = state.offlineFailurePending || quarantines.has(state.archiveDigest);
-  if (probeResult && !preserveDecision) {
+  if (probeResult && !preserveDecision && !verifying) {
     const preserveSecretDrift = probeResult.ok && state.blockedReason === 'offline_secret_drift_requires_hub';
     effectiveHealthStatus = preserveSecretDrift ? 'degraded' : probeResult.healthStatus;
     effectiveLastVerifiedAt = probeResult.lastVerifiedAt;
@@ -4517,8 +4528,8 @@ export async function reconcileOnce(config) {
   if (interrupted) {
     // An unfinished checkpoint is neither a verified site nor a failed rollout.
     effectiveHealthStatus = 'unknown';
-    effectiveBlockedReason = null;
-    effectiveChecks = { _rolloutInProgress: { action: 'apply_plan', targetDigest: interrupted.targetDigest } };
+    if (['rollout_in_progress', 'rollback_in_progress'].includes(effectiveBlockedReason)) effectiveBlockedReason = null;
+    effectiveChecks = { _rolloutInProgress: { action: interrupted.action, targetDigest: interrupted.targetDigest } };
   }
   const initialReport = buildSpokeReport(config, {
     installationId,
@@ -4568,9 +4579,15 @@ export async function reconcileOnce(config) {
       return { action: 'offline_blocked', offline: true, reason: 'circuit_breaker_failed_target_digest',
         archiveDigest: state.failedTargetDigest, hubError: hubErr.message };
     }
-    offline = await selectOfflineRollout(config, {
-      state, interrupted, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
-    });
+    offline = interrupted?.phase === 'rollingBack'
+      ? { directive: {}, hubError: hubErr.message }
+      : await selectOfflineRollout(config, {
+        state, interrupted, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics,
+        hubError: hubErr, now,
+      });
+    if (interrupted && !offline?.directive) {
+      return { action: 'offline_deferred', offline: true, reason: 'interrupted_rollout', hubError: hubErr.message };
+    }
     if (!offline) throw hubErr;
     if (offline.action) return offline;
   }
@@ -4582,18 +4599,7 @@ export async function reconcileOnce(config) {
     effectiveHealthStatus = probeResult?.healthStatus ?? 'unknown';
     effectiveLastVerifiedAt = probeResult?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
   }
-  const latest = hbBody?.directive;
-  if (interrupted && isRolloutDirective(latest) && latest.archiveDigest !== interrupted.targetDigest &&
-      !rolloutSteps(interrupted.directive).some(step => step.archiveDigest === latest.recalledDigest)) {
-    // The Hub planned a new rollout from the components we just reported.
-    // Retire the old one before downloading, even if the new pull fails.
-    interrupted = null;
-    delete state.rolloutProgress;
-    const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-    delete receipt.rolloutProgress;
-    tryWriteSpokeReceipt(config, { ...receipt, blockedReason: null, health: { status: 'unknown' } });
-  }
-  const directive = interrupted?.directive ?? offline?.directive ?? hbBody?.directive;
+  let directive = offline?.directive ?? hbBody.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
 
   // Hub resume() circuit-breaker unlock protocol: clear local failedTargetDigest whenever Hub advances
@@ -4632,6 +4638,24 @@ export async function reconcileOnce(config) {
       } catch {
         // Non-fatal: in-memory state already cleared for this tick.
       }
+    }
+  }
+
+  // A new grant for the open product and entity can supersede even a
+  // rollback in progress. A failed target still needs an operator resume.
+  let resumingRollback = false;
+  let interruptedWithdrawal;
+  if (interrupted) {
+    const ordered = isRolloutDirective(directive) && coversOpenStep(interrupted, rolloutSteps(directive)) &&
+      (!state.failedTargetDigest || directive.archiveDigest !== state.failedTargetDigest || directive.action === 'rollback');
+    if (!ordered && (interrupted.phase === 'rollingBack' || (!offline && await canWithdraw(interrupted, config)))) {
+      resumingRollback = true;
+      interruptedWithdrawal = interrupted.phase === 'rollingBack' ? interrupted.withdrawn : {
+        action: ['blocked', 'noop', 'recalled'].includes(directive.action) ? directive.action : 'blocked',
+        reason: truncateChars(directive.reason ?? 'rollout_withdrawn', 480),
+        archiveDigest: directive.recalledDigest ?? directive.archiveDigest ?? interrupted.targetDigest,
+      };
+      directive = { action: interrupted.action, archiveDigest: interrupted.targetDigest, entityId: interrupted.entityId };
     }
   }
 
@@ -4775,10 +4799,11 @@ export async function reconcileOnce(config) {
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const postHealthStatus = postProbe?.healthStatus ?? 'healthy';
-      const verifiedAtIso = postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
+      const postHealthStatus = interrupted ? 'unknown' : postProbe?.healthStatus ?? 'healthy';
+      const verifiedAtIso = interrupted ? effectiveLastVerifiedAt : postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
       const verifiedChecks = {
         ...(postProbe?.checks ?? effectiveChecks ?? {}),
+        ...(interrupted && effectiveChecks),
         configApply: {
           entityId: primaryEntityId,
           ...(nextConfigDigest ? { configDigest: nextConfigDigest } : {}),
@@ -5013,7 +5038,6 @@ export async function reconcileOnce(config) {
 
   // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
   // Only a fresh live rollback order can retry a failed fallback.
-  const resumingRollback = interrupted?.phase === 'rollingBack';
   const respectFailedTarget = !isRollbackDirective || Boolean(offline);
   if (!resumingRollback && respectFailedTarget && state.failedTargetDigest && state.failedTargetDigest === directive.archiveDigest) {
     if (offline) return offlineResult('offline_blocked', 'circuit_breaker_failed_target_digest');
@@ -5072,13 +5096,13 @@ export async function reconcileOnce(config) {
     throw new Error('Spoke apply requires an absolute path to rollout adapter');
   }
 
-  const steps = offline?.steps ?? rolloutSteps(directive);
+  const steps = resumingRollback ? [] : offline?.steps ?? rolloutSteps(directive);
   const isHotSmallPackage = directive.action !== 'apply_plan' && isHotSmallPackageKind(directive.kind);
   const secondaryOnly = !isHotSmallPackage && !steps.some(step => stepMutatesMainSolution(step, directive, state));
   const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
-  config.decisions.rollout = directive;
-  const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
+  if (!resumingRollback) config.decisions.rollout = directive;
+  const stopKeepalive = offline || resumingRollback ? async () => {} : startRolloutKeepalive({
     config,
     advanceClock,
     now,
@@ -5119,11 +5143,10 @@ export async function reconcileOnce(config) {
     },
   });
 
-  let interruptedRecall;
   function withdrawal(started = false) {
     const { latest, quarantines } = config.decisions;
     const recalled = steps.map(step => quarantines.get(step.archiveDigest)).find(Boolean);
-    const answer = interruptedRecall ?? (recalled ? { ...recalled, action: 'recalled' } : latest);
+    const answer = recalled ? { ...recalled, action: 'recalled' } : latest;
     if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
     const archiveDigest = answer.recalledDigest ?? answer.archiveDigest;
     if (answer.action === 'recalled' && !steps.some(step => step.archiveDigest === archiveDigest)) return null;
@@ -5135,7 +5158,7 @@ export async function reconcileOnce(config) {
     if (!started) return decision;
     // Start gates cannot leave dependencies half-upgraded. A recall of
     // any step uses the same reverse rollback as an adapter failure.
-    if (decision.action === 'recalled') throw new RolloutRecalled(decision);
+    if (decision.action === 'recalled') throw new RolloutWithdrawn(decision);
     return null;
   }
 
@@ -5169,16 +5192,7 @@ export async function reconcileOnce(config) {
           ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
           evolve_provenance: rawStepProv ?? sigProv ?? null,
         };
-        if (interrupted) {
-          // Never depend on downloading a withdrawn archive to undo an
-          // earlier step. Verify an interrupted apply before retrying it.
-          const decision = withdrawal();
-          if (decision?.action === 'recalled') interruptedRecall = decision;
-          if (resumingRollback || stagedSteps.length < interrupted.completed || interruptedRecall) {
-            stagedSteps.push({ ...normalizedStep, archivePath: '', adapterDigest: step.plaintextSha256 ?? step.archiveDigest });
-            continue;
-          }
-        } else if (offline) {
+        if (offline) {
           const policy = evaluateLocalRolloutPolicy({
             maintenanceWindow: offline.maintenanceWindow, suppressionWindows: offline.suppressionWindows,
             now: offline.now, installationId, customer, product: normalizedStep.product,
@@ -5193,7 +5207,6 @@ export async function reconcileOnce(config) {
           step: {
             ...normalizedStep,
             evolve_provenance: rawStepProv,
-            preferVerifiedCache: Boolean(interrupted) || normalizedStep.preferVerifiedCache,
           },
           archiveDigest: normalizedStep.archiveDigest,
           artifactPath: normalizedStep.artifactPath,
@@ -5214,7 +5227,7 @@ export async function reconcileOnce(config) {
           archiveCacheDir,
           now,
         });
-        const withdrawn = !interrupted && withdrawal();
+        const withdrawn = withdrawal();
         if (withdrawn) return reportWithdrawal(withdrawn);
         stagedSteps.push({
           ...normalizedStep,
@@ -5226,7 +5239,7 @@ export async function reconcileOnce(config) {
       }
     } catch (pullErr) {
       await stopKeepalive();
-      const withdrawn = !interrupted && withdrawal();
+      const withdrawn = withdrawal();
       if (withdrawn) return reportWithdrawal(withdrawn);
       if (offline) {
         if (pullErr.code === 'cached_archive_unavailable') return offlineResult('offline_blocked', pullErr.code);
@@ -5290,27 +5303,27 @@ export async function reconcileOnce(config) {
         initialReceipt = null;
       }
     }
-    const stepIds = rolloutStepIds(stagedSteps, installationId, target, isRollbackDirective);
-    const planId = recoveryFingerprint(stepIds);
-    const progress = state.rolloutProgress;
-    const completed = progress?.planId === planId && Number.isInteger(progress.completed)
-      && progress.completed > 0 && progress.completed < stagedSteps.length ? progress.completed : 0;
-    const touchedSteps = interrupted?.undo.slice() ?? [];
-    const marker = (phase, count) => ({
-      phase, planId, completed: count, targetDigest: directive.archiveDigest,
-      ...(phase === 'applying' && { stepId: stepIds[count] }),
-      ...(['ready', 'applying', 'rollingBack'].includes(phase) && {
-        directive: interruptedPlanDirective(directive, steps),
-        undo: touchedSteps.map(({ receipt, ...step }) => step),
-      }),
+    const base = interrupted?.base ?? {
+      healthStatus: effectiveHealthStatus,
+      overlayConfigDigest: state.overlayConfigDigest ?? null,
+      ...rolloutIdentity(state, null, null),
+    };
+    const rollbackState = { ...state, ...base };
+    let touchedSteps = interrupted?.undo.filter(step => resumingRollback || !step.reverted) ?? [];
+    const marker = (phase, undo = touchedSteps) => ({
+      phase, installationId, target, action: directive.action, targetDigest: directive.archiveDigest,
+      ...(directive.entityId && { entityId: directive.entityId }),
+      undo: undo.map(({ receipt, ...step }) => step),
+      base,
+      ...(phase === 'verifying' && { verifiedAt: isRollbackDirective ? null : now().toISOString() }),
     });
     const hadInitialComponentsMap = isPlainObject(state.components);
     const updatedComponents = hadInitialComponentsMap ? cloneJson(state.components) : {};
     const appliedReceipts = [];
     let finalReceipt = null;
-    // A completed main step still owns the installation identity after a
-    // restart, even when the remaining step is a hot package.
-    let liveMain = touchedSteps.some(step => step.mutatesMain)
+    // Undo can restore the App even when its forward call never returned.
+    // A later package readback must not displace that App's identity.
+    let liveMain = touchedSteps.some(step => step.mutatesMain && (step.applied || step.reverted))
       ? { ...state, version: state.solutionVersion, receipt: { installation: initialReceipt } }
       : null;
     let liveOverlay = null;
@@ -5323,7 +5336,7 @@ export async function reconcileOnce(config) {
     const configDir = resolveConfigDir(config);
     const secretsDir = resolveSecretsDir(config);
     // A disconnected rollout can heal cached configuration, but must never resolve secrets via the Hub.
-    const directiveEntitySpecs = offline || interrupted ? [] : scopeDirectiveEntitySpecs(
+    const directiveEntitySpecs = offline || resumingRollback ? [] : scopeDirectiveEntitySpecs(
       directive,
       extractDirectiveEntitySpecs(directive, state),
       stagedSteps,
@@ -5365,7 +5378,7 @@ export async function reconcileOnce(config) {
 
     // A package supersedes the App snapshot, including fields it omitted.
     // A later App can fill those gaps, but cannot replace a package readback.
-    const plannedProducts = new Set(stagedSteps.map(step => step.product));
+    const plannedProducts = new Set([...touchedSteps, ...stagedSteps].map(step => step.product));
     const packageFields = {};
     const appliedByProduct = new Map();
     const appliedProduct = item => item?.product ?? item?.componentId ?? item?.solution ?? item?.name ?? item?.id;
@@ -5389,7 +5402,7 @@ export async function reconcileOnce(config) {
         previousPackageConfig = step.priorPackageConfig;
         installation = Object.fromEntries(step.packageFields.map(key => [key, installation?.[key]]));
       } else {
-        step.priorPackageConfig = previousPackageConfig;
+        if (!Object.hasOwn(step, 'priorPackageConfig')) step.priorPackageConfig = previousPackageConfig;
         step.packageFields = fields.filter(key => installation?.[key] != null);
         if (appliedEntries(installation).some(item => appliedProduct(item) === step.product)) {
           step.packageFields.push('appliedComponents');
@@ -5412,6 +5425,7 @@ export async function reconcileOnce(config) {
       return owner.installation?.[key] ?? laterApp(owner)?.[key];
     }
     for (const step of touchedSteps) {
+      if (!step.applied && !step.reverted) continue;
       recordStepReadback(step, initialReceipt);
       if (step.mutatesOverlay) {
         liveOverlay = {
@@ -5454,7 +5468,7 @@ export async function reconcileOnce(config) {
       return doc;
     }
 
-    const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason, progress) => {
+    const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason, progress, required = false) => {
       try {
         const activeSol = currentLiveMain?.solution ?? state.solution;
         const activeVer = currentLiveMain?.version ?? state.solutionVersion;
@@ -5481,7 +5495,7 @@ export async function reconcileOnce(config) {
           configDigest: materializedConfigDigest,
           secretDigests: materializedSecretDigests,
           entities: Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null,
-          ...rolloutIdentity(state, currentLiveMain, currentLiveOverlay),
+          ...rolloutIdentity(progress.phase === 'rollingBack' ? rollbackState : state, currentLiveMain, currentLiveOverlay),
           components: activeComponentsObj,
           lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
@@ -5489,7 +5503,7 @@ export async function reconcileOnce(config) {
         writeSpokeReceipt(
           config,
           rolloutReceipt({ ...initialReceipt, rolloutProgress: progress }, instObj, checkpointState, {
-            ...(progress?.phase === 'rollingBack' && { failedTargetDigest: progress.targetDigest }),
+            failedTargetDigest: progress.phase === 'rollingBack' && !progress.withdrawn ? progress.targetDigest : null,
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: blockedReason ? 'unhealthy' : 'unknown',
             checks: undefined,
@@ -5498,17 +5512,17 @@ export async function reconcileOnce(config) {
           }),
         );
       } catch (cause) {
-        // Only a new apply needs a durable marker. A failed checkpoint
-        // must never prevent undoing steps that have already started.
-        if (progress.phase === 'applying') throw new Error('Cannot checkpoint rollout progress', { cause });
+        // Once a command has started we still have to finish undo on a full disk.
+        if (required) throw new Error('Cannot checkpoint rollout progress', { cause });
       }
     };
 
+    let adapterStarted = false;
     try {
       // Resume at the original failure boundary. Do not reapply a failed
       // release, fetch its archive or publish its settings again.
       if (resumingRollback) {
-        if (interrupted.withdrawn) throw new RolloutRecalled(interrupted.withdrawn);
+        if (interruptedWithdrawal) throw new RolloutWithdrawn(interruptedWithdrawal);
         throw new Error(interrupted.failure);
       }
       // A keepalive can withdraw this rollout during any secret request.
@@ -5559,13 +5573,9 @@ export async function reconcileOnce(config) {
         }
       }
 
-      for (let index = completed; index < stagedSteps.length; index++) {
-        const step = stagedSteps[index];
-        const mustVerify = index === completed && progress?.phase === 'applying' && progress.stepId === stepIds[index];
-        if (!mustVerify) {
-          const withdrawn = withdrawal(touchedSteps.length > 0);
-          if (withdrawn) return reportWithdrawal(withdrawn);
-        }
+      for (const [index, step] of stagedSteps.entries()) {
+        const withdrawn = withdrawal(touchedSteps.length > 0);
+        if (withdrawn) return reportWithdrawal(withdrawn);
         const stepKind = step.kind ?? 'solution';
         const mutatesMain = stepMutatesMainSolution(step, directive, state);
         const mutatesOverlay = isHotSmallPackageKind(stepKind);
@@ -5663,22 +5673,24 @@ export async function reconcileOnce(config) {
           entityId: stepEntityId,
           configDigest: stepEntityConfigDigest,
         });
-        const runStep = async op => JSON.parse(await runAdapterAsync(
-          adapter, [op, target, stepAdapterDigest, step.archivePath], env, adapterTimeoutMs,
-        ));
-        const confirmsStep = value => value?.target === target &&
-          (value.digest === stepAdapterDigest || value.digest === step.archiveDigest);
-        // A started step participates in rollback even if verify fails.
-        if (mustVerify) touchedSteps.push(stepRecord);
-        let receipt = mustVerify ? await runStep('verify').catch(() => null) : null;
-        if (!confirmsStep(receipt)) {
-          if (mustVerify) withdrawal(true);
-          checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
-            mustVerify ? progress : marker('applying', index));
-          if (!mustVerify) touchedSteps.push(stepRecord);
-          receipt = await runStep('apply');
+        // Keep the first pre-rollout version across retries, replacement
+        // orders and bridge releases. Publish the intent before starting.
+        const undo = touchedSteps.slice();
+        const previous = undo.findIndex(record => sameDestination(record, step));
+        if (previous < 0) undo.push(stepRecord);
+        else {
+          for (const [field, value] of Object.entries(undo[previous])) {
+            if (field.startsWith('prior') || field.startsWith('hadPrior')) stepRecord[field] = value;
+          }
+          undo[previous] = stepRecord;
         }
-        if (!confirmsStep(receipt)) {
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress', marker('applying', undo), true);
+        touchedSteps = undo;
+        adapterStarted = true;
+        const receipt = JSON.parse(await runAdapterAsync(
+          adapter, ['apply', target, stepAdapterDigest, step.archivePath], env, adapterTimeoutMs,
+        ));
+        if (receipt?.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
         if (stepKind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' && receipt.status !== 'verified') {
@@ -5771,7 +5783,7 @@ export async function reconcileOnce(config) {
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
         checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
-          marker(index + 1 === stagedSteps.length ? 'verifying' : 'ready', index + 1));
+          marker(index + 1 === stagedSteps.length ? 'verifying' : 'applying'));
         withdrawal(true);
       }
 
@@ -5818,7 +5830,7 @@ export async function reconcileOnce(config) {
         tryWriteSpokeReceipt(
           config,
           rolloutReceipt({
-            ...(secondaryOnly && initialReceipt), rolloutProgress: marker('verifying', stagedSteps.length),
+            ...(secondaryOnly && initialReceipt), rolloutProgress: marker('verifying'),
           }, finalInst, appliedState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: 'unknown',
@@ -5936,16 +5948,16 @@ export async function reconcileOnce(config) {
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
       // Rollback starts a new sequence. Never borrow config from the failed release.
-      previousPackageConfig = state.overlayConfigDigest ?? null;
+      previousPackageConfig = base.overlayConfigDigest;
 
       const canRollBack = !foundryRecovery && !isRollbackDirective && (rollbackOnFailure || resumingRollback);
       if (canRollBack && touchedSteps.length > 0) {
-        const saveRollback = () => checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter,
+        const saveRollback = (required = false) => checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter,
           'rollback_in_progress', {
-            ...marker('rollingBack', touchedSteps.length),
+            ...marker('rollingBack'),
             failure: truncateChars(rolloutError.message, 480),
-            ...(rolloutError instanceof RolloutRecalled && { withdrawn: rolloutError.decision }),
-          });
+            ...(rolloutError instanceof RolloutWithdrawn && { withdrawn: rolloutError.decision }),
+          }, required);
         const recordReverted = step => {
           revertedStepsCount++;
           addUnique(revertedProducts, step.product);
@@ -5957,7 +5969,7 @@ export async function reconcileOnce(config) {
             status: 'rolled_back', remainingVersion: step.priorVersion, remainingArchiveDigest: step.priorArchiveDigest,
           });
         };
-        if (!resumingRollback) saveRollback();
+        saveRollback(Boolean(interrupted && !adapterStarted));
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
           if (step.reverted) {
@@ -5991,24 +6003,8 @@ export async function reconcileOnce(config) {
             continue;
           }
 
-          const priorArchive = findCachedArchiveFile(archiveCacheDir, priorDigest)
-            ?? findCachedArchiveFile(offline?.localAirgapDir, priorDigest);
-          const priorArchiveExists = Boolean(priorArchive && existsSync(priorArchive));
-          let hasPriorArchive = false;
-          let corruptedArchive = false;
-          if (priorArchiveExists) {
-            try {
-              const cachedSha = await fileSha256(priorArchive);
-              if (cachedSha === priorDigest) {
-                hasPriorArchive = true;
-              } else {
-                corruptedArchive = true;
-              }
-            } catch {
-              corruptedArchive = true;
-            }
-          }
-          const hasPriorOci = Boolean(priorDigest && step.priorOciImage && ociImageRegex.test(step.priorOciImage));
+          const { priorArchive, hasPriorOci, hasPriorArchive, corruptedArchive } =
+            await priorDelivery(step, archiveCacheDir, resumingRollback ? config.localAirgapDir : offline?.localAirgapDir);
           const rbMigrationMode = isHotSmallPackageKind(step.priorKind) ? 'online' : 'maintenance';
 
           if (!hasPriorArchive && !hasPriorOci) {
@@ -6235,7 +6231,7 @@ export async function reconcileOnce(config) {
       const activeOverlayConfigDigest = packageValue('overlayConfigDigest');
 
       const activeInstallation = installationReadback(liveMainAfter, liveOverlayAfter, recoveryInstallation);
-      const identity = rolloutIdentity(state, liveMainAfter, liveOverlayAfter);
+      const identity = rolloutIdentity(rollbackState, liveMainAfter, liveOverlayAfter);
       if (recoveryInstallation) {
         pins = readFoundryPins(config, pins, { mutatesMain: true }, recoveryInstallation, identity.active_candidate_digest);
       }
@@ -6302,8 +6298,8 @@ export async function reconcileOnce(config) {
         steps: rollbackSteps,
       };
 
-      const restoredWithdrawal = fullRollback && rolloutError instanceof RolloutRecalled;
-      const failStatus = restoredWithdrawal ? (rollbackProbe?.healthStatus ?? effectiveHealthStatus)
+      const restoredWithdrawal = fullRollback && rolloutError instanceof RolloutWithdrawn;
+      const failStatus = restoredWithdrawal ? (rollbackProbe?.healthStatus ?? base.healthStatus)
         : fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
       if (restoredWithdrawal) {
@@ -6356,7 +6352,7 @@ export async function reconcileOnce(config) {
       };
       const nextFailedTargetDigest = !restoredWithdrawal && respectFailedTarget && validSha256(directive.archiveDigest)
         ? directive.archiveDigest
-        : undefined;
+        : null;
 
       const failMetrics = rollbackProbe?.metrics ?? rolloutError.probeMetrics ?? effectiveMetrics ?? null;
       if (config.receiptFile) {
