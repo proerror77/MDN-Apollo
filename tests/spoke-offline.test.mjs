@@ -240,6 +240,66 @@ const sha =`).replace('installation: { solution:', `installation: {
   }
 }
 
+for (const [product, kind, field] of [
+  ['Pack', 'agent-pack', 'agentPackDigest'], ['Fn', 'function', 'functionDigest'], ['Layer', 'overlay', 'overlayDigest'],
+]) {
+  test(`a mixed App and ${kind} plan keeps the complete receipt in either order`, async t => {
+    const receipts = [];
+    const appCandidate = 'a'.repeat(64);
+    const older = '0'.repeat(64);
+    const configDigest = 'c'.repeat(64);
+    const locations = { packsDir: '/packs/current', packsConfigMap: 'current-packs' };
+    const applied = { product, kind, version: '2.0.0' };
+    for (const appFirst of [true, false]) {
+      const s = await site(t);
+      const app = s.release('App', 'online', '2.0.0');
+      const hot = { ...s.release(product, 'online', '2.0.0'), kind };
+      hot.releaseSignature = signReleaseAttestation({
+        solution: product, solutionVersion: hot.toVersion, kind, archiveDigest: hot.archiveDigest,
+        channel: 'release', migration: { mode: 'online', reversible: true },
+      }, publisher.privateKey, 'ci');
+      const main = {
+        solution: 'App', digest: app.archiveDigest, solutionVersion: app.toVersion, active_candidate_digest: appCandidate,
+        gitRevision: 'app-build', installDir: '/app/current', units: ['app'], images: { api: 'app:2' },
+        installedSolutionViews: [{ solution: 'App', version: app.toVersion }],
+        components: { [product]: { kind, version: '1.0.0', archiveDigest: older } },
+        [field]: older,
+        ...(kind === 'agent-pack' ? { packsDir: '/packs/previous', packsConfigMap: 'old' }
+          : { appliedComponents: [{ product, kind, version: '1.0.0' }] }),
+      };
+      const addon = {
+        ...main, active_candidate_digest: 'b'.repeat(64), gitRevision: 'old-build', installDir: '/app/previous',
+        units: ['old'], images: { api: 'app:1' }, installedSolutionViews: [], [field]: hot.archiveDigest,
+        components: { [product]: { kind, version: hot.toVersion, archiveDigest: hot.archiveDigest, gitRevision: 'package-build' } },
+        ...(kind === 'agent-pack' ? locations : { appliedComponents: [applied] }),
+        ...(kind === 'overlay' && { overlayConfigDigest: configDigest }),
+      };
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version, digest }',
+        `installation: product === 'App' ? ${JSON.stringify(main)} : ${JSON.stringify(addon)}`));
+      const steps = appFirst ? [app, hot] : [hot, app];
+      s.live({ ...plan(hot, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) });
+      assert.equal((await s.tick()).action, 'applied_plan');
+      receipts.push(s.receipt());
+    }
+    assert.deepEqual(receipts[1], receipts[0]);
+    const [receipt] = receipts;
+    assert.equal(receipt.active_candidate_digest, appCandidate);
+    assert.equal(receipt.gitRevision, 'app-build');
+    assert.equal(receipt.installDir, '/app/current');
+    assert.equal(receipt.components[product].gitRevision, 'package-build');
+    assert.equal(receipt.components[product].archiveDigest, receipt.overlayDigest);
+    assert.equal(receipt[field], receipt.overlayDigest);
+    if (kind === 'agent-pack') {
+      assert.equal(receipt.packsDir, locations.packsDir);
+      assert.equal(receipt.packsConfigMap, locations.packsConfigMap);
+    } else {
+      assert.deepEqual(receipt.appliedComponents, [applied]);
+      if (kind === 'overlay') assert.equal(receipt.overlayConfigDigest, configDigest);
+    }
+  });
+}
+
 test('two cached hot products converge using their own component digests', async t => {
   const s = await site(t);
   const steps = ['Pack', 'Pack2', 'App'].map((p, i) => ({ ...s.release(p), order: i + 1 }));
