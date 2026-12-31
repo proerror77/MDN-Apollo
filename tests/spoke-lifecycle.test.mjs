@@ -324,3 +324,39 @@ for (const point of ['returned Engine', 'saved Engine', 'before App']) {
     });
   }
 }
+
+test('a restart before the first apply respects a new stop and retires the marker', async t => {
+  const { s, app, cut, old } = await interruptedPlan(t);
+  await cut('before Engine');
+  const decision = { action: 'blocked', archiveDigest: app.archiveDigest, reason: 'window closed' };
+  s.live(decision);
+  await onceInNewProcess(s.config);
+  assert.deepEqual(s.calls(), []);
+  assert.equal(s.receipt().digest, old.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.equal(s.receipt().blockedReason, null);
+  assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, decision);
+});
+
+test('a cut after Engine can finish offline when the last answer closed the window', async t => {
+  const { s, app, engine, cut } = await interruptedPlan(t);
+  await cut('saved Engine');
+  s.cache({ action: 'blocked', archiveDigest: app.archiveDigest, reason: 'window closed' });
+  const next = await onceInNewProcess(s.config);
+  assert.equal(next.action, 'offline_applied');
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
+test('a restart can undo Engine when the recalled App archive is no longer available', async t => {
+  const { s, app, engine, live, cut } = await interruptedPlan(t);
+  const original = read(live).Engine.archiveDigest;
+  await cut('saved Engine', { rollbackOnFailure: true });
+  rmSync(join(s.config.archiveCacheDir, app.archiveDigest + '.tar.gz'));
+  const decision = { action: 'recalled', archiveDigest: app.archiveDigest, reason: 'withdrawn' };
+  s.live(decision);
+  await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, original]);
+  assert.equal(s.reports.at(-1).blockedReason, null);
+  assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, decision);
+});
