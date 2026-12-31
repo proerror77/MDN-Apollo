@@ -3424,41 +3424,67 @@ function recallBlock(directive, digest) {
   return truncateChars(`recalled_quarantined: ${directive.reason ?? 'release_recalled'}`, 480);
 }
 
+// Keep the current decision in the tick, even at sites with no cache file.
+// Quarantine follows a digest through checkpoints, failed probes and rollback.
+function quarantineFields(config, digest, checks, blockedReason) {
+  const recalled = config.decisions.quarantines.get(digest);
+  if (!recalled || blockedReason?.startsWith('foundry_recovery_hold:')) return {};
+  return {
+    checks: { ...checks, recalled },
+    healthStatus: 'unhealthy',
+    blockedReason: blockedReason ?? truncateChars(`recalled_quarantined: ${recalled.reason}`, 480),
+  };
+}
+
+function writeSpokeReceipt(config, receipt) {
+  const fields = quarantineFields(config, receipt.digest ?? receipt.archiveDigest, receipt.health?.checks, receipt.blockedReason);
+  if (fields.checks) {
+    receipt.health = { ...receipt.health, status: fields.healthStatus, checks: fields.checks };
+    receipt.blockedReason = fields.blockedReason;
+  }
+  writeJsonAtomic0600(config.receiptFile, receipt);
+}
+
+function buildSpokeReport(config, options) {
+  return buildFleetReport({
+    ...options,
+    ...quarantineFields(config, options.archiveDigest, options.checks, options.blockedReason),
+  });
+}
+
 function rememberHubReply(config, report, body) {
   const directive = body?.directive ?? { action: 'noop' };
+  const { decisions, receiptFile } = config;
+  decisions.latest = directive;
   persistDesiredStateCache(config, {
     installationId: config.installationId, directive, hbBody: body, cachedAt: report.reportedAt,
   });
-  const { receiptFile } = config;
-  const digest = report.actual.archiveDigest;
-  const quarantine = recallBlock(directive, digest);
-  const lifted = directive.action === 'noop' && digest && directive.archiveDigest === digest;
-  if ((!quarantine && !lifted) || !receiptFile || !existsSync(receiptFile)) return;
+  const recalled = directive.action === 'recalled';
+  const digest = recalled ? directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest
+    : directive.archiveDigest;
+  if (!digest) return;
+  if (recalled) {
+    decisions.quarantines.set(digest, {
+      quarantined: true, recalledDigest: digest, reason: directive.reason ?? 'release_recalled',
+    });
+  } else if (directive.action !== 'noop' || !decisions.quarantines.delete(digest)) {
+    return;
+  }
+  if (!receiptFile || !existsSync(receiptFile)) return;
   const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  if ((receipt.digest ?? receipt.archiveDigest) !== digest) return;
   // Prepared recovery and unlock own their receipt until the Hub releases the hold.
   if (receipt.blockedReason?.startsWith('foundry_recovery_hold:') || receipt.preparedUnlockPending) return;
-  if (quarantine) {
-    receipt.health = {
-      ...receipt.health,
-      status: 'unhealthy',
-      lastVerifiedAt: report.health.lastVerifiedAt ?? null,
-      checks: {
-        ...receipt.health?.checks,
-        recalled: {
-          quarantined: true,
-          recalledDigest: directive.recalledDigest ?? directive.archiveDigest ?? digest,
-          reason: directive.reason ?? 'release_recalled',
-        },
-      },
-    };
-    receipt.blockedReason = quarantine;
+  if (recalled) {
+    receipt.blockedReason = recallBlock(directive, digest);
   } else {
-    if (!receipt.blockedReason?.startsWith('recalled_quarantined:') || (receipt.digest ?? receipt.archiveDigest) !== digest) return;
-    receipt.blockedReason = null;
-    receipt.health = { ...receipt.health, status: 'unknown' };
-    delete receipt.health.checks?.recalled;
+    if (receipt.blockedReason?.startsWith('recalled_quarantined:')) {
+      receipt.blockedReason = null;
+      receipt.health = { ...receipt.health, status: 'unknown' };
+    }
+    delete receipt.health?.checks?.recalled;
   }
-  writeJsonAtomic0600(receiptFile, receipt);
+  writeSpokeReceipt(config, receipt);
 }
 
 function validateHubUrl(value) {
@@ -3531,7 +3557,7 @@ function startRolloutKeepalive({
     inFlightPromise = inFlightPromise.then(async () => {
       if (stopped) return;
       const kaDate = advanceClock(now().getTime());
-      const kaReport = buildFleetReport({
+      const kaReport = buildSpokeReport(config, {
         ...reportTemplate,
         reportedAt: kaDate.toISOString(),
       });
@@ -3742,7 +3768,7 @@ async function selectOfflineRollout(config, {
   let directive = cached?.directive;
   const binaryAction = lastBinaryAction(cached);
   if (directive?.action === 'recalled' || binaryAction === 'recalled' ||
-      (state.blockedReason?.startsWith('recalled_quarantined:') &&
+      (config.decisions.quarantines.has(state.archiveDigest) &&
        (!isRolloutDirective(directive) || directive.archiveDigest === state.archiveDigest))) {
     return { action: 'offline_deferred', offline: true, reason: 'recalled', hubError: hubError.message };
   }
@@ -3949,8 +3975,8 @@ async function selectOfflineRollout(config, {
         const persistedEntities = hasSecretDrift
           ? markEntitiesSecretDrift(nextEntities, secretDrift)
           : nextEntities;
-        writeJsonAtomic0600(
-          config.receiptFile,
+        writeSpokeReceipt(
+          config,
           buildPersistedReceipt(prevRec, {}, {
             ...state,
             configDigest: nextPrimaryConfigDigest,
@@ -3983,8 +4009,8 @@ async function selectOfflineRollout(config, {
         try {
           const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
           const driftedEntities = markEntitiesSecretDrift(state.entities, secretDrift);
-          writeJsonAtomic0600(
-            config.receiptFile,
+          writeSpokeReceipt(
+            config,
             buildPersistedReceipt(prevRec, {}, {
               ...state,
               entities: driftedEntities,
@@ -4033,19 +4059,17 @@ async function selectOfflineRollout(config, {
 function acknowledgeOfflineFailure(config, state, probe) {
   const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
   delete receipt.offlineFailurePending;
-  // The reply may already have installed a new quarantine. Only retire the
-  // outcome that was just reported. The failed target still requires resume.
-  if (receipt.blockedReason === state.blockedReason) {
-    receipt.blockedReason = probe?.blockedReason ?? null;
-    receipt.lastVerifiedAt = probe?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
-    receipt.health = {
-      status: probe?.healthStatus ?? 'unknown',
-      lastVerifiedAt: receipt.lastVerifiedAt,
-      checks: probe?.checks ?? {},
-      ...(probe?.metrics && { metrics: probe.metrics }),
-    };
-  }
-  writeJsonAtomic0600(config.receiptFile, receipt);
+  // Retire only the acknowledged outcome. The write reapplies any active
+  // quarantine, including a new recall received in this acknowledgement.
+  receipt.blockedReason = probe?.blockedReason ?? null;
+  receipt.lastVerifiedAt = probe?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
+  receipt.health = {
+    status: probe?.healthStatus ?? 'unknown',
+    lastVerifiedAt: receipt.lastVerifiedAt,
+    checks: probe?.checks ?? {},
+    ...(probe?.metrics && { metrics: probe.metrics }),
+  };
+  writeSpokeReceipt(config, receipt);
 }
 
 export async function reconcileOnce(config) {
@@ -4077,6 +4101,13 @@ export async function reconcileOnce(config) {
   validateHubUrl(hubUrl);
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
+  const quarantines = new Map();
+  if (state.archiveDigest && (state.checks?.recalled?.quarantined || state.blockedReason?.startsWith('recalled_quarantined:'))) {
+    quarantines.set(state.archiveDigest, state.checks?.recalled ?? {
+      quarantined: true, recalledDigest: state.archiveDigest, reason: state.blockedReason.slice('recalled_quarantined:'.length).trim(),
+    });
+  }
+  config = { ...config, decisions: { latest: null, quarantines } };
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
@@ -4097,7 +4128,7 @@ export async function reconcileOnce(config) {
   let effectiveBlockedReason;
   let effectiveMetrics = null;
 
-  const preserveDecision = state.offlineFailurePending || state.blockedReason?.startsWith('recalled_quarantined:');
+  const preserveDecision = state.offlineFailurePending || quarantines.has(state.archiveDigest);
   if (probeResult && !preserveDecision) {
     const preserveSecretDrift = probeResult.ok && state.blockedReason === 'offline_secret_drift_requires_hub';
     effectiveHealthStatus = preserveSecretDrift ? 'degraded' : probeResult.healthStatus;
@@ -4109,7 +4140,7 @@ export async function reconcileOnce(config) {
       : probeResult.blockedReason;
     if (config.receiptFile && existsSync(config.receiptFile)) {
       const prevReceipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-      writeJsonAtomic0600(config.receiptFile, {
+      writeSpokeReceipt(config, {
         ...prevReceipt,
         lastVerifiedAt: effectiveLastVerifiedAt,
         health: {
@@ -4137,7 +4168,7 @@ export async function reconcileOnce(config) {
     }
   }
 
-  const initialReport = buildFleetReport({
+  const initialReport = buildSpokeReport(config, {
     installationId,
     customer,
     stage,
@@ -4190,7 +4221,13 @@ export async function reconcileOnce(config) {
     if (offline.action) return offline;
   }
 
-  if (state.offlineFailurePending) acknowledgeOfflineFailure(config, state, probeResult);
+  if (state.offlineFailurePending) {
+    acknowledgeOfflineFailure(config, state, probeResult);
+    effectiveChecks = probeResult?.checks ?? {};
+    effectiveBlockedReason = probeResult?.blockedReason ?? null;
+    effectiveHealthStatus = probeResult?.healthStatus ?? 'unknown';
+    effectiveLastVerifiedAt = probeResult?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
+  }
   const directive = offline?.directive ?? hbBody?.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
@@ -4228,7 +4265,7 @@ export async function reconcileOnce(config) {
           if (isResumableFailureBlockedReason(prevRec.blockedReason)) {
             prevRec.blockedReason = null;
           }
-          writeJsonAtomic0600(config.receiptFile, prevRec);
+          writeSpokeReceipt(config, prevRec);
         }
       } catch {
         // Non-fatal: in-memory state already cleared for this tick.
@@ -4243,7 +4280,7 @@ export async function reconcileOnce(config) {
       let quarantineReport = initialReport;
       if (effectiveBlockedReason !== quarantineBlocked || effectiveHealthStatus !== 'unhealthy') {
         const qTime = advanceClock(now().getTime());
-        quarantineReport = buildFleetReport({
+        quarantineReport = buildSpokeReport(config, {
           installationId,
           customer,
           stage,
@@ -4388,8 +4425,8 @@ export async function reconcileOnce(config) {
       };
       if (config.receiptFile) {
         const prevRec = existsSync(config.receiptFile) ? JSON.parse(readFileSync(config.receiptFile, 'utf8')) : {};
-        writeJsonAtomic0600(
-          config.receiptFile,
+        writeSpokeReceipt(
+          config,
           buildPersistedReceipt(prevRec, {}, nextState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
@@ -4400,7 +4437,7 @@ export async function reconcileOnce(config) {
           }),
         );
       }
-      const postReport = buildFleetReport({
+      const postReport = buildSpokeReport(config, {
         installationId,
         customer,
         stage,
@@ -4456,8 +4493,8 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && existsSync(config.receiptFile)) {
         try {
           const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-          writeJsonAtomic0600(
-            config.receiptFile,
+          writeSpokeReceipt(
+            config,
             buildPersistedReceipt(prevRec, {}, state, {
               lastVerifiedAt: effectiveLastVerifiedAt ?? null,
               healthStatus: 'unhealthy',
@@ -4472,7 +4509,7 @@ export async function reconcileOnce(config) {
         }
       }
       try {
-        const failReport = buildFleetReport({
+        const failReport = buildSpokeReport(config, {
           installationId,
           customer,
           stage,
@@ -4552,7 +4589,7 @@ export async function reconcileOnce(config) {
     if (config.receiptFile && existsSync(config.receiptFile)) {
       try {
         const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-        writeJsonAtomic0600(config.receiptFile, {
+        writeSpokeReceipt(config, {
           ...prevRec,
           health: {
             ...(isPlainObject(prevRec.health) ? prevRec.health : {}),
@@ -4569,7 +4606,7 @@ export async function reconcileOnce(config) {
     }
     if (offline) return offlineResult('offline_blocked', 'irreversible_migration_blocked');
     const irrevTime = advanceClock(now().getTime());
-    const irrevReport = buildFleetReport({
+    const irrevReport = buildSpokeReport(config, {
       installationId,
       customer,
       stage,
@@ -4621,7 +4658,7 @@ export async function reconcileOnce(config) {
     let cbReport = initialReport;
     if (effectiveBlockedReason !== cbBlocked) {
       const cbTime = advanceClock(now().getTime());
-      cbReport = buildFleetReport({
+      cbReport = buildSpokeReport(config, {
         installationId,
         customer,
         stage,
@@ -4715,6 +4752,30 @@ export async function reconcileOnce(config) {
     },
   });
 
+  function withdrawal() {
+    const answer = config.decisions.latest;
+    if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
+    const digest = answer.recalledDigest ?? answer.archiveDigest;
+    return digest && steps.some(step => step.archiveDigest === digest &&
+      (!answer.entityId || !step.entityId || answer.entityId === step.entityId)) ? answer : null;
+  }
+
+  let lastCheckpoint;
+  async function reportWithdrawal(answer) {
+    await stopKeepalive();
+    const active = lastCheckpoint ?? state;
+    const reason = truncateChars(`${answer.action}: ${answer.reason ?? 'rollout_withdrawn'}`, 480);
+    const report = buildSpokeReport(config, {
+      ...active, installationId, customer, stage, privateKeyPem, keyId,
+      blockedReason: reason, reportedAt: advanceClock(now().getTime()).toISOString(),
+      lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+      healthStatus: lastCheckpoint ? 'unknown' : effectiveHealthStatus,
+      checks: withResumeGenerationCheck(lastCheckpoint ? {} : effectiveChecks, reason, state.lastResumeGeneration),
+    });
+    await sendBestEffortReport(config, report);
+    return { action: answer.action, reason, directive: answer, postReport: report };
+  }
+
   const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-spoke-'));
   try {
     // Stage and verify ALL step archives (or signed OCI digests) BEFORE mutating anything on the host.
@@ -4766,6 +4827,8 @@ export async function reconcileOnce(config) {
           archiveCacheDir,
           now,
         });
+        const withdrawn = withdrawal();
+        if (withdrawn) return reportWithdrawal(withdrawn);
         stagedSteps.push({
           ...normalizedStep,
           archivePath: staged.archivePath,
@@ -4783,7 +4846,7 @@ export async function reconcileOnce(config) {
       const pullBlockedReason = truncateChars(`artifact_pull_failed: ${pullErr.message}`, 480);
       const pullFailTime = advanceClock(now().getTime());
       try {
-        const pullFailReport = buildFleetReport({
+        const pullFailReport = buildSpokeReport(config, {
           installationId,
           customer,
           stage,
@@ -4893,7 +4956,6 @@ export async function reconcileOnce(config) {
     }
 
     const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason) => {
-      if (!config.receiptFile) return;
       try {
         const activeSol = currentLiveMain?.solution ?? state.solution;
         const activeVer = currentLiveMain?.version ?? state.solutionVersion;
@@ -4974,11 +5036,13 @@ export async function reconcileOnce(config) {
           components: activeComponentsObj,
           lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
-        writeJsonAtomic0600(
-          config.receiptFile,
+        lastCheckpoint = checkpointState;
+        if (!config.receiptFile) return;
+        writeSpokeReceipt(
+          config,
           buildPersistedReceipt(initialReceipt ?? {}, instObj, checkpointState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-            healthStatus: 'unhealthy',
+            healthStatus: blockedReason ? 'unhealthy' : 'unknown',
             checks: undefined,
             blockedReason,
             lastResumeGeneration: state.lastResumeGeneration ?? 0,
@@ -5033,6 +5097,8 @@ export async function reconcileOnce(config) {
       }
 
       for (const step of stagedSteps) {
+        const withdrawn = withdrawal();
+        if (withdrawn) return reportWithdrawal(withdrawn);
         const stepKind = step.kind ?? 'solution';
         const mutatesMain = stepMutatesMainSolution(step, directive, state);
         const mutatesOverlay = isHotSmallPackageKind(stepKind);
@@ -5225,8 +5291,10 @@ export async function reconcileOnce(config) {
 
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
-        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress');
+        const stopped = !foundryRecovery && withdrawal();
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay, stopped ? null : 'rollout_in_progress');
         if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
+        if (stopped) return reportWithdrawal(stopped);
       }
 
       // A co-located product reports its own installation. Only its component
@@ -5345,8 +5413,8 @@ export async function reconcileOnce(config) {
       // Persist the newly applied deployment receipt immediately so local state matches disk
       // even if a subsequent post-rollout health probe fails without rollback.
       if (config.receiptFile && finalReceipt) {
-        writeJsonAtomic0600(
-          config.receiptFile,
+        writeSpokeReceipt(
+          config,
           buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: 'unknown',
@@ -5397,8 +5465,8 @@ export async function reconcileOnce(config) {
       };
 
       if (config.receiptFile && finalReceipt) {
-        writeJsonAtomic0600(
-          config.receiptFile,
+        writeSpokeReceipt(
+          config,
           buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
@@ -5417,7 +5485,7 @@ export async function reconcileOnce(config) {
         };
       }
 
-      postReport = buildFleetReport({
+      postReport = buildSpokeReport(config, {
         installationId,
         customer,
         stage,
@@ -5984,8 +6052,8 @@ export async function reconcileOnce(config) {
           const baseReceipt = offline && !foundryRecovery
             ? { ...initialReceipt, offlineFailurePending: true }
             : initialReceipt ?? {};
-          writeJsonAtomic0600(
-            config.receiptFile,
+          writeSpokeReceipt(
+            config,
             buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
               lastVerifiedAt: failVerifiedAt,
               healthStatus: failStatus,
@@ -6007,7 +6075,7 @@ export async function reconcileOnce(config) {
           rollback: rollbackSummary, receipt: finalReceipt, ...configChanges,
         };
       }
-      postReport = buildFleetReport({
+      postReport = buildSpokeReport(config, {
         installationId,
         customer,
         stage,

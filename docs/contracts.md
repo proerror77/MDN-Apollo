@@ -202,10 +202,19 @@ repair of the installed version. A block or recall revokes that permission.
 An `apply_config` reply or a block for an unrelated entity with a different
 digest leaves the main binary decision in place.
 
+The Spoke also checks keepalive replies during a rollout, even without a
+cache file. A block or recall for a step stops work before the next adapter
+call. An adapter already running finishes first. The signed report identifies
+the withdrawal and shows which steps finished. A different `apply` waits
+for the next poll.
+
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across
 a process restart. Subsequent heartbeats report current probe health.
 The failed target remains protected by the circuit breaker until resume.
+An installed digest keeps its quarantine through configuration changes,
+failed delivery and automatic rollback to that digest. The Spoke clears it
+after the Hub lifts the recall or a different digest replaces it.
 
 The Node Spoke exits with status 1 when `--once` returns `offline_failed`.
 A failed cached rollback stays blocked across restarts until the Hub gives
