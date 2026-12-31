@@ -192,15 +192,15 @@ by default).
 
 Keep the receipt and archive cache across restarts. The receipt records
 what changed and how to undo it. The current Hub order decides what runs.
-If it covers the unfinished product and entity, the Spoke runs that order
-from the beginning. Offline it needs an eligible cached order or local
+If it covers every open step by product and entity, the Spoke runs that
+order from the beginning. Offline it needs an eligible cached order or local
 bundle. After the final apply, only the health check remains.
 
 If the Hub withdraws an order, the Spoke goes back to the last settled
 versions when automatic rollback is enabled and safe. A recall triggers
 best-effort undo. With rollback disabled or unsafe, the unfinished rollout
 stays `unknown` until the Hub orders that product again. An undo already
-under way continues even offline, unless a new Hub order covers the open
+under way continues even offline, unless a new Hub order covers every open
 step and passes the circuit breaker.
 
 Before returning to an older Spoke, finish recovery and confirm that the
