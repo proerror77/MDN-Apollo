@@ -161,6 +161,18 @@ cargo build --release --locked --manifest-path spoke-rs/Cargo.toml
 ./spoke-rs/target/release/apollo-spoke --config /etc/mdn-apollo/spoke.json --daemon
 ```
 
+The Node Spoke now validates `maintenanceWindow` at startup with the Hub's
+recurring schedule rules. Replace absolute start and end dates before upgrading.
+For example, this window allows maintenance every Sunday from 01:00 to 02:00 UTC.
+
+```json
+{
+  "maintenanceWindow": {
+    "daysOfWeek": [0], "startHour": 1, "durationMinutes": 60, "timezone": "UTC"
+  }
+}
+```
+
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
 ```sh
@@ -173,14 +185,30 @@ node adapters/foundry/mdn-ontology-rollout.mjs apply local-mac "$ARCHIVE_SHA256"
 
 ### Air-gapped transfer
 
+Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
+During automatic offline reconciliation, the Node Spoke gives the cached Hub
+target priority, even when it is already installed. A local bundle is a fallback
+only when there is no cached target. A recall keeps the installation quarantined.
+If the target offers both an archive and an immutable OCI image, the Spoke
+checks the local archive first. It uses the image only when the archive is
+absent. A corrupt archive stops the rollout.
+
+At a site with a Spoke, stop it before applying the bundle. Pass the path of
+its existing receipt in `--receipt-file` so the installer can check the previous
+digest. The installer writes a separate signed report and leaves the Spoke's
+receipt and cache unchanged. Restart the Spoke only when the Hub is reachable
+and its target is the bundled release. The Spoke applies that release once more
+and updates its receipt.
+
 ```sh
 # Export on the Hub side with APOLLO_DATABASE_URL set.
 node airgap.mjs export \
   --installation-id=cust-airgap --archive=/registry/eigos.tar.gz --digest="$SHA256" \
   --output=/mnt/transfer/bundle --sign-key=/etc/apollo/publisher.priv.pem
 
-# Apply at the disconnected site with no Hub or PostgreSQL connection.
+# Apply at the disconnected site with the Spoke stopped.
 node airgap.mjs apply --bundle=/mnt/transfer/bundle --installation-id=cust-airgap \
+  --receipt-file=/var/lib/mdn-apollo/receipt.json \
   --adapter=/usr/local/sbin/mdn-rollout --publisher-public-key=/etc/apollo/publisher.pub.pem \
   --spoke-sign-key=/etc/apollo/spoke.priv.pem --probes-file=/etc/mdn-apollo/probes.json \
   --receipt-out=/mnt/transfer/receipt.json
