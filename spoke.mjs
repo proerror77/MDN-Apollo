@@ -4478,8 +4478,9 @@ export async function reconcileOnce(config) {
     effectiveHealthStatus = probeResult?.healthStatus ?? 'unknown';
     effectiveLastVerifiedAt = probeResult?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
   }
-  const latest = config.decisions.latest;
-  if (interrupted && !offline && isRolloutDirective(latest) && latest.archiveDigest !== interrupted.targetDigest) {
+  const latest = hbBody?.directive;
+  if (interrupted && isRolloutDirective(latest) && latest.archiveDigest !== interrupted.targetDigest &&
+      !interrupted.directive.steps.some(step => step.archiveDigest === latest.recalledDigest)) {
     // The Hub planned a new rollout from the components we just reported.
     // Retire the old one before downloading, even if the new pull fails.
     interrupted = null;
@@ -5481,18 +5482,18 @@ export async function reconcileOnce(config) {
         const runStep = async op => JSON.parse(await runAdapterAsync(
           adapter, [op, target, stepAdapterDigest, step.archivePath], env, adapterTimeoutMs,
         ));
-        if (!mustVerify) {
-          checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress', marker('applying', index));
-        }
-        // The durable applying marker means the adapter may have started.
-        // Include that step in a recall or failure even if verify cannot confirm it.
-        touchedSteps.push(stepRecord);
         const confirmsStep = value => value?.target === target &&
           (value.digest === stepAdapterDigest || value.digest === step.archiveDigest);
-        // Verify fails when the requested digest is not active. Apply is the repair.
-        const verified = mustVerify ? await runStep('verify').catch(() => null) : null;
-        if (mustVerify && !confirmsStep(verified)) withdrawal(true);
-        const receipt = confirmsStep(verified) ? verified : await runStep('apply');
+        // A started step participates in rollback even if verify fails.
+        if (mustVerify) touchedSteps.push(stepRecord);
+        let receipt = mustVerify ? await runStep('verify').catch(() => null) : null;
+        if (!confirmsStep(receipt)) {
+          if (mustVerify) withdrawal(true);
+          checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
+            mustVerify ? progress : marker('applying', index));
+          if (!mustVerify) touchedSteps.push(stepRecord);
+          receipt = await runStep('apply');
+        }
         if (!confirmsStep(receipt)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
