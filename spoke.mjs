@@ -4286,8 +4286,10 @@ function finishInterruptedRollout(config, state, probe, now) {
   receipt.health = {
     status: failed ? 'unhealthy' : probe?.healthStatus ?? 'healthy',
     lastVerifiedAt: receipt.lastVerifiedAt ?? null,
-    checks: rollback ? { rollback: { interrupted: true, fullRollback: false } }
-      : probe?.checks ?? { adapterApplyVerified: true },
+    checks: failed ? {
+      ...probe?.checks,
+      rollback: { interrupted: true, fullRollback: false, targetArchiveDigest: progress.targetDigest },
+    } : probe?.checks ?? { adapterApplyVerified: true },
     ...(probe?.metrics && { metrics: probe.metrics }),
   };
   writeSpokeReceipt(config, receipt);
