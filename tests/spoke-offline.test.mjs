@@ -190,19 +190,15 @@ function plan(engine, app) {
 }
 
 for (const online of [false, true]) {
-  for (const [rollback, fallback] of [[false], [true], ...(online ? [[false, 'site'], [false, 'package'], [true, 'package']] : [])]) {
-    test(`mixed plan keeps Pack and Function readback beside App, online=${online} rollback=${rollback} config=${fallback ?? 'reported'}`, async t => {
+  const cases = [[false, 'reported', '4'], [true, 'reported', '1']];
+  if (online) cases.push([false, 'site', '0'], [false, 'package', '2'], [true, 'package', '3']);
+  for (const [rollback, configSource, expectedConfig] of cases) {
+    test(`mixed plan keeps Pack and Function readback beside App, online=${online} rollback=${rollback} config=${configSource}`, async t => {
       const s = await site(t);
-      function hot(product, kind, version) {
-        const step = s.release(product, 'online', version);
-        const releaseSignature = signReleaseAttestation({
-          solution: product, solutionVersion: version, kind, archiveDigest: step.archiveDigest,
-          channel: 'release', migration: { mode: 'online', reversible: true },
-        }, publisher.privateKey, 'ci');
-        return { ...step, kind, releaseSignature };
-      }
-      const old = [s.release(), hot('Pack', 'agent-pack', '1.0.0'), hot('Fn', 'function', '1.0.0')];
-      const steps = [s.release('App', 'online', '2.0.0'), hot('Pack', 'agent-pack', '2.0.0'), hot('Fn', 'function', '2.0.0')];
+      const omitPackConfig = configSource === 'site' || (rollback && configSource === 'package');
+      const omitFunctionConfig = !rollback && configSource !== 'reported';
+      const old = [s.release(), packageRelease(s, 'Pack', 'agent-pack', '1.0.0'), packageRelease(s, 'Fn', 'function', '1.0.0')];
+      const steps = [s.release('App', 'online', '2.0.0'), packageRelease(s, 'Pack', 'agent-pack'), packageRelease(s, 'Fn', 'function')];
       const [app, pack] = steps;
       s.installed(old[0].archiveDigest, {
         agentPackDigest: old[1].archiveDigest, functionDigest: old[2].archiveDigest, overlayDigest: old[1].archiveDigest,
@@ -218,9 +214,9 @@ if (product === 'Fn' && rollback !== 'true') fs.copyFileSync(${JSON.stringify(s.
 const sha =`).replace('installation: { solution:', `installation: {
   ...(product === 'App' && { active_candidate_digest: 'a'.repeat(64) }),
   ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64),
-    overlayConfigDigest: ${fallback === 'site' || (rollback && !!fallback)} ? undefined : (rollback === 'true' ? '1' : '2').repeat(64) }),
+    overlayConfigDigest: ${omitPackConfig} ? undefined : (rollback === 'true' ? '1' : '2').repeat(64) }),
   ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64),
-    overlayConfigDigest: ${!rollback && !!fallback} ? undefined : (rollback === 'true' ? '3' : '4').repeat(64) }),
+    overlayConfigDigest: ${omitFunctionConfig} ? undefined : (rollback === 'true' ? '3' : '4').repeat(64) }),
   solution:`));
       const directive = { ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) };
       if (online) s.live(directive);
@@ -236,8 +232,7 @@ const sha =`).replace('installation: { solution:', `installation: {
       assert.equal(receipt.agentPackDigest, expected[1].archiveDigest);
       assert.equal(receipt.functionDigest, expected[2].archiveDigest);
       assert.equal(receipt.overlayDigest, rollback ? old[1].archiveDigest : steps[2].archiveDigest);
-      const config = fallback === 'site' ? '0' : fallback === 'package' ? (rollback ? '3' : '2') : (rollback ? '1' : '4');
-      assert.equal(receipt.overlayConfigDigest, config.repeat(64));
+      assert.equal(receipt.overlayConfigDigest, expectedConfig.repeat(64));
       const report = await s.reconnect();
       assert.equal(report.archiveDigest, receipt.digest);
       assert.equal(report.components.Pack.archiveDigest, receipt.agentPackDigest);
@@ -247,8 +242,8 @@ const sha =`).replace('installation: { solution:', `installation: {
   }
 }
 
-function packageRelease(s, product, kind) {
-  const step = s.release(product, 'online', '2.0.0');
+function packageRelease(s, product, kind, version = '2.0.0') {
+  const step = s.release(product, 'online', version);
   const releaseSignature = signReleaseAttestation({
     solution: product, solutionVersion: step.toVersion, kind, archiveDigest: step.archiveDigest,
     channel: 'release', migration: { mode: 'online', reversible: true },

@@ -4920,37 +4920,62 @@ export async function reconcileOnce(config) {
       }
     }
 
-    // Main adapters may return stale package snapshots and vice versa.
-    // Keep the owning step's readback across checkpoints and reverse rollback.
+    // A package supersedes the App snapshot, including fields it omitted.
+    // A later App can fill those gaps, but cannot replace a package readback.
     const plannedProducts = new Set(stagedSteps.map(step => step.product));
     const packageFields = {};
     const appliedByProduct = new Map();
     const appliedProduct = item => item?.product ?? item?.componentId ?? item?.solution ?? item?.name ?? item?.id;
-    function recordPackageReadback(product, kind, digest, installation) {
-      if (kind === 'agent-pack') {
-        packageFields.agentPackDigest = digest;
-        for (const key of ['packsDir', 'packsConfigMap']) {
-          if (installation?.[key] != null) packageFields[key] = installation[key];
-          else delete packageFields[key];
+    const appliedEntries = inst => Array.isArray(inst?.appliedComponents) ? inst.appliedComponents : [];
+    let previousPackageConfig = state.overlayConfigDigest ?? null;
+    function recordStepReadback(step, installation) {
+      const entries = appliedEntries(installation);
+      const ownedEntries = product => entries.filter(item => appliedProduct(item) === product);
+      if (step.mutatesOverlay) {
+        const kind = step.reverted ? step.priorKind : step.kind;
+        previousPackageConfig = nonEmptyString(installation?.overlayConfigDigest) ?? previousPackageConfig;
+        packageFields.overlayConfigDigest = previousPackageConfig;
+        if (kind === 'agent-pack') {
+          for (const key of ['agentPackDigest', 'packsDir', 'packsConfigMap']) packageFields[key] = installation?.[key];
         }
-      }
-      if (kind === 'function') packageFields.functionDigest = digest;
-      if (Array.isArray(installation?.appliedComponents)) {
-        const entries = installation.appliedComponents.filter(item => appliedProduct(item) === product);
-        appliedByProduct.set(product, entries);
-      } else {
-        appliedByProduct.delete(product);
+        if (kind === 'function') packageFields.functionDigest = installation?.functionDigest;
+        appliedByProduct.set(step.product, ownedEntries(step.product));
+      } else if (step.mutatesMain) {
+        for (const key of Object.keys(packageFields)) {
+          packageFields[key] ??= key === 'overlayConfigDigest' ? nonEmptyString(installation?.[key]) : installation?.[key];
+        }
+        for (const [product, owned] of appliedByProduct) {
+          if (!owned.length) appliedByProduct.set(product, ownedEntries(product));
+        }
       }
     }
     function installationReadback(main, overlay, recovery = null) {
       const source = recovery ?? (main ? main.receipt?.installation : initialReceipt ?? overlay?.receipt?.installation);
-      const installation = { ...(isPlainObject(source) ? source : {}), ...packageFields };
-      if (appliedByProduct.size) {
-        const entries = Array.isArray(installation.appliedComponents) ? installation.appliedComponents : [];
-        installation.appliedComponents = entries.filter(item => !appliedByProduct.has(appliedProduct(item)));
-        for (const owned of appliedByProduct.values()) installation.appliedComponents.push(...owned);
+      return isPlainObject(source) ? source : {};
+    }
+    function rolloutReceipt(previous, installation, active, options) {
+      const doc = buildPersistedReceipt(previous, installation, active, options);
+      if (!appliedByProduct.size) return doc;
+      // Apply omissions after merging the old receipt. A legacy nested snapshot
+      // must not bring them back on restart.
+      const entries = appliedEntries(doc);
+      const seen = new Set([...appliedByProduct.keys(), ...entries.map(appliedProduct)]);
+      const applied = entries.filter(item => !appliedByProduct.has(appliedProduct(item)));
+      for (const prior of appliedEntries(initialReceipt)) {
+        if (!seen.has(appliedProduct(prior))) applied.push(prior);
       }
-      return installation;
+      for (const owned of appliedByProduct.values()) applied.push(...owned);
+      for (const target of [doc, doc.installation]) {
+        if (!isPlainObject(target)) continue;
+        target.overlayDigest = doc.overlayDigest;
+        for (const [key, value] of Object.entries(packageFields)) {
+          if (value != null) target[key] = value;
+          else delete target[key];
+        }
+        if (applied.length) target.appliedComponents = applied;
+        else delete target.appliedComponents;
+      }
+      return doc;
     }
 
     const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason) => {
@@ -4977,7 +5002,7 @@ export async function reconcileOnce(config) {
           ociImage: activeOci,
           ...pins,
           overlayDigest: currentLiveOverlay?.digest ?? state.overlayDigest ?? null,
-          overlayConfigDigest: currentLiveOverlay?.configDigest ?? state.overlayConfigDigest ?? null,
+          overlayConfigDigest: packageFields.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
           configDigest: materializedConfigDigest,
           secretDigests: materializedSecretDigests,
           entities: Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null,
@@ -4987,7 +5012,7 @@ export async function reconcileOnce(config) {
         };
         writeJsonAtomic0600(
           config.receiptFile,
-          buildPersistedReceipt(initialReceipt ?? {}, instObj, checkpointState, {
+          rolloutReceipt(initialReceipt ?? {}, instObj, checkpointState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: 'unhealthy',
             checks: undefined,
@@ -5218,18 +5243,14 @@ export async function reconcileOnce(config) {
           liveOverlay = {
             product: step.product,
             digest: extractHotPackageDigest(receipt?.installation, stepKind) ?? step.archiveDigest,
-            configDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest)
-              ?? liveOverlay?.configDigest
-              ?? state.overlayConfigDigest
-              ?? null,
             active_candidate_digest: resolvedStepCandidateDigest,
             active_proposal_id: resolvedStepProposalId,
             active_eval_run_id: resolvedStepEvalRunId,
             evolve_provenance: resolvedStepProv,
             receipt,
           };
-          recordPackageReadback(step.product, stepKind, liveOverlay.digest, receipt.installation);
         }
+        recordStepReadback(stepRecord, receipt.installation);
         if (!foundryRecovery) recordEntityStep(step);
         appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
         finalReceipt = receipt;
@@ -5252,9 +5273,9 @@ export async function reconcileOnce(config) {
       const reportedOverlayDigest = liveOverlay?.digest
         ?? resolvePreservedHotPackageDigest(finalInst, state.overlayDigest)
         ?? (isHotSmallPackage ? directive.archiveDigest : state.overlayDigest ?? null);
-      const reportedOverlayConfigDigest = liveOverlay?.configDigest
-        ?? nonEmptyString(finalInst.overlayConfigDigest)
-        ?? state.overlayConfigDigest ?? null;
+      const reportedOverlayConfigDigest = liveOverlay
+        ? packageFields.overlayConfigDigest ?? null
+        : nonEmptyString(finalInst.overlayConfigDigest) ?? state.overlayConfigDigest ?? null;
       const mergedComponents = cloneJson(updatedComponents);
       const identity = rolloutIdentity(state, liveMain, liveOverlay);
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
@@ -5282,7 +5303,7 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && finalReceipt) {
         writeJsonAtomic0600(
           config.receiptFile,
-          buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
+          rolloutReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: 'unknown',
             checks: undefined,
@@ -5328,7 +5349,7 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && finalReceipt) {
         writeJsonAtomic0600(
           config.receiptFile,
-          buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
+          rolloutReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
             checks: verifiedChecks,
@@ -5397,6 +5418,8 @@ export async function reconcileOnce(config) {
       let foundryRecoveryStep = null;
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
+      // Rollback starts a new sequence. Never borrow config from the failed release.
+      previousPackageConfig = state.overlayConfigDigest ?? null;
 
       if (!foundryRecovery && !isRollbackDirective && rollbackOnFailure && touchedSteps.length > 0) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
@@ -5573,17 +5596,14 @@ export async function reconcileOnce(config) {
                   ?? priorDigest
                   ?? state.overlayDigest
                   ?? null,
-                configDigest: nonEmptyString(rbReceipt?.installation?.overlayConfigDigest)
-                  ?? state.overlayConfigDigest
-                  ?? null,
                 active_candidate_digest: rbCandidateDigest,
                 active_proposal_id: rbProposalId,
                 active_eval_run_id: rbEvalRunId,
                 evolve_provenance: rbEvolveProv,
                 receipt: rbReceipt,
               };
-              recordPackageReadback(step.product, step.priorKind, liveOverlayAfter.digest, rbReceipt.installation);
             }
+            recordStepReadback(step, rbReceipt.installation);
             if (step.hadPriorComponent) {
               postFailureComponents[step.product] = cloneJson(step.priorComponent);
             } else {
@@ -5691,12 +5711,7 @@ export async function reconcileOnce(config) {
           : (overlayStepReverted
             ? (extractHotPackageDigest(overlayRollbackReceipt?.installation) ?? state.overlayDigest ?? null)
             : (state.overlayDigest ?? null)));
-      const activeOverlayConfigDigest = liveOverlayAfter?.configDigest
-        ?? (overlayRemainsUpgraded
-          ? (nonEmptyString(lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
-          : (overlayStepReverted
-            ? (nonEmptyString(overlayRollbackReceipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
-            : (state.overlayConfigDigest ?? null)));
+      const activeOverlayConfigDigest = packageFields.overlayConfigDigest ?? state.overlayConfigDigest ?? null;
 
       const activeInstallation = installationReadback(liveMainAfter, liveOverlayAfter, recoveryInstallation);
       const identity = rolloutIdentity(state, liveMainAfter, liveOverlayAfter);
@@ -5820,7 +5835,7 @@ export async function reconcileOnce(config) {
           const baseReceipt = initialReceipt ?? {};
           writeJsonAtomic0600(
             config.receiptFile,
-            buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
+            rolloutReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
               lastVerifiedAt: failVerifiedAt,
               healthStatus: failStatus,
               checks: failChecks,
