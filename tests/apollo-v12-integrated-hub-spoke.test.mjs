@@ -2175,3 +2175,67 @@ for (const irreversible of [false, true]) {
     }
   });
 }
+
+for (const owner of ['entity', 'overlay']) {
+  test(`a failed independent ${owner} rollout pauses the site against its own target`, async t => {
+    const s = await addonSite(t);
+    const { registry, installationId, main, next, prior, pack, config } = s;
+    const target = owner === 'entity' ? next : pack;
+    if (owner === 'entity') {
+      await registry.upsertEntity(installationId, {
+        entityId: 'worker-a', product: target.product, kind: target.kind, channel: 'release',
+        desiredVersion: target.version, desiredDigest: target.archiveDigest,
+      });
+      writeFileSync(config.receiptFile, JSON.stringify({ ...s.receipt(), entities: { 'worker-a': prior } }));
+      config.adapter = makeAdapter(s.dir, 'worker.mjs', { logFile: join(s.dir, 'worker.log'),
+        failFlagFile: s.failFlagFile, failDigest: target.archiveDigest });
+    } else {
+      await registry.setDesiredOverlay({ installationId, overlayDigest: target.archiveDigest });
+    }
+    writeFileSync(s.failFlagFile, 'fail');
+    const result = await reconcileOnce(config);
+    assert.equal(result.action, 'rolled_back');
+    const status = await registry.statusOne(installationId);
+    assert.equal(status.actual.archiveDigest, main.archiveDigest);
+    assert.equal(status.paused, true);
+    assert.equal(status.failedTargetDigest, target.archiveDigest);
+    if (owner === 'entity') assert.equal(result.postReport.health.checks.rollback.targetEntityId, 'worker-a');
+  });
+
+  for (const current of [false, true]) {
+    test(`a delayed ${owner} failure checks the current target, current=${current}`, async t => {
+      const { registry, installationId, node, main, next, prior, pack, old, receipt } = await addonSite(t);
+      await registry.registerInstallation({
+        installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+        desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
+        autoPauseOnUnhealthy: true,
+      });
+      if (owner === 'entity') {
+        for (const entityId of ['worker-a', 'worker-b']) {
+          const target = current || entityId === 'worker-b' ? next : prior;
+          await registry.upsertEntity(installationId, {
+            entityId, product: target.product, kind: target.kind, channel: 'release',
+            desiredVersion: target.version, desiredDigest: target.archiveDigest,
+          });
+        }
+      } else {
+        await registry.setDesiredOverlay({ installationId, overlayDigest: (current ? pack : old).archiveDigest });
+      }
+      const failed = owner === 'entity' ? next : pack;
+      const report = buildFleetReport({
+        installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv, healthStatus: 'unhealthy',
+        solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
+        components: receipt().components, overlayDigest: old.archiveDigest,
+        blockedReason: 'spoke_apply_failed: adapter rejected the target',
+        checks: { rollback: {
+          ...(owner === 'entity' && { targetEntityId: 'worker-a' }),
+          steps: [{ product: failed.product, targetArchiveDigest: failed.archiveDigest }],
+        } },
+      });
+      const { status } = await registry.ingestReport(report, { requireSignature: true });
+      assert.equal(status.paused, current);
+      assert.equal(status.failedTargetDigest, current ? failed.archiveDigest : null);
+      assert.equal(status.actual.archiveDigest, main.archiveDigest);
+    });
+  }
+}
