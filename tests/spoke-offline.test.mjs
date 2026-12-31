@@ -250,6 +250,7 @@ for (const [product, kind, field] of [
     const configDigest = 'c'.repeat(64);
     const locations = { packsDir: '/packs/current', packsConfigMap: 'current-packs' };
     const applied = { product, kind, version: '2.0.0' };
+    const unrelated = { product: 'Separate', kind: 'overlay', version: '3.0.0' };
     for (const appFirst of [true, false]) {
       const s = await site(t);
       const app = s.release('App', 'online', '2.0.0');
@@ -264,15 +265,15 @@ for (const [product, kind, field] of [
         installedSolutionViews: [{ solution: 'App', version: app.toVersion }],
         components: { [product]: { kind, version: '1.0.0', archiveDigest: older } },
         [field]: older,
-        ...(kind === 'agent-pack' ? { packsDir: '/packs/previous', packsConfigMap: 'old' }
-          : { appliedComponents: [{ product, kind, version: '1.0.0' }] }),
+        appliedComponents: [unrelated, ...(kind === 'agent-pack' ? [] : [{ product, kind, version: '1.0.0' }])],
+        ...(kind === 'agent-pack' && { packsDir: '/packs/previous', packsConfigMap: 'old' }),
       };
       const addon = {
         ...main, active_candidate_digest: 'b'.repeat(64), gitRevision: 'old-build', installDir: '/app/previous',
         units: ['old'], images: { api: 'app:1' }, installedSolutionViews: [], [field]: hot.archiveDigest,
         components: { [product]: { kind, version: hot.toVersion, archiveDigest: hot.archiveDigest, gitRevision: 'package-build' } },
-        ...(kind === 'agent-pack' ? locations : { appliedComponents: [applied] }),
-        ...(kind === 'overlay' && { overlayConfigDigest: configDigest }),
+        ...(kind === 'agent-pack' ? locations : { appliedComponents: [{ ...unrelated, version: '1.0.0' }, applied] }),
+        overlayConfigDigest: kind === 'overlay' ? configDigest : older,
       };
       const adapter = readFileSync(s.config.adapter, 'utf8');
       writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version, digest }',
@@ -294,9 +295,9 @@ for (const [product, kind, field] of [
       assert.equal(receipt.packsDir, locations.packsDir);
       assert.equal(receipt.packsConfigMap, locations.packsConfigMap);
     } else {
-      assert.deepEqual(receipt.appliedComponents, [applied]);
-      if (kind === 'overlay') assert.equal(receipt.overlayConfigDigest, configDigest);
+      assert.deepEqual(receipt.appliedComponents, [unrelated, applied]);
     }
+    assert.equal(receipt.overlayConfigDigest, kind === 'overlay' ? configDigest : undefined);
   });
 }
 
