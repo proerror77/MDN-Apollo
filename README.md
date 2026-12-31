@@ -191,11 +191,13 @@ time for the Spoke to stop the adapter's process group and wait for its exit.
 An adapter must keep its children in that group.
 
 Keep the receipt and archive cache together across restarts. The Spoke
-keeps the plan and the information needed for rollback in the receipt.
-It checks the remaining signed steps and skips completed steps. A closed
-window stops a fresh rollout. A plan already under way finishes after a
-restart, even if the window has closed. A new rollout for a different
-target replaces the saved plan. A recall of any step sends the plan through
+keeps the signed delivery and rollback details in the receipt for both
+single steps and plans. It checks the remaining signed steps and skips
+completed steps. A closed window stops a fresh rollout. After the Spoke
+records `applying`, the rollout finishes on restart even if the window has
+closed. A block for settings or an unrelated entity cannot stop a binary
+rollout. A new rollout for a different target replaces the saved plan.
+A recall of any step sends the plan through
 the same reverse rollback as a failure. This includes a Hub rollback that
 names the recalled release in `recalledDigest`.
 

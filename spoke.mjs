@@ -3962,16 +3962,21 @@ function rolloutSteps(directive) {
 // Keep delivery and undo details until the plan finishes or the Hub
 // replaces its target. Never save configs, secrets or adapter output here.
 function interruptedPlanDirective(directive, steps) {
+  const delivery = steps.map(step => ({
+    order: step.order, product: step.product, kind: step.kind, entityId: step.entityId,
+    toVersion: step.toVersion, archiveDigest: step.archiveDigest, artifactPath: step.artifactPath,
+    migrationMode: step.migrationMode, reversible: step.reversible, ociImage: step.ociImage,
+    sealed: step.sealed, plaintextSha256: step.plaintextSha256,
+    evolve_provenance: step.evolve_provenance, releaseSignature: step.releaseSignature,
+  }));
   return {
     action: directive.action, solution: directive.solution, solutionVersion: directive.solutionVersion,
     archiveDigest: directive.archiveDigest,
-    steps: steps.map(step => ({
-      order: step.order, product: step.product, kind: step.kind, entityId: step.entityId,
-      toVersion: step.toVersion, archiveDigest: step.archiveDigest, artifactPath: step.artifactPath,
-      migrationMode: step.migrationMode, reversible: step.reversible, ociImage: step.ociImage,
-      sealed: step.sealed, plaintextSha256: step.plaintextSha256,
-      evolve_provenance: step.evolve_provenance, releaseSignature: step.releaseSignature,
-    })),
+    ...(directive.action === 'apply_plan' ? { steps: delivery } : {
+      ...delivery[0], productVersion: delivery[0].toVersion,
+      forceIrreversibleRollback: directive.forceIrreversibleRollback,
+      allowIrreversibleRollback: directive.allowIrreversibleRollback,
+    }),
   };
 }
 
@@ -3986,8 +3991,8 @@ function interruptedPlan(progress, installationId, target) {
   if (!['applying', 'ready'].includes(progress?.phase) || !progress.directive) return null;
   const { directive, completed, undo } = progress;
   const steps = rolloutSteps(directive);
-  const ids = rolloutStepIds(steps, installationId, target, false);
-  if (directive.action !== 'apply_plan' || progress.planId !== recoveryFingerprint(ids) ||
+  const ids = rolloutStepIds(steps, installationId, target, directive.action === 'rollback');
+  if (!isRolloutDirective(directive) || progress.planId !== recoveryFingerprint(ids) ||
       !Array.isArray(undo) || undo.length !== completed || completed >= steps.length ||
       progress.targetDigest !== directive.archiveDigest ||
       (progress.phase === 'applying' && progress.stepId !== ids[completed])) {
@@ -4522,7 +4527,7 @@ export async function reconcileOnce(config) {
   }
   const latest = hbBody?.directive;
   if (interrupted && isRolloutDirective(latest) && latest.archiveDigest !== interrupted.targetDigest &&
-      !interrupted.directive.steps.some(step => step.archiveDigest === latest.recalledDigest)) {
+      !rolloutSteps(interrupted.directive).some(step => step.archiveDigest === latest.recalledDigest)) {
     // The Hub planned a new rollout from the components we just reported.
     // Retire the old one before downloading, even if the new pull fails.
     interrupted = null;
@@ -5234,7 +5239,7 @@ export async function reconcileOnce(config) {
     const marker = (phase, count) => ({
       phase, planId, completed: count, targetDigest: directive.archiveDigest,
       ...(phase === 'applying' && { stepId: stepIds[count] }),
-      ...(directive.action === 'apply_plan' && ['ready', 'applying'].includes(phase) && {
+      ...(['ready', 'applying'].includes(phase) && {
         directive: interruptedPlanDirective(directive, steps),
         undo: touchedSteps.map(({ receipt, ...step }) => step),
       }),
@@ -5315,13 +5320,24 @@ export async function reconcileOnce(config) {
       }
       if (!step.mutatesOverlay) return;
       const kind = step.reverted ? step.priorKind : step.kind;
+      // A checkpoint contains the merged App and package. Remember which
+      // fields the package supplied so a later App rollback can refill gaps.
+      const fields = ['overlayConfigDigest'];
+      if (kind === 'agent-pack') fields.push('agentPackDigest', 'packsDir', 'packsConfigMap');
+      if (kind === 'function') fields.push('functionDigest');
+      if (!step.reverted && step.packageFields) {
+        previousPackageConfig = step.priorPackageConfig;
+        installation = Object.fromEntries(step.packageFields.map(key => [key, installation?.[key]]));
+      } else {
+        step.priorPackageConfig = previousPackageConfig;
+        step.packageFields = fields.filter(key => installation?.[key] != null);
+        if (appliedEntries(installation).some(item => appliedProduct(item) === step.product)) {
+          step.packageFields.push('appliedComponents');
+        }
+      }
       const owner = { installation, appRevision, previousPackageConfig };
       previousPackageConfig = nonEmptyString(installation?.overlayConfigDigest) ?? previousPackageConfig;
-      packageFields.overlayConfigDigest = owner;
-      if (kind === 'agent-pack') {
-        for (const key of ['agentPackDigest', 'packsDir', 'packsConfigMap']) packageFields[key] = owner;
-      }
-      if (kind === 'function') packageFields.functionDigest = owner;
+      for (const key of fields) packageFields[key] = owner;
       appliedByProduct.set(step.product, owner);
     }
     // Resolve gaps at write time. A rollback can replace the App while
@@ -5331,7 +5347,7 @@ export async function reconcileOnce(config) {
       const owner = packageFields[key];
       if (key === 'overlayConfigDigest') {
         return nonEmptyString(owner?.installation?.[key]) ?? nonEmptyString(laterApp(owner)?.[key])
-          ?? owner?.previousPackageConfig ?? state.overlayConfigDigest ?? null;
+          ?? (owner ? owner.previousPackageConfig : state.overlayConfigDigest) ?? null;
       }
       return owner.installation?.[key] ?? laterApp(owner)?.[key];
     }
