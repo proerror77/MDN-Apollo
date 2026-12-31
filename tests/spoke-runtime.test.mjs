@@ -171,7 +171,7 @@ test('invalid numeric settings warn once by name and use bounded defaults withou
   for (const [name, field, expected] of [
     ['APOLLO_POLL_INTERVAL_MS', 'intervalMs', 30000],
     ['APOLLO_HEARTBEAT_KEEPALIVE_MS', 'heartbeatKeepaliveMs', 15000],
-    ['APOLLO_SHUTDOWN_GRACE_MS', 'shutdownGraceMs', 30000],
+    ['APOLLO_SHUTDOWN_GRACE_MS', 'shutdownGraceMs', 10000],
     ['MDN_ADAPTER_TIMEOUT_MS', 'adapterTimeoutMs', 300000],
     ['APOLLO_ADAPTER_TIMEOUT_MS', 'adapterTimeoutMs', 300000],
     ['APOLLO_METRICS_TIMEOUT_MS', 'metricsTimeoutMs', 5000],
@@ -294,14 +294,14 @@ test('an empty suppression list retains environment windows and populated file s
   };
   const empty = fixture(t, { suppressionWindows: [], metricsUrl: ' ', configDir: ' ', secretsDir: ' ' });
   const fallback = loadSpokeRuntimeConfig({ config: empty.config }, env);
-  assert.deepEqual(fallback.suppressionWindows, [{ active: true }]);
+  assert.deepEqual(fallback.suppressionWindows, [{ active: true, scope: 'global', startsAt: undefined, endsAt: undefined }]);
   assert.equal(fallback.configDir, '/environment');
   assert.equal(fallback.secretsDir, '/environment');
   assert.equal(fallback.metricsUrl, 'http://environment.invalid');
   assert.equal(fallback.adapterTimeoutMs, 5000);
   const { config } = fixture(t, { suppressionWindows: [{ active: false }], intervalMs: 3200, adapterTimeoutMs: 3100 });
   const file = loadSpokeRuntimeConfig({ config }, env);
-  assert.deepEqual(file.suppressionWindows, [{ active: false }]);
+  assert.deepEqual(file.suppressionWindows, [{ active: false, scope: 'global', startsAt: undefined, endsAt: undefined }]);
   assert.equal(file.intervalMs, 3200);
   assert.equal(file.heartbeatKeepaliveMs, 1600);
   assert.equal(file.adapterTimeoutMs, 3100);
