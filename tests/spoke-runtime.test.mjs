@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { loadSpokeRuntimeConfig } from '../spoke.mjs';
+import { createServer, request } from 'node:http';
+import { connect } from 'node:net';
+import { promisify } from 'node:util';
+import { verifyFleetReportSignature } from '../fleet-report.mjs';
+import { loadSpokeRuntimeConfig, reconcileOnce } from '../spoke.mjs';
 
 const launcher = fileURLToPath(new URL('../deploy/apollo-spoke', import.meta.url));
 
@@ -20,7 +24,7 @@ function fixture(t, overrides = {}) {
     privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     ...overrides,
   }), { mode: 0o600 });
-  return { config, pem: publicKey.export({ type: 'spki', format: 'pem' }) };
+  return { dir, config, pem: publicKey.export({ type: 'spki', format: 'pem' }) };
 }
 
 test('Spoke CLI accepts the decryption KEK flag before file and environment values', t => {
@@ -95,4 +99,208 @@ test('one-shot mode overrides the daemon environment and keeps the requested pol
   const runtime = loadSpokeRuntimeConfig({ config, once: true, 'interval-ms': '250' }, { APOLLO_DAEMON: 'true' });
   assert.equal(runtime.daemon, false);
   assert.equal(runtime.intervalMs, 250);
+});
+
+test('boolean switches accept only explicit forms and an off switch overrides other sources', t => {
+  const switches = [
+    ['allow-irreversible-rollback', 'allowIrreversibleRollback', 'APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK'],
+    ['offline-reconcile', 'offlineReconcile', 'APOLLO_OFFLINE_RECONCILE'],
+    ['daemon', 'daemon', 'APOLLO_DAEMON'],
+    ['verbose', 'verbose', 'APOLLO_VERBOSE'],
+  ];
+  for (const [flag, field, name] of switches) {
+    const { config } = fixture(t);
+    const enabled = fixture(t, { [field]: true });
+    const disabled = fixture(t, { [field]: false });
+    for (const on of [true, 'true', '1']) {
+      assert.equal(loadSpokeRuntimeConfig({ config: disabled.config, [flag]: on }, {})[field], true, flag);
+    }
+    for (const off of ['false', '0']) {
+      assert.equal(loadSpokeRuntimeConfig({ config: enabled.config, [flag]: off }, { [name]: 'true' })[field], false, flag);
+    }
+    assert.equal(loadSpokeRuntimeConfig({ config: disabled.config }, { [name]: 'true' })[field], false, name);
+    assert.equal(loadSpokeRuntimeConfig({ config }, { [name]: ' 1 ' })[field], true, name);
+    for (const invalid of ['', 'yes', '2']) {
+      assert.throws(() => loadSpokeRuntimeConfig({ config, [flag]: invalid }, {}), new RegExp('--' + flag));
+    }
+  }
+  const { config } = fixture(t, { daemon: true });
+  for (const once of [true, 'true', '1']) assert.equal(loadSpokeRuntimeConfig({ config, once }, {}).daemon, false);
+  for (const once of ['false', '0']) assert.equal(loadSpokeRuntimeConfig({ config, once }, {}).daemon, true);
+  assert.throws(() => loadSpokeRuntimeConfig({ config, once: 'unexpected' }, {}), /--once/);
+  assert.throws(() => loadSpokeRuntimeConfig({ config, once: true, daemon: 'bad' }, {}), /--daemon/);
+});
+
+test('trim environment inputs, retain the explicit signature policy and ignore blank overrides', t => {
+  const { config, pem } = fixture(t);
+  const runtime = loadSpokeRuntimeConfig({}, {
+    APOLLO_SPOKE_CONFIG: ' ' + config + ' ', APOLLO_STAGE: '  ', APOLLO_TARGET: '',
+    APOLLO_DAEMON: ' true ', APOLLO_RECEIPT_FILE: '  /state/receipt.json  ',
+    APOLLO_POLL_INTERVAL_MS: ' ', APOLLO_HEALTH_PROBES: ' ', APOLLO_DECRYPTION_KEY_FILE: ' ',
+    APOLLO_HEARTBEAT_KEEPALIVE_MS: ' ', APOLLO_OFFLINE_RECONCILE: ' ',
+    APOLLO_PUBLISHER_PUBLIC_KEYS: '  ' + pem + '  ', APOLLO_REQUIRE_PUBLISHER_SIGNATURE: ' 1 ',
+    APOLLO_ROLLBACK_ON_FAILURE: ' 1 ', APOLLO_SPOKE_KEY_ID: ' report-id ',
+    APOLLO_DECRYPTION_PRIVATE_KEY_PEM: ' private-value ', APOLLO_DECRYPTION_KEK: ' example ',
+    APOLLO_LOCAL_AIRGAP_DIR: ' /state/airgap ', APOLLO_MAINTENANCE_WINDOW: ' ',
+    APOLLO_SUPPRESSION_WINDOWS: '  ', APOLLO_MAX_CACHED_ARCHIVES: ' ', MDN_ADAPTER_TIMEOUT_MS: ' ',
+    APOLLO_ADAPTER_TIMEOUT_MS: ' 2100 ', APOLLO_CONFIG_DIR: ' /state/config ',
+  });
+  assert.equal(runtime.stage, 'production');
+  assert.equal(runtime.target, 'runtime');
+  assert.equal(runtime.daemon, true);
+  assert.equal(runtime.receiptFile, '/state/receipt.json');
+  assert.equal(runtime.intervalMs, 30000);
+  assert.equal(runtime.heartbeatKeepaliveMs, 15000);
+  assert.equal(runtime.maxCachedArchives, 5);
+  assert.equal(runtime.adapterTimeoutMs, 2100);
+  assert.equal(runtime.offlineReconcile, true);
+  assert.equal(runtime.localAirgapDir, '/state/airgap');
+  assert.equal(runtime.configDir, '/state/config');
+  assert.equal(runtime.keyId, 'report-id');
+  assert.equal(runtime.decryptionPrivateKeyPem, 'private-value');
+  assert.equal(runtime.decryptionKek, 'example');
+  assert.equal(runtime.requirePublisherSignature, true);
+  assert.equal(runtime.rollbackOnFailure, true);
+  assert.throws(() => loadSpokeRuntimeConfig({ config }, { APOLLO_REQUIRE_PUBLISHER_SIGNATURE: 'maybe' }), /APOLLO_REQUIRE_PUBLISHER_SIGNATURE/);
+});
+
+test('invalid numeric settings warn once by name and use bounded defaults without disclosing input', t => {
+  const { config } = fixture(t);
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')));
+  for (const [name, field, expected] of [
+    ['APOLLO_POLL_INTERVAL_MS', 'intervalMs', 30000],
+    ['APOLLO_HEARTBEAT_KEEPALIVE_MS', 'heartbeatKeepaliveMs', 15000],
+    ['APOLLO_SHUTDOWN_GRACE_MS', 'shutdownGraceMs', 30000],
+    ['MDN_ADAPTER_TIMEOUT_MS', 'adapterTimeoutMs', 300000],
+    ['APOLLO_ADAPTER_TIMEOUT_MS', 'adapterTimeoutMs', 300000],
+    ['APOLLO_METRICS_TIMEOUT_MS', 'metricsTimeoutMs', 5000],
+    ['APOLLO_MAX_CACHED_ARCHIVES', 'maxCachedArchives', 5],
+  ]) {
+    for (const value of ['30s', '1.5', '-7', 'NaN', 'sensitive-number\nexample']) {
+      warnings.length = 0;
+      assert.equal(loadSpokeRuntimeConfig({ config }, { [name]: value })[field], expected, name);
+      assert.equal(warnings.length, 1);
+      assert.ok(warnings[0].includes(name));
+      assert.ok(!warnings[0].includes(value) && !warnings[0].includes('\n'));
+    }
+  }
+  warnings.length = 0;
+  const runtime = loadSpokeRuntimeConfig({ config, 'interval-ms': '2147483648' }, {});
+  assert.equal(runtime.intervalMs, 30000);
+  assert.match(warnings[0], /--interval-ms/);
+  const lower = loadSpokeRuntimeConfig({ config, 'interval-ms': '0', 'heartbeat-keepalive-ms': '1' }, {});
+  assert.equal(lower.intervalMs, 100);
+  assert.equal(lower.heartbeatKeepaliveMs, 50);
+  const fromFile = fixture(t, { intervalMs: 'an-invalid-number' });
+  assert.equal(loadSpokeRuntimeConfig({ config: fromFile.config }, {}).intervalMs, 30000);
+  assert.match(warnings.at(-1), /intervalMs/);
+});
+
+test('config JSON errors do not echo private material and a blank keyring stops startup', t => {
+  const { config } = fixture(t);
+  const marker = 'fixture-private-material';
+  writeFileSync(config, '{"privateKeyPem":"' + marker + '" invalid}');
+  const result = spawnSync(launcher, ['--once', '--config', config], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /invalid.*config.*JSON/i);
+  assert.doesNotMatch(result.stderr + result.stdout, /private-material|privateKeyPem/);
+  const valid = fixture(t);
+  assert.throws(() => loadSpokeRuntimeConfig({ config: valid.config }, { APOLLO_PUBLISHER_PUBLIC_KEYS: '  ' }), /empty publisher keyring/i);
+  assert.throws(() => loadSpokeRuntimeConfig({ config: valid.config }, { APOLLO_HEALTH_PROBES: '{"token":"fixture-private-material" invalid}' }), err =>
+    err.message.includes('APOLLO_HEALTH_PROBES') && !err.message.includes('private-material'));
+});
+
+async function listen(t, server) {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return server.address().port;
+}
+
+test('explicit offline opt-out wins and a migrated desired-state cache restores the same entity', async t => {
+  const port = await listen(t, createServer((_req, res) => { res.writeHead(503); res.end('{}'); }));
+  const { dir, config } = fixture(t, { hubUrl: `http://127.0.0.1:${port}`, solution: 'workshop' });
+  const receiptFile = join(dir, 'receipt.json');
+  const desiredStateCacheFile = receiptFile + '.desired-state-cache.json';
+  // Generated by the previous executable after a signed apply_config poll and a no-op.
+  const cached = readFileSync(new URL('./fixtures/spoke-desired-state-cache.json', import.meta.url));
+  writeFileSync(desiredStateCacheFile, cached);
+  const configDir = join(dir, 'config');
+  const restored = join(configDir, 'worker', 'config.json');
+  const env = {
+    APOLLO_RECEIPT_FILE: receiptFile, APOLLO_DESIRED_STATE_CACHE: desiredStateCacheFile,
+    APOLLO_CONFIG_DIR: configDir, APOLLO_LOCAL_AIRGAP_DIR: join(dir, 'airgap'),
+  };
+  const base = loadSpokeRuntimeConfig({ config }, env);
+  const disabled = loadSpokeRuntimeConfig({ config }, { ...env, APOLLO_OFFLINE_RECONCILE: 'false' });
+  const flagOff = loadSpokeRuntimeConfig({ config, 'offline-reconcile': '0' }, env);
+  for (const options of [disabled, flagOff, { ...base, offlineReconcile: false }]) {
+    await assert.rejects(reconcileOnce(options), /Hub heartbeat failed \(503\)/);
+    assert.equal(existsSync(restored), false);
+    assert.deepEqual(readFileSync(desiredStateCacheFile), cached);
+  }
+  assert.equal(base.offlineReconcile, true);
+  const result = await reconcileOnce(base);
+  assert.equal(result.action, 'offline_config_applied');
+  assert.deepEqual(result.healedEntities, ['worker']);
+  assert.deepEqual(JSON.parse(readFileSync(restored)), { concurrency: 3 });
+  assert.equal(existsSync(receiptFile + '.desired-cache.json'), false);
+});
+
+test('the launcher proxies a signed poll, respects NO_PROXY for health, and preserves an explicit opt-out', async t => {
+  const reports = [];
+  let probes = 0;
+  const port = await listen(t, createServer(async (req, res) => {
+    if (req.url === '/health') {
+      probes++;
+      res.end('{"ok":true}');
+      return;
+    }
+    assert.equal(req.url, '/spoke/v1/heartbeat');
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    reports.push(JSON.parse(body));
+    res.end('{"ok":true,"directive":{"action":"noop","reason":"in_sync"}}');
+  }));
+  const poll = `localhost:${port}`;
+  const health = `127.0.0.1:${port}`;
+  const targets = [];
+  // Restrict both HTTP forwarding and CONNECT to this fixture's loopback server.
+  const proxy = createServer((req, res) => {
+    const url = new URL(req.url);
+    targets.push(url.host);
+    const upstream = request({ host: '127.0.0.1', port, method: req.method, path: url.pathname, headers: req.headers, agent: false },
+      response => response.pipe(res));
+    req.pipe(upstream);
+  });
+  proxy.on('connect', (req, socket, head) => {
+    targets.push(req.url);
+    const upstream = connect(port, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      socket.pipe(upstream).pipe(socket);
+    });
+    socket.on('error', () => upstream.destroy());
+    upstream.on('error', () => socket.destroy());
+  });
+  const proxyPort = await listen(t, proxy);
+  const { config, pem } = fixture(t, { hubUrl: 'http://' + poll, healthUrl: 'http://' + health + '/health', solution: 'workshop' });
+  const run = async overrides => {
+    targets.length = 0;
+    await promisify(execFile)(launcher, ['--once=1', '--daemon=false', '--config', config], {
+      timeout: 10000,
+      env: { PATH: process.env.PATH, HTTP_PROXY: 'http://127.0.0.1:' + proxyPort, NO_PROXY: '127.0.0.1', ...overrides },
+    });
+    assert.ok(verifyFleetReportSignature(reports.at(-1), pem));
+    assert.equal(reports.at(-1).health.status, 'healthy');
+  };
+  await run({});
+  assert.deepEqual(targets, [poll]);
+  await run({ NO_PROXY: '' });
+  assert.deepEqual(targets, [health, poll]);
+  await run({ NODE_USE_ENV_PROXY: '0' });
+  assert.deepEqual(targets, []);
+  assert.equal(probes, 3);
+  assert.equal(reports.length, 3);
 });
