@@ -2159,8 +2159,8 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     child.stdout.on('data', chunk => stdoutChunks.push(chunk));
     child.stderr.on('data', chunk => stderrChunks.push(chunk));
     child.on('error', err => { stopped ??= err; });
-    // An adapter can finish before a child that inherited its process group.
-    child.once('exit', killGroup);
+    // A successful adapter may have started a long-lived service.
+    child.once('exit', code => { if (code !== 0) killGroup(); });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       scope?.active.delete(cancel);
@@ -3602,6 +3602,12 @@ function writeSpokeReceipt(config, receipt) {
   writeJsonAtomic0600(config.receiptFile, receipt);
 }
 
+// A write failure after the adapter runs must not turn a completed step
+// into a rollback or prevent delivery of the outcome.
+function tryWriteSpokeReceipt(config, receipt) {
+  try { writeSpokeReceipt(config, receipt); } catch { /* best effort */ }
+}
+
 function buildSpokeReport(config, options) {
   return buildFleetReport({
     ...options,
@@ -3914,9 +3920,8 @@ function rolloutSteps(directive) {
   }];
 }
 
-// The Hub can replace the cached target on the next heartbeat. A plan
-// already under way owns its delivery details and its reverse steps until
-// it finishes. Configs, secrets and adapter output stay out of this marker.
+// Keep delivery and undo details until the plan finishes or the Hub
+// replaces its target. Never save configs, secrets or adapter output here.
 function interruptedPlanDirective(directive, steps) {
   return {
     action: directive.action, solution: directive.solution, solutionVersion: directive.solutionVersion,
@@ -4348,7 +4353,7 @@ export async function reconcileOnce(config) {
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
-  const interrupted = interruptedPlan(state.rolloutProgress, installationId, target);
+  let interrupted = interruptedPlan(state.rolloutProgress, installationId, target);
   const probeResult = recoveryHold || interrupted ? null : await runConfiguredProbes(config, state, now);
   if (!recoveryHold) finishInterruptedRollout(config, state, probeResult, now);
   const initialDate = now();
@@ -4472,6 +4477,16 @@ export async function reconcileOnce(config) {
     effectiveBlockedReason = probeResult?.blockedReason ?? null;
     effectiveHealthStatus = probeResult?.healthStatus ?? 'unknown';
     effectiveLastVerifiedAt = probeResult?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
+  }
+  const latest = config.decisions.latest;
+  if (interrupted && !offline && isRolloutDirective(latest) && latest.archiveDigest !== interrupted.targetDigest) {
+    // The Hub planned a new rollout from the components we just reported.
+    // Retire the old one before downloading, even if the new pull fails.
+    interrupted = null;
+    delete state.rolloutProgress;
+    const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+    delete receipt.rolloutProgress;
+    tryWriteSpokeReceipt(config, { ...receipt, blockedReason: null, health: { status: 'unknown' } });
   }
   const directive = interrupted?.directive ?? offline?.directive ?? hbBody?.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
@@ -5021,14 +5036,6 @@ export async function reconcileOnce(config) {
 
   async function reportWithdrawal(withdrawn) {
     await stopKeepalive();
-    if (interrupted) {
-      // verify observed the prior digest. No adapter committed the first step.
-      const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-      delete receipt.rolloutProgress;
-      receipt.blockedReason = null;
-      receipt.health = { status: 'unknown', checks: { withdrawn } };
-      writeSpokeReceipt(config, receipt);
-    }
     const report = buildSpokeReport(config, {
       ...state, installationId, customer, stage, privateKeyPem, keyId,
       blockedReason: null, reportedAt: advanceClock(now().getTime()).toISOString(),
@@ -5059,7 +5066,7 @@ export async function reconcileOnce(config) {
         };
         if (interrupted) {
           // Never depend on downloading a withdrawn archive to undo an
-          // earlier step. An uncertain apply must be read back first.
+          // earlier step. Verify an interrupted apply before retrying it.
           const decision = withdrawal();
           if (decision?.action === 'recalled') interruptedRecall = decision;
           if (stagedSteps.length < interrupted.completed || interruptedRecall) {
@@ -5204,7 +5211,6 @@ export async function reconcileOnce(config) {
     let liveOverlay = null;
     let pins = foundryPins(state);
     let foundryRecovery = null;
-    let uncertainProduct = null;
     let interruptedPreparedSignature;
     let appliedState = null;
     let postReport;
@@ -5313,7 +5319,9 @@ export async function reconcileOnce(config) {
           }),
         );
       } catch (cause) {
-        throw new Error('Cannot checkpoint rollout progress', { cause });
+        // Only a new apply needs a durable marker. A failed checkpoint
+        // must never prevent undoing steps that have already started.
+        if (progress.phase === 'applying') throw new Error('Cannot checkpoint rollout progress', { cause });
       }
     };
 
@@ -5473,31 +5481,19 @@ export async function reconcileOnce(config) {
         const runStep = async op => JSON.parse(await runAdapterAsync(
           adapter, [op, target, stepAdapterDigest, step.archivePath], env, adapterTimeoutMs,
         ));
-        let receipt;
-        if (mustVerify) {
-          // The process could have stopped on either side of the adapter's
-          // commit. Only a readback of the prior digest permits a retry.
-          try {
-            const observed = await runStep('verify');
-            const installed = observed.digest === stepAdapterDigest || observed.digest === step.archiveDigest;
-            if (observed.target !== target || (!installed && (!priorArchiveDigest || observed.digest !== priorArchiveDigest))) {
-              throw new Error('Adapter did not confirm either installed version');
-            }
-            if (installed) receipt = observed;
-          } catch (cause) {
-            // The new binary may already depend on every completed step.
-            uncertainProduct = step.product;
-            throw new Error(`Interrupted adapter readback is inconclusive for ${step.product}`, { cause });
-          }
-        }
-        if (!receipt) {
-          const stoppedBeforeApply = withdrawal(touchedSteps.length > 0);
-          if (stoppedBeforeApply) return reportWithdrawal(stoppedBeforeApply);
+        if (!mustVerify) {
           checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress', marker('applying', index));
         }
+        // The durable applying marker means the adapter may have started.
+        // Include that step in a recall or failure even if verify cannot confirm it.
         touchedSteps.push(stepRecord);
-        receipt ??= await runStep('apply');
-        if (receipt.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
+        const confirmsStep = value => value?.target === target &&
+          (value.digest === stepAdapterDigest || value.digest === step.archiveDigest);
+        // Verify fails when the requested digest is not active. Apply is the repair.
+        const verified = mustVerify ? await runStep('verify').catch(() => null) : null;
+        if (mustVerify && !confirmsStep(verified)) withdrawal(true);
+        const receipt = confirmsStep(verified) ? verified : await runStep('apply');
+        if (!confirmsStep(receipt)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
         if (stepKind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' && receipt.status !== 'verified') {
@@ -5638,7 +5634,7 @@ export async function reconcileOnce(config) {
       // Persist the newly applied deployment receipt immediately so local state matches disk
       // even if a subsequent post-rollout health probe fails without rollback.
       if (config.receiptFile && finalReceipt) {
-        writeSpokeReceipt(
+        tryWriteSpokeReceipt(
           config,
           buildPersistedReceipt({
             ...(secondaryOnly && initialReceipt), rolloutProgress: marker('verifying', stagedSteps.length),
@@ -5687,7 +5683,7 @@ export async function reconcileOnce(config) {
       };
 
       if (config.receiptFile && finalReceipt) {
-        writeSpokeReceipt(
+        tryWriteSpokeReceipt(
           config,
           buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
@@ -5759,7 +5755,7 @@ export async function reconcileOnce(config) {
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
 
-      const canRollBack = !uncertainProduct && !foundryRecovery && !isRollbackDirective && rollbackOnFailure;
+      const canRollBack = !foundryRecovery && !isRollbackDirective && rollbackOnFailure;
       if (canRollBack && touchedSteps.length > 0) {
         checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter, 'rollback_in_progress', marker('rollingBack', 0));
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
@@ -6002,7 +5998,7 @@ export async function reconcileOnce(config) {
             });
           }
         }
-      } else if (uncertainProduct || foundryRecovery || !rollbackOnFailure) {
+      } else if (foundryRecovery || !rollbackOnFailure) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           addUnique(unrevertedProducts, touchedSteps[i].product);
         }
@@ -6117,7 +6113,6 @@ export async function reconcileOnce(config) {
         targetArchiveDigest: directive.archiveDigest,
         ...(directive.entityId && { targetEntityId: directive.entityId }),
         enabled: Boolean(canRollBack),
-        ...(uncertainProduct && { uncertainProduct }),
         status: rollbackStatus,
         fullRollback,
         partialRollback,
@@ -6244,7 +6239,7 @@ export async function reconcileOnce(config) {
         keyId,
       });
       await sendBestEffortReport(config, postReport);
-      if (foundryRecovery || uncertainProduct) {
+      if (foundryRecovery) {
         return { action: 'blocked', reason: failBlockedReason, rollback: rollbackSummary, postReport };
       }
       if (rollbackProbeFailed || isRollbackDirective) {

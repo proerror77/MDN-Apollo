@@ -250,6 +250,18 @@ All adapters share a common CLI invocation contract:
 <adapter> <apply|verify> <target> <archive-sha256> [archive-path] [migration-mode] [product-kind]
 ```
 
+The adapter succeeds at `verify` only when the requested digest is active
+on the named target. It returns that target and digest in the receipt.
+After an interruption, the Spoke retries `apply` unless `verify` confirms
+the step. The adapter must support repeated `apply` calls and prevent
+overlapping runs on the same target.
+
+When a receipt file is configured, the Spoke records `applying` before
+starting the adapter. If it cannot write the marker, it stops that step
+and runs the failure path. Later checkpoint errors do not prevent rollback
+or a report to the Hub. A successful adapter can leave a service running.
+A failed exit, timeout or shutdown deadline stops the adapter process group.
+
 ### Environment Variables
 - `MDN_MIGRATION_MODE=maintenance|online` — controls maintenance vs zero-downtime rolling upgrades.
 - `MDN_PRODUCT_KIND=engine|solution|agent|overlay|function|agent-pack|bundle` — routes rollouts to the matching handler (`overlay`, `function`, and `agent-pack` use zero-downtime hot-apply channels).
