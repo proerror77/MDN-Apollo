@@ -1654,7 +1654,8 @@ const sha =`));
       const timeout = setTimeout(() => res.writeHead(504).end(), 5000);
       held = () => {
         clearTimeout(timeout);
-        if (resolving) res.end(JSON.stringify({ envelope }));
+        if (resolving && failPull) res.writeHead(403).end();
+        else if (resolving) res.end(JSON.stringify({ envelope }));
         else if (failPull) res.writeHead(404).end();
         else res.end(bytes(req.url));
       };
@@ -1893,8 +1894,8 @@ for (const adapter of [false, true]) {
   });
 }
 
-for (const action of ['blocked', 'recalled']) {
-  test(`${action} during secret resolution leaves the previous files in place`, async t => {
+for (const [action, refused] of [['blocked', false], ['recalled', false], ['blocked', true]]) {
+  test(`${action} during secret resolution leaves the previous files in place, refused=${refused}`, async t => {
     const s = await site(t);
     const configDir = join(s.config.archiveCacheDir, 'config');
     const secretsDir = join(s.config.archiveCacheDir, 'secrets');
@@ -1916,7 +1917,7 @@ for (const action of ['blocked', 'recalled']) {
     const target = { ...apply(app), configOverrides: { concurrency: 3 }, secretRefs: [{ name: secret.name }],
       secretDigests: { token: secret.digest } };
     const stop = { action, archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
-    const cfg = duringRollout(s, target, stop, { envelope });
+    const cfg = duringRollout(s, target, stop, { envelope, failPull: refused });
     const result = await s.tick({ ...cfg, configDir, secretsDir, decryptionKek });
     assert.equal(result.action, action);
     assert.deepEqual(s.calls(), []);
