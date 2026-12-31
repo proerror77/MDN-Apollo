@@ -1672,22 +1672,27 @@ for (const refusal of ['recalled', 'unsigned', 'channel changed', 'storage failu
     await reportProducts(s, main, s.old);
     await registry.setChannelRule({ solution: 'App', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 0 });
     const promote = registry.promoteReleaseChannel.bind(registry);
-    const error = new Error(refusal);
     registry.promoteReleaseChannel = async (digest, ...args) => {
       assert.equal(digest, main.archiveDigest);
       if (refusal === 'recalled') await registry.recallRelease({ archiveDigest: digest, reason: 'withdrawn' });
       else if (refusal === 'unsigned') {
         await registry.pool.query(`UPDATE ${registry._t('fleet_releases')} SET signature_json=NULL WHERE archive_digest=$1`, [digest]);
       } else if (refusal === 'channel changed') await promote(digest, 'rc');
-      else throw error;
+      else if (refusal === 'lease lost') await s.hub.reconciler.releaseLease();
+      else registry._isPublisherKeyRevoked = () => registry.pool.query('SELECT 1 / 0');
       return promote(digest, ...args);
     };
     const tick = s.hub.reconciler.reconcileTick({ now: new Date() });
-    if (refusal === 'storage failure' || refusal === 'lease lost') {
-      await assert.rejects(tick, err => err === error);
+    if (refusal === 'storage failure') {
+      await assert.rejects(tick, { code: '22012' });
       return;
     }
     const summary = await tick;
+    if (refusal === 'lease lost') {
+      assert.equal(summary.reason, 'lease_lost');
+      assert.equal((await registry.getRelease(main.archiveDigest)).channel, 'dev');
+      return;
+    }
     assert.deepEqual(summary.blockedPromotions.map(p => p.archiveDigest), [main.archiveDigest]);
     assert.deepEqual(summary.autoPromotedReleases, []);
   });
