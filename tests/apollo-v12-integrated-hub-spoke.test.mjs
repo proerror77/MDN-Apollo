@@ -84,6 +84,7 @@ function makeAdapter(dir, name, {
   failFlagFile = null,
   failDigest = null,
   expectedPlaintextSha = null,
+  productReadbacks = null,
 } = {}) {
   const adapterPath = join(dir, name);
   writeFileSync(adapterPath, `#!/usr/bin/env node
@@ -96,7 +97,13 @@ const failDigest = ${JSON.stringify(failDigest)};
 const expectedPlainSha = ${JSON.stringify(expectedPlaintextSha)};
 const logFile = ${JSON.stringify(logFile)};
 
-appendFileSync(logFile, [op, target, digest, process.env.MDN_ROLLBACK || '0'].join('|') + '\\n');
+const product = process.env.MDN_PRODUCT_NAME;
+const readbacks = ${JSON.stringify(productReadbacks)};
+const details = readbacks ? [product, process.env.MDN_PRODUCT_VERSION] : [];
+if (readbacks && createHash('sha256').update(readFileSync(archivePath)).digest('hex') !== digest) {
+  throw new Error('Unexpected archive bytes for ' + product);
+}
+appendFileSync(logFile, [op, target, digest, process.env.MDN_ROLLBACK || '0', ...details].join('|') + '\\n');
 
 if (failFlag && failDigest && digest === failDigest && existsSync(failFlag)) {
   console.error('Simulated rollout failure for ' + digest);
@@ -115,7 +122,8 @@ console.log(JSON.stringify({
   target,
   digest,
   installation: {
-    solution: process.env.MDN_PRODUCT_NAME || 'eigos',
+    ...readbacks?.[product],
+    solution: product || 'eigos',
     solutionVersion: process.env.MDN_PRODUCT_VERSION || '1.0.0',
     digest,
   },
@@ -1041,17 +1049,16 @@ for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].
     const logFile = join(dir, 'calls.log');
     const failFlagFile = join(dir, 'fail');
     function adapterFor(failDigest) {
-      const path = makeAdapter(dir, 'adapter.mjs', { logFile, failFlagFile, failDigest });
-      const code = readFileSync(path, 'utf8')
-        .replace("process.env.MDN_ROLLBACK || '0'", "process.env.MDN_ROLLBACK || '0', process.env.MDN_PRODUCT_NAME, process.env.MDN_PRODUCT_VERSION")
-        .replace('installation: {', `installation: {
-    ...(process.env.MDN_PRODUCT_NAME === 'Worker' && {
-      components: { App: { version: '0.0.1', archiveDigest: digest } },
-      foundry: { version: '9.0.0' }, domains: { App: { definitionDigest: digest } },
-      definitionDigest: digest, runtimeId: digest, active_candidate_digest: digest,
-    }),`);
-      writeFileSync(path, code);
-      return path;
+      // Some adapters include a whole-site snapshot in their response. A
+      // Worker readback must not replace App's deployment or pins.
+      return makeAdapter(dir, 'adapter.mjs', {
+        logFile, failFlagFile, failDigest,
+        productReadbacks: { Worker: {
+          components: { App: { version: '0.0.1', archiveDigest: next.archiveDigest } },
+          foundry: { version: '9.0.0' }, domains: { App: { definitionDigest: next.archiveDigest } },
+          definitionDigest: next.archiveDigest, runtimeId: next.archiveDigest, active_candidate_digest: next.archiveDigest,
+        } },
+      });
     }
     if (outcome === 'adapter failure' || plan) writeFileSync(failFlagFile, '1');
     const adapter = adapterFor(plan ? upgrade.archiveDigest : next.archiveDigest);
