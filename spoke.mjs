@@ -181,6 +181,24 @@ function extractHotPackageDigest(obj, kind = null) {
     ?? null;
 }
 
+// The top-level identity can describe the main solution or another package.
+// Do not carry an identity across replacement of its owner without readback.
+function retainedHotIdentity(state, overlay) {
+  if (!overlay) return state;
+  const candidate = state.active_candidate_digest;
+  if (overlay.active_candidate_digest && overlay.active_candidate_digest !== candidate) return {};
+  const prior = state.components?.[overlay.product];
+  const priorDigest = prior?.archiveDigest ?? prior?.digest ?? state.overlayDigest;
+  if (!priorDigest || priorDigest === overlay.digest) return state;
+  if (candidate && (candidate === state.archiveDigest || Object.entries(state.components ?? {}).some(
+    ([product, component]) => product !== overlay.product && (
+      component?.active_candidate_digest === candidate || component?.evolve_provenance?.candidate_digest === candidate ||
+      (component?.archiveDigest ?? component?.digest) === candidate
+    ),
+  ))) return state;
+  return {};
+}
+
 function resolvePreservedHotPackageDigest(installation, priorOverlayDigest) {
   if (!isPlainObject(installation)) return null;
   const ov = nonEmptyString(installation.overlayDigest);
@@ -3432,7 +3450,7 @@ function rememberHubReply(config, report, body) {
   writeJsonAtomic0600(receiptFile, receipt);
 }
 
-async function sendSpokeReport(config, report, { label = 'Hub', signal } = {}) {
+async function sendSpokeReport(config, report, { label = 'Hub', signal, bestEffort = false } = {}) {
   const response = await spokeFetch(`${config.hubUrl.replace(/\/$/, '')}/spoke/v1/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -3440,6 +3458,10 @@ async function sendSpokeReport(config, report, { label = 'Hub', signal } = {}) {
     signal,
   });
   try {
+    if (!response.ok && bestEffort) {
+      void response.body?.cancel().catch(() => {});
+      return null;
+    }
     if (!response.ok) {
       const detail = await response.json().catch(() => null);
       throw new Error(`${label} heartbeat failed (${response.status}): ${detail?.error ?? 'unknown'}`);
@@ -3454,9 +3476,20 @@ async function sendSpokeReport(config, report, { label = 'Hub', signal } = {}) {
   }
 }
 
+function rolloutKeepaliveMs(config) {
+  const configured = Number(config.heartbeatKeepaliveMs);
+  if (configured > 0) return Math.max(50, configured);
+  return Math.max(100, Math.min(15000, Math.floor((Number(config.intervalMs) || 30000) / 2)));
+}
+
+async function sendBestEffortReport(config, report, stopSignal) {
+  const timeout = AbortSignal.timeout(Math.max(500, Math.min(10000, Math.floor(rolloutKeepaliveMs(config)))));
+  const signal = stopSignal ? AbortSignal.any([stopSignal, timeout]) : timeout;
+  return sendSpokeReport(config, report, { signal, bestEffort: true }).catch(() => null);
+}
+
 function startRolloutKeepalive({
   config,
-  keepaliveMs,
   advanceClock,
   now,
   reportTemplate,
@@ -3464,8 +3497,7 @@ function startRolloutKeepalive({
   let stopped = false;
   let inFlightPromise = Promise.resolve();
   const stopController = new AbortController();
-  const interval = Math.max(50, Number(keepaliveMs) || 15000);
-  const reqTimeoutMs = Math.max(500, Math.min(10000, interval));
+  const interval = rolloutKeepaliveMs(config);
 
   const timer = setInterval(() => {
     if (stopped) return;
@@ -3476,8 +3508,7 @@ function startRolloutKeepalive({
         ...reportTemplate,
         reportedAt: kaDate.toISOString(),
       });
-      const signal = AbortSignal.any([stopController.signal, AbortSignal.timeout(reqTimeoutMs)]);
-      await sendSpokeReport(config, kaReport, { signal }).catch(() => {});
+      await sendBestEffortReport(config, kaReport, stopController.signal);
     });
   }, interval);
   if (typeof timer.unref === 'function') timer.unref();
@@ -4184,7 +4215,7 @@ export async function reconcileOnce(config) {
           privateKeyPem,
           keyId,
         });
-        await sendSpokeReport(config, quarantineReport).catch(() => {});
+        await sendBestEffortReport(config, quarantineReport);
       }
       return {
         action: 'recalled',
@@ -4406,7 +4437,7 @@ export async function reconcileOnce(config) {
           privateKeyPem,
           keyId,
         });
-        await sendSpokeReport(config, failReport).catch(() => {});
+        await sendBestEffortReport(config, failReport);
       } catch {
         // Ignore report construction failure so original config error surfaces.
       }
@@ -4503,7 +4534,7 @@ export async function reconcileOnce(config) {
       privateKeyPem,
       keyId,
     });
-    await sendSpokeReport(config, irrevReport).catch(() => {});
+    await sendBestEffortReport(config, irrevReport);
     return {
       action: 'blocked',
       reason: 'irreversible_migration_blocked',
@@ -4558,7 +4589,7 @@ export async function reconcileOnce(config) {
         privateKeyPem,
         keyId,
       });
-      await sendSpokeReport(config, cbReport).catch(() => {});
+      await sendBestEffortReport(config, cbReport);
     }
     return {
       action: 'blocked',
@@ -4577,14 +4608,8 @@ export async function reconcileOnce(config) {
   const isHotSmallPackage = directive.action !== 'apply_plan' && isHotSmallPackageKind(directive.kind);
   const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
-  const defaultKeepaliveMs = Math.max(100, Math.min(15000, Math.floor((Number(config.intervalMs) || 30000) / 2)));
-  const keepaliveMs = Number(config.heartbeatKeepaliveMs) > 0
-    ? Number(config.heartbeatKeepaliveMs)
-    : defaultKeepaliveMs;
-
   const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
     config,
-    keepaliveMs,
     advanceClock,
     now,
     reportTemplate: {
@@ -4728,7 +4753,7 @@ export async function reconcileOnce(config) {
           privateKeyPem,
           keyId,
         });
-        await sendSpokeReport(config, pullFailReport).catch(() => {});
+        await sendBestEffortReport(config, pullFailReport);
       } catch {
         // Ignore report construction failure so original pull error surfaces
       }
@@ -4850,6 +4875,7 @@ export async function reconcileOnce(config) {
             activeCandidateDigest: cpFoundryCandidateDigest,
           },
         });
+        const retained = retainedHotIdentity(state, currentLiveOverlay);
         const checkpointState = {
           solution: activeSol,
           solutionVersion: activeVer,
@@ -4871,16 +4897,16 @@ export async function reconcileOnce(config) {
           entities: Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null,
           active_candidate_digest: currentLiveMain
             ? (currentLiveMain.active_candidate_digest ?? null)
-            : (currentLiveOverlay?.active_candidate_digest ?? state.active_candidate_digest ?? null),
+            : (currentLiveOverlay?.active_candidate_digest ?? retained.active_candidate_digest ?? null),
           active_proposal_id: currentLiveMain
             ? (currentLiveMain.active_proposal_id ?? null)
-            : (currentLiveOverlay?.active_proposal_id ?? state.active_proposal_id ?? null),
+            : (currentLiveOverlay?.active_proposal_id ?? retained.active_proposal_id ?? null),
           active_eval_run_id: currentLiveMain
             ? (currentLiveMain.active_eval_run_id ?? null)
-            : (currentLiveOverlay?.active_eval_run_id ?? state.active_eval_run_id ?? null),
+            : (currentLiveOverlay?.active_eval_run_id ?? retained.active_eval_run_id ?? null),
           evolve_provenance: currentLiveMain
             ? (currentLiveMain.evolve_provenance ?? null)
-            : (currentLiveOverlay?.evolve_provenance ?? state.evolve_provenance ?? null),
+            : (currentLiveOverlay?.evolve_provenance ?? retained.evolve_provenance ?? null),
           components: activeComponentsObj,
           lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
@@ -5026,6 +5052,11 @@ export async function reconcileOnce(config) {
           reverted: false,
           receipt: null,
         };
+        for (const [eid, entity] of Object.entries(materializedEntitiesMap)) {
+          if (isPlainObject(entity) && entity.status !== 'secret_drift' && stepTargetsEntity(step, eid, entity.product)) {
+            entity.status = 'pending';
+          }
+        }
         touchedSteps.push(stepRecord);
 
         const stepAdapterDigest = step.adapterDigest ?? step.archiveDigest;
@@ -5127,6 +5158,7 @@ export async function reconcileOnce(config) {
         }
         if (mutatesOverlay) {
           liveOverlay = {
+            product: step.product,
             digest: extractHotPackageDigest(receipt?.installation, stepKind) ?? step.archiveDigest,
             configDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest)
               ?? liveOverlay?.configDigest
@@ -5177,12 +5209,13 @@ export async function reconcileOnce(config) {
         ?? null;
       // Keep the cached attestation on each step for verification and adapter
       // input. Only live readback can establish a new offline candidate.
+      const retained = retainedHotIdentity(state, liveOverlay);
       const fallbackProvenance = offline ? null : directive.evolve_provenance;
       const reportedActiveCandidateDigest = isHotSmallPackage
         ? (liveOverlay?.active_candidate_digest
           ?? finalReceipt?.installation?.active_candidate_digest
           ?? fallbackProvenance?.candidate_digest
-          ?? state.active_candidate_digest
+          ?? retained.active_candidate_digest
           ?? null)
         : (liveMain
           ? (liveMain.active_candidate_digest ?? null)
@@ -5191,7 +5224,7 @@ export async function reconcileOnce(config) {
         ? (liveOverlay?.active_proposal_id
           ?? finalReceipt?.installation?.active_proposal_id
           ?? fallbackProvenance?.proposal_id
-          ?? state.active_proposal_id
+          ?? retained.active_proposal_id
           ?? null)
         : (liveMain
           ? (liveMain.active_proposal_id ?? null)
@@ -5200,7 +5233,7 @@ export async function reconcileOnce(config) {
         ? (liveOverlay?.active_eval_run_id
           ?? finalReceipt?.installation?.active_eval_run_id
           ?? fallbackProvenance?.eval_run_id
-          ?? state.active_eval_run_id
+          ?? retained.active_eval_run_id
           ?? null)
         : (liveMain
           ? (liveMain.active_eval_run_id ?? null)
@@ -5209,7 +5242,7 @@ export async function reconcileOnce(config) {
         ? (liveOverlay?.evolve_provenance
           ?? finalReceipt?.installation?.evolve_provenance
           ?? fallbackProvenance
-          ?? state.evolve_provenance
+          ?? retained.evolve_provenance
           ?? null)
         : (liveMain
           ? (liveMain.evolve_provenance ?? null)
@@ -5577,6 +5610,7 @@ export async function reconcileOnce(config) {
               overlayStepReverted = true;
               overlayRollbackReceipt = rbReceipt;
               liveOverlayAfter = {
+                product: step.product,
                 digest: extractHotPackageDigest(rbReceipt?.installation, step.priorKind)
                   ?? priorDigest
                   ?? state.overlayDigest
@@ -5779,15 +5813,16 @@ export async function reconcileOnce(config) {
       const activeImplementationDigest = mainRemainsUpgraded
         ? extractReceiptImplementationDigest(activeInstallation)
         : (extractReceiptImplementationDigest(activeInstallation) ?? state.implementationDigest ?? null);
+      const retained = retainedHotIdentity(state, liveOverlayAfter);
       const activeCandidateDigest = mainStepReverted
         ? (liveMainAfter?.active_candidate_digest ?? null)
         : (mainRemainsUpgraded
           ? (liveMainAfter?.active_candidate_digest ?? lastAppliedMainStep?.resolvedActiveCandidateDigest ?? null)
           : (overlayStepReverted
-            ? (liveOverlayAfter?.active_candidate_digest ?? state.active_candidate_digest ?? null)
+            ? (liveOverlayAfter?.active_candidate_digest ?? retained.active_candidate_digest ?? null)
             : (overlayRemainsUpgraded
-              ? (liveOverlayAfter?.active_candidate_digest ?? lastAppliedOverlayStep?.resolvedActiveCandidateDigest ?? state.active_candidate_digest ?? null)
-              : (state.active_candidate_digest ?? null))));
+              ? (liveOverlayAfter?.active_candidate_digest ?? lastAppliedOverlayStep?.resolvedActiveCandidateDigest ?? retained.active_candidate_digest ?? null)
+              : (retained.active_candidate_digest ?? null))));
       const activeFoundryCandidateDigest = mainRemainsUpgraded
         ? (extractReceiptCandidateBundleDigest(activeInstallation) ?? activeCandidateDigest ?? null)
         : (extractReceiptCandidateBundleDigest(activeInstallation)
@@ -5817,28 +5852,28 @@ export async function reconcileOnce(config) {
         : (mainRemainsUpgraded
           ? (liveMainAfter?.active_proposal_id ?? lastAppliedMainStep?.resolvedActiveProposalId ?? null)
           : (overlayStepReverted
-            ? (liveOverlayAfter?.active_proposal_id ?? state.active_proposal_id ?? null)
+            ? (liveOverlayAfter?.active_proposal_id ?? retained.active_proposal_id ?? null)
             : (overlayRemainsUpgraded
-              ? (liveOverlayAfter?.active_proposal_id ?? lastAppliedOverlayStep?.resolvedActiveProposalId ?? state.active_proposal_id ?? null)
-              : (state.active_proposal_id ?? null))));
+              ? (liveOverlayAfter?.active_proposal_id ?? lastAppliedOverlayStep?.resolvedActiveProposalId ?? retained.active_proposal_id ?? null)
+              : (retained.active_proposal_id ?? null))));
       const activeEvalRunId = mainStepReverted
         ? (liveMainAfter?.active_eval_run_id ?? null)
         : (mainRemainsUpgraded
           ? (liveMainAfter?.active_eval_run_id ?? lastAppliedMainStep?.resolvedActiveEvalRunId ?? null)
           : (overlayStepReverted
-            ? (liveOverlayAfter?.active_eval_run_id ?? state.active_eval_run_id ?? null)
+            ? (liveOverlayAfter?.active_eval_run_id ?? retained.active_eval_run_id ?? null)
             : (overlayRemainsUpgraded
-              ? (liveOverlayAfter?.active_eval_run_id ?? lastAppliedOverlayStep?.resolvedActiveEvalRunId ?? state.active_eval_run_id ?? null)
-              : (state.active_eval_run_id ?? null))));
+              ? (liveOverlayAfter?.active_eval_run_id ?? lastAppliedOverlayStep?.resolvedActiveEvalRunId ?? retained.active_eval_run_id ?? null)
+              : (retained.active_eval_run_id ?? null))));
       const activeEvolveProvenance = mainStepReverted
         ? (liveMainAfter?.evolve_provenance ?? null)
         : (mainRemainsUpgraded
           ? (liveMainAfter?.evolve_provenance ?? lastAppliedMainStep?.resolvedEvolveProvenance ?? null)
           : (overlayStepReverted
-            ? (liveOverlayAfter?.evolve_provenance ?? state.evolve_provenance ?? null)
+            ? (liveOverlayAfter?.evolve_provenance ?? retained.evolve_provenance ?? null)
             : (overlayRemainsUpgraded
-              ? (liveOverlayAfter?.evolve_provenance ?? lastAppliedOverlayStep?.resolvedEvolveProvenance ?? state.evolve_provenance ?? null)
-              : (state.evolve_provenance ?? null))));
+              ? (liveOverlayAfter?.evolve_provenance ?? lastAppliedOverlayStep?.resolvedEvolveProvenance ?? retained.evolve_provenance ?? null)
+              : (retained.evolve_provenance ?? null))));
 
       const activeAfterFailure = {
         solution: activeSolution,
@@ -6024,7 +6059,7 @@ export async function reconcileOnce(config) {
         privateKeyPem,
         keyId,
       });
-      await sendSpokeReport(config, postReport).catch(() => {});
+      await sendBestEffortReport(config, postReport);
       if (foundryRecovery) {
         return { action: 'blocked', reason: failBlockedReason, rollback: rollbackSummary, postReport };
       }
