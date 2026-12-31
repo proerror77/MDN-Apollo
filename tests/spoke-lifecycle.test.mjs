@@ -648,3 +648,49 @@ for (const appFirst of [false, true]) {
     assert.equal(actual.components.Pack.active_candidate_digest, 'b'.repeat(64));
   });
 }
+
+for (const [name, answer] of [
+  ['settings', { action: 'blocked', entityId: 'worker', product: 'Worker', effectiveConfigDigest: 'c'.repeat(64) }],
+  ['another entity', { action: 'blocked', entityId: 'app-b', product: 'App' }],
+  ['the named entity', { action: 'blocked', entityId: 'app-a', product: 'App' }],
+  ['the site', { action: 'blocked' }],
+  ['a recall', { action: 'recalled' }],
+]) {
+  test(`a single interrupted apply handles a block or recall for ${name} at the same digest`, async t => {
+    const { s, app, old, cut, live } = await interruptedPlan(t);
+    s.cache({ ...apply(app), entityId: 'app-a' });
+    await cut('before App');
+    assert.equal(s.receipt().rolloutProgress.phase, 'applying');
+    s.live({ ...answer, archiveDigest: app.archiveDigest, reason: 'Hub decision' });
+    await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
+    const recalled = answer.action === 'recalled';
+    const expected = recalled ? old.archiveDigest : app.archiveDigest;
+    assert.deepEqual(s.calls().map(c => [c.entityId, c.digest, c.rollback]), [['app-a', expected, String(recalled)]]);
+    assert.equal(read(live).App.archiveDigest, expected);
+    assert.equal(s.receipt().digest, expected);
+    assert.equal(s.reports.at(-1).actual.archiveDigest, expected);
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
+}
+
+test('a restart and rollback fill sparse package fields from the restored App', async t => {
+  const { s, app, engine, old, cut } = await interruptedPlan(t);
+  const pack = { ...s.release('Pack', 'online', '2.0.0'), reversible: false };
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
+    `installation: {
+      ...(product === 'App' && {
+        overlayConfigDigest: digest, appliedComponents: [{ product: 'Pack', version }],
+      }), solution: product, solutionVersion: version,`));
+  s.cache({ ...plan(engine, app), steps: [pack, app, engine].map((step, i) => ({ ...step, order: i + 1 })) });
+  await cut('before Engine', { rollbackOnFailure: true });
+  assert.equal(s.receipt().overlayConfigDigest, app.archiveDigest);
+  s.live({ action: 'recalled', archiveDigest: app.archiveDigest, reason: 'withdrawn' });
+  await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
+  const receipt = s.receipt();
+  assert.equal(receipt.digest, old.archiveDigest);
+  assert.equal(receipt.overlayDigest, pack.archiveDigest);
+  assert.equal(receipt.overlayConfigDigest, old.archiveDigest);
+  assert.deepEqual(receipt.appliedComponents, [{ product: 'Pack', version: old.toVersion }]);
+  assert.equal(s.reports.at(-1).actual.overlayConfigDigest, old.archiveDigest);
+});
