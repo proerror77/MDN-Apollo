@@ -69,7 +69,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
   function release(product = 'App', mode = 'online', version = '1.0.0', directory = config.archiveCacheDir) {
     const bytes = Buffer.from(`${product} ${version} ${mode}`);
     const archiveDigest = createHash('sha256').update(bytes).digest('hex');
-    const kind = product === 'App' ? 'solution' : ['Pack', 'Pack2'].includes(product) ? 'overlay' : 'engine';
+    const kind = ['App', 'Other'].includes(product) ? 'solution' : ['Pack', 'Pack2'].includes(product) ? 'overlay' : 'engine';
     const releaseSignature = signReleaseAttestation({
       solution: product, solutionVersion: version, archiveDigest, kind, channel: 'release',
       migration: { mode, reversible: true },
@@ -810,6 +810,55 @@ for (const owner of ['replaced', 'same digest', 'main solution']) {
       }
     });
   }
+}
+
+for (const [description, solution, desired, firstInstall] of [
+  ['rename without config', undefined, 'Other', false],
+  ['rename with stale config', 'App', 'Other', false],
+  ['local alias', 'app-local-name', 'App', false],
+  ['first installation with local alias', 'app-local-name', 'App', true],
+]) {
+  test(`the Hub names the main solution across polls and an outage: ${description}`, async t => {
+    const s = await site(t);
+    if (firstInstall) rmSync(s.config.receiptFile);
+    const step = s.release(desired, 'online', '2.0.0');
+    const directive = apply(step);
+    const received = [];
+    s.live();
+    const serveArtifact = s.reply.handle;
+    s.reply.handle = (req, res) => {
+      if (req.url !== '/spoke/v1/heartbeat') return serveArtifact(req, res);
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const report = JSON.parse(body);
+        received.push(report);
+        const current = report.actual.archiveDigest === directive.archiveDigest;
+        res.end(JSON.stringify({ directive: current
+          ? { action: 'noop', reason: 'in_sync', archiveDigest: directive.archiveDigest } : directive }));
+      });
+    };
+    const actions = [];
+    for (let i = 0; i < 3; i++) actions.push((await s.tick({ solution })).action);
+    assert.deepEqual(actions, ['applied', 'noop', 'noop']);
+    const installed = s.receipt();
+    assert.equal(installed.solution, desired);
+    assert.equal(installed.solutionVersion, step.toVersion);
+    assert.equal(installed.digest, step.archiveDigest);
+    assert.equal(received[1].actual.solution, desired);
+    const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+    for (const report of received.slice(1)) {
+      assert.equal(verifyFleetReportSignature(report, key), true);
+      assert.equal(report.actual.archiveDigest, step.archiveDigest);
+    }
+    s.disconnect();
+    s.cache(directive);
+    // A receipt without a components map still identifies the main archive.
+    delete installed.components;
+    write(s.config.receiptFile, installed);
+    assert.equal((await s.tick({ solution })).action, 'offline_noop');
+    assert.deepEqual(s.calls().map(c => c.product), [desired]);
+  });
 }
 
 function workers(s) {
