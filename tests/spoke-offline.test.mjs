@@ -901,6 +901,24 @@ for (const planStep of [false, true]) {
   });
 }
 
+test('a new unconfigured entity cannot roll back to a sibling archive', async t => {
+  const s = await site(t);
+  const { directive, v2, prior } = workers(s);
+  const installed = s.receipt();
+  delete installed.entities['worker-a'];
+  write(s.config.receiptFile, installed);
+  delete directive.entities;
+  s.live(directive);
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('console.log(', `if (digest === '${v2.archiveDigest}') process.exit(3);\nconsole.log(`));
+  await assert.rejects(s.tick({ rollbackOnFailure: true }), /Command failed/);
+  assert.deepEqual(s.calls().map(c => c.digest), [v2.archiveDigest]);
+  const { entities } = s.receipt();
+  assert.equal(entities['worker-a'].status, 'pending');
+  assert.equal(entities['worker-a'].archiveDigest, undefined);
+  assert.deepEqual(entities['worker-b'], prior);
+});
+
 test('an offline secondary step with no entity receipt converges on its component', async t => {
   const s = await site(t);
   const { directive, v2 } = workers(s);
