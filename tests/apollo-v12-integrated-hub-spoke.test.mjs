@@ -1338,9 +1338,12 @@ for (const reason of ['revoked key', 'recall']) {
     const status = await s.registry.statusOne(s.installationId);
     assert.equal(status.paused, false);
     assert.equal(status.drift, reason === 'recall' ? 'recalled' : 'outdated');
-    const resolution = await reconcileOnce(s.config);
-    assert.equal(resolution.directive.action, 'rollback');
-    assert.equal(resolution.directive.archiveDigest, app.archiveDigest);
+    // An untried higher version is not a safe fallback. Keep the existing
+    // quarantine response for the old release when the Spoke next polls.
+    const { directive } = await reconcileOnce(s.config);
+    assert.equal(directive.action, 'recalled');
+    assert.equal(directive.quarantine, true);
+    assert.equal(directive.recalledDigest, s.main.archiveDigest);
   });
 }
 
