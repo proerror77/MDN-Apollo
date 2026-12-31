@@ -2222,7 +2222,7 @@ for (const owner of ['entity', 'overlay']) {
         await registry.setDesiredOverlay({ installationId, overlayDigest: (current ? pack : old).archiveDigest });
       }
       const failed = owner === 'entity' ? next : pack;
-      const report = buildFleetReport({
+      const failure = {
         installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv, healthStatus: 'unhealthy',
         solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
         components: receipt().components, overlayDigest: old.archiveDigest,
@@ -2231,11 +2231,18 @@ for (const owner of ['entity', 'overlay']) {
           ...(owner === 'entity' && { targetEntityId: 'worker-a' }),
           steps: [{ product: failed.product, targetArchiveDigest: failed.archiveDigest }],
         } },
-      });
-      const { status } = await registry.ingestReport(report, { requireSignature: true });
+      };
+      const { status } = await registry.ingestReport(buildFleetReport(failure), { requireSignature: true });
       assert.equal(status.paused, current);
       assert.equal(status.failedTargetDigest, current ? failed.archiveDigest : null);
       assert.equal(status.actual.archiveDigest, main.archiveDigest);
+      if (current) {
+        await registry.resume(installationId);
+        const stale = buildFleetReport({ ...failure, checks: { ...failure.checks, _resumeGeneration: 0 } });
+        const resumed = await registry.ingestReport(stale, { requireSignature: true });
+        assert.equal(resumed.status.paused, false, 'a stale secondary failure cannot undo resume');
+        assert.equal(resumed.status.failedTargetDigest, null);
+      }
     });
   }
 }
