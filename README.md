@@ -33,7 +33,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 
 ### 3. Truthful Recall Propagation, Rollback & Spoke Pull Agents (`spoke.mjs`, `spoke-rs/`)
 - **Node.js & Static Rust Pull Agents**: Both `spoke.mjs` and the zero-dependency static Rust `apollo-spoke` binary ([`spoke-rs/`](spoke-rs/)) operate outbound-only from customer VPCs/NATs with Ed25519 authentication, dual-key rotation (`POST /api/v1/installations/:id/rotate-key`), non-blocking rollout execution with background heartbeat keepalive, bounded archive cache GC, quiet `noop` daemon ticks (`--verbose` / `APOLLO_VERBOSE=true`), manual `307` redirect handling that strips `x-apollo-*` auth headers, and graceful `SIGTERM`/`SIGINT` draining.
-- **Recalls and revoked publisher keys** apply to every installed digest in the latest signed report. For the main release, the Hub sends a rollback to a verified fallback or quarantines and pauses the installation. For a component, entity or independent overlay, the Hub sends any permitted update first. Otherwise each poll returns `recalled` and identifies the affected product and digest. The Spoke leaves the main receipt in place. The Hub does not pause the site or automatically roll back a secondary product. Set a permitted replacement target and confirm the next signed report shows its digest.
+- **Recalls and revoked publisher keys** apply to every installed digest in the latest signed report. For the main release, the Hub sends a rollback to a verified fallback or quarantines and pauses the installation. For a component, entity or independent overlay, the Hub sends any permitted update first. When the site would otherwise be in sync, the Hub reports `component_recalled` and each poll returns `recalled` with the affected product and digest. A health problem takes priority. MDN-Agents waits for `in_sync` to confirm an Evolve candidate. A secondary recall holds back this confirmation while delivery can continue. The Spoke leaves the main receipt in place. The Hub does not pause the site or automatically roll back a secondary product. Set a permitted replacement target and confirm the next signed report shows its digest.
 - If a recalled component appears in a plan, the solver must replace it. It can update the main solution and that component together. Without an eligible replacement, the main update can be blocked. Check the product, version and digest in the reason. An overlay reported only in `overlayDigest` is outside the component plan. The main update can proceed and the Hub reports the overlay recall on the next poll.
 - **Rollback Verification, Cache Integrity & Irreversible Migration Guard**:
   - Re-verifies cached rollback archive SHA-256 before passing to the adapter (refuses corrupted cache entries).
@@ -101,7 +101,9 @@ PostgreSQL fleets can upgrade in place. Back up the fleet schema first.
 Upgrade the Hub before the Spokes. When an add-on is the installation target,
 the Hub checks that product in the signed component report. Older Hubs compare
 the target with the main archive and can repeatedly send the same update.
-This change needs no schema migration.
+At startup the Hub adds two nullable columns for the add-on's healthy interval.
+The main release keeps its own interval and metrics. An older Hub ignores the
+new columns if you roll back.
 
 Apollo 0.11.0 rejects old SQLite fleet settings, including mixed configurations.
 If you use `deploy.mjs`, **settle interrupted deployments before editing any
