@@ -2262,6 +2262,17 @@ for (const grant of ['same release', 'new release', 'sibling']) {
   });
 }
 
+test('a keepalive version block still holds when a new plan changes only a dependency', async t => {
+  const s = await site(t);
+  const app = s.release('App', 'online', '2.0.0');
+  const target = plan(s.release('Engine', 'online', '2.0.0'), app);
+  const block = { action: 'blocked', reason: 'freeze', archiveDigest: app.archiveDigest };
+  const followUp = plan(s.release('Engine', 'online', '3.0.0'), app);
+  const result = await s.tick(duringRollout(s, target, block, { followUp }));
+  assert.equal(result.action, 'blocked');
+  assert.deepEqual(s.calls(), []);
+});
+
 test('a different apply during the download waits until the next tick', async t => {
   const s = await site(t);
   const app = s.release('App', 'online', '2.0.0');
