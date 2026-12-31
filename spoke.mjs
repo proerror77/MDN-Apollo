@@ -1217,9 +1217,9 @@ function installedProductDigest(step, directive, state) {
   const named = step.entityId ? state.entities?.[step.entityId] : null;
   if (named?.archiveDigest) return named.archiveDigest;
   if (stepMutatesMainSolution(step, directive, state)) return state.archiveDigest;
-  if (isHotSmallPackageKind(step.kind)) return state.overlayDigest;
   const component = state.components?.[step.product];
-  return component?.archiveDigest ?? component?.digest;
+  if (component) return component.archiveDigest ?? component.digest;
+  return isHotSmallPackageKind(step.kind) ? state.overlayDigest : null;
 }
 
 const PROTECTED_COMPONENT_STRING_FIELDS = new Set(['version', 'archiveDigest', 'kind', 'ociImage']);
@@ -1368,7 +1368,6 @@ function mergeReceiptDomains({
   config,
   priorDomains,
   inst,
-  isMainMutation = false,
   primaryOntology = null,
   resolvedPrimaryPins = null,
 }) {
@@ -1390,18 +1389,20 @@ function mergeReceiptDomains({
     }
   }
 
-  if (isMainMutation && resolvedPrimaryPins) {
+  if (resolvedPrimaryPins) {
     const managed = resolveRolloutManagedFoundryDomains(config, primaryOntology);
     for (const domName of managed) {
       if (instDomains && Object.hasOwn(instDomains, domName)) continue;
       if (!isPlainObject(nextDomains[domName])) continue;
       const entry = cloneJson(nextDomains[domName]);
-      delete entry.release;
-      delete entry.runtimeId;
-      delete entry.runtime_id;
-      delete entry.implementation_digest;
-      delete entry.foundryEngineDigest;
-      delete entry.active_candidate_digest;
+      if (Object.hasOwn(resolvedPrimaryPins, 'ontologyRelease')) delete entry.release;
+      if (Object.hasOwn(resolvedPrimaryPins, 'implementationDigest')) {
+        delete entry.runtimeId;
+        delete entry.runtime_id;
+        delete entry.implementation_digest;
+      }
+      if (Object.hasOwn(resolvedPrimaryPins, 'engineCoreDigest')) delete entry.foundryEngineDigest;
+      if (Object.hasOwn(resolvedPrimaryPins, 'activeCandidateDigest')) delete entry.active_candidate_digest;
       for (const [pinKey, val] of Object.entries(resolvedPrimaryPins)) {
         if (typeof val === 'string' && val.trim() !== '') {
           entry[pinKey] = val.trim();
@@ -1414,6 +1415,62 @@ function mergeReceiptDomains({
   }
 
   return Object.keys(nextDomains).length > 0 ? nextDomains : null;
+}
+
+// Foundry is shared by the solution and its engine. Accumulate readback in
+// adapter order, including reverse steps, independently of the main archive.
+function foundryPins(state) {
+  return {
+    foundryVersion: state.foundryVersion,
+    foundryEngineDigest: state.foundryEngineDigest,
+    ontologyRelease: state.ontologyRelease,
+    definitionDigest: state.definitionDigest,
+    implementationDigest: state.implementationDigest,
+    projectionFingerprint: state.projectionFingerprint,
+    foundryCandidateDigest: state.foundryCandidateDigest ?? state.active_candidate_digest ?? null,
+    primaryOntology: state.primaryOntology,
+    domains: state.domains,
+  };
+}
+
+function readFoundryPins(config, prior, step, inst, candidate) {
+  const engine = step.product === 'mdn-foundry';
+  if (!step.mutatesMain && !engine) return prior;
+  const version = nonEmptyString(inst?.foundryVersion ?? inst?.foundry?.version ?? inst?.components?.['mdn-foundry']?.version);
+  const core = engine
+    ? nonEmptyString(inst?.engineCoreDigest ?? inst?.foundry?.engineCoreDigest) ?? extractReceiptEngineCoreDigest(inst)
+    : extractReceiptEngineCoreDigest(inst);
+  // The engine's "release" may just be foundry-<version>.
+  const ontology = engine ? nonEmptyString(inst?.ontologyRelease) : extractReceiptOntologyRelease(inst);
+  const definition = extractReceiptDefinitionDigest(inst);
+  const implementation = extractReceiptImplementationDigest(inst);
+  const primaryOntology = nonEmptyString(inst?.alignment?.ontology ?? inst?.ontology) ?? prior.primaryOntology;
+  const next = {
+    ...prior,
+    primaryOntology,
+    foundryVersion: version ?? prior.foundryVersion,
+    foundryEngineDigest: core ?? prior.foundryEngineDigest,
+    ontologyRelease: ontology ?? prior.ontologyRelease,
+    projectionFingerprint: nonEmptyString(inst?.projection ?? inst?.projectionFingerprint) ?? prior.projectionFingerprint,
+    // A replacement solution must not inherit the old deployment's bindings.
+    definitionDigest: definition ?? (engine ? prior.definitionDigest : null),
+    implementationDigest: implementation ?? (engine ? prior.implementationDigest : null),
+    foundryCandidateDigest: step.mutatesMain
+      ? extractReceiptCandidateBundleDigest(inst) ?? candidate ?? null
+      : prior.foundryCandidateDigest,
+  };
+  next.domains = mergeReceiptDomains({
+    config, priorDomains: prior.domains, inst, primaryOntology,
+    resolvedPrimaryPins: {
+      ...(version && { foundryVersion: version.split('+')[0] }),
+      ...(core && { engineCoreDigest: core }),
+      ...(ontology && { ontologyRelease: ontology }),
+      ...((definition || !engine) && { definitionDigest: definition }),
+      ...((implementation || !engine) && { implementationDigest: implementation }),
+      ...(step.mutatesMain && { activeCandidateDigest: next.foundryCandidateDigest }),
+    },
+  });
+  return next;
 }
 
 function buildPersistedReceipt(
@@ -1501,6 +1558,21 @@ function buildPersistedReceipt(
   if (activeState.implementationDigest !== undefined) {
     if (activeState.implementationDigest) doc.runtimeId = activeState.implementationDigest;
     else delete doc.runtimeId;
+  }
+  // Older receipt aliases can otherwise shadow the new pins on restart.
+  for (const [obj, key, value] of [
+    [doc, 'ontologyRelease', activeState.ontologyRelease],
+    [doc, 'foundryEngineDigest', activeState.foundryEngineDigest],
+    [doc, 'engineCoreDigest', activeState.foundryEngineDigest],
+    [doc, 'implementationDigest', activeState.implementationDigest],
+    [doc, 'implementation_digest', activeState.implementationDigest],
+    [doc, 'runtime_id', activeState.implementationDigest],
+    [doc.foundry, 'engineCoreDigest', activeState.foundryEngineDigest],
+    [doc.foundry, 'implementationDigest', activeState.implementationDigest],
+  ]) {
+    if (value === undefined || !isPlainObject(obj) || !Object.hasOwn(obj, key)) continue;
+    if (value) obj[key] = value;
+    else delete obj[key];
   }
   if (activeState.domains !== undefined) {
     if (isPlainObject(activeState.domains)) doc.domains = cloneJson(activeState.domains);
@@ -1608,9 +1680,9 @@ export function readLocalState(config) {
     preparedUnlockPending: receipt.preparedUnlockPending ?? null,
     preparedUnlockReady: receipt.preparedUnlockReady === true,
     ociImage: receipt.ociImage ?? receipt.installation?.ociImage ?? null,
-    foundryVersion: receipt.components?.['mdn-foundry']?.version
-      ?? receipt.foundryVersion
+    foundryVersion: receipt.foundryVersion
       ?? receipt.foundry?.version
+      ?? receipt.components?.['mdn-foundry']?.version
       ?? release.foundry?.version
       ?? null,
     foundryEngineDigest: extractReceiptEngineCoreDigest(receipt)
@@ -4789,6 +4861,7 @@ export async function reconcileOnce(config) {
     let finalReceipt = null;
     let liveMain = null;
     let liveOverlay = null;
+    let pins = foundryPins(state);
     let foundryRecovery = null;
     let interruptedPreparedSignature;
     let appliedState = null;
@@ -4851,53 +4924,16 @@ export async function reconcileOnce(config) {
           : (state.ociImage ?? null);
         const readback = (currentLiveMain ?? currentLiveOverlay)?.receipt?.installation;
         const instObj = isPlainObject(readback) ? readback : {};
-        const activeFoundry = componentsMap?.['mdn-foundry']?.version
-          ?? instObj?.foundry?.version
-          ?? state.foundryVersion
-          ?? null;
         const activeComponentsObj = (Object.keys(componentsMap).length > 0 || hadInitialComponentsMap)
           ? componentsMap
           : null;
-        const cpMainMutated = Boolean(currentLiveMain);
-        const cpOntologyRelease = extractReceiptOntologyRelease(instObj) ?? state.ontologyRelease ?? null;
-        const cpDefinitionDigest = extractReceiptDefinitionDigest(instObj)
-          ?? (cpMainMutated ? null : (state.definitionDigest ?? null));
-        const cpImplementationDigest = extractReceiptImplementationDigest(instObj)
-          ?? (cpMainMutated ? null : (state.implementationDigest ?? null));
-        const cpFoundryEngineDigest = extractReceiptEngineCoreDigest(instObj) ?? state.foundryEngineDigest ?? null;
-        const cpFoundryCandidateDigest = extractReceiptCandidateBundleDigest(instObj)
-          ?? (cpMainMutated ? (currentLiveMain?.active_candidate_digest ?? null) : (state.foundryCandidateDigest ?? state.active_candidate_digest ?? null));
-        const cpDomains = mergeReceiptDomains({
-          config,
-          priorDomains: state.domains,
-          inst: instObj,
-          isMainMutation: cpMainMutated,
-          primaryOntology: nonEmptyString(instObj?.alignment?.ontology ?? instObj?.ontology) ?? state.primaryOntology ?? null,
-          resolvedPrimaryPins: {
-            foundryVersion: typeof activeFoundry === 'string' && activeFoundry.trim()
-              ? activeFoundry.trim().split('+')[0]
-              : null,
-            ontologyRelease: cpOntologyRelease,
-            definitionDigest: cpDefinitionDigest,
-            implementationDigest: cpImplementationDigest,
-            engineCoreDigest: cpFoundryEngineDigest,
-            activeCandidateDigest: cpFoundryCandidateDigest,
-          },
-        });
         const checkpointState = {
           solution: activeSol,
           solutionVersion: activeVer,
           archiveDigest: activeDigest,
           plaintextSha256: activePlaintextSha256,
           ociImage: activeOci,
-          foundryVersion: activeFoundry,
-          foundryEngineDigest: cpFoundryEngineDigest,
-          ontologyRelease: cpOntologyRelease,
-          definitionDigest: cpDefinitionDigest,
-          implementationDigest: cpImplementationDigest,
-          foundryCandidateDigest: cpFoundryCandidateDigest,
-          domains: cpDomains,
-          projectionFingerprint: instObj?.projection ?? state.projectionFingerprint ?? null,
+          ...pins,
           overlayDigest: currentLiveOverlay?.digest ?? state.overlayDigest ?? null,
           overlayConfigDigest: currentLiveOverlay?.configDigest ?? state.overlayConfigDigest ?? null,
           configDigest: materializedConfigDigest,
@@ -5119,6 +5155,7 @@ export async function reconcileOnce(config) {
           ...(resolvedStepProv ? { evolve_provenance: resolvedStepProv } : {}),
         };
         mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord);
+        pins = readFoundryPins(config, pins, stepRecord, receipt.installation, resolvedStepCandidateDigest);
         if (mutatesMain) {
           liveMain = {
             solution: directive.solution ?? state.solution,
@@ -5162,7 +5199,6 @@ export async function reconcileOnce(config) {
       // and entity can advance. The main receipt remains the site's anchor.
       const finalInst = (liveMain ?? liveOverlay)?.receipt?.installation ?? {};
       const main = liveMain ?? state;
-      const preserveSolution = !liveMain;
       const reportedArchiveDigest = main.archiveDigest
         ?? (isHotSmallPackage ? (finalInst.digest ?? directive.archiveDigest) : null);
       const reportedPlaintextSha256 = main.plaintextSha256 ?? null;
@@ -5175,41 +5211,8 @@ export async function reconcileOnce(config) {
         ?? nonEmptyString(finalInst.overlayConfigDigest)
         ?? state.overlayConfigDigest ?? null;
       const mergedComponents = cloneJson(updatedComponents);
-      const postOntologyRelease = finalInst.release ?? state.ontologyRelease ?? null;
-      const postProjection = finalInst.projection ?? state.projectionFingerprint ?? null;
-      const postFoundryVersion = mergedComponents['mdn-foundry']?.version
-        ?? finalInst.foundry?.version
-        ?? state.foundryVersion
-        ?? null;
       const identity = rolloutIdentity(state, liveMain, liveOverlay);
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
-      const postFoundryEngineDigest = extractReceiptEngineCoreDigest(finalInst)
-        ?? state.foundryEngineDigest
-        ?? undefined;
-      const postDefinitionDigest = extractReceiptDefinitionDigest(finalInst)
-        ?? (preserveSolution ? state.definitionDigest : null);
-      const postImplementationDigest = extractReceiptImplementationDigest(finalInst)
-        ?? (preserveSolution ? state.implementationDigest : null);
-      const postFoundryCandidateDigest = extractReceiptCandidateBundleDigest(finalInst)
-        ?? identity.active_candidate_digest
-        ?? (preserveSolution ? (state.foundryCandidateDigest ?? state.active_candidate_digest ?? null) : null);
-      const postDomains = mergeReceiptDomains({
-        config,
-        priorDomains: state.domains,
-        inst: finalInst,
-        isMainMutation: !preserveSolution,
-        primaryOntology: nonEmptyString(finalInst?.alignment?.ontology ?? finalInst?.ontology) ?? state.primaryOntology ?? null,
-        resolvedPrimaryPins: {
-          foundryVersion: typeof postFoundryVersion === 'string' && postFoundryVersion.trim()
-            ? postFoundryVersion.trim().split('+')[0]
-            : null,
-          ontologyRelease: postOntologyRelease,
-          definitionDigest: postDefinitionDigest,
-          implementationDigest: postImplementationDigest,
-          engineCoreDigest: postFoundryEngineDigest ?? null,
-          activeCandidateDigest: postFoundryCandidateDigest,
-        },
-      });
 
       appliedState = {
         solution: main.solution,
@@ -5217,14 +5220,7 @@ export async function reconcileOnce(config) {
         archiveDigest: reportedArchiveDigest,
         plaintextSha256: reportedPlaintextSha256,
         ociImage: reportedOciImage,
-        foundryVersion: postFoundryVersion,
-        ...(postFoundryEngineDigest !== undefined ? { foundryEngineDigest: postFoundryEngineDigest } : {}),
-        ontologyRelease: postOntologyRelease,
-        definitionDigest: postDefinitionDigest,
-        implementationDigest: postImplementationDigest,
-        foundryCandidateDigest: postFoundryCandidateDigest,
-        domains: postDomains,
-        projectionFingerprint: postProjection,
+        ...pins,
         overlayDigest: reportedOverlayDigest,
         overlayConfigDigest: reportedOverlayConfigDigest,
         configDigest: materializedConfigDigest,
@@ -5257,13 +5253,7 @@ export async function reconcileOnce(config) {
         {
           ...state,
           archiveDigest: reportedArchiveDigest,
-          foundryVersion: postFoundryVersion,
-          ...(postFoundryEngineDigest !== undefined ? { foundryEngineDigest: postFoundryEngineDigest } : {}),
-          ontologyRelease: postOntologyRelease,
-          definitionDigest: postDefinitionDigest,
-          implementationDigest: postImplementationDigest,
-          foundryCandidateDigest: postFoundryCandidateDigest,
-          domains: postDomains,
+          ...pins,
           active_candidate_digest: identity.active_candidate_digest,
           lastVerifiedAt: effectiveLastVerifiedAt ?? null,
         },
@@ -5357,7 +5347,6 @@ export async function reconcileOnce(config) {
 
       let revertedStepsCount = 0;
       let unrevertedStepsCount = 0;
-      let mainStepReverted = false;
       let overlayStepReverted = false;
       let overlayRollbackReceipt = null;
       let foundryRecoveryStep = null;
@@ -5517,7 +5506,6 @@ export async function reconcileOnce(config) {
             revertedStepsCount += 1;
             addUnique(revertedProducts, step.product);
             if (step.mutatesMain) {
-              mainStepReverted = true;
               liveMainAfter = {
                 solution: state.solution,
                 version: step.priorVersion ?? state.solutionVersion,
@@ -5556,6 +5544,7 @@ export async function reconcileOnce(config) {
               delete postFailureComponents[step.product];
             }
             mergeComponentsFromReceipt(postFailureComponents, rbReceipt, step);
+            pins = readFoundryPins(config, pins, step, rbReceipt.installation, rbCandidateDigest);
             // Guarantee component archiveDigest matches verified rollback digest if component exists.
             if (isPlainObject(postFailureComponents[step.product])) {
               postFailureComponents[step.product].archiveDigest = priorDigest;
@@ -5613,13 +5602,11 @@ export async function reconcileOnce(config) {
       // Ensure revertedProducts and unrevertedProducts are strictly disjoint across multi-step plans.
       const disjointRevertedProducts = revertedProducts.filter(p => !unrevertedProducts.includes(p));
 
-      let lastAppliedMainStep = null;
       let lastAppliedOverlayStep = null;
       let hasAppliedStep = false;
       for (const step of touchedSteps) {
         if (step.applied) {
           hasAppliedStep = true;
-          if (step.mutatesMain) lastAppliedMainStep = step;
           if (step.mutatesOverlay) lastAppliedOverlayStep = step;
         }
       }
@@ -5627,7 +5614,6 @@ export async function reconcileOnce(config) {
       const activeComponents = (Object.keys(postFailureComponents).length > 0 || hadInitialComponentsMap)
         ? postFailureComponents
         : null;
-      const mainRemainsUpgraded = Boolean(lastAppliedMainStep && !mainStepReverted);
       const overlayRemainsUpgraded = Boolean(lastAppliedOverlayStep && !overlayStepReverted);
 
       const activeSolution = liveMainAfter?.solution ?? state.solution;
@@ -5668,60 +5654,17 @@ export async function reconcileOnce(config) {
 
       const readback = recoveryInstallation ?? (liveMainAfter ?? liveOverlayAfter)?.receipt?.installation;
       const activeInstallation = isPlainObject(readback) ? readback : {};
-      const activeOntologyRelease = extractReceiptOntologyRelease(activeInstallation) ?? state.ontologyRelease ?? null;
-      const activeProjectionFingerprint = activeInstallation?.projection ?? state.projectionFingerprint ?? null;
-      const activeFoundryVersion = activeComponents?.['mdn-foundry']?.version
-        ?? activeInstallation.foundry?.version
-        ?? state.foundryVersion
-        ?? null;
-      const activeFoundryEngineDigest = extractReceiptEngineCoreDigest(activeInstallation)
-        ?? state.foundryEngineDigest
-        ?? null;
-      const activeDefinitionDigest = mainRemainsUpgraded
-        ? extractReceiptDefinitionDigest(activeInstallation)
-        : (extractReceiptDefinitionDigest(activeInstallation) ?? state.definitionDigest ?? null);
-      const activeImplementationDigest = mainRemainsUpgraded
-        ? extractReceiptImplementationDigest(activeInstallation)
-        : (extractReceiptImplementationDigest(activeInstallation) ?? state.implementationDigest ?? null);
       const identity = rolloutIdentity(state, liveMainAfter, liveOverlayAfter);
-      const activeFoundryCandidateDigest = mainRemainsUpgraded || (mainStepReverted && activeArchiveDigest !== state.archiveDigest)
-        ? (extractReceiptCandidateBundleDigest(activeInstallation) ?? identity.active_candidate_digest ?? null)
-        : (extractReceiptCandidateBundleDigest(activeInstallation)
-          ?? identity.active_candidate_digest
-          ?? state.foundryCandidateDigest
-          ?? state.active_candidate_digest
-          ?? null);
-      const activeDomains = mergeReceiptDomains({
-        config,
-        priorDomains: state.domains,
-        inst: activeInstallation,
-        isMainMutation: Boolean(mainStepReverted || mainRemainsUpgraded || recoveryInstallation),
-        primaryOntology: nonEmptyString(activeInstallation?.alignment?.ontology ?? activeInstallation?.ontology) ?? state.primaryOntology ?? null,
-        resolvedPrimaryPins: {
-          foundryVersion: typeof activeFoundryVersion === 'string' && activeFoundryVersion.trim()
-            ? activeFoundryVersion.trim().split('+')[0]
-            : null,
-          ontologyRelease: activeOntologyRelease,
-          definitionDigest: activeDefinitionDigest,
-          implementationDigest: activeImplementationDigest,
-          engineCoreDigest: activeFoundryEngineDigest,
-          activeCandidateDigest: activeFoundryCandidateDigest,
-        },
-      });
+      if (recoveryInstallation) {
+        pins = readFoundryPins(config, pins, { mutatesMain: true }, recoveryInstallation, identity.active_candidate_digest);
+      }
       const activeAfterFailure = {
         solution: activeSolution,
         solutionVersion: activeSolutionVersion,
         archiveDigest: activeArchiveDigest,
         plaintextSha256: activePlaintextSha256,
         ociImage: activeOciImage,
-        foundryVersion: activeFoundryVersion,
-        foundryEngineDigest: activeFoundryEngineDigest,
-        ontologyRelease: activeOntologyRelease,
-        definitionDigest: activeDefinitionDigest,
-        implementationDigest: activeImplementationDigest,
-        foundryCandidateDigest: activeFoundryCandidateDigest,
-        domains: activeDomains,
-        projectionFingerprint: activeProjectionFingerprint,
+        ...pins,
         overlayDigest: activeOverlayDigest,
         overlayConfigDigest: activeOverlayConfigDigest,
         configDigest: materializedConfigDigest,
@@ -5743,13 +5686,7 @@ export async function reconcileOnce(config) {
           {
             ...state,
             archiveDigest: activeAfterFailure.archiveDigest,
-            foundryVersion: activeAfterFailure.foundryVersion,
-            foundryEngineDigest: activeAfterFailure.foundryEngineDigest,
-            ontologyRelease: activeAfterFailure.ontologyRelease,
-            definitionDigest: activeAfterFailure.definitionDigest,
-            implementationDigest: activeAfterFailure.implementationDigest,
-            foundryCandidateDigest: activeAfterFailure.foundryCandidateDigest,
-            domains: activeAfterFailure.domains,
+            ...pins,
             active_candidate_digest: activeAfterFailure.active_candidate_digest,
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
           },
@@ -6241,15 +6178,6 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       }
       if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed during recovery');
       const recoveredInst = isPlainObject(result.installation) ? result.installation : {};
-      const recFoundryVersion = nonEmptyString(recoveredInst.foundryVersion ?? recoveredInst.foundry?.version)
-        ?? old.foundryVersion
-        ?? null;
-      const recFoundryEngineDigest = extractReceiptEngineCoreDigest(recoveredInst)
-        ?? old.foundryEngineDigest
-        ?? undefined;
-      const recOntologyRelease = extractReceiptOntologyRelease(recoveredInst) ?? recoveredInst.release;
-      const recDefinitionDigest = extractReceiptDefinitionDigest(recoveredInst);
-      const recImplementationDigest = extractReceiptImplementationDigest(recoveredInst);
       const recActiveCandidateDigest = nonEmptyString(
         recoveredInst.active_candidate_digest ?? recoveredInst.activeCandidateDigest,
       ) ?? null;
@@ -6262,44 +6190,12 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       const recEvolveProvenance = isPlainObject(recoveredInst.evolve_provenance)
         ? cloneJson(recoveredInst.evolve_provenance)
         : null;
-      const recFoundryCandidateDigest = extractReceiptCandidateBundleDigest(recoveredInst)
-        ?? recActiveCandidateDigest
-        ?? null;
-      const recProjection = nonEmptyString(recoveredInst.projection ?? recoveredInst.projectionFingerprint)
-        ?? old.projectionFingerprint
-        ?? null;
-      const recDomains = mergeReceiptDomains({
-        config,
-        priorDomains: old.domains,
-        inst: recoveredInst,
-        isMainMutation: true,
-        primaryOntology: nonEmptyString(recoveredInst?.alignment?.ontology ?? recoveredInst?.ontology)
-          ?? old.primaryOntology
-          ?? null,
-        resolvedPrimaryPins: {
-          foundryVersion: typeof recFoundryVersion === 'string' && recFoundryVersion.trim()
-            ? recFoundryVersion.trim().split('+')[0]
-            : null,
-          ontologyRelease: recOntologyRelease,
-          definitionDigest: recDefinitionDigest,
-          implementationDigest: recImplementationDigest,
-          engineCoreDigest: recFoundryEngineDigest ?? null,
-          activeCandidateDigest: recFoundryCandidateDigest,
-        },
-      });
       const active = {
         ...old,
         solution: preparedRecoveryProduct,
         solutionVersion: releaseSignature.solutionVersion,
         archiveDigest: request.digest,
-        foundryVersion: recFoundryVersion,
-        ...(recFoundryEngineDigest !== undefined ? { foundryEngineDigest: recFoundryEngineDigest } : {}),
-        ontologyRelease: recOntologyRelease,
-        definitionDigest: recDefinitionDigest,
-        implementationDigest: recImplementationDigest,
-        foundryCandidateDigest: recFoundryCandidateDigest,
-        domains: recDomains,
-        projectionFingerprint: recProjection,
+        ...readFoundryPins(config, foundryPins(old), { mutatesMain: true }, recoveredInst, recActiveCandidateDigest),
         active_candidate_digest: recActiveCandidateDigest,
         active_proposal_id: recActiveProposalId,
         active_eval_run_id: recActiveEvalRunId,
