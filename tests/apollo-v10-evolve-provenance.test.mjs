@@ -1636,4 +1636,8 @@ test('Hub and Foundry convergence use the same product for every status field', 
   // The selected component supplies the identity even if the top-level fields disagree.
   const oldPack = { ...appStatus, active_product: 'Pack', actual: { ...app, components: { Pack: legacy } } };
   await check(oldPack, pack, pack.ontologyRelease, pack.archiveDigest, true);
+  const alias = { status, expectedCandidateDigest: pack.active_candidate_digest, expectedSolutionVersion: app.solutionVersion };
+  const expected = verifyCandidateDeliveryConvergence(alias);
+  assert.deepEqual(expected.reasons, ['release_version_mismatch']);
+  assert.deepEqual(await verifyFoundryCandidateConvergence(alias), expected);
 });
