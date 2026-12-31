@@ -2364,7 +2364,7 @@ test('an HTTPParserError without a code cannot start offline work', async t => {
   s.cache(apply(s.release()));
   const cause = Object.assign(new Error('invalid HTTP response'), { name: 'HTTPParserError' });
   t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed', { cause }); });
-  await assert.rejects(s.tick(), error => error.cause === cause);
+  await assert.rejects(reconcileOnce(s.config), error => error.cause === cause);
   assert.deepEqual(s.calls(), []);
 });
 
