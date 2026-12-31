@@ -190,8 +190,8 @@ function plan(engine, app) {
 }
 
 for (const online of [false, true]) {
-  for (const rollback of [false, true]) {
-    test(`mixed plan keeps Pack and Function readback beside App, online=${online} rollback=${rollback}`, async t => {
+  for (const [rollback, fallback] of [[false], [true], ...(online ? [[false, 'site'], [false, 'package'], [true, 'package']] : [])]) {
+    test(`mixed plan keeps Pack and Function readback beside App, online=${online} rollback=${rollback} config=${fallback ?? 'reported'}`, async t => {
       const s = await site(t);
       function hot(product, kind, version) {
         const step = s.release(product, 'online', version);
@@ -218,9 +218,9 @@ if (product === 'Fn' && rollback !== 'true') fs.copyFileSync(${JSON.stringify(s.
 const sha =`).replace('installation: { solution:', `installation: {
   ...(product === 'App' && { active_candidate_digest: 'a'.repeat(64) }),
   ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64),
-    overlayConfigDigest: (rollback === 'true' ? '1' : '2').repeat(64) }),
+    overlayConfigDigest: ${fallback === 'site' || (rollback && !!fallback)} ? undefined : (rollback === 'true' ? '1' : '2').repeat(64) }),
   ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64),
-    overlayConfigDigest: (rollback === 'true' ? '3' : '4').repeat(64) }),
+    overlayConfigDigest: ${!rollback && !!fallback} ? undefined : (rollback === 'true' ? '3' : '4').repeat(64) }),
   solution:`));
       const directive = { ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) };
       if (online) s.live(directive);
@@ -236,7 +236,8 @@ const sha =`).replace('installation: { solution:', `installation: {
       assert.equal(receipt.agentPackDigest, expected[1].archiveDigest);
       assert.equal(receipt.functionDigest, expected[2].archiveDigest);
       assert.equal(receipt.overlayDigest, rollback ? old[1].archiveDigest : steps[2].archiveDigest);
-      assert.equal(receipt.overlayConfigDigest, (rollback ? '1' : '4').repeat(64));
+      const config = fallback === 'site' ? '0' : fallback === 'package' ? (rollback ? '3' : '2') : (rollback ? '1' : '4');
+      assert.equal(receipt.overlayConfigDigest, config.repeat(64));
       const report = await s.reconnect();
       assert.equal(report.archiveDigest, receipt.digest);
       assert.equal(report.components.Pack.archiveDigest, receipt.agentPackDigest);
@@ -322,13 +323,14 @@ for (const [product, kind, field] of [
       const old = [s.release(), s.release(product), s.release('Observer')];
       const unrelated = { product: 'Separate', version: '3.0.0' };
       const oldEntry = { product, kind, version: '1.0.0' };
+      const retained = { product: 'Retained', version: '1.0.0' };
       const previous = {
         [field]: old[1].archiveDigest,
         ...(kind === 'agent-pack' && { packsDir: '/packs/before', packsConfigMap: 'before' }),
         appliedComponents: [unrelated, oldEntry],
       };
       s.installed(old[0].archiveDigest, {
-        ...previous, installation: previous,
+        ...previous, installation: previous, appliedComponents: [retained, oldEntry],
         components: Object.fromEntries(old.map(r => [r.product, {
           kind: r.product === product ? kind : r.kind, version: r.toVersion, archiveDigest: r.archiveDigest,
         }])),
@@ -362,7 +364,7 @@ console.log(JSON.stringify({ target, digest, installation }));
           if (kind !== 'overlay') assert.equal(fields[field], laterApp[field]);
           assert.equal(fields.packsDir, laterApp.packsDir);
           assert.equal(fields.packsConfigMap, laterApp.packsConfigMap);
-          assert.deepEqual(fields.appliedComponents, laterApp.appliedComponents ?? [unrelated]);
+          assert.deepEqual(fields.appliedComponents, [unrelated, retained, ...(order === 'App last' ? [oldEntry] : [])]);
         }
       }
       for (const actual of [result.postReport.actual, await s.reconnect()]) {
@@ -490,6 +492,11 @@ if (product === 'mdn-foundry') {
     else {
       const tick = await result;
       assert.equal(tick.action, failure ? 'rolled_back' : app ? 'applied_plan' : 'applied', tick.error);
+      if (name.endsWith('stale version alias')) {
+        const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+        assert.equal(verifyFleetReportSignature(tick.postReport, key), true);
+        assert.equal(tick.postReport.actual.foundryVersion, tick.postReport.actual.components['mdn-foundry'].version);
+      }
     }
     const rolledBack = failure && failure !== 'probe';
     const expected = pins(engine && !rolledBack ? '2.0.0' : '1.0.0', app && !rolledBack ? '2.0.0' : '1.0.0');
