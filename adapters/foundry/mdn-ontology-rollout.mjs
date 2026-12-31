@@ -1067,6 +1067,25 @@ export async function runFoundryOntologyRollout({
   }
 }
 
+// This image ships the adapters without the root convergence module.
+// Read an add-on's identity from its own component, including legacy reports.
+function hubStatusComponent(actual, product) {
+  const record = actual?.components?.[product];
+  const digest = value => typeof value === 'string' && SHA256_REGEX.test(value) ? value : null;
+  const id = value => typeof value === 'string' && value.trim() ? value.trim() : null;
+  const archiveDigest = digest(record?.archiveDigest ?? record?.digest);
+  if (!archiveDigest) return null;
+  const provenance = isPlainObject(record.evolve_provenance) ? record.evolve_provenance : null;
+  return {
+    ...record,
+    archiveDigest,
+    solutionVersion: record.version ?? record.solutionVersion ?? null,
+    active_candidate_digest: digest(record.active_candidate_digest) ?? digest(provenance?.candidate_digest) ?? record.active_candidate_digest,
+    active_proposal_id: id(record.active_proposal_id) ?? id(provenance?.proposal_id) ?? record.active_proposal_id,
+    active_eval_run_id: id(record.active_eval_run_id) ?? id(provenance?.eval_run_id) ?? record.active_eval_run_id,
+  };
+}
+
 /**
  * Verifies live candidate delivery convergence against either:
  * 1. A supplied Hub installation status / Spoke report / Foundry rollout receipt object, OR
@@ -1154,15 +1173,19 @@ export async function verifyCandidateDeliveryConvergence({
       blockedReason = inst.blockedReason ?? null;
     } else if (Object.prototype.hasOwnProperty.call(providedSource, 'drift') || Object.prototype.hasOwnProperty.call(providedSource, 'desired')) {
       isHubStatus = true;
-      actual = isPlainObject(providedSource.actual) ? providedSource.actual : null;
+      const product = providedSource.active_product;
+      const component = product && product !== providedSource.actual?.solution;
+      actual = component ? hubStatusComponent(providedSource.actual, product)
+        : (isPlainObject(providedSource.actual) ? providedSource.actual : null);
+      const active = component ? null : providedSource;
       drift = providedSource.drift ?? null;
       paused = Boolean(providedSource.paused);
       healthStatus = providedSource.healthStatus ?? 'unknown';
       lastVerifiedAt = providedSource.lastVerifiedAt ?? providedSource.lastSuccessfulProbeAt ?? null;
       blockedReason = providedSource.blockedReason ?? null;
-      activeCandidateDigest = providedSource.active_candidate_digest ?? actual?.active_candidate_digest ?? actual?.evolve_provenance?.candidate_digest ?? null;
-      activeProposalId = providedSource.active_proposal_id ?? actual?.active_proposal_id ?? actual?.evolve_provenance?.proposal_id ?? null;
-      activeEvalRunId = providedSource.active_eval_run_id ?? actual?.active_eval_run_id ?? actual?.evolve_provenance?.eval_run_id ?? null;
+      activeCandidateDigest = active?.active_candidate_digest ?? actual?.active_candidate_digest ?? actual?.evolve_provenance?.candidate_digest ?? null;
+      activeProposalId = active?.active_proposal_id ?? actual?.active_proposal_id ?? actual?.evolve_provenance?.proposal_id ?? null;
+      activeEvalRunId = active?.active_eval_run_id ?? actual?.active_eval_run_id ?? actual?.evolve_provenance?.eval_run_id ?? null;
       releaseVersion = actual?.solutionVersion ?? null;
       ontologyRelease = actual?.ontologyRelease ?? null;
       archiveDigest = actual?.archiveDigest ?? null;
