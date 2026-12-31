@@ -199,7 +199,7 @@ fs.renameSync = (from, to) => {
   }
   if (point === 'returned ' + stage) stop();
   renameSync(from, to);
-  if (point === 'saved ' + stage) stop();
+  if (point === 'saved ' + stage || (point === 'first App receipt' && receipt.digest === digest)) stop();
 };`);
     await assert.rejects(runOnce(s, { preload, extra }), err => err.signal === 'SIGKILL');
   };
@@ -364,3 +364,81 @@ test('a restart can undo Engine when the recalled App archive is no longer avail
   assert.equal(s.reports.at(-1).blockedReason, null);
   assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, decision);
 });
+
+for (const point of ['before App', 'returned App']) {
+  for (const mode of ['unknown digest', 'failed verify']) {
+    test(`uncertain second step after ${point} holds the whole plan on ${mode}`, async t => {
+      const { s, app, engine, cut, live } = await interruptedPlan(t);
+      const extra = { rollbackOnFailure: true };
+      await cut(point, extra);
+      const actual = read(live);
+      const calls = s.calls();
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      const replacement = mode === 'failed verify' ? 'process.exit(2);' : "actual.archiveDigest = 'f'.repeat(64);";
+      writeFileSync(s.config.adapter, adapter.replace('const actual = current[product];', 'const actual = current[product]; ' + replacement));
+      await onceInNewProcess({ ...s.config, ...extra });
+      assert.deepEqual(s.calls(), calls);
+      assert.deepEqual(read(live), actual);
+      const held = s.receipt();
+      assert.equal(held.components.Engine.archiveDigest, engine.archiveDigest);
+      assert.equal(held.failedTargetDigest, app.archiveDigest);
+      assert.match(held.blockedReason, /readback.*App/);
+      assert.equal(held.health.status, 'unhealthy');
+      assert.equal(held.health.checks.rollback.fullRollback, false);
+      assert.deepEqual(held.health.checks.rollback.revertedProducts, []);
+      s.live({ action: 'noop' });
+      await onceInNewProcess({ ...s.config, ...extra });
+      assert.deepEqual(s.calls(), calls);
+      assert.match(s.reports[0].blockedReason, /readback.*App/);
+    });
+  }
+}
+
+test('the first App receipt preserves a Foundry recovery hold across restart', async t => {
+  const { s, app, engine, cut } = await interruptedPlan(t);
+  const diagnostic = { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR', failedStage: 'prepare_solution_upgrade' };
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('console.log(JSON.stringify({ target, digest, installation:', `
+if (product === 'App') {
+  console.log(JSON.stringify({ protocol: 'mdn-company-rollout-v1', target, digest,
+    status: 'recovery_blocked', reason: 'FOUNDRY_ROLLBACK_CONFLICT',
+    diagnostics: { apply: ${JSON.stringify(diagnostic)} }, installation: { release: digest } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ target, digest, installation:`));
+  await cut('first App receipt', { rollbackOnFailure: true });
+  const before = s.receipt();
+  s.live({ action: 'noop' });
+  const next = await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
+  assert.equal(next.action, 'blocked');
+  for (const record of [before, s.receipt(), s.reports[0]]) {
+    assert.match(record.blockedReason, /^foundry_recovery_hold: FOUNDRY_ROLLBACK_CONFLICT/);
+    assert.equal(record.health.status, 'unhealthy');
+    assert.deepEqual(record.health.checks.foundryDiagnostics.apply, diagnostic);
+    assert.equal(record.rolloutProgress, undefined);
+  }
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
+});
+
+for (const online of [true, false]) {
+  test(`a recall rollback stops a saved App-first plan before Engine, online=${online}`, async t => {
+    const { s, old, engine, app, directive, cut, live } = await interruptedPlan(t);
+    const original = read(live);
+    s.cache({ ...directive, steps: [{ ...app, order: 1 }, { ...engine, order: 2 }] });
+    const extra = { rollbackOnFailure: true };
+    await cut('first App receipt', extra);
+    const rollback = { ...apply(old), action: 'rollback', reversible: true, recalledDigest: app.archiveDigest, reason: 'release_recalled' };
+    if (online) s.live(rollback);
+    else s.cache(rollback);
+    await onceInNewProcess({ ...s.config, ...extra });
+    assert.deepEqual(s.calls().map(c => c.digest), [app.archiveDigest, old.archiveDigest]);
+    assert.equal(s.calls().at(-1).rollback, 'true');
+    assert.equal(read(live).App.archiveDigest, original.App.archiveDigest);
+    assert.deepEqual(read(live).Engine, original.Engine);
+    assert.equal(s.receipt().rolloutProgress, undefined);
+    assert.equal(s.receipt().blockedReason, null);
+    if (online) assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, {
+      action: 'recalled', archiveDigest: app.archiveDigest, reason: rollback.reason,
+    });
+  });
+}
