@@ -941,6 +941,43 @@ test('a recall on the post-config report replaces the earlier cache', async t =>
   assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
 });
 
+for (const asPlan of [false, true]) {
+  test(`a direct rollout after a lifted recall releases its digest without a noop, plan=${asPlan}`, async t => {
+    const s = await site(t);
+    const step = { ...s.release(), entityId: 'copy-b' };
+    s.installed(step.archiveDigest, {
+      entities: { 'copy-a': { product: 'App', kind: 'solution', archiveDigest: step.archiveDigest } },
+    });
+    s.live(recall(step.archiveDigest), recall(step.archiveDigest));
+    assert.equal((await s.tick()).action, 'recalled');
+    assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
+    const main = s.release('App', 'online', '2.0.0');
+    s.live(asPlan ? plan(step, main) : apply(step));
+    const result = await s.tick();
+    assert.equal(result.action, asPlan ? 'applied_plan' : 'applied');
+    assert.deepEqual(s.calls().map(call => call.digest), asPlan ? [step.archiveDigest, main.archiveDigest] : [step.archiveDigest]);
+    for (const doc of [s.receipt(), result.postReport]) {
+      assert.equal(doc.health.status, 'healthy');
+      assert.equal(doc.health.checks?.recalled, undefined);
+      assert.ok(!doc.blockedReason);
+    }
+  });
+}
+
+for (const installed of [true, false]) {
+  test(`an offline settings-only sibling leaves the component fallback intact, installed=${installed}`, async t => {
+    const s = await site(t);
+    const step = { ...s.release('Worker'), entityId: 'worker-a' };
+    s.installed(oldDigest, {
+      components: installed ? { Worker: { version: step.toVersion, kind: step.kind, archiveDigest: step.archiveDigest } } : {},
+      entities: { 'worker-b': { product: 'Worker', kind: step.kind, configDigest: 'b'.repeat(64) } },
+    });
+    s.cache({ ...apply(step), solution: 'App' });
+    assert.equal((await s.tick()).action, installed ? 'offline_noop' : 'offline_applied');
+    assert.equal(s.calls().length, installed ? 0 : 1);
+  });
+}
+
 test('a same-digest noop following a lifted recall removes stale quarantine without authorizing the old apply', async t => {
   const s = await site(t);
   const step = s.release();
