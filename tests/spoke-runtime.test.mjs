@@ -346,3 +346,32 @@ test('the launcher rejects empty switch arguments and missing paths before a reg
   assert.match(result.stderr, /ENOENT/);
   assert.doesNotMatch(result.stderr, /requires its own --once/);
 });
+
+test('malformed lists cannot silently discard a publisher revocation, suppression or health check', t => {
+  const { config, pem } = fixture(t);
+  for (const [settings, expected] of [
+    [{ publisherPublicKeys: false }, /publisher keyring/i],
+    [{ publisherPublicKeys: { keys: { active: pem }, revokedKeyIds: 'active' } }, /publisher keyring/i],
+    [{ suppressionWindows: {} }, /suppressionWindows/],
+    [{ healthProbes: { http: {} } }, /healthProbes\.http/],
+    [{ probes: [] }, /healthProbes/],
+  ]) {
+    const invalid = fixture(t, settings);
+    assert.throws(() => loadSpokeRuntimeConfig({ config: invalid.config }, {}), expected);
+  }
+  assert.throws(() => loadSpokeRuntimeConfig({ config }, { APOLLO_SUPPRESSION_WINDOWS: '{}' }), /APOLLO_SUPPRESSION_WINDOWS/);
+  assert.throws(() => loadSpokeRuntimeConfig({ config }, { APOLLO_HEALTH_PROBES: '{"commands":{}}' }), /APOLLO_HEALTH_PROBES/);
+});
+
+test('nested probe timers use the same bounded parsing and identify the offending field', t => {
+  const { config } = fixture(t);
+  const warnings = [];
+  t.mock.method(console, 'warn', warning => warnings.push(warning));
+  const runtime = loadSpokeRuntimeConfig({ config }, {
+    APOLLO_HEALTH_PROBES: JSON.stringify({ http: [{ url: 'http://127.0.0.1:1', timeoutMs: 'private-example' }] }),
+  });
+  assert.equal(runtime.healthProbes.http[0].timeoutMs, 5000);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /APOLLO_HEALTH_PROBES\.http\[0\]\.timeoutMs/);
+  assert.doesNotMatch(warnings[0], /private-example/);
+});
