@@ -464,3 +464,66 @@ test('offline opt-out keeps an explicit cache current for later recovery', async
   assert.equal((await reconcileOnce({ ...options, offlineReconcile: true })).action, 'offline_config_applied');
   assert.equal(current(), 5);
 });
+
+test('both empty publisher key maps stop startup in the file and environment', t => {
+  const plain = fixture(t);
+  for (const publisherPublicKeys of [{}, { keys: {} }]) {
+    const { config } = fixture(t, { publisherPublicKeys });
+    assert.throws(() => loadSpokeRuntimeConfig({ config }, {}), /empty publisher keyring/i);
+    assert.throws(() => loadSpokeRuntimeConfig({ config: plain.config }, {
+      APOLLO_PUBLISHER_PUBLIC_KEYS: JSON.stringify(publisherPublicKeys),
+    }), /empty publisher keyring/i);
+  }
+});
+
+test('the image daemon setting respects an explicit false in a migrated file', t => {
+  const { config } = fixture(t, { daemon: false });
+  const env = { APOLLO_DAEMON: 'true' };
+  assert.equal(loadSpokeRuntimeConfig({ config }, env).daemon, false);
+  assert.equal(loadSpokeRuntimeConfig({ config, daemon: true }, env).daemon, true);
+});
+
+test('the Node image includes the Spoke window and product validators', () => {
+  const image = readFileSync(new URL('../deploy/Dockerfile.spoke', import.meta.url), 'utf8');
+  const files = image.split('\n').filter(line => line.startsWith('COPY ')).flatMap(line => line.split(/\s+/));
+  for (const module of ['governance.mjs', 'fleet-store.mjs', 'solver.mjs']) {
+    assert.ok(files.includes(module), `Missing ${module} in Spoke image`);
+  }
+});
+
+test('two signed launcher polls retain the previous receipt pipelines and installation state', async t => {
+  const received = [];
+  const port = await listen(t, createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received.push(JSON.parse(body));
+    res.end(JSON.stringify({ directive: { action: 'noop', reason: 'in_sync' } }));
+  }));
+  const { dir, config, pem } = fixture(t, { hubUrl: `http://127.0.0.1:${port}` });
+  const receipt = join(dir, 'receipt.json');
+  const pipelineDigests = { indexing: 'a'.repeat(64) };
+  const installation = {
+    configDigest: 'b'.repeat(64), secretDigests: { token: 'c'.repeat(64) },
+    entities: { worker: { product: 'Worker', version: '1.0.0', archiveDigest: 'd'.repeat(64) } },
+  };
+  const prior = { solution: 'App', solutionVersion: '1.0.0', digest: 'e'.repeat(64), pipelineDigests, installation };
+  writeFileSync(receipt, JSON.stringify(prior), { mode: 0o600 });
+  const tick = () => promisify(execFile)(launcher, ['--config', config, '--once'], {
+    env: { PATH: process.env.PATH, APOLLO_RECEIPT_FILE: receipt }, timeout: 5000,
+  });
+  await tick();
+  await tick();
+  const newer = {
+    configDigest: 'f'.repeat(64), secretDigests: { next: '1'.repeat(64) },
+    entities: { second: { product: 'Other', version: '2.0.0' } },
+  };
+  writeFileSync(receipt, JSON.stringify({ ...prior, ...newer }));
+  await tick();
+  assert.equal(received.length, 3);
+  for (const [i, report] of received.entries()) {
+    assert.equal(verifyFleetReportSignature(report, pem), true);
+    for (const [key, value] of Object.entries({ pipelineDigests, ...(i === 2 ? newer : installation) })) {
+      assert.deepEqual(report.actual[key], value, `poll ${i + 1}: ${key}`);
+    }
+  }
+});
