@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -18,9 +19,7 @@ import test from 'node:test';
 
 import { isAllowedCompanyRuntimeFilePath } from '../adapters/foundry/mdn-company-rollout.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
-import { FleetRegistry } from '../fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
-import { PgFleetRegistry } from '../pg-fleet.mjs';
 import {
   preparedRecoveryHold,
   preparedUnlockFence,
@@ -30,7 +29,7 @@ import {
 import {
   assertProductionSpokeConfigReady,
   buildFoundrySpokeConfig,
-} from '../scripts/cutover-local-hub-to-pg.mjs';
+} from '../scripts/foundry-site-config.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import {
   recoverPreparedOnce,
@@ -535,7 +534,7 @@ test('[P0-1] Hub + Spoke E2E under STALE_DATA degraded health: permits apply_con
   });
 
   hub = createApolloHubServer({
-    dbPath: join(workDir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: opToken,
     requireSignature: true,
@@ -836,26 +835,23 @@ console.log(JSON.stringify({ target, digest, status: 'ok' }));
   assert.doesNotMatch(stAfterRollback.blockedReason, /^rollback_probe_failed:/);
 });
 
-async function runSteadyStateAuditSuite(reg, isAsync) {
-  const call = (val) => (isAsync ? val : Promise.resolve(val));
+async function runSteadyStateAuditSuite(reg) {
   const sk = makeEd25519();
   const d1 = sha('audit-dedup-v1');
   const d2 = sha('audit-dedup-v2');
 
-  await call(reg.registerRelease({ archiveDigest: d1, solution: 'workshop', solutionVersion: '1.0.0', channel: 'release' }));
-  await call(reg.registerRelease({ archiveDigest: d2, solution: 'workshop', solutionVersion: '2.0.0', channel: 'release' }));
-  await call(
-    reg.registerInstallation({
-      installationId: 'inst-audit-1',
-      customer: 'mdn',
-      stage: 'production',
-      channel: 'release',
-      desiredSolution: 'workshop',
-      desiredSolutionVersion: '1.0.0',
-      desiredArchiveDigest: d1,
-      publicKeyPem: sk.pub,
-    }),
-  );
+  await reg.registerRelease({ archiveDigest: d1, solution: 'workshop', solutionVersion: '1.0.0', channel: 'release' });
+  await reg.registerRelease({ archiveDigest: d2, solution: 'workshop', solutionVersion: '2.0.0', channel: 'release' });
+  await reg.registerInstallation({
+    installationId: 'inst-audit-1',
+    customer: 'mdn',
+    stage: 'production',
+    channel: 'release',
+    desiredSolution: 'workshop',
+    desiredSolutionVersion: '1.0.0',
+    desiredArchiveDigest: d1,
+    publicKeyPem: sk.pub,
+  });
 
   let tMs = Date.parse('2026-12-30T00:00:00.000Z');
   const ingest = async (overrides = {}) => {
@@ -878,7 +874,7 @@ async function runSteadyStateAuditSuite(reg, isAsync) {
           : ((overrides.healthStatus ?? 'healthy') === 'healthy' ? new Date(tMs).toISOString() : null),
       privateKeyPem: sk.priv,
     });
-    return call(reg.ingestReport(rep, { requireSignature: true, nowMs: tMs }));
+    return reg.ingestReport(rep, { requireSignature: true, nowMs: tMs });
   };
 
   // 1. Initial healthy report -> audited immediately
@@ -1002,7 +998,7 @@ async function runSteadyStateAuditSuite(reg, isAsync) {
   );
 
   // Operator calls resume() -> Spoke retries at _resumeGeneration: 1 and fails with IDENTICAL blockedReason -> MUST audit!
-  await call(reg.resume('inst-audit-1', { actor: 'operator' }));
+  await reg.resume('inst-audit-1', { actor: 'operator' });
   tMs += 30_000;
   const rFailGen1 = await ingest({
     healthStatus: 'degraded',
@@ -1014,7 +1010,7 @@ async function runSteadyStateAuditSuite(reg, isAsync) {
   assert.equal(rFailGen1.auditRecorded, true);
 
   // 14. preparedRecovery / preparedUnlock / preparedUnlockAuditClosed transitions MUST emit report_ingested immediately!
-  await call(reg.resume('inst-audit-1', { actor: 'operator' }));
+  await reg.resume('inst-audit-1', { actor: 'operator' });
   tMs += 30_000;
   const rPrepRec = await ingest({
     healthStatus: 'unhealthy',
@@ -1054,7 +1050,7 @@ async function runSteadyStateAuditSuite(reg, isAsync) {
   });
   assert.equal(rPrepClosed.auditRecorded, true);
 
-  const events = await call(reg.listEvents({ installationId: 'inst-audit-1', limit: 100 }));
+  const events = await reg.listEvents({ installationId: 'inst-audit-1', limit: 100 });
   const reportEvents = events.filter((e) => e.kind === 'report_ingested');
   assert.equal(reportEvents.length, 15);
   const checkpointEvents = reportEvents.filter((e) => e.detail?.checkpoint === true);
@@ -1092,50 +1088,14 @@ async function runSteadyStateAuditSuite(reg, isAsync) {
   assert.deepEqual(await reg.pruneReports(expire), { deleted: 0 });
   assert.equal((await reg.statusOne(installationId)).lastHeartbeatAt, before.lastHeartbeatAt);
 
-  const chain = await call(reg.verifyAuditChain({ full: true }));
+  const chain = await reg.verifyAuditChain({ full: true });
   assert.equal(chain.valid, true);
 }
 
-test('[P1-3] SQLite FleetRegistry isSteadyStateUnchanged suppresses steady degraded/unhealthy/blocked heartbeats and audits all transitions + 1h checkpoints', async (t) => {
-  const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p13-sqlite-')));
-  const reg = new FleetRegistry(join(workDir, 'fleet.sqlite'), {
-    heartbeatAuditCheckpointMs: 3_600_000,
-  });
-  t.after(() => {
-    reg.close();
-    rmSync(workDir, { recursive: true, force: true });
-  });
-  await runSteadyStateAuditSuite(reg, false);
+test('[P1-3] PostgreSQL suppresses steady degraded/unhealthy/blocked heartbeats and audits all transitions + 1h checkpoints', async t => {
+  const reg = await testRegistry(t, { heartbeatAuditCheckpointMs: 3_600_000 });
+  await runSteadyStateAuditSuite(reg);
 });
-
-// This test creates and drops a schema. Only use a deliberately configured test database.
-const testPgUrl = process.env.APOLLO_TEST_DATABASE_URL || process.env.APOLLO_TEST_PG_URL;
-
-test(
-  '[P1-3] PostgreSQL 17 PgFleetRegistry isSteadyStateUnchanged suppresses steady degraded/unhealthy/blocked heartbeats and audits all transitions + 1h checkpoints',
-  { skip: !testPgUrl ? 'PostgreSQL 17 test URL not configured' : false },
-  async () => {
-    const schema = `apollo_test_w1_${process.pid}`;
-    const pgMod = await import('pg');
-    const Pool = pgMod.Pool ?? pgMod.default?.Pool;
-    const adminPool = new Pool({ connectionString: testPgUrl, max: 1 });
-    const reg = new PgFleetRegistry(testPgUrl, {
-      schema,
-      heartbeatAuditCheckpointMs: 3_600_000,
-    });
-    try {
-      await reg.initialize();
-      await runSteadyStateAuditSuite(reg, true);
-    } finally {
-      await reg.close().catch(() => {});
-      try {
-        await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-      } finally {
-        await adminPool.end();
-      }
-    }
-  },
-);
 
 test('[P0-1 / P0-5] Company runtime file path validator permits runtime/lib/*.mjs, runtime/sync/*.swift, and comm-intake-archive.required.json alongside runtime/sync/*.mjs', () => {
   assert.equal(isAllowedCompanyRuntimeFilePath('runtime/lib/atomic-store.mjs'), true);
@@ -1387,7 +1347,7 @@ test('[P1 Review Regressions] preferReceiptBindings handles live startup without
   // --- Regression 1B: Post-engine-promotion (spoke-receipt.json has domains.{MDNCompany: V1, PersonalLife: V1},
   //     spoke-config.json still has older static V0 pins!), followed by REAL mdn-company-rollout.mjs upgrade (online, rollback, & offline)! ---
   hub = createApolloHubServer({
-    dbPath: join(workDir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: opToken,
     requireSignature: true,
@@ -1667,7 +1627,7 @@ test('[Item 3B] preparedRecovery / preparedUnlock refuses degraded probes (null 
   mkdirSync(artifactDir, { recursive: true });
 
   hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     requireSignature: true,
     operatorToken: adminToken,
@@ -1979,7 +1939,7 @@ test('[Item 4 & 5] recoverPreparedOnce refreshes MDNCompany receipt pins while p
   mkdirSync(artifactDir, { recursive: true });
 
   hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     requireSignature: true,
     operatorToken: adminToken,

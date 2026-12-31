@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -467,7 +468,7 @@ test('signed Spokes preserve a reported Foundry recovery conflict and the Hub ho
   const publisher = keyPair();
   const operator = 'synthetic-hold-test-operator';
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'), artifactDir: join(dir, 'artifacts'), requireSignature: true,
+    ...testDatabase(t), artifactDir: join(dir, 'artifacts'), requireSignature: true,
     operatorToken: operator, publisherPublicKeys: { test: publisher.publicKey },
   });
   const { port } = await hub.start(0, '127.0.0.1');

@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -32,7 +33,6 @@ import {
   validateEvolveProvenance,
   verifyCandidateDeliveryConvergence,
 } from '../evolve-provenance.mjs';
-import { FleetRegistry } from '../fleet.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
@@ -236,7 +236,7 @@ test('Item #91 (1): evolve_provenance strict validation, Ed25519 signature bindi
 // =============================================================================
 test('Item #91 (2): Hub publish rejects tampered/mismatched candidate_digest (400/409), wave expected_candidate_digest fails closed (409), and wrapped/behavior_config_only/OCI releases work', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-evolve-hub-')));
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
 
@@ -245,7 +245,7 @@ test('Item #91 (2): Hub publish rejects tampered/mismatched candidate_digest (40
   const operatorToken = 'op-secret-token-evolve-91';
 
   const hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken,
     publisherPublicKeys: { 'pub-1': pubKey.pub },
@@ -628,11 +628,11 @@ test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (Node & Rust) + F
   const foundryUrl = `http://127.0.0.1:${foundryPort}`;
 
   // Start Hub
-  const dbPath = join(dir, 'hub.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken,
     publisherPublicKeys: { 'pub-e2e': pubKey.pub },
@@ -1233,10 +1233,8 @@ console.log(JSON.stringify({
   );
 
   // 4c. Airgap bundle export & offline apply preserves evolve_provenance into signed fleet report!
-  const airgapDb = join(dir, 'airgap.sqlite');
-  const reg = new FleetRegistry(airgapDb, { publisherPublicKeys: { 'pub-tamper': pubKey.pub }, requireSignature: true });
-  t.after(() => reg.close());
-  reg.registerInstallation({
+  const reg = await testRegistry(t, { publisherPublicKeys: { 'pub-tamper': pubKey.pub }, requireSignature: true });
+  await reg.registerInstallation({
     installationId: 'airgap-1',
     customer: 'acme',
     stage: 'production',
@@ -1246,7 +1244,7 @@ console.log(JSON.stringify({
     desiredArchiveDigest: tarSha,
     publicKeyPem: spokeKey.pub,
   });
-  reg.registerRelease({ signatureEnvelope: sigV3 });
+  await reg.registerRelease({ signatureEnvelope: sigV3 });
 
   const bundleDir = join(dir, 'airgap-bundle');
   const exported = await exportAirgapBundle({
@@ -1304,11 +1302,8 @@ console.log(JSON.stringify({
 // =============================================================================
 // 5. PostgreSQL Parity, Migration Script, & Release Pack Static Contracts
 // =============================================================================
-test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_candidate_digest + active_* readback, migrate-sqlite-to-pg, and pack-release', async () => {
+test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_candidate_digest + active_* readback, and pack-release', async () => {
   // Static checks on migration & commercial pack scripts
-  const migrateScript = readFileSync(join(repoRoot, 'scripts/migrate-sqlite-to-pg.mjs'), 'utf8');
-  assert.match(migrateScript, /'evolve_provenance_json'/);
-  assert.match(migrateScript, /'expected_candidate_digest'/);
   const packScript = readFileSync(join(repoRoot, 'scripts/pack-release.mjs'), 'utf8');
   assert.match(packScript, /'evolve-provenance\.mjs'/);
 

@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -573,7 +574,7 @@ test('v0.8 Real MDN-Agents cross-repo E2E: pack-apollo-release.mjs -> Hub -> Spo
   const artifactDir = join(dir, 'hub-artifacts');
   mkdirSync(artifactDir, { recursive: true });
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: { 'mdn-agents-ci-2026': publisher.pub },

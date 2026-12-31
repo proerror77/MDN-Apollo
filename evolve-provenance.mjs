@@ -3,7 +3,7 @@
 // Zero third-party dependencies.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync } from 'node:fs';
 
 export const EVOLVE_DELIVERY_MODES = new Set(['artifact_backed', 'behavior_config_only']);
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -360,28 +360,6 @@ function inspectTarArchiveManifestSync(archivePath) {
     throw makeError(`Invalid JSON in release manifest "${matchedEntry}"`, 400, 'invalid_archive');
   }
   return extractManifestCandidateAttestation(parsed, matchedCanonicalName);
-}
-
-/**
- * Synchronous variant of `inspectReleaseArchiveProvenance` for SQLite FleetRegistry / CLI callers.
- */
-export function inspectReleaseArchiveProvenanceSync(archivePath, expectedArchiveDigest = null) {
-  if (!archivePath || !existsSync(archivePath)) return null;
-  const st = lstatSync(archivePath);
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw makeError(`Refusing non-regular file for archive inspection: ${archivePath}`, 400, 'invalid_archive');
-  }
-  if (expectedArchiveDigest) {
-    const actualSha = createHash('sha256').update(readFileSync(archivePath)).digest('hex');
-    if (actualSha !== expectedArchiveDigest) {
-      throw makeError(
-        `Staged archive SHA-256 integrity failure: expected ${expectedArchiveDigest}, got ${actualSha}`,
-        409,
-        'archive_digest_mismatch',
-      );
-    }
-  }
-  return inspectTarArchiveManifestSync(archivePath);
 }
 
 /**

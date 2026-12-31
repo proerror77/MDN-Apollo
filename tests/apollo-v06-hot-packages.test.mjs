@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
@@ -18,7 +19,7 @@ test('Apollo v0.6.0: Zero-downtime Overlay & WASM Function small-package hot-app
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   const cacheDir = join(dir, 'cache');
   mkdirSync(artifactDir, { recursive: true });
@@ -45,7 +46,7 @@ test('Apollo v0.6.0: Zero-downtime Overlay & WASM Function small-package hot-app
   const nowFn = () => new Date(fakeNowMs);
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: pubPub,

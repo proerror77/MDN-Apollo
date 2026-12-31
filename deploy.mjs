@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Run on the trusted release controller. Adapter paths and target names are operator-owned.
-// Supports optional Hub Fleet Registry gate enforcement (SQLite `fleet.database` or PostgreSQL `databaseUrl` / `APOLLO_DATABASE_URL`):
+// Supports optional Hub Fleet Registry gate enforcement (PostgreSQL `databaseUrl` / `APOLLO_DATABASE_URL`):
 // pause, recall, channel, and compatibility checks.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { basename, isAbsolute } from 'node:path';
 import { enrollTargets, ensureBindingTable, requireBinding } from './infrastructure/bindings.mjs';
 import { probeResource, validateTargets } from './infrastructure/providers.mjs';
-import { FleetRegistry } from './fleet.mjs';
+import { CONTROLLER_UPGRADE_HELP, rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 
 const [command, configFile, ...args] = process.argv.slice(2);
@@ -18,6 +18,7 @@ if (!configFile) throw Error('Usage: deploy.mjs register|attest|plan|apply|verif
 process.umask(0o077);
 const configBytes = await readFile(configFile);
 const config = JSON.parse(configBytes);
+rejectLegacyFleetSettings({ 'fleet.database': config.fleet?.database });
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const configHash = hash(configBytes);
 const allStages = ['dev', 'staging', 'production'];
@@ -45,21 +46,12 @@ if (config.fleet !== undefined && config.fleet !== null) {
   if (typeof config.fleet !== 'object' || Array.isArray(config.fleet)) {
     throw Error('Invalid fleet controller configuration');
   }
-  const hasPg = typeof fleetDatabaseUrl === 'string' && pgUrlRegex.test(fleetDatabaseUrl);
-  const hasSqlite = typeof config.fleet.database === 'string' && isAbsolute(config.fleet.database);
-  if (!hasPg && !hasSqlite) {
-    throw Error('Invalid fleet controller configuration');
-  }
-} else if (config.databaseUrl !== undefined && config.databaseUrl !== null) {
-  if (typeof config.databaseUrl !== 'string' || !pgUrlRegex.test(config.databaseUrl)) {
-    throw Error('Invalid fleet databaseUrl configuration');
-  }
+  if (!fleetDatabaseUrl) throw Error('Fleet gate requires databaseUrl or APOLLO_DATABASE_URL');
 }
-
-const fleetConfigured = Boolean(
-  (config.fleet && (config.fleet.database || fleetDatabaseUrl)) ||
-  fleetDatabaseUrl,
-);
+if (fleetDatabaseUrl !== null && (typeof fleetDatabaseUrl !== 'string' || !pgUrlRegex.test(fleetDatabaseUrl))) {
+  throw Error('Invalid fleet databaseUrl configuration');
+}
+const fleetConfigured = Boolean(fleetDatabaseUrl);
 
 const readOnly = command === 'attest';
 const db = new DatabaseSync(config.database, { readOnly });
@@ -96,12 +88,14 @@ function fleetInstallationForStage(stage) {
   return config.fleet?.installations?.[stage] ?? config.installations?.[stage] ?? null;
 }
 async function openFleetRegistry() {
-  if (fleetDatabaseUrl) {
-    const pgReg = new PgFleetRegistry(fleetDatabaseUrl, { schema: fleetPgSchema });
-    await pgReg.initialize();
-    return pgReg;
+  const registry = new PgFleetRegistry(fleetDatabaseUrl, { schema: fleetPgSchema });
+  try {
+    await registry.initialize();
+    return registry;
+  } catch (error) {
+    await registry.close();
+    throw error;
   }
-  return new FleetRegistry(config.fleet.database);
 }
 async function checkFleetGate(stage, digest) {
   if (!fleetConfigured) return;
@@ -150,9 +144,16 @@ function probe(target) {
   checkBinding(target);
   return cloudObservation(target);
 }
+function checkRolloutConfig(target) {
+  if (one(`SELECT 1 FROM deployment WHERE target=? AND config<>?
+      AND state IN ('applying','uncertain','verifying')`, target, configHash)) {
+    throw Error('Interrupted rollout uses another controller configuration. ' + CONTROLLER_UPGRADE_HELP);
+  }
+}
 function qualifyLocal(stage, digest) {
   const index = stages.indexOf(stage);
   if (index < 0) throw Error('Unknown stage');
+  checkRolloutConfig(targets[index]);
   if (index && one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", targets[index-1]))
     throw Error('Previous stage has an unresolved rollout');
   if (index) {
@@ -226,6 +227,7 @@ function registration(stage, digest) {
 }
 async function execute(id) {
   const row = one('SELECT * FROM deployment WHERE id=? AND solution=?', id, config.solution);
+  if (row) checkRolloutConfig(row.target);
   if (!row || row.config !== configHash) throw Error('Plan or controller configuration mismatch');
   checkBinding(row.target);
   if (!infrastructure && row.state === 'verified' && command !== 'recover') return JSON.parse(row.receipt);
@@ -357,6 +359,7 @@ try {
     result = await execute(args[0]);
   } else if (command === 'status' && args.length === 1 && stages.includes(args[0])) {
     const stage = args[0];
+    checkRolloutConfig(config.targets[stage]);
     const row = latest(config.solution,stage,config.targets[stage]);
     if (!row || row.config !== configHash) throw Error('No matching verified deployment');
     if (one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", row.target))

@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -9,7 +10,6 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import pg from 'pg';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { preparedRecoveryHold, preparedRecoveryProduct as solution, recoveryFingerprint } from '../prepared-recovery.mjs';
@@ -24,16 +24,15 @@ const pair = () => generateKeyPairSync('ed25519', {
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
 });
 
-const databaseUrl = process.env.APOLLO_TEST_DATABASE_URL;
-for (const backend of ['SQLite', 'PostgreSQL']) {
-  test(`named forward release reconfirms an expired guarded unlock with the original signature (${backend})`, {
-    skip: backend === 'PostgreSQL' && !databaseUrl && 'APOLLO_TEST_DATABASE_URL not set',
-  }, t => testPreparedRecovery(t, backend, true));
+for (const beforeReceipt of [false, true]) {
+  const interruption = beforeReceipt ? 'before receipt' : 'competing recoveries';
+  test(`named forward release reconfirms an expired guarded unlock with the original signature (${interruption})`,
+    t => testPreparedRecovery(t, beforeReceipt, true));
 }
 
-test('fresh prepared unlock still supports the first named resume', t => testPreparedRecovery(t, 'SQLite', false));
+test('fresh prepared unlock still supports the first named resume', t => testPreparedRecovery(t, false, false));
 
-async function testPreparedRecovery(t, backend, reconfirm) {
+async function testPreparedRecovery(t, beforeReceipt, reconfirm) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-recover-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const publisher = pair();
@@ -44,10 +43,8 @@ async function testPreparedRecovery(t, backend, reconfirm) {
   const approver = 'prepared-recovery-approver-synthetic';
   const confirmer = 'prepared-resume-confirmer-synthetic';
   let clockOffsetMs = 0;
-  const pgSchema = 'apollo_prepared_' + randomUUID().replaceAll('-', '');
-  const usePg = backend === 'PostgreSQL';
   const hubConfig = {
-    ...(usePg ? { databaseUrl, pgSchema } : { dbPath: join(dir, 'hub.db') }),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'), requireSignature: true,
     operatorToken: admin, publisherPublicKeys: { publisher: publisher.publicKey, replacement: replacement.publicKey },
     nowFn: () => new Date(Date.now() + clockOffsetMs),
@@ -56,14 +53,7 @@ async function testPreparedRecovery(t, backend, reconfirm) {
   };
   let hub = createApolloHubServer(hubConfig);
   const { port } = await hub.start(0, '127.0.0.1');
-  t.after(async () => {
-    await hub.close();
-    if (usePg) {
-      const pool = new pg.Pool({ connectionString: databaseUrl });
-      try { await pool.query(`DROP SCHEMA "${pgSchema}" CASCADE`); }
-      finally { await pool.end(); }
-    }
-  });
+  t.after(() => hub.close());
   const hubUrl = 'http://127.0.0.1:' + port;
   const call = async (path, method = 'GET', body, token = admin) => {
     const res = await fetch(hubUrl + path, { method, headers: {
@@ -262,7 +252,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   const competingFile = join(dir, 'competing-request.json');
   writeFileSync(competingFile, JSON.stringify(competing), { mode: 0o600 });
   let chosen;
-  if (usePg) {
+  if (beforeReceipt) {
     await assert.rejects(recover(requestFile, 'INTERRUPT_BEFORE_RECEIPT'), { signal: 'SIGKILL' });
     const auditPath = receiptFile + '.prepared-forward-' + request.requestId + '.json';
     assert.equal(JSON.parse(readFileSync(auditPath)).action, 'verified_pending_receipt');
@@ -291,7 +281,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   assert.equal(state.paused, true);
   assert.equal(state.actual.ontologyRelease, candidateRelease);
   assert.equal(state.actual.archiveDigest, digest);
-  assert.equal(readFileSync(calls, 'utf8'), usePg ? 'apply\nverify\n' : 'apply\n');
+  assert.equal(readFileSync(calls, 'utf8'), beforeReceipt ? 'apply\nverify\n' : 'apply\n');
   const local = JSON.parse(readFileSync(receiptFile));
   assert.deepEqual(local.health.checks.foundryDiagnostics, checks.foundryDiagnostics);
   const audit = JSON.parse(readFileSync(receiptFile + '.prepared-forward-' + chosen.requestId + '.json'));
@@ -345,7 +335,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   assert.deepEqual(unlocked, { action: 'prepared_unlock_verified', hubResumeRequired: true });
   assert.equal(JSON.parse(readFileSync(receiptFile)).blockedReason, 'foundry_recovery_hold: PREPARED_UNLOCK_AWAITING_TICK');
   assert.equal(JSON.parse((await unlock()).stdout).action, 'already_prepared_unlock_verified');
-  assert.equal((await ((usePg && rustTick) || tick)()).action, 'blocked');
+  assert.equal((await ((beforeReceipt && rustTick) || tick)()).action, 'blocked');
   assert.equal((await call(endpoint)).data.paused, true);
   const resume = endpoint + '/resume-prepared';
   const resumeBody = { requestId: unlockRequest.requestId };
@@ -391,7 +381,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   await hub.close();
   hub = createApolloHubServer(hubConfig);
   await hub.start(port, '127.0.0.1');
-  const restartedTick = (usePg && rustTick) || tick;
+  const restartedTick = (beforeReceipt && rustTick) || tick;
   const healthyTick = await restartedTick();
   assert.equal(healthyTick.action, 'noop');
   assert.equal(healthyTick.reason, 'in_sync');
@@ -419,5 +409,5 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
     assert.equal(confirmation.detail.unlockSha256, recoveryFingerprint(originalUnlock.detail));
   }
   assert.equal((await call('/api/v1/audit/verify')).data.valid, true);
-  assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['apply', ...(usePg ? ['verify'] : []), 'verify', 'verify', 'verify', 'verify']);
+  assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['apply', ...(beforeReceipt ? ['verify'] : []), 'verify', 'verify', 'verify', 'verify']);
 }

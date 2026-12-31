@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -24,7 +25,7 @@ test('Apollo v0.4.0: Multi-principal RBAC, Publisher Keyring rotation & revocati
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
 
@@ -58,7 +59,7 @@ test('Apollo v0.4.0: Multi-principal RBAC, Publisher Keyring rotation & revocati
   };
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     allowLoopbackWebhooks: true,
     principals: [
@@ -195,8 +196,8 @@ test('Apollo v0.4.0: Multi-principal RBAC, Publisher Keyring rotation & revocati
     body: JSON.stringify({ reason: 'ci_runner_compromised' }),
   })).status, 200);
 
-  assert.throws(() => hub.registry.checkGate('ent-1', { archiveDigest: dA, bypassApproval: true }), /revoked publisher key key-a/);
-  assert.equal(hub.registry.checkGate('ent-1', { archiveDigest: dB }).allowed, true);
+  await assert.rejects(() => hub.registry.checkGate('ent-1', { archiveDigest: dA, bypassApproval: true }), /revoked publisher key key-a/);
+  assert.equal((await hub.registry.checkGate('ent-1', { archiveDigest: dB })).allowed, true);
 
   const dA2 = sha('eigos-new-signed-by-revoked-a');
   const sigA2 = signReleaseAttestation({ solution: 'eigos', solutionVersion: '0.4.2', archiveDigest: dA2, channel: 'release' }, privA, 'key-a');
@@ -243,9 +244,11 @@ test('Apollo v0.4.0: Multi-principal RBAC, Publisher Keyring rotation & revocati
   assert.equal(exportNdjson.status, 200);
   assert.ok(exportNdjson.body.trim().split('\n').length >= 4);
 
-  // Directly tamper a hashed audit row in SQLite -> verifyAuditChain MUST detect tampering immediately!
-  const firstHashed = hub.registry.db.prepare('SELECT seq FROM fleet_events WHERE event_hash IS NOT NULL ORDER BY seq ASC LIMIT 1').get();
-  hub.registry.db.prepare("UPDATE fleet_events SET detail='{\"tampered\":true}' WHERE seq=?").run(firstHashed.seq);
+  // Directly tamper a hashed audit row in PostgreSQL -> verifyAuditChain MUST detect tampering immediately!
+  const { rows: [firstHashed] } = await hub.registry.pool.query(
+    `UPDATE ${hub.registry._t('fleet_events')} SET detail=$1
+     WHERE seq=(SELECT seq FROM ${hub.registry._t('fleet_events')} WHERE event_hash IS NOT NULL ORDER BY seq ASC LIMIT 1) RETURNING seq::int`, [{ tampered: true }],
+  );
   const verifyBroken = await call('viewer', '/api/v1/audit/verify');
   assert.equal(verifyBroken.body.valid, false);
   assert.equal(verifyBroken.body.brokenAtSeq, firstHashed.seq);

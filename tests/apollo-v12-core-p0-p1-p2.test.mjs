@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
@@ -8,7 +9,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { FLEET_REPORT_FORMAT, signFleetReport } from '../fleet-report.mjs';
-import { FleetRegistry } from '../fleet.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { ApolloReconciler } from '../reconciler.mjs';
@@ -25,7 +25,6 @@ import { generateLicenseKeyPair, issueLicense } from '../license.mjs';
 import { generateRecipientKeyPair, sealBundle, SEALED_BUNDLE_FORMAT } from '../bundle-crypto.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { validatePlatformBaseline } from '../platform-baseline.mjs';
-import { migrateSqliteToPostgres } from '../scripts/migrate-sqlite-to-pg.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -104,7 +103,7 @@ test('P0 #1: GET /spoke/v1/artifacts/:digest enforces per-installation authoriza
   const keyB = makeEd25519KeyPair();
   const now = new Date('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     nowFn: () => now,
@@ -138,17 +137,17 @@ test('P0 #1: GET /spoke/v1/artifacts/:digest enforces per-installation authoriza
   const dBeta1 = await stage('beta-1.0.0');
   const dOverlayB = await stage('overlay-b');
 
-  hub.registry.registerRelease({ archiveDigest: dDep, solution: 'mdn-foundry', solutionVersion: '1.0.0', kind: 'engine', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dAlpha1, solution: 'alpha', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dAlpha2, solution: 'alpha', solutionVersion: '2.0.0', channel: 'release', dependencies: { 'mdn-foundry': '^1.0.0' } });
-  hub.registry.registerRelease({ archiveDigest: dAlpha3, solution: 'alpha', solutionVersion: '3.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dAlphaDev, solution: 'alpha', solutionVersion: '2.1.0', channel: 'dev' });
-  hub.registry.registerRelease({ archiveDigest: dOverlayA, solution: 'alpha-ov', solutionVersion: '1.0.0', kind: 'overlay', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dEntityA, solution: 'alpha-addon', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dBeta1, solution: 'beta', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dOverlayB, solution: 'beta-ov', solutionVersion: '1.0.0', kind: 'overlay', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dDep, solution: 'mdn-foundry', solutionVersion: '1.0.0', kind: 'engine', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dAlpha1, solution: 'alpha', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dAlpha2, solution: 'alpha', solutionVersion: '2.0.0', channel: 'release', dependencies: { 'mdn-foundry': '^1.0.0' } });
+  await hub.registry.registerRelease({ archiveDigest: dAlpha3, solution: 'alpha', solutionVersion: '3.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dAlphaDev, solution: 'alpha', solutionVersion: '2.1.0', channel: 'dev' });
+  await hub.registry.registerRelease({ archiveDigest: dOverlayA, solution: 'alpha-ov', solutionVersion: '1.0.0', kind: 'overlay', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dEntityA, solution: 'alpha-addon', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dBeta1, solution: 'beta', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dOverlayB, solution: 'beta-ov', solutionVersion: '1.0.0', kind: 'overlay', channel: 'release' });
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-a',
     customer: 'tenant-a',
     stage: 'production',
@@ -158,10 +157,10 @@ test('P0 #1: GET /spoke/v1/artifacts/:digest enforces per-installation authoriza
     desiredArchiveDigest: dAlpha2,
     publicKeyPem: keyA.pub,
   });
-  hub.registry.setDesiredOverlay({ installationId: 'inst-a', overlayDigest: dOverlayA });
-  hub.registry.upsertEntity('inst-a', { entityId: 'addon-1', product: 'alpha-addon', kind: 'bundle', channel: 'release', desiredVersion: '1.0.0', desiredDigest: dEntityA });
+  await hub.registry.setDesiredOverlay({ installationId: 'inst-a', overlayDigest: dOverlayA });
+  await hub.registry.upsertEntity('inst-a', { entityId: 'addon-1', product: 'alpha-addon', kind: 'bundle', channel: 'release', desiredVersion: '1.0.0', desiredDigest: dEntityA });
   // Report inst-a currently running alpha 2.0.0 so alpha 1.0.0 is a valid safe fallback
-  hub.registry.ingestReport(signSpokeReport({
+  await hub.registry.ingestReport(signSpokeReport({
     installationId: 'inst-a',
     customer: 'tenant-a',
     reportedAt: now.toISOString(),
@@ -169,7 +168,7 @@ test('P0 #1: GET /spoke/v1/artifacts/:digest enforces per-installation authoriza
     health: { status: 'healthy', lastVerifiedAt: now.toISOString() },
   }, keyA.priv), { requireSignature: true, nowMs: now.getTime() });
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-b',
     customer: 'tenant-b',
     stage: 'production',
@@ -179,7 +178,7 @@ test('P0 #1: GET /spoke/v1/artifacts/:digest enforces per-installation authoriza
     desiredArchiveDigest: dBeta1,
     publicKeyPem: keyB.pub,
   });
-  hub.registry.setDesiredOverlay({ installationId: 'inst-b', overlayDigest: dOverlayB });
+  await hub.registry.setDesiredOverlay({ installationId: 'inst-b', overlayDigest: dOverlayB });
 
   const pull = (instId, priv, digest) => fetch(`${baseUrl}/spoke/v1/artifacts/${digest}`, {
     headers: signSpokeArtifactHeaders(instId, digest, priv, now),
@@ -210,7 +209,7 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
   const spoke = makeEd25519KeyPair();
   const now = new Date('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     nowFn: () => now,
@@ -234,7 +233,7 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
   const dV2Irrev = await stage('v2.0.0-irrev');
   const dV3Newer = await stage('v3.0.0-newer');
 
-  hub.registry.registerRelease({
+  await hub.registry.registerRelease({
     archiveDigest: dV1Incompat,
     solution: 'eigos',
     solutionVersion: '1.0.0',
@@ -242,7 +241,7 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
     compatibility: { foundry: '>=9.0.0' },
     migration: { mode: 'online', reversible: true },
   });
-  hub.registry.registerRelease({
+  await hub.registry.registerRelease({
     archiveDigest: dV1Safe,
     solution: 'eigos',
     solutionVersion: '1.1.0',
@@ -250,14 +249,14 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
     compatibility: { foundry: '>=1.0.0' },
     migration: { mode: 'online', reversible: true },
   });
-  hub.registry.registerRelease({
+  await hub.registry.registerRelease({
     archiveDigest: dV2Irrev,
     solution: 'eigos',
     solutionVersion: '2.0.0',
     channel: 'release',
     migration: { mode: 'maintenance', reversible: false },
   });
-  hub.registry.registerRelease({
+  await hub.registry.registerRelease({
     archiveDigest: dV3Newer,
     solution: 'eigos',
     solutionVersion: '3.0.0',
@@ -265,7 +264,7 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
     migration: { mode: 'online', reversible: true },
   });
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-irrev',
     customer: 'acme',
     stage: 'production',
@@ -275,7 +274,7 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
     desiredArchiveDigest: dV2Irrev,
     publicKeyPem: spoke.pub,
   });
-  hub.registry.recallRelease({ archiveDigest: dV2Irrev, reason: 'CVE-2026-9999' });
+  await hub.registry.recallRelease({ archiveDigest: dV2Irrev, reason: 'CVE-2026-9999' });
 
   const hb1 = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
     method: 'POST',
@@ -292,8 +291,8 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
   assert.equal(hb1.body.directive.reversible, false, 'reversible MUST come from recalled actualRel (2.0.0 -> false), NOT safeTarget (1.1.0 -> true)');
 
   // Now recall 1.1.0 as well: no compatible older version exists for 1.1.0 (1.0.0 is incompatible, 3.0.0 is newer!)
-  hub.registry.recallRelease({ archiveDigest: dV1Safe, reason: 'bad 1.1.0' });
-  hub.registry.registerInstallation({
+  await hub.registry.recallRelease({ archiveDigest: dV1Safe, reason: 'bad 1.1.0' });
+  await hub.registry.registerInstallation({
     installationId: 'inst-no-older',
     customer: 'acme',
     stage: 'production',
@@ -314,7 +313,7 @@ test('P0 #2: Recall rollback sets reversible from recalled running release and n
   });
   assert.equal(hb2.status, 200);
   assert.equal(hb2.body.directive.action, 'recalled', 'MUST quarantine instead of rolling forward to newer 3.0.0');
-  assert.deepEqual(hub.registry.listSafeFallbackReleases('inst-no-older', { excludeDigest: dV1Safe }), []);
+  assert.deepEqual(await hub.registry.listSafeFallbackReleases('inst-no-older', { excludeDigest: dV1Safe }), []);
 });
 
 // =============================================================================
@@ -327,7 +326,7 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre
   const spoke = makeEd25519KeyPair();
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     nowFn: () => new Date(fakeNowMs),
@@ -348,10 +347,10 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre
     headers: { authorization: `Bearer ${token}` },
     body: d2Buf,
   })).status, 201);
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d3, solution: 'eigos', solutionVersion: '3.0.0', channel: 'release' });
-  hub.registry.registerInstallation({
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d3, solution: 'eigos', solutionVersion: '3.0.0', channel: 'release' });
+  await hub.registry.registerInstallation({
     installationId: 'inst-cb',
     customer: 'acme',
     stage: 'production',
@@ -378,16 +377,16 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre
   assert.equal(hbFail1.body.directive.action, 'blocked');
   assert.equal(hbFail1.body.directive.resumeGeneration, 0);
   assert.equal(hbFail1.body.directive.clearedFailedTargetDigest, undefined);
-  assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, d2);
-  assert.equal(hub.registry.statusOne('inst-cb').paused, true);
+  assert.equal((await hub.registry.statusOne('inst-cb')).failedTargetDigest, d2);
+  assert.equal((await hub.registry.statusOne('inst-cb')).paused, true);
 
   // 2. Operator resumes installation -> bumps resumeGeneration to 1 and records clearedFailedTargetDigest=d2
   const res1 = await apiFetch(baseUrl, token, '/api/v1/installations/inst-cb/resume', { method: 'POST', body: '{}' });
   assert.equal(res1.status, 200);
   assert.equal(res1.body.resumeGeneration, 1);
   assert.equal(res1.body.clearedFailedTargetDigest, d2);
-  assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, null);
-  assert.equal(hub.registry.statusOne('inst-cb').paused, false);
+  assert.equal((await hub.registry.statusOne('inst-cb')).failedTargetDigest, null);
+  assert.equal((await hub.registry.statusOne('inst-cb')).paused, false);
 
   // 3. Stale pre-resume heartbeat carrying old blockedReason & _resumeGeneration=0 MUST NOT re-pause or re-set failedTargetDigest!
   fakeNowMs += 5000;
@@ -407,8 +406,8 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre
   assert.equal(hbStale.body.directive.archiveDigest, d2);
   assert.equal(hbStale.body.directive.resumeGeneration, 1);
   assert.equal(hbStale.body.directive.clearedFailedTargetDigest, d2);
-  assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, null);
-  assert.equal(hub.registry.statusOne('inst-cb').paused, false);
+  assert.equal((await hub.registry.statusOne('inst-cb')).failedTargetDigest, null);
+  assert.equal((await hub.registry.statusOne('inst-cb')).paused, false);
 
   // 4. Genuine SECOND failure of d2 at _resumeGeneration=1 MUST re-lock circuit breaker and clear clearedFailedTargetDigest!
   fakeNowMs += 5000;
@@ -427,8 +426,8 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre
   assert.equal(hbFail2.body.directive.action, 'blocked');
   assert.equal(hbFail2.body.directive.resumeGeneration, 1);
   assert.equal(hbFail2.body.directive.clearedFailedTargetDigest, undefined, 'Second failure must clear clearedFailedTargetDigest so Spoke stays locked');
-  assert.equal(hub.registry.statusOne('inst-cb').failedTargetDigest, d2);
-  assert.equal(hub.registry.statusOne('inst-cb').clearedFailedTargetDigest, null);
+  assert.equal((await hub.registry.statusOne('inst-cb')).failedTargetDigest, d2);
+  assert.equal((await hub.registry.statusOne('inst-cb')).clearedFailedTargetDigest, null);
 
   // 5. Second resume bumps monotonically to 2; foundry_recovery_hold is NEVER suppressed even at _resumeGeneration=0
   const res2 = await apiFetch(baseUrl, token, '/api/v1/installations/inst-cb/resume', { method: 'POST', body: '{}' });
@@ -447,12 +446,12 @@ test('P0 #3: Hub resume() bumps monotonic resumeGeneration, suppresses stale pre
   });
   assert.equal(hbHold.body.ingested.autoPaused, true, 'foundry_recovery_hold must NEVER be suppressed');
   assert.equal(hbHold.body.directive.action, 'blocked');
-  assert.equal(hub.registry.statusOne('inst-cb').clearedFailedTargetDigest, null);
+  assert.equal((await hub.registry.statusOne('inst-cb')).clearedFailedTargetDigest, null);
 
   // 6. setDesired to a new digest clears clearedFailedTargetDigest
-  hub.registry.db.prepare('UPDATE fleet_installations SET cleared_failed_target_digest=? WHERE installation_id=?').run(d2, 'inst-cb');
-  hub.registry.setDesired({ installationId: 'inst-cb', desiredSolutionVersion: '3.0.0', desiredArchiveDigest: d3 });
-  assert.equal(hub.registry.statusOne('inst-cb').clearedFailedTargetDigest, null);
+  await hub.registry.pool.query(`UPDATE ${hub.registry._t('fleet_installations')} SET cleared_failed_target_digest=$1 WHERE installation_id=$2`, [d2, 'inst-cb']);
+  await hub.registry.setDesired({ installationId: 'inst-cb', desiredSolutionVersion: '3.0.0', desiredArchiveDigest: d3 });
+  assert.equal((await hub.registry.statusOne('inst-cb')).clearedFailedTargetDigest, null);
 });
 
 // =============================================================================
@@ -587,9 +586,9 @@ test('P1 #5: SemVer ^ and ~ ranges enforce npm/semver prerelease semantics on up
 // =============================================================================
 // P1 #6: Compatibility Enforcement (node, postgres, apollo)
 // =============================================================================
-test('P1 #6: FleetRegistry enforces compatibility.node, compatibility.postgres, and compatibility.apollo', () => {
+test('P1 #6: PgFleetRegistry enforces compatibility.node, compatibility.postgres, and compatibility.apollo', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-v12-p1-6-'));
-  const reg = new FleetRegistry(join(dir, 'fleet.sqlite'), {
+  const reg = await testRegistry(t, {
     apolloVersion: '0.10.0',
     nowFn: () => new Date('2026-12-20T12:05:00Z'),
   });
@@ -598,12 +597,12 @@ test('P1 #6: FleetRegistry enforces compatibility.node, compatibility.postgres, 
     const dPg = sha('compat-pg');
     const dApollo = sha('compat-apollo');
     const dOk = sha('compat-ok');
-    reg.registerRelease({ archiveDigest: dNode, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', compatibility: { node: '>=22.0.0' } });
-    reg.registerRelease({ archiveDigest: dPg, solution: 'eigos', solutionVersion: '1.1.0', channel: 'release', compatibility: { postgres: '>=17.0.0' } });
-    reg.registerRelease({ archiveDigest: dApollo, solution: 'eigos', solutionVersion: '1.2.0', channel: 'release', compatibility: { apollo: '>=99.0.0' } });
-    reg.registerRelease({ archiveDigest: dOk, solution: 'eigos', solutionVersion: '1.3.0', channel: 'release', compatibility: { node: '>=20.0.0', postgres: '^17.0.0', apollo: '>=0.1.0' } });
+    await reg.registerRelease({ archiveDigest: dNode, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', compatibility: { node: '>=22.0.0' } });
+    await reg.registerRelease({ archiveDigest: dPg, solution: 'eigos', solutionVersion: '1.1.0', channel: 'release', compatibility: { postgres: '>=17.0.0' } });
+    await reg.registerRelease({ archiveDigest: dApollo, solution: 'eigos', solutionVersion: '1.2.0', channel: 'release', compatibility: { apollo: '>=99.0.0' } });
+    await reg.registerRelease({ archiveDigest: dOk, solution: 'eigos', solutionVersion: '1.3.0', channel: 'release', compatibility: { node: '>=20.0.0', postgres: '^17.0.0', apollo: '>=0.1.0' } });
 
-    reg.registerInstallation({
+    await reg.registerInstallation({
       installationId: 'inst-compat',
       customer: 'acme',
       stage: 'production',
@@ -612,7 +611,7 @@ test('P1 #6: FleetRegistry enforces compatibility.node, compatibility.postgres, 
       desiredSolutionVersion: '1.0.0',
       desiredArchiveDigest: dNode,
     });
-    reg.ingestReport(makeReport({
+    await reg.ingestReport(makeReport({
       installationId: 'inst-compat',
       reportedAt: '2026-12-20T12:00:00Z',
       actual: {
@@ -624,12 +623,12 @@ test('P1 #6: FleetRegistry enforces compatibility.node, compatibility.postgres, 
       health: { status: 'healthy', lastVerifiedAt: '2026-12-20T12:00:00Z' },
     }));
 
-    assert.throws(() => reg.checkGate('inst-compat', { archiveDigest: dNode }), /does not satisfy compatibility\.node >=22\.0\.0/i);
-    assert.throws(() => reg.checkGate('inst-compat', { archiveDigest: dPg }), /does not satisfy compatibility\.postgres >=17\.0\.0/i);
-    assert.throws(() => reg.checkGate('inst-compat', { archiveDigest: dApollo }), /does not satisfy compatibility\.apollo >=99\.0\.0/i);
+    await assert.rejects(() => reg.checkGate('inst-compat', { archiveDigest: dNode }), /does not satisfy compatibility\.node >=22\.0\.0/i);
+    await assert.rejects(() => reg.checkGate('inst-compat', { archiveDigest: dPg }), /does not satisfy compatibility\.postgres >=17\.0\.0/i);
+    await assert.rejects(() => reg.checkGate('inst-compat', { archiveDigest: dApollo }), /does not satisfy compatibility\.apollo >=99\.0\.0/i);
 
     // Report postgres 17 -> dOk satisfies node >=20, postgres ^17, apollo >=0.1
-    reg.ingestReport(makeReport({
+    await reg.ingestReport(makeReport({
       installationId: 'inst-compat',
       reportedAt: '2026-12-20T12:05:00Z',
       actual: {
@@ -640,9 +639,9 @@ test('P1 #6: FleetRegistry enforces compatibility.node, compatibility.postgres, 
       },
       health: { status: 'healthy', lastVerifiedAt: '2026-12-20T12:05:00Z' },
     }));
-    assert.equal(reg.checkGate('inst-compat', { archiveDigest: dOk }).allowed, true);
+    assert.equal((await reg.checkGate('inst-compat', { archiveDigest: dOk })).allowed, true);
   } finally {
-    reg.close();
+    await reg.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -661,7 +660,7 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
     { id: 'carol', role: 'admin', token: 'tok-carol-p17-123456' },
   ];
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     principals,
     nowFn: () => new Date(fakeNowMs),
   });
@@ -700,11 +699,11 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
   });
   assert.equal(goodProm.status, 200);
   assert.equal(goodProm.body.channel, 'release');
-  const promEvt = hub.registry.listEvents({ limit: 20 }).find(e => e.kind === 'channel_auto_promoted');
+  const promEvt = (await hub.registry.listEvents({ limit: 20 })).find(e => e.kind === 'channel_auto_promoted');
   assert.equal(promEvt.actor, 'alice');
 
   // prepared-recovery.mjs accepts legitimately channel-promoted release (dev -> release) and rejects downgrade!
-  const promotedRel = hub.registry.getRelease(dGood);
+  const promotedRel = await hub.registry.getRelease(dGood);
   const prepReq = { digest: dGood, signatureSha256: recoveryFingerprint(promotedRel.signature) };
   assert.doesNotThrow(() => assertPreparedRelease(
     { desired: { solution: preparedRecoveryProduct, solutionVersion: '1.0.0' }, channel: 'release' },
@@ -720,19 +719,19 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
   ), /not eligible or trusted/i);
 
   // CLI fleet.mjs promote-release subcommand
-  const cliDb = join(dir, 'cli-fleet.sqlite');
-  const cliReg = new FleetRegistry(cliDb);
+  const cliDb = testDatabase(t);
+  const cliReg = await testRegistry(t, {}, cliDb);
   const dCli = sha('cli-prom');
-  cliReg.registerRelease({ archiveDigest: dCli, solution: 'eigos', solutionVersion: '2.0.0', channel: 'dev' });
-  cliReg.close();
+  await cliReg.registerRelease({ archiveDigest: dCli, solution: 'eigos', solutionVersion: '2.0.0', channel: 'dev' });
+  await cliReg.close();
   const cliOut = JSON.parse(execFileSync(process.execPath, [
     join(repoRoot, 'fleet.mjs'), 'promote-release',
-    cliDb, '--digest', dCli, '--to-channel', 'rc', '--actor', 'cli-op', '--reason', 'cli_test',
+    '--database-url', cliDb.databaseUrl, '--pg-schema', cliDb.pgSchema, '--digest', dCli, '--to-channel', 'rc', '--actor', 'cli-op', '--reason', 'cli_test',
   ], { encoding: 'utf8' }));
   assert.equal(cliOut.channel, 'rc');
-  const cliRegCheck = new FleetRegistry(cliDb);
-  assert.equal(cliRegCheck.listEvents({ limit: 10 }).find(e => e.kind === 'channel_auto_promoted').actor, 'cli-op');
-  cliRegCheck.close();
+  const cliRegCheck = await testRegistry(t, {}, cliDb);
+  assert.equal((await cliRegCheck.listEvents({ limit: 10 })).find(e => e.kind === 'channel_auto_promoted').actor, 'cli-op');
+  await cliRegCheck.close();
 
   // Invalid ISO timestamps in createFreeze & createChangeRequest -> HTTP 400 (NOT 500)
   const badFreeze = await apiFetch(baseUrl, 'tok-bob-p17-12345678', '/api/v1/freezes', {
@@ -741,7 +740,7 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
   });
   assert.equal(badFreeze.status, 400);
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-cr-exp',
     customer: 'acme',
     stage: 'production',
@@ -775,16 +774,16 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
   });
   assert.equal(expApprove.status, 400);
   assert.match(expApprove.body.error, /expired/i);
-  const crAfter = hub.registry.listChangeRequests({ installationId: 'inst-cr-exp' }).find(c => c.id === expCr.body.id);
+  const crAfter = (await hub.registry.listChangeRequests({ installationId: 'inst-cr-exp' })).find(c => c.id === expCr.body.id);
   assert.equal(crAfter.state, 'expired');
 
   // tickWave: soak anchored to continuous_healthy_since_ms (not backdated lastVerifiedAt), clears failed_target_digest, re-checks pause before batch N+1
   const dW1 = sha('wave-v1');
   const dW2 = sha('wave-v2');
-  hub.registry.registerRelease({ archiveDigest: dW1, solution: 'waveapp', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dW2, solution: 'waveapp', solutionVersion: '2.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dW1, solution: 'waveapp', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dW2, solution: 'waveapp', solutionVersion: '2.0.0', channel: 'release' });
   for (const id of ['w-canary', 'w-b1-ok', 'w-b1-paused']) {
-    hub.registry.registerInstallation({
+    await hub.registry.registerInstallation({
       installationId: id,
       customer: 'acme',
       stage: 'production',
@@ -793,7 +792,7 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
       desiredSolutionVersion: '1.0.0',
       desiredArchiveDigest: dW1,
     });
-    hub.registry.ingestReport(makeReport({
+    await hub.registry.ingestReport(makeReport({
       installationId: id,
       reportedAt: new Date(fakeNowMs).toISOString(),
       actual: { solution: 'waveapp', solutionVersion: '1.0.0', archiveDigest: dW1 },
@@ -801,9 +800,9 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
     }));
   }
   // Put a stale failedTargetDigest on w-b1-ok so advancing batch 1 must clear it
-  hub.registry.db.prepare('UPDATE fleet_installations SET failed_target_digest=? WHERE installation_id=?').run(dW2, 'w-b1-ok');
+  await hub.registry.pool.query(`UPDATE ${hub.registry._t('fleet_installations')} SET failed_target_digest=$1 WHERE installation_id=$2`, [dW2, 'w-b1-ok']);
 
-  const wave = hub.registry.createWave({
+  const wave = await hub.registry.createWave({
     solution: 'waveapp',
     solutionVersion: '2.0.0',
     archiveDigest: dW2,
@@ -818,28 +817,28 @@ test('P1 #7: Channel promotion API/CLI/prepared-recovery, CR expiration, invalid
   const activeBatch1Id = batch1Ids.find(id => id !== pausedBatch1Id);
 
   // Pause one batch-1 target AFTER wave creation
-  hub.registry.pause(pausedBatch1Id, 'maintenance_hold');
+  await hub.registry.pause(pausedBatch1Id, 'maintenance_hold');
 
   // Canary reports dW2 healthy with a BACKDATED lastVerifiedAt (1 hour ago!) -> soak MUST NOT finish immediately!
   fakeNowMs += 10_000;
-  hub.registry.ingestReport(makeReport({
+  await hub.registry.ingestReport(makeReport({
     installationId: canaryId,
     reportedAt: new Date(fakeNowMs).toISOString(),
     actual: { solution: 'waveapp', solutionVersion: '2.0.0', archiveDigest: dW2 },
     health: { status: 'healthy', lastVerifiedAt: new Date(fakeNowMs - 3600_000).toISOString() },
   }));
-  const tickEarly = hub.registry.tickWave(wave.id, { now: new Date(fakeNowMs + 30_000) });
+  const tickEarly = await hub.registry.tickWave(wave.id, { now: new Date(fakeNowMs + 30_000) });
   assert.equal(tickEarly.currentBatch, 0, 'Backdated lastVerifiedAt must NOT prematurely satisfy soak');
   assert.equal(tickEarly.state, 'soaking');
 
   // Advance clock past 300s from continuousHealthySinceMs -> batch 1 launches!
-  const tickAdvance = hub.registry.tickWave(wave.id, { now: new Date(fakeNowMs + 301_000) });
+  const tickAdvance = await hub.registry.tickWave(wave.id, { now: new Date(fakeNowMs + 301_000) });
   assert.equal(tickAdvance.currentBatch, 1);
-  assert.equal(hub.registry.statusOne(pausedBatch1Id).desired.archiveDigest, dW1, 'Paused batch-1 target must NOT receive wave desired digest');
-  assert.equal(hub.registry.statusOne(activeBatch1Id).desired.archiveDigest, dW2, 'Healthy unpaused batch-1 target receives desired digest');
+  assert.equal((await hub.registry.statusOne(pausedBatch1Id)).desired.archiveDigest, dW1, 'Paused batch-1 target must NOT receive wave desired digest');
+  assert.equal((await hub.registry.statusOne(activeBatch1Id)).desired.archiveDigest, dW2, 'Healthy unpaused batch-1 target receives desired digest');
   if (activeBatch1Id === 'w-b1-ok') {
-    assert.equal(hub.registry.statusOne('w-b1-ok').failedTargetDigest, null, 'Advancing batch must clear failed_target_digest');
-    assert.ok(hub.registry.statusOne('w-b1-ok').resumeGeneration >= 1);
+    assert.equal((await hub.registry.statusOne('w-b1-ok')).failedTargetDigest, null, 'Advancing batch must clear failed_target_digest');
+    assert.ok((await hub.registry.statusOne('w-b1-ok')).resumeGeneration >= 1);
   }
 });
 
@@ -850,7 +849,7 @@ test('P1 #8: Hub passes principal.id to all 11 mutating endpoints and blocks def
   const dir = mkdtempSync(join(tmpdir(), 'apollo-v12-p1-8-'));
   const now = new Date('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     operatorToken: 'default-admin-tok-p18-1234',
     principals: [
       { id: 'alice-op', role: 'operator', token: 'tok-alice-p18-123456' },
@@ -891,7 +890,7 @@ test('P1 #8: Hub passes principal.id to all 11 mutating endpoints and blocks def
   const waveRes = await apiFetch(baseUrl, 'tok-alice-p18-123456', '/api/v1/waves', { method: 'POST', body: JSON.stringify({ solution: 'eigos', solutionVersion: '2.0.0', archiveDigest: d2, channel: 'release', batchSizes: [1] }) });
   await apiFetch(baseUrl, 'tok-alice-p18-123456', `/api/v1/waves/${waveRes.body.id}/halt`, { method: 'POST', body: JSON.stringify({ reason: 'done' }) });
 
-  const events = hub.registry.listEvents({ limit: 100 });
+  const events = await hub.registry.listEvents({ limit: 100 });
   const expectActor = (kind, actor) => {
     const ev = events.find(e => e.kind === kind);
     assert.ok(ev, `Expected event kind=${kind}`);
@@ -934,30 +933,26 @@ test('P1 #8: Hub passes principal.id to all 11 mutating endpoints and blocks def
 });
 
 // =============================================================================
-// P1 #9: SQLite/PG Parity, onEvent buffering, history() fields, PG statusOne error propagation, migration, overlay-config-only drift
+// P1 #9: onEvent buffering, history() fields, PG statusOne error propagation, overlay-config-only drift
 // =============================================================================
-test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG statusOne error propagation, migration coverage, and overlay-config-only drift', async t => {
+test('P1 #9: PostgreSQL onEvent commit buffering, history() actor/eventHash, PG statusOne error propagation, and overlay-config-only drift', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-v12-p1-9-'));
   const observedEvents = [];
-  const dbPath = join(dir, 'fleet.sqlite');
-  const reg = new FleetRegistry(dbPath, { onEvent: ev => observedEvents.push(ev) });
-  t.after(() => {
-    try { reg.close(); } catch {}
-    rmSync(dir, { recursive: true, force: true });
-  });
+  const reg = await testRegistry(t, { onEvent: ev => observedEvents.push(ev) });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // 1. onEvent MUST NOT fire on rolled-back SQLite transactions
+  // 1. onEvent MUST NOT fire on rolled-back transactions
   const countBefore = observedEvents.length;
-  assert.throws(() => reg._transaction(() => {
-    reg._emitEvent('ghost-inst', 'should_not_fire', { x: 1 }, 'tester');
+  await assert.rejects(reg._withTx(async (client, events) => {
+    await reg._emitEvent(client, events, 'ghost-inst', 'should_not_fire', { x: 1 }, 'tester');
     throw new Error('forced_rollback');
   }), /forced_rollback/);
   assert.equal(observedEvents.length, countBefore, 'Rolled-back events must NEVER fire onEvent');
 
   // 2. history() includes actor & eventHash; recallRelease default actor is 'approver'
   const d1 = sha('p19-v1');
-  reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', sealed: true, sealedMetadata: { format: SEALED_BUNDLE_FORMAT, plaintextSha256: sha('pt') } });
-  reg.registerInstallation({
+  await reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', sealed: true, sealedMetadata: { format: SEALED_BUNDLE_FORMAT, plaintextSha256: sha('pt') } });
+  await reg.registerInstallation({
     installationId: 'inst-p19',
     customer: 'acme',
     stage: 'production',
@@ -968,18 +963,18 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
     autoTrackChannel: true,
     actor: 'init-op',
   });
-  reg.upsertEntity('inst-p19', { entityId: 'ent-1', product: 'addon', kind: 'bundle', channel: 'release', configOverrides: { replicas: 3 } });
-  reg.setChannelRule({ solution: 'eigos', fromChannel: 'dev', toChannel: 'rc' });
-  reg.recallRelease({ archiveDigest: d1, reason: 'check default actor' });
-  const hist = reg.history('inst-p19');
+  await reg.upsertEntity('inst-p19', { entityId: 'ent-1', product: 'addon', kind: 'bundle', channel: 'release', configOverrides: { replicas: 3 } });
+  await reg.setChannelRule({ solution: 'eigos', fromChannel: 'dev', toChannel: 'rc' });
+  await reg.recallRelease({ archiveDigest: d1, reason: 'check default actor' });
+  const hist = await reg.history('inst-p19');
   assert.ok(hist.length >= 1);
   assert.equal(hist[0].actor, 'init-op');
   assert.match(hist[0].eventHash, /^[a-f0-9]{64}$/);
-  const recallEvt = reg.listEvents({ limit: 20 }).find(e => e.kind === 'release_recalled');
+  const recallEvt = (await reg.listEvents({ limit: 20 })).find(e => e.kind === 'release_recalled');
   assert.equal(recallEvt.actor, 'approver');
 
-  // Populate platform baseline + acceptance to verify migrate-sqlite-to-pg.mjs migrates them too
-  const bl = reg.registerPlatformBaseline({
+  // Populate platform baseline + acceptance and verify persisted state
+  const bl = await reg.registerPlatformBaseline({
     baselineId: 'bl-mig-1',
     name: 'Mig Baseline',
     stage: 'production',
@@ -989,7 +984,7 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
     solutions: [{ solutionId: 'eigos', ontology: 'eigos', version: '1.0.0', ontologyRelease: sha('ont'), definitionDigest: sha('def'), runtimeId: sha('rt'), archiveDigest: d1 }],
     workflows: [{ ontology: 'eigos', workflowId: 'wf-1', name: 'Workflow 1', publishedRelease: sha('ont'), publishedRevision: 1, generation: '1' }],
   });
-  reg.recordPlatformAcceptance('bl-mig-1', {
+  await reg.recordPlatformAcceptance('bl-mig-1', {
     baselineId: 'bl-mig-1',
     baselineDigest: bl.baselineDigest,
     workflowsVerified: { total: 1, matchedActiveRelease: 1, failed: 0 },
@@ -999,37 +994,11 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
     independentReadback: { verifiedAt: '2026-12-20T12:00:00Z', servicesChecked: ['gateway'] },
   });
 
-  // 3. Verify migrate-sqlite-to-pg.mjs copies fleet_entities, fleet_platform_baselines, fleet_platform_acceptances & new columns
-  const insertedTables = new Map();
-  const mockPg = {
-    schema: 'apollo',
-    async initialize() {},
-    async _withTx(fn) {
-      await fn({
-        async query(sql, params) {
-          const m = /INSERT INTO "apollo"\.([a-z_]+) \(([^)]+)\)/.exec(sql);
-          if (m) {
-            insertedTables.set(m[1], { cols: m[2].split(','), rows: [...(insertedTables.get(m[1])?.rows ?? []), params] });
-          }
-          return { rows: [] };
-        },
-      });
-    },
-    async verifyAuditChain() { return { valid: true, checked: 5 }; },
-    async close() {},
-  };
-  const mig = await migrateSqliteToPostgres({ sqlitePath: dbPath, databaseUrl: 'postgres://mock/db', pgRegistry: mockPg });
-  assert.equal(mig.migrated, true);
-  assert.equal(mig.counts.fleet_entities, 1);
-  assert.equal(mig.counts.fleet_platform_baselines, 1);
-  assert.equal(mig.counts.fleet_platform_acceptances, 1);
-  assert.ok(insertedTables.get('fleet_installations').cols.includes('resume_generation'));
-  assert.ok(insertedTables.get('fleet_installations').cols.includes('suppression_windows_json'));
-  assert.ok(insertedTables.get('fleet_installations').cols.includes('auto_track_channel'));
-  assert.ok(insertedTables.get('fleet_installations').cols.includes('business_gate_json'));
-  assert.ok(insertedTables.get('fleet_releases').cols.includes('sealed'));
-  assert.ok(insertedTables.get('fleet_channel_rules').cols.includes('business_gate_json'));
-  assert.ok(insertedTables.get('fleet_platform_baselines').cols.includes('readback_watermark_ms'));
+  // 3. Read the entity, policy and acceptance back from PostgreSQL.
+  assert.equal((await reg.listEntities('inst-p19')).length, 1);
+  assert.equal((await reg.listChannelRules()).length, 1);
+  assert.equal((await reg.listPlatformBaselines()).length, 1);
+  assert.equal((await reg.getPlatformBaseline('bl-mig-1')).acceptances.length, 1);
 
   // 4. PG statusOne MUST NOT swallow DB errors inside a transaction (no 25P02 aborted-tx trap)
   const pgReg = new PgFleetRegistry('postgres://unused/db');
@@ -1052,7 +1021,7 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
   const spoke = makeEd25519KeyPair();
   const now = new Date('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'ov.sqlite'),
+    ...testDatabase(t),
     artifactDir: hubDir,
     operatorToken: 'tok-ov-1234567890',
     nowFn: () => now,
@@ -1065,9 +1034,9 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
   const dFn = sha('ov-fn-1');
   const dCfg1 = sha('ov-cfg-1');
   const dCfg2 = sha('ov-cfg-2');
-  hub.registry.registerRelease({ archiveDigest: dSol, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dFn, solution: 'scorer', solutionVersion: '1.0.0', kind: 'function', channel: 'release' });
-  hub.registry.registerInstallation({
+  await hub.registry.registerRelease({ archiveDigest: dSol, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dFn, solution: 'scorer', solutionVersion: '1.0.0', kind: 'function', channel: 'release' });
+  await hub.registry.registerInstallation({
     installationId: 'inst-ov',
     customer: 'acme',
     stage: 'production',
@@ -1077,7 +1046,7 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
     desiredArchiveDigest: dSol,
     publicKeyPem: spoke.pub,
   });
-  hub.registry.setDesiredOverlay({ installationId: 'inst-ov', overlayDigest: dFn, overlayConfigDigest: dCfg2 });
+  await hub.registry.setDesiredOverlay({ installationId: 'inst-ov', overlayDigest: dFn, overlayConfigDigest: dCfg2 });
 
   // Report base solution in_sync AND overlayDigest === dFn, ONLY overlayConfigDigest differs (dCfg1 vs dCfg2)
   const hbCfgDrift = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
@@ -1095,7 +1064,7 @@ test('P1 #9: SQLite onEvent commit buffering, history() actor/eventHash, PG stat
   assert.equal(hbCfgDrift.body.directive.overlayConfigDigest, dCfg2);
 
   // Trigger catch block (active global freeze) -> MUST preserve kind: 'function' (NOT hardcode 'overlay')!
-  hub.registry.createFreeze({ scope: 'global', reason: 'freeze fn' });
+  await hub.registry.createFreeze({ scope: 'global', reason: 'freeze fn' });
   const hbFrozen = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {
     method: 'POST',
     body: JSON.stringify(signSpokeReport({
@@ -1138,7 +1107,7 @@ test('P2 #10: Multi-entity CRUD & directive dispatch, config overrides digest, s
   const spoke = makeEd25519KeyPair();
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     nowFn: () => new Date(fakeNowMs),
@@ -1158,9 +1127,9 @@ test('P2 #10: Multi-entity CRUD & directive dispatch, config overrides digest, s
   };
   const dBase = await stage('base-1.0.0');
   const dEnt1 = await stage('addon-1.0.0');
-  hub.registry.registerRelease({ archiveDigest: dBase, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dEnt1, solution: 'analytics', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
-  hub.registry.registerInstallation({
+  await hub.registry.registerRelease({ archiveDigest: dBase, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dEnt1, solution: 'analytics', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
+  await hub.registry.registerInstallation({
     installationId: 'inst-ent',
     customer: 'acme',
     stage: 'production',
@@ -1243,26 +1212,21 @@ test('P2 #10: Multi-entity CRUD & directive dispatch, config overrides digest, s
 // P2 #11: Autonomous Channel Auto-Planning in reconciler.mjs
 // =============================================================================
 test('P2 #11: Reconciler autonomously plans channel upgrades for autoTrackChannel installations & entities with CR/freeze/window/suppression gating', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'apollo-v12-p2-11-'));
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z'); // Sunday 12:00 UTC
-  const reg = new FleetRegistry(join(dir, 'fleet.sqlite'), { nowFn: () => new Date(fakeNowMs) });
+  const reg = await testRegistry(t, { nowFn: () => new Date(fakeNowMs) });
   const reconciler = new ApolloReconciler({ registry: reg, hubId: 'hub-auto', nowFn: () => new Date(fakeNowMs) });
-  t.after(() => {
-    reg.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
 
   const d1 = sha('auto-1.0.0');
   const d2 = sha('auto-1.1.0');
   const dEnt1 = sha('auto-ent-1.0.0');
   const dEnt2 = sha('auto-ent-1.2.0');
-  reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', migration: { mode: 'online' } });
-  reg.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '1.1.0', channel: 'release', migration: { mode: 'online' } });
-  reg.registerRelease({ archiveDigest: dEnt1, solution: 'addon', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release', migration: { mode: 'online' } });
-  reg.registerRelease({ archiveDigest: dEnt2, solution: 'addon', solutionVersion: '1.2.0', kind: 'bundle', channel: 'release', migration: { mode: 'online' } });
+  await reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', migration: { mode: 'online' } });
+  await reg.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '1.1.0', channel: 'release', migration: { mode: 'online' } });
+  await reg.registerRelease({ archiveDigest: dEnt1, solution: 'addon', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release', migration: { mode: 'online' } });
+  await reg.registerRelease({ archiveDigest: dEnt2, solution: 'addon', solutionVersion: '1.2.0', kind: 'bundle', channel: 'release', migration: { mode: 'online' } });
 
   // 1. Direct auto-tracking installation (no CR required) + auto-tracking entity
-  reg.registerInstallation({
+  await reg.registerInstallation({
     installationId: 'auto-direct',
     customer: 'acme',
     stage: 'staging',
@@ -1272,7 +1236,7 @@ test('P2 #11: Reconciler autonomously plans channel upgrades for autoTrackChanne
     desiredArchiveDigest: d1,
     autoTrackChannel: true,
   });
-  reg.upsertEntity('auto-direct', {
+  await reg.upsertEntity('auto-direct', {
     entityId: 'ent-auto',
     product: 'addon',
     kind: 'bundle',
@@ -1282,10 +1246,10 @@ test('P2 #11: Reconciler autonomously plans channel upgrades for autoTrackChanne
     autoTrackChannel: true,
   });
   // Active suppression window blocks auto-planning on first tick
-  reg.setSuppressionWindows('auto-direct', [{ startsAt: '2026-12-20T11:00:00Z', endsAt: '2026-12-20T13:00:00Z', reason: 'quiet_hours' }]);
+  await reg.setSuppressionWindows('auto-direct', [{ startsAt: '2026-12-20T11:00:00Z', endsAt: '2026-12-20T13:00:00Z', reason: 'quiet_hours' }]);
 
   // 2. Approval-gated auto-tracking installation
-  reg.registerInstallation({
+  await reg.registerInstallation({
     installationId: 'auto-cr',
     customer: 'acme',
     stage: 'production',
@@ -1299,27 +1263,27 @@ test('P2 #11: Reconciler autonomously plans channel upgrades for autoTrackChanne
 
   const tick1 = await reconciler.reconcileTick({ now: new Date(fakeNowMs) });
   // auto-direct deferred by suppression window
-  assert.equal(reg.statusOne('auto-direct').desired.archiveDigest, d1);
-  assert.equal(reg.getEntity('auto-direct', 'ent-auto').desiredDigest, dEnt1);
+  assert.equal((await reg.statusOne('auto-direct')).desired.archiveDigest, d1);
+  assert.equal((await reg.getEntity('auto-direct', 'ent-auto')).desiredDigest, dEnt1);
   // auto-cr created ONE pending CR without mutating desired yet
-  assert.equal(reg.statusOne('auto-cr').desired.archiveDigest, d1);
-  const crs1 = reg.listChangeRequests({ installationId: 'auto-cr', state: 'pending' });
+  assert.equal((await reg.statusOne('auto-cr')).desired.archiveDigest, d1);
+  const crs1 = await reg.listChangeRequests({ installationId: 'auto-cr', state: 'pending' });
   assert.equal(crs1.length, 1);
   assert.equal(crs1[0].archiveDigest, d2);
   assert.equal(tick1.autoCreatedChangeRequests.length, 1);
 
   // Repeat tick -> MUST NOT create duplicate CR!
   const tick2 = await reconciler.reconcileTick({ now: new Date(fakeNowMs + 1000) });
-  assert.equal(reg.listChangeRequests({ installationId: 'auto-cr', state: 'pending' }).length, 1);
+  assert.equal((await reg.listChangeRequests({ installationId: 'auto-cr', state: 'pending' })).length, 1);
   assert.equal(tick2.autoCreatedChangeRequests.length, 0);
 
   // Approve CR and move past suppression window -> BOTH auto-direct (+ entity) AND auto-cr advance to new releases!
-  reg.approveChangeRequest(crs1[0].id, { approver: 'bob-approver', now: new Date(fakeNowMs + 2000) });
+  await reg.approveChangeRequest(crs1[0].id, { approver: 'bob-approver', now: new Date(fakeNowMs + 2000) });
   fakeNowMs = Date.parse('2026-12-20T14:00:00Z');
   const tick3 = await reconciler.reconcileTick({ now: new Date(fakeNowMs) });
-  assert.equal(reg.statusOne('auto-direct').desired.archiveDigest, d2);
-  assert.equal(reg.getEntity('auto-direct', 'ent-auto').desiredDigest, dEnt2);
-  assert.equal(reg.statusOne('auto-cr').desired.archiveDigest, d2);
+  assert.equal((await reg.statusOne('auto-direct')).desired.archiveDigest, d2);
+  assert.equal((await reg.getEntity('auto-direct', 'ent-auto')).desiredDigest, dEnt2);
+  assert.equal((await reg.statusOne('auto-cr')).desired.archiveDigest, d2);
   assert.ok(tick3.autoPlannedUpgrades.length >= 3);
 });
 
@@ -1336,7 +1300,7 @@ test('P2 #12a: Hub fail-closed license enforcement (missing, expired read-only, 
 
   // 1. Missing license with licenseRequired=true -> fail-closed 403 on API + blocked Spoke apply, recall still allowed!
   const hubMissing = createApolloHubServer({
-    dbPath: join(dir, 'missing.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     licenseRequired: true,
     licensePublicKeys: licKey.publicKeyPem,
@@ -1355,9 +1319,9 @@ test('P2 #12a: Hub fail-closed license enforcement (missing, expired read-only, 
   // Seed directly in registry to test Spoke heartbeat under missing license
   const d1 = sha('lic-v1');
   const d2 = sha('lic-v2');
-  hubMissing.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
-  hubMissing.registry.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release' });
-  hubMissing.registry.registerInstallation({
+  await hubMissing.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
+  await hubMissing.registry.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release' });
+  await hubMissing.registry.registerInstallation({
     installationId: 'inst-lic',
     customer: 'acme',
     stage: 'production',
@@ -1390,7 +1354,7 @@ test('P2 #12a: Hub fail-closed license enforcement (missing, expired read-only, 
     gracePeriodHours: 0,
   }, licKey.privateKeyPem, 'lic-k1');
   const hubExp = createApolloHubServer({
-    dbPath: join(dir, 'expired.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     licenseRequired: true,
     license: expiredLic,
@@ -1420,7 +1384,7 @@ test('P2 #12a: Hub fail-closed license enforcement (missing, expired read-only, 
     entitlements: { maxInstallations: 1 },
   }, licKey.privateKeyPem, 'lic-k1');
   const hubVal = createApolloHubServer({
-    dbPath: join(dir, 'valid.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     licenseRequired: true,
     license: validLic,
@@ -1452,7 +1416,7 @@ test('P2 #12b: Hub sealed bundle upload, catalog auto-detection, directive flags
   const spoke = makeEd25519KeyPair();
   const now = new Date('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     nowFn: () => now,
@@ -1499,7 +1463,7 @@ test('P2 #12b: Hub sealed bundle upload, catalog auto-detection, directive flags
   assert.equal(relRes.body.sealed, true);
   assert.equal(relRes.body.sealedMetadata.plaintextSha256, plaintextSha);
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-sealed',
     customer: 'acme',
     stage: 'production',
@@ -1543,7 +1507,7 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
   const spoke = makeEd25519KeyPair();
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     nowFn: () => new Date(fakeNowMs),
@@ -1560,9 +1524,9 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
   await fetch(`${baseUrl}/api/v1/artifacts/${dTarget}`, { method: 'PUT', headers: { authorization: `Bearer ${token}` }, body: buf });
   const ontRel = sha('ont-release-2');
 
-  hub.registry.registerRelease({ archiveDigest: dTarget, solution: 'eigos', solutionVersion: '2.0.0', channel: 'rc' });
+  await hub.registry.registerRelease({ archiveDigest: dTarget, solution: 'eigos', solutionVersion: '2.0.0', channel: 'rc' });
 
-  const bl = hub.registry.registerPlatformBaseline({
+  const bl = await hub.registry.registerPlatformBaseline({
     baselineId: 'bl-prod-2',
     name: 'Prod Baseline 2.0',
     stage: 'production',
@@ -1583,7 +1547,7 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
   };
 
   // Channel rule rc -> release pinned to businessGate
-  hub.registry.setChannelRule({
+  await hub.registry.setChannelRule({
     solution: 'eigos',
     fromChannel: 'rc',
     toChannel: 'release',
@@ -1593,7 +1557,7 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
   });
 
   // RC installation soaking on dTarget
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'stg-1',
     customer: 'acme',
     stage: 'staging',
@@ -1602,7 +1566,7 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
     desiredSolutionVersion: '2.0.0',
     desiredArchiveDigest: dTarget,
   });
-  hub.registry.ingestReport(makeReport({
+  await hub.registry.ingestReport(makeReport({
     installationId: 'stg-1',
     stage: 'staging',
     reportedAt: new Date(fakeNowMs).toISOString(),
@@ -1663,8 +1627,8 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
     body: JSON.stringify(makeAcceptance(t2Iso, '2', 1)),
   });
   assert.equal(negAcc.status, 400);
-  assert.equal(hub.registry.getPlatformBaseline('bl-prod-2').status, 'registered');
-  assert.equal(hub.registry.getPlatformBaseline('bl-prod-2').latestAcceptanceId ?? null, null);
+  assert.equal((await hub.registry.getPlatformBaseline('bl-prod-2')).status, 'registered');
+  assert.equal((await hub.registry.getPlatformBaseline('bl-prod-2')).latestAcceptanceId ?? null, null);
 
   // Replaying older t1 evidence MUST be rejected (monotonic readback watermark)!
   const replayOld = await apiFetch(baseUrl, token, '/api/v1/platform/baselines/bl-prod-2/acceptance', {
@@ -1674,7 +1638,7 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
   assert.equal(replayOld.status, 400);
 
   // 4. Production installation with pinned businessGate blocks Spoke directive while baseline is rejected!
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'prod-gated',
     customer: 'acme',
     stage: 'production',
@@ -1711,7 +1675,7 @@ test('P2 #12c: Pinned platform-baseline business gates enforce promotion (reconc
 
   const tickProm = await hub.reconciler.reconcileTick({ now: new Date(fakeNowMs + 1000) });
   assert.equal(tickProm.autoPromotedReleases.length, 1);
-  assert.equal(hub.registry.getRelease(dTarget).channel, 'release');
+  assert.equal((await hub.registry.getRelease(dTarget)).channel, 'release');
 
   fakeNowMs += 2000;
   const hbGatePass = await apiFetch(baseUrl, null, '/spoke/v1/heartbeat', {

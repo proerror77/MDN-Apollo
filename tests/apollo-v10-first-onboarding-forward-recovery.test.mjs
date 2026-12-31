@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -7,10 +8,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import pg from 'pg';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import {
@@ -31,7 +31,6 @@ const pair = () => generateKeyPairSync('ed25519', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
 });
-const databaseUrl = process.env.APOLLO_TEST_DATABASE_URL;
 
 function spokeRunner(flavor) {
   const bin = flavor === 'rust' ? rustSpoke : process.execPath;
@@ -61,7 +60,7 @@ async function startJsonServer(t, handler) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function createHubFixture(t, dir, backend) {
+async function createHubFixture(t, dir) {
   const publisher = pair();
   const key = pair();
   const admin = 'first-onboard-admin-synthetic-token';
@@ -69,10 +68,8 @@ async function createHubFixture(t, dir, backend) {
   const approver = 'first-onboard-approver-synthetic-token';
   const confirmer = 'first-onboard-confirmer-synthetic-token';
   let clockOffsetMs = 0;
-  const pgSchema = 'apollo_fo_' + randomUUID().replaceAll('-', '');
-  const usePg = backend === 'PostgreSQL';
   const hubConfig = {
-    ...(usePg ? { databaseUrl, pgSchema } : { dbPath: join(dir, 'hub.db') }),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     requireSignature: true,
     operatorToken: admin,
@@ -86,14 +83,7 @@ async function createHubFixture(t, dir, backend) {
   };
   let hub = createApolloHubServer(hubConfig);
   const { port } = await hub.start(0, '127.0.0.1');
-  t.after(async () => {
-    await hub.close();
-    if (usePg) {
-      const pool = new pg.Pool({ connectionString: databaseUrl });
-      try { await pool.query(`DROP SCHEMA "${pgSchema}" CASCADE`); }
-      finally { await pool.end(); }
-    }
-  });
+  t.after(() => hub.close());
   const hubUrl = 'http://127.0.0.1:' + port;
   const call = async (path, method = 'GET', body, token = admin) => {
     const res = await fetch(hubUrl + path, {
@@ -118,19 +108,18 @@ async function createHubFixture(t, dir, backend) {
 }
 
 // 1. Happy path + Report 2 HTTP health probes + expired unlock reconfirmation + restart + healthy polling
-//    across BOTH Node Spoke & compiled Rust Spoke, and BOTH SQLite & PostgreSQL 17.
-for (const backend of ['SQLite', 'PostgreSQL']) {
+//    across BOTH Node Spoke & compiled Rust Spoke, on PostgreSQL 17.
+describe('PostgreSQL onboarding', () => {
   for (const flavor of ['node', 'rust', 'node-successor']) {
-    test(`first-onboarding paused forward recovery + read-only HTTP health probes + reconfirm + restart (${flavor}, ${backend})`, {
-      skip: (backend === 'PostgreSQL' && !databaseUrl && 'APOLLO_TEST_DATABASE_URL not set')
-        || (flavor === 'rust' && !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found'),
+    test(`first-onboarding paused forward recovery + read-only HTTP health probes + reconfirm + restart (${flavor})`, {
+      skip: (flavor === 'rust' && !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found'),
     }, async t => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-fo-${flavor}-`)));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
-      const env = await createHubFixture(t, dir, backend);
+      const env = await createHubFixture(t, dir);
       const execSpoke = spokeRunner(flavor);
 
-      const bytes = Buffer.from(`first-onboarding signed archive ${flavor} ${backend}`);
+      const bytes = Buffer.from(`first-onboarding signed archive ${flavor}`);
       const digest = sha(bytes);
       const useSuccessor = flavor === 'node-successor';
       const version = useSuccessor ? '0.8.4' : '0.8.3';
@@ -286,7 +275,7 @@ console.log(JSON.stringify({
 
       const request = {
         requestId: randomUUID(),
-        approvalName: `First-onboarding forward ${flavor} ${backend}`,
+        approvalName: `First-onboarding forward ${flavor}`,
         customer,
         stage,
         anchorInstallationId,
@@ -476,13 +465,13 @@ console.log(JSON.stringify({
       assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
     });
   }
-}
+});
 
 // 2. Comprehensive fail-closed negative cases with ZERO writes on Hub & Spoke (Node + Rust)
 test('first-onboarding fail-closed negative cases reject with zero writes on Hub, Node Spoke, and Rust Spoke', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-fo-neg-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = await createHubFixture(t, dir, 'SQLite');
+  const env = await createHubFixture(t, dir);
 
   const bytes = Buffer.from('negative-test-archive');
   const digest = sha(bytes);
@@ -664,14 +653,12 @@ process.exit(1);
   assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
 });
 
-// 3. Real adapters/foundry/mdn-company-rollout.mjs + Blocker 2/3 sanitized rejection audit (Node + Rust, SQLite + PG 17)
-for (const backend of ['SQLite', 'PostgreSQL']) {
-  test(`real MDNCompany adapter verifies live baseline/anchor/storageId and preserves Blocker 2/3 sanitized rejection in Spoke & Hub audit (${backend})`, {
-    skip: backend === 'PostgreSQL' && !databaseUrl && 'APOLLO_TEST_DATABASE_URL not set',
-  }, async t => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-fo-adapter-${backend}-`)));
+// 3. Real adapters/foundry/mdn-company-rollout.mjs + Blocker 2/3 sanitized rejection audit (Node + Rust, PostgreSQL 17)
+describe('PostgreSQL adapter recovery', () => {
+  test(`real MDNCompany adapter verifies live baseline/anchor/storageId and preserves Blocker 2/3 sanitized rejection in Spoke & Hub audit`, async t => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-fo-adapter-`)));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const env = await createHubFixture(t, dir, backend);
+    const env = await createHubFixture(t, dir);
 
     const protocol = 'mdn-company-rollout-v1';
     const ontology = 'MDNCompany';
@@ -1174,7 +1161,7 @@ exec ${JSON.stringify(vmAdapter)} "$@"
 
     assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
   });
-}
+});
 
 // 4. Finding 1 regression: signed irreversible release (migration.reversible: false)
 //    succeeds identically on Node & Rust --forward-prepared and --unlock-prepared (including cross-runtime unlock).
@@ -1184,7 +1171,7 @@ for (const [recoverFlavor, unlockFlavor] of [['rust', 'rust'], ['node', 'rust'],
   }, async t => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-irrev-${recoverFlavor}-${unlockFlavor}-`)));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const env = await createHubFixture(t, dir, 'SQLite');
+    const env = await createHubFixture(t, dir);
     const runRecover = spokeRunner(recoverFlavor);
     const runUnlock = spokeRunner(unlockFlavor);
 
@@ -1330,7 +1317,7 @@ test('unified prepared-recovery lock prevents Node<->Rust concurrent overlap acr
 }, async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-cross-lock-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = await createHubFixture(t, dir, 'SQLite');
+  const env = await createHubFixture(t, dir);
   const runNode = spokeRunner('node');
   const runRust = spokeRunner('rust');
 

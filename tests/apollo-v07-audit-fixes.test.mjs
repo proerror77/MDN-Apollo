@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -10,7 +11,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FleetRegistry } from '../fleet.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
@@ -41,12 +41,12 @@ test('P1-2 (Catalog & Trust Root): release signature binds all execution fields 
   const trusted = makeEd25519();
   const attacker = makeEd25519();
   const adminToken = 'apollo-v07-admin-secret-token-0123456789';
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: trusted.pub,
@@ -101,7 +101,7 @@ test('P1-2 (Catalog & Trust Root): release signature binds all execution fields 
   assert.match(keyOverrideAttempt.body.error, /signature verification failed/i);
 
   // Direct JS call with publisherPublicKeys override is also strictly rejected
-  assert.throws(
+  await assert.rejects(
     () => hub.registry.registerRelease({
       ...baseMeta,
       signatureEnvelope: attackerEnvelope,
@@ -141,25 +141,25 @@ test('P1-2 (Catalog & Trust Root): release signature binds all execution fields 
   assert.deepEqual(okReg.body.migration, { mode: 'maintenance', reversible: false, minFromVersion: '0.6.0' });
 
   // 5. Re-registering existing digest cannot mutate immutable execution fields or strip signature
-  assert.throws(
-    () => {
-      const regNonStrict = new FleetRegistry(dbPath, { publisherPublicKeys: trusted.pub, requireSignature: false });
+  await assert.rejects(
+    async () => {
+      const regNonStrict = await testRegistry(t, { publisherPublicKeys: trusted.pub, requireSignature: false }, db);
       try {
-        regNonStrict.registerRelease({
+        await regNonStrict.registerRelease({
           ...baseMeta,
           signatureEnvelope: null,
         });
       } finally {
-        regNonStrict.close();
+        await regNonStrict.close();
       }
     },
     /Cannot downgrade signed release/i,
   );
 
   // Audited channel promotion works and preserves hash-chained audit integrity
-  const promoted = hub.registry.promoteReleaseChannel(dSigned, 'release', { reason: 'qa_verified' });
+  const promoted = await hub.registry.promoteReleaseChannel(dSigned, 'release', { reason: 'qa_verified' });
   assert.equal(promoted.channel, 'release');
-  assert.equal(hub.registry.verifyAuditChain().valid, true);
+  assert.equal((await hub.registry.verifyAuditChain()).valid, true);
 });
 
 test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, blocks caller key overrides, binds signed parameters, and gates full plans', async () => {
@@ -434,7 +434,7 @@ test('P1-2 (Full-Plan Governance & Spoke Verification): online root + maintenanc
   const spoke = makeEd25519();
   const adminToken = 'apollo-v07-plan-token-0123456789abcdef';
   const approverToken = 'apollo-v07-bob-approver-0123456789abcd';
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
 
@@ -450,7 +450,7 @@ test('P1-2 (Full-Plan Governance & Spoke Verification): online root + maintenanc
   const nowFn = () => new Date(fakeNowMs);
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken: adminToken,
     principals: [{ id: 'bob', role: 'approver', token: approverToken }],
@@ -683,7 +683,7 @@ test('P1-5: Separates heartbeatAt vs lastSuccessfulProbeAt, preserves unhealthy 
   const spokeUnprobed = makeEd25519();
   const spokeProbed = makeEd25519();
   const adminToken = 'apollo-v07-probes-token-0123456789abcdef';
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
 
@@ -696,7 +696,7 @@ test('P1-5: Separates heartbeatAt vs lastSuccessfulProbeAt, preserves unhealthy 
   const nowFn = () => new Date(fakeNowMs);
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: pub.pub,
@@ -714,10 +714,10 @@ test('P1-5: Separates heartbeatAt vs lastSuccessfulProbeAt, preserves unhealthy 
       migration: { mode: 'online', reversible: true },
       signedAt: nowFn().toISOString(),
     }, pub.priv, 'ci');
-    hub.registry.registerRelease({ signatureEnvelope: sig });
+    await hub.registry.registerRelease({ signatureEnvelope: sig });
   }
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'spoke-unprobed',
     customer: 'cust-u',
     stage: 'dev',
@@ -727,7 +727,7 @@ test('P1-5: Separates heartbeatAt vs lastSuccessfulProbeAt, preserves unhealthy 
     desiredArchiveDigest: dV1,
     publicKeyPem: spokeUnprobed.pub,
   });
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'spoke-probed',
     customer: 'cust-p',
     stage: 'dev',
@@ -772,7 +772,7 @@ test('P1-5: Separates heartbeatAt vs lastSuccessfulProbeAt, preserves unhealthy 
   assert.equal(hbUnprobed.report.health.status, 'unknown');
   assert.equal(hbUnprobed.report.health.lastVerifiedAt, null);
 
-  const stUnprobed = hub.registry.statusOne('spoke-unprobed');
+  const stUnprobed = await hub.registry.statusOne('spoke-unprobed');
   assert.equal(stUnprobed.healthStatus, 'unknown');
   assert.equal(stUnprobed.lastHeartbeatAt, '2026-12-01T15:00:00.000Z');
   assert.equal(stUnprobed.lastVerifiedAt, null);
@@ -780,12 +780,12 @@ test('P1-5: Separates heartbeatAt vs lastSuccessfulProbeAt, preserves unhealthy 
   assert.equal(stUnprobed.drift, 'unknown');
 
   // Channel auto-promotion rule MUST NOT promote based on unprobed 'unknown' spoke even after soak time!
-  hub.registry.setChannelRule({ solution: 'eigos', fromChannel: 'dev', toChannel: 'rc', minHealthyInstallations: 1, soakSeconds: 30 });
+  await hub.registry.setChannelRule({ solution: 'eigos', fromChannel: 'dev', toChannel: 'rc', minHealthyInstallations: 1, soakSeconds: 30 });
   fakeNowMs += 60_000;
   const reconciler = new ApolloReconciler({ registry: hub.registry, hubId: 'hub-probe-test', nowFn });
   const tickUnprobed = await reconciler.reconcileTick({ now: nowFn() });
   assert.equal(tickUnprobed.autoPromotedReleases.length, 0);
-  assert.equal(hub.registry.getRelease(dV1).channel, 'dev');
+  assert.equal((await hub.registry.getRelease(dV1)).channel, 'dev');
 
   // 3. Live HTTP + Command probes on spoke-probed:
   let currentReleaseLabel = 'rel-060';
@@ -835,8 +835,8 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
   assert.equal(firstVerifiedIso, nowFn().toISOString());
 
   // Start a wave to roll dV2 to spoke-probed (pause spoke-unprobed so wave targets spoke-probed)
-  hub.registry.pause('spoke-unprobed', 'isolated');
-  const wave = hub.registry.createWave({
+  await hub.registry.pause('spoke-unprobed', 'isolated');
+  const wave = await hub.registry.createWave({
     solution: 'eigos',
     archiveDigest: dV2,
     channel: 'dev',
@@ -845,7 +845,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
     soakSeconds: 60,
     now: nowFn(),
   });
-  hub.registry.tickWave(wave.id, { now: nowFn() });
+  await hub.registry.tickWave(wave.id, { now: nowFn() });
 
   // Rollout dV2 (update mock gateway's ontologyRelease to 'rel-070')
   currentReleaseLabel = 'rel-070';
@@ -869,7 +869,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
 
   // Wave enters soaking at +20s (< 60s soak)
   fakeNowMs += 20_000;
-  const soakingWave = hub.registry.tickWave(wave.id, { now: nowFn() });
+  const soakingWave = await hub.registry.tickWave(wave.id, { now: nowFn() });
   assert.equal(soakingWave.state, 'soaking');
 
   // NOW STOP THE GATEWAY HTTP SERVER while Spoke keeps sending heartbeats!
@@ -894,7 +894,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
   assert.equal(hbGatewayDead.report.health.status, 'unhealthy');
   assert.match(hbGatewayDead.report.blockedReason, /health_probe_failed: gateway/);
   // Heartbeat timestamp advanced, while lastSuccessfulProbeAt stayed at v2VerifiedAt!
-  const stDead = hub.registry.statusOne('spoke-probed');
+  const stDead = await hub.registry.statusOne('spoke-probed');
   assert.equal(stDead.lastHeartbeatAt, nowFn().toISOString());
   assert.equal(stDead.lastSuccessfulProbeAt, v2VerifiedAt);
   assert.notEqual(stDead.lastHeartbeatAt, stDead.lastSuccessfulProbeAt);
@@ -902,10 +902,10 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
   // Wave MUST immediately halt and auto-recall canary dV2; channel auto-promotion MUST NOT promote dV2!
   fakeNowMs += 60_000;
   const recAfterCrash = await reconciler.reconcileTick({ now: nowFn() });
-  const haltedWave = hub.registry.getWave(wave.id);
+  const haltedWave = await hub.registry.getWave(wave.id);
   assert.equal(haltedWave.state, 'halted');
   assert.match(haltedWave.haltReason, /health_probe_failed: gateway/);
-  assert.equal(hub.registry.getRelease(dV2).recalled, true);
+  assert.equal((await hub.registry.getRelease(dV2)).recalled, true);
   assert.equal(recAfterCrash.autoPromotedReleases.some(p => p.archiveDigest === dV2), false);
 });
 
@@ -1133,7 +1133,7 @@ if (action === 'verify') {
 
   const adminToken = 'apollo-v07-vm-e2e-token-0123456789';
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: pub.pub,
@@ -1143,7 +1143,7 @@ if (action === 'verify') {
   const hubUrl = `http://127.0.0.1:${port}`;
 
   for (const [ver, dig, mode] of [['0.7.0', d2, 'online'], ['0.7.1', d3, 'online']]) {
-    hub.registry.registerRelease({
+    await hub.registry.registerRelease({
       signatureEnvelope: signReleaseAttestation({
         solution: 'eigos',
         solutionVersion: ver,
@@ -1154,7 +1154,7 @@ if (action === 'verify') {
       }, pub.priv, 'ci'),
     });
   }
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'vm-cust-1',
     customer: 'customer-a',
     stage: 'production',
@@ -1200,7 +1200,7 @@ if (action === 'verify') {
   assert.equal(cliOut.receipt.digest, d2);
   assert.equal(cliOut.receipt.installation.release, 'rel-0.7.0');
   assert.equal(cliOut.receipt.installation.migrationMode, 'online');
-  assert.equal(hub.registry.statusOne('vm-cust-1').drift, 'in_sync');
+  assert.equal((await hub.registry.statusOne('vm-cust-1')).drift, 'in_sync');
 
   // Mode B: Run spoke.mjs CLI WITHOUT --config using APOLLO_* env vars + APOLLO_DAEMON=true to roll out d3!
   const envLoaded = loadSpokeRuntimeConfig({}, {
@@ -1220,7 +1220,7 @@ if (action === 'verify') {
   assert.equal(envLoaded.daemon, true);
   assert.equal(envLoaded.healthUrl, healthUrl);
 
-  hub.registry.setDesired({ installationId: 'vm-cust-1', desiredSolutionVersion: '0.7.1', desiredArchiveDigest: d3 });
+  await hub.registry.setDesired({ installationId: 'vm-cust-1', desiredSolutionVersion: '0.7.1', desiredArchiveDigest: d3 });
   daemonProc = spawn(process.execPath, [join(repoRoot, 'spoke.mjs')], {
     env: {
       ...vmEnv,
@@ -1251,7 +1251,7 @@ if (action === 'verify') {
     if (exitCode !== null || signalCode !== null) {
       assert.fail(`Spoke exited before confirming the rollout (code=${exitCode}, signal=${signalCode})`);
     }
-    finalVmStatus = hub.registry.statusOne('vm-cust-1');
+    finalVmStatus = await hub.registry.statusOne('vm-cust-1');
     if (finalVmStatus.actual?.archiveDigest === d3 && finalVmStatus.drift === 'in_sync' &&
         finalVmStatus.lastSuccessfulProbeAt) break;
     if (Date.now() >= deadline) {
@@ -1359,7 +1359,7 @@ test('PR #2 Review Regressions: (1) null-migration function/overlay solver+spoke
   const spoke = makeEd25519();
   const adminToken = 'apollo-v07-pr2-review-token-0123456789';
   const approverToken = 'apollo-v07-pr2-bob-approver-0123456789';
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
 
@@ -1396,7 +1396,7 @@ test('PR #2 Review Regressions: (1) null-migration function/overlay solver+spoke
   const gatewayUrl = `http://127.0.0.1:${gatewaySrv.address().port}/health`;
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken: adminToken,
     principals: [{ id: 'bob', role: 'approver', token: approverToken }],
@@ -1536,7 +1536,7 @@ console.log(JSON.stringify({
   assert.equal(diskAfterPostProbeFail.solutionVersion, '0.7.0');
   assert.equal(diskAfterPostProbeFail.health.status, 'unhealthy');
 
-  const hubAfterPostProbeFail = hub.registry.statusOne('sol-inst');
+  const hubAfterPostProbeFail = await hub.registry.statusOne('sol-inst');
   assert.equal(hubAfterPostProbeFail.actual.archiveDigest, dBase070);
   assert.equal(hubAfterPostProbeFail.actual.solutionVersion, '0.7.0');
   assert.equal(hubAfterPostProbeFail.healthStatus, 'unhealthy');
@@ -1579,7 +1579,7 @@ console.log(JSON.stringify({
     now: nowFn,
   });
   assert.equal(healedPoll.action, 'noop');
-  assert.equal(hub.registry.statusOne('sol-inst').drift, 'in_sync');
+  assert.equal((await hub.registry.statusOne('sol-inst')).drift, 'in_sync');
 
   // --- Items (3) & (5): Dependency-free single-step release approved by planDigest ONLY + 500ms sync adapter (>200ms keepAliveTimeout) ---
   await opFetch('/api/v1/installations', {
@@ -1638,12 +1638,12 @@ console.log(JSON.stringify({
   });
   assert.equal(slowApplied.action, 'applied');
   assert.equal(slowApplied.postReport.health.status, 'healthy');
-  assert.equal(hub.registry.statusOne('sol-inst').drift, 'in_sync');
+  assert.equal((await hub.registry.statusOne('sol-inst')).drift, 'in_sync');
 
   // --- Item (4): deploy.mjs recover rechecks Fleet recall & pause gates before re-applying an archive ---
   const recDir = join(dir, 'deploy-gate-recover');
   mkdirSync(recDir, { recursive: true });
-  const recFleetDb = join(recDir, 'fleet.sqlite');
+  const recFleetDb = testDatabase(t);
   const recDeployDb = join(recDir, 'deploy.sqlite');
   const recAdapter = join(recDir, 'adapter');
   writeFileSync(recAdapter, `#!/usr/bin/env node
@@ -1669,7 +1669,7 @@ console.log(JSON.stringify({ target, digest: cur, installation: { instance: targ
     adapter: recAdapter,
     targets: { dev: 'g-dev', staging: 'g-stage', production: 'g-prod' },
     fleet: {
-      database: recFleetDb,
+      ...recFleetDb,
       installations: { dev: 'g-dev', staging: 'g-stage', production: 'g-prod' },
     },
   }));
@@ -1678,8 +1678,8 @@ console.log(JSON.stringify({ target, digest: cur, installation: { instance: targ
   writeFileSync(archInit, 'initial-bytes');
   const shaInit = sha('initial-bytes');
 
-  const recReg = new FleetRegistry(recFleetDb);
-  recReg.registerInstallation({
+  const recReg = await testRegistry(t, {}, recFleetDb);
+  await recReg.registerInstallation({
     installationId: 'g-dev',
     customer: 'acme',
     stage: 'dev',
@@ -1688,7 +1688,7 @@ console.log(JSON.stringify({ target, digest: cur, installation: { instance: targ
     desiredSolutionVersion: '0.1.0',
     desiredArchiveDigest: shaInit,
   });
-  recReg.close();
+  await recReg.close();
 
   const runDep = (...args) => JSON.parse(execFileSync(process.execPath, [
     join(repoRoot, 'deploy.mjs'),
@@ -1703,15 +1703,15 @@ console.log(JSON.stringify({ target, digest: cur, installation: { instance: targ
   assert.throws(() => runDep('apply', pInit.id));
   rmSync(join(recDir, 'corrupt-next'));
 
-  const recReg2 = new FleetRegistry(recFleetDb);
-  recReg2.recallRelease({ archiveDigest: shaInit, reason: 'critical_cve_during_initial_rollout' });
-  recReg2.close();
+  const recReg2 = await testRegistry(t, {}, recFleetDb);
+  await recReg2.recallRelease({ archiveDigest: shaInit, reason: 'critical_cve_during_initial_rollout' });
+  await recReg2.close();
 
   assert.throws(() => runDep('recover', pInit.id), /recalled/i);
 
   // Clear recall -> recover now succeeds cleanly!
-  const recReg3 = new FleetRegistry(recFleetDb);
-  recReg3.clearRecall(shaInit);
-  recReg3.close();
+  const recReg3 = await testRegistry(t, {}, recFleetDb);
+  await recReg3.clearRecall(shaInit);
+  await recReg3.close();
   assert.equal(runDep('recover', pInit.id).digest, shaInit);
 });

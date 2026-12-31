@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
@@ -39,7 +40,6 @@ import {
   inspectReleaseArchiveProvenance,
   resolveActiveEvolveReadback,
 } from '../evolve-provenance.mjs';
-import { FleetRegistry } from '../fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import {
@@ -955,9 +955,7 @@ test('v1.2 P1 #7: airgap.mjs enforces expectedPreviousDigest, keyring revocation
   const pub1 = makeEd25519();
   const pubRevoked = makeEd25519();
   const spokeKey = makeEd25519();
-  const dbPath = join(dir, 'fleet.sqlite');
-  const reg = new FleetRegistry(dbPath, { publisherPublicKeys: { 'pub-1': pub1.pub } });
-  t.after(() => reg.close());
+  const reg = await testRegistry(t, { publisherPublicKeys: { 'pub-1': pub1.pub } });
 
   // Build engine v1, solution v1 (installed), engine v2, solution v2 (depends on engine >= 2.0.0)
   const mkPkg = (name, ver) => {
@@ -973,23 +971,23 @@ test('v1.2 P1 #7: airgap.mjs enforces expectedPreviousDigest, keyring revocation
   const engV2 = mkPkg('mdn-foundry', '2.0.0');
   const solV2 = mkPkg('eigos', '2.0.0');
 
-  reg.registerRelease({
+  await reg.registerRelease({
     signatureEnvelope: signReleaseAttestation({
       solution: 'mdn-foundry', solutionVersion: '1.0.0', kind: 'engine', archiveDigest: engV1.digest, channel: 'release',
     }, pub1.priv, 'pub-1'),
   });
-  reg.registerRelease({
+  await reg.registerRelease({
     signatureEnvelope: signReleaseAttestation({
       solution: 'eigos', solutionVersion: '1.0.0', kind: 'solution', archiveDigest: solV1.digest, channel: 'release',
       dependencies: { 'mdn-foundry': '>=1.0.0' },
     }, pub1.priv, 'pub-1'),
   });
-  reg.registerRelease({
+  await reg.registerRelease({
     signatureEnvelope: signReleaseAttestation({
       solution: 'mdn-foundry', solutionVersion: '2.0.0', kind: 'engine', archiveDigest: engV2.digest, channel: 'release',
     }, pub1.priv, 'pub-1'),
   });
-  reg.registerRelease({
+  await reg.registerRelease({
     signatureEnvelope: signReleaseAttestation({
       solution: 'eigos', solutionVersion: '2.0.0', kind: 'solution', archiveDigest: solV2.digest, channel: 'release',
       dependencies: { 'mdn-foundry': '>=2.0.0' },
@@ -1002,7 +1000,7 @@ test('v1.2 P1 #7: airgap.mjs enforces expectedPreviousDigest, keyring revocation
     }, pub1.priv, 'pub-1'),
   });
 
-  reg.registerInstallation({
+  await reg.registerInstallation({
     installationId: 'ag-inst-1',
     customer: 'acme',
     stage: 'prod',
@@ -1015,7 +1013,7 @@ test('v1.2 P1 #7: airgap.mjs enforces expectedPreviousDigest, keyring revocation
   // Report v1 as currently installed so exported bundles carry expectedPreviousDigest = solV1.digest!
   const { buildFleetReport } = await import('../fleet-report.mjs');
   const nowIso = new Date().toISOString();
-  reg.ingestReport(buildFleetReport({
+  await reg.ingestReport(buildFleetReport({
     installationId: 'ag-inst-1',
     customer: 'acme',
     stage: 'prod',
@@ -1440,7 +1438,7 @@ test('v1.2 P2 #9: Runtime sealed-bundle unsealing in spoke.mjs, airgap.mjs, and 
 
   // Start real Apollo Hub and upload the .mdn-sealed artifact
   hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken,
     publisherPublicKeys: { 'pub-sealed': pubKey.pub },
@@ -1540,10 +1538,9 @@ console.log(JSON.stringify({
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).plaintextSha256, plainSha);
 
   // 7c. Sealed airgap bundle export & apply (fail-closed without key, succeeds with key)
-  const agReg = new FleetRegistry(join(dir, 'ag-sealed.sqlite'), { publisherPublicKeys: { 'pub-sealed': pubKey.pub } });
-  t.after(() => agReg.close());
-  agReg.registerRelease({ signatureEnvelope: sigSealed });
-  agReg.registerInstallation({
+  const agReg = await testRegistry(t, { publisherPublicKeys: { 'pub-sealed': pubKey.pub } });
+  await agReg.registerRelease({ signatureEnvelope: sigSealed });
+  await agReg.registerInstallation({
     installationId: 'sealed-ag-1',
     customer: 'acme',
     stage: 'prod',

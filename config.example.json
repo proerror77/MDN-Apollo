@@ -8,7 +8,7 @@
     "production": "eigos-production"
   },
   "fleet": {
-    "database": "/var/lib/mdn-apollo/fleet.sqlite",
+    "pgSchema": "apollo",
     "autoPauseOnFailure": true,
     "installations": {
       "dev": "eigos-dev",

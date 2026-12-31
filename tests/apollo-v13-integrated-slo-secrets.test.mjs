@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
@@ -107,7 +108,7 @@ test('W2 Integrated (1): Live Hub + Node & Rust Spokes — X25519 secret resolve
   const vaultKek = randomBytes(32).toString('hex');
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken,
     vaultKek,
@@ -152,12 +153,12 @@ test('W2 Integrated (1): Live Hub + Node & Rust Spokes — X25519 secret resolve
 
   const dApp = sha('w2-int-erp-suite-1.0.0');
   const dAddon = sha('w2-int-billing-addon-1.0.0');
-  hub.registry.registerRelease({ archiveDigest: dApp, solution: 'erp-suite', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dAddon, solution: 'billing-addon', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dApp, solution: 'erp-suite', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dAddon, solution: 'billing-addon', solutionVersion: '1.0.0', channel: 'release' });
 
   const otherKey = makeEd25519();
   const otherX = generateRecipientKeyPair('other-x25519');
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-other-tenant',
     customer: 'other-corp',
     stage: 'production',
@@ -401,7 +402,7 @@ test('W2 Integrated (2): Live Prometheus SLO breach scraped by Node & Rust Spoke
   const pubKey = makeEd25519();
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken,
     publisherPublicKeys: { 'pub-slo': pubKey.pub },
@@ -582,7 +583,7 @@ console.log(JSON.stringify({
   });
   await reconcileOnce(nodeCfg);
   await runRustSpokeOnce(rustCfgFile);
-  hub.registry.pause('baseline-hold', 'keep_as_v1_baseline');
+  await hub.registry.pause('baseline-hold', 'keep_as_v1_baseline');
 
   // Create canary wave with SLO policy & autoRecallOnHalt
   const waveRes = await apiFetch(hubUrl, operatorToken, '/api/v1/waves', {

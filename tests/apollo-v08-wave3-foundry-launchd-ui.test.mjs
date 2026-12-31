@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -35,7 +36,6 @@ import {
 import { runFoundryEngineRollout } from '../adapters/foundry/mdn-foundry-rollout.mjs';
 import { runFoundryOntologyRollout } from '../adapters/foundry/mdn-ontology-rollout.mjs';
 import { applyAirgapBundle, exportAirgapBundle } from '../airgap.mjs';
-import { FleetRegistry } from '../fleet.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
@@ -1038,7 +1038,7 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
     approver: 'approver-w3-token-0123456789abcdef',
   };
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     principals: [
       { id: 'v1', role: 'viewer', token: tokens.viewer },
@@ -1083,7 +1083,7 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
   const d1 = sha('ui-v08-rel-1');
   const oci1 = `ghcr.io/mdn/eigos@sha256:${'b'.repeat(64)}`;
   const spokeKp = makeEd25519();
-  hub.registry.registerRelease({
+  await hub.registry.registerRelease({
     archiveDigest: d1,
     solution: 'eigos',
     solutionVersion: '0.8.1',
@@ -1091,7 +1091,7 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
     channel: 'release',
     ociImage: oci1,
   });
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'ui-inst-1',
     customer: 'acme',
     stage: 'production',
@@ -1114,12 +1114,12 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
     checks: { gateway: { ok: true }, rollback: { status: 'full', postRollbackProbeOk: true } },
     privateKeyPem: spokeKp.priv,
   });
-  hub.registry.ingestReport(healthyReport, { requireSignature: true });
+  await hub.registry.ingestReport(healthyReport, { requireSignature: true });
 
   // Generate 30 more audit events
   for (let i = 0; i < 15; i++) {
-    hub.registry.pause('ui-inst-1', `reason-${i}`);
-    hub.registry.resume('ui-inst-1');
+    await hub.registry.pause('ui-inst-1', `reason-${i}`);
+    await hub.registry.resume('ui-inst-1');
   }
 
   // 5c. Prove `/metrics` and `/api/v1/overview` NEVER call `verifyAuditChain()` synchronously (strictly O(1))!
@@ -1151,8 +1151,8 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
     assert.equal(ov.installations[0].components['mdn-foundry'].version, '0.13.0');
   }
   // Append 2 more events and scrape again -> still ZERO verifyAuditChain calls and ZERO rows hashed!
-  hub.registry.pause('ui-inst-1', 'after-scrape');
-  hub.registry.resume('ui-inst-1');
+  await hub.registry.pause('ui-inst-1', 'after-scrape');
+  await hub.registry.resume('ui-inst-1');
   await fetch(`${baseUrl}/metrics`, { headers: { authorization: `Bearer ${tokens.viewer}` } });
   await fetch(`${baseUrl}/api/v1/overview`, { headers: { authorization: `Bearer ${tokens.viewer}` } });
   assert.equal(verifyCallCount, 0, '/metrics and /api/v1/overview MUST NOT call verifyAuditChain()');
@@ -1170,8 +1170,10 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
   assert.equal(verifyCallCount, 1, 'Subsequent /metrics scrape must still be O(1)');
 
   // Tamper an audit row and call explicit `/api/v1/audit/verify` -> `/metrics` reflects `apollo_audit_chain_valid 0`!
-  const firstRow = hub.registry.db.prepare('SELECT seq FROM fleet_events ORDER BY seq ASC LIMIT 1').get();
-  hub.registry.db.prepare("UPDATE fleet_events SET detail='{\"tampered\":true}' WHERE seq=?").run(firstRow.seq);
+  await hub.registry.pool.query(
+    `UPDATE ${hub.registry._t('fleet_events')} SET detail=$1
+     WHERE seq=(SELECT seq FROM ${hub.registry._t('fleet_events')} ORDER BY seq ASC LIMIT 1)`, [{ tampered: true }],
+  );
   const brokenRes = await (await fetch(`${baseUrl}/api/v1/audit/verify`, {
     headers: { authorization: `Bearer ${tokens.viewer}` },
   })).json();
@@ -1181,7 +1183,7 @@ test('Wave3 [P2-2]: Fleet Console UI v0.8 parity (strict CSP, zero innerHTML, li
 });
 
 // =============================================================================
-// 6. Wave Abort Rollback Preservation (`fleet.mjs` + `pg-fleet.mjs`) & `airgap.mjs` Hardening
+// 6. Wave Abort Rollback Preservation (`pg-fleet.mjs`) & `airgap.mjs` Hardening
 // =============================================================================
 test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired state on halt/auto-halt, and airgap.mjs forwards env + runs health probes', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-w3-wave-airgap-')));
@@ -1191,21 +1193,19 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const dbPath = join(dir, 'fleet.sqlite');
-  const reg = new FleetRegistry(dbPath);
-  t.after(() => reg.close());
+  const reg = await testRegistry(t);
 
   const d1 = sha('wave-rel-1');
   const d2 = sha('wave-rel-2');
   const oci1 = `ghcr.io/mdn/eigos@sha256:${'1'.repeat(64)}`;
   const oci2 = `ghcr.io/mdn/eigos@sha256:${'2'.repeat(64)}`;
-  reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', ociImage: oci1 });
-  reg.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release', ociImage: oci2 });
+  await reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release', ociImage: oci1 });
+  await reg.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '2.0.0', channel: 'release', ociImage: oci2 });
 
   const kpA = makeEd25519();
   const kpB = makeEd25519();
   for (const [id, kp] of [['inst-a', kpA], ['inst-b', kpB]]) {
-    reg.registerInstallation({
+    await reg.registerInstallation({
       installationId: id,
       customer: 'acme',
       stage: 'production',
@@ -1215,7 +1215,7 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
       desiredArchiveDigest: d1,
       publicKeyPem: kp.pub,
     });
-    reg.ingestReport(buildFleetReport({
+    await reg.ingestReport(buildFleetReport({
       installationId: id,
       customer: 'acme',
       stage: 'production',
@@ -1228,7 +1228,7 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
   }
 
   // 6a. Create wave -> verify previous_desired_* persisted on fleet_wave_targets
-  const wave = reg.createWave({
+  const wave = await reg.createWave({
     solution: 'eigos',
     archiveDigest: d2,
     channel: 'release',
@@ -1244,20 +1244,20 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
   }
 
   // Tick wave -> batch 0 (`inst-a`) advances desired to d2 (2.0.0)
-  reg.tickWave(wave.id);
-  assert.equal(reg.statusOne('inst-a').desired.archiveDigest, d2);
-  assert.equal(reg.statusOne('inst-a').desired.solutionVersion, '2.0.0');
-  assert.equal(reg.statusOne('inst-b').desired.archiveDigest, d1);
+  await reg.tickWave(wave.id);
+  assert.equal((await reg.statusOne('inst-a')).desired.archiveDigest, d2);
+  assert.equal((await reg.statusOne('inst-a')).desired.solutionVersion, '2.0.0');
+  assert.equal((await reg.statusOne('inst-b')).desired.archiveDigest, d1);
 
   // Halt wave -> `inst-a` desired state is cleanly restored back to d1 (1.0.0)!
-  const halted = reg.haltWave(wave.id, 'operator_abort_test');
+  const halted = await reg.haltWave(wave.id, 'operator_abort_test');
   assert.equal(halted.state, 'halted');
-  assert.equal(reg.statusOne('inst-a').desired.archiveDigest, d1);
-  assert.equal(reg.statusOne('inst-a').desired.solutionVersion, '1.0.0');
+  assert.equal((await reg.statusOne('inst-a')).desired.archiveDigest, d1);
+  assert.equal((await reg.statusOne('inst-a')).desired.solutionVersion, '1.0.0');
   assert.equal(halted.targets.find(x => x.installationId === 'inst-a').state, 'rolled_back');
 
   // 6b. Auto-halt on canary failure also restores prior desired state!
-  const wave2 = reg.createWave({
+  const wave2 = await reg.createWave({
     solution: 'eigos',
     archiveDigest: d2,
     channel: 'release',
@@ -1266,9 +1266,9 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
     soakSeconds: 60,
     autoRecallOnCanaryFailure: false,
   });
-  reg.tickWave(wave2.id);
-  assert.equal(reg.statusOne('inst-a').desired.archiveDigest, d2);
-  reg.ingestReport(buildFleetReport({
+  await reg.tickWave(wave2.id);
+  assert.equal((await reg.statusOne('inst-a')).desired.archiveDigest, d2);
+  await reg.ingestReport(buildFleetReport({
     installationId: 'inst-a',
     customer: 'acme',
     stage: 'production',
@@ -1280,10 +1280,10 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
     reportedAt: new Date(Date.now() + 2000).toISOString(),
     privateKeyPem: kpA.priv,
   }), { requireSignature: true });
-  const autoHalted = reg.tickWave(wave2.id);
+  const autoHalted = await reg.tickWave(wave2.id);
   assert.equal(autoHalted.state, 'halted');
-  assert.equal(reg.statusOne('inst-a').desired.archiveDigest, d1, 'Auto-halted wave must restore prior desired archiveDigest');
-  assert.equal(reg.statusOne('inst-a').desired.solutionVersion, '1.0.0', 'Auto-halted wave must restore prior desired version');
+  assert.equal((await reg.statusOne('inst-a')).desired.archiveDigest, d1, 'Auto-halted wave must restore prior desired archiveDigest');
+  assert.equal((await reg.statusOne('inst-a')).desired.solutionVersion, '1.0.0', 'Auto-halted wave must restore prior desired version');
 
   // 6c. `airgap.mjs`: env forwarding (`MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`) + live probe execution
   const pubKp = makeEd25519();
@@ -1298,13 +1298,12 @@ test('Wave3 [P2-1 & P2-3]: fleet_wave_targets preserves & restores prior desired
     channel: 'release',
     migration: { mode: 'online', reversible: true },
   }, pubKp.priv, 'pub-w3');
-  const regSigned = new FleetRegistry(join(dir, 'fleet-airgap.sqlite'), {
+  const regSigned = await testRegistry(t, {
     publisherPublicKeys: { 'pub-w3': pubKp.pub },
     requireSignature: true,
   });
-  t.after(() => regSigned.close());
-  regSigned.registerRelease({ signatureEnvelope: ovSig });
-  regSigned.registerInstallation({
+  await regSigned.registerRelease({ signatureEnvelope: ovSig });
+  await regSigned.registerInstallation({
     installationId: 'airgap-1',
     customer: 'acme',
     stage: 'production',

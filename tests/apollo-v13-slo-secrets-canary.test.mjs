@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -5,9 +6,6 @@ import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { FleetRegistry } from '../fleet.mjs';
-import { PgFleetRegistry } from '../pg-fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { ApolloReconciler } from '../reconciler.mjs';
 import { FLEET_REPORT_FORMAT, signFleetReport } from '../fleet-report.mjs';
@@ -19,7 +17,6 @@ import {
   unsealSecretEnvelope,
 } from '../secrets-vault.mjs';
 import { isFreezeActiveFor } from '../governance.mjs';
-import { migrateSqliteToPostgres } from '../scripts/migrate-sqlite-to-pg.mjs';
 
 function sha(input) {
   return createHash('sha256').update(input).digest('hex');
@@ -106,7 +103,7 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
   const token = 'tok-slo-pass-12345678';
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     nowFn: () => new Date(fakeNowMs),
   });
@@ -119,15 +116,15 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
 
   const d1 = sha('slo-pass-v1');
   const d2 = sha('slo-pass-v2');
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'billing', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d2, solution: 'billing', solutionVersion: '2.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'billing', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d2, solution: 'billing', solutionVersion: '2.0.0', channel: 'release' });
 
   const kCanary = makeEd25519KeyPair();
   const kBatch2 = makeEd25519KeyPair();
   const kBase = makeEd25519KeyPair();
 
   for (const [id, pub] of [['inst-canary', kCanary.pub], ['inst-batch2', kBatch2.pub], ['inst-baseline', kBase.pub]]) {
-    hub.registry.registerInstallation({
+    await hub.registry.registerInstallation({
       installationId: id,
       customer: id,
       stage: 'production',
@@ -137,7 +134,7 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
       desiredArchiveDigest: d1,
       publicKeyPem: pub,
     });
-    hub.registry.ingestReport(signSpokeReport({
+    await hub.registry.ingestReport(signSpokeReport({
       installationId: id,
       customer: id,
       reportedAt: new Date(fakeNowMs).toISOString(),
@@ -151,7 +148,7 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
   }
 
   // Pause baseline so wave only targets inst-canary (batch 0) and inst-batch2 (batch 1), leaving inst-baseline on v1 as healthy baseline!
-  hub.registry.pause('inst-baseline', 'hold_as_baseline');
+  await hub.registry.pause('inst-baseline', 'hold_as_baseline');
 
   const waveRes = await apiFetch(baseUrl, token, '/api/v1/waves', {
     method: 'POST',
@@ -185,7 +182,7 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
 
   // Report ONLY 1 healthy metric sample on v2, then advance clock past soakSeconds -> MUST hold in 'soaking' due to minSampleCount=2!
   fakeNowMs += 2000;
-  hub.registry.ingestReport(signSpokeReport({
+  await hub.registry.ingestReport(signSpokeReport({
     installationId: batch0Target.installationId,
     customer: batch0Target.installationId,
     reportedAt: new Date(fakeNowMs).toISOString(),
@@ -206,7 +203,7 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
 
   // Report 2nd healthy metric sample -> NOW meets minSampleCount=2 & passes all absolute + baseline-relative checks -> advances to batch 1!
   fakeNowMs += 2000;
-  hub.registry.ingestReport(signSpokeReport({
+  await hub.registry.ingestReport(signSpokeReport({
     installationId: batch0Target.installationId,
     customer: batch0Target.installationId,
     reportedAt: new Date(fakeNowMs).toISOString(),
@@ -222,7 +219,7 @@ test('W2.1A: Structured health.metrics ingestion, SSRF-protected sloPolicy, minS
   assert.equal(tick3.status, 200);
   assert.equal(tick3.body.currentBatch, 1, 'Should promote to batch 1 after SLO pass');
   assert.equal(tick3.body.sloEvaluation.verdict, 'pass');
-  assert.equal(hub.registry.statusOne(batch1Target.installationId).desired.archiveDigest, d2);
+  assert.equal((await hub.registry.statusOne(batch1Target.installationId)).desired.archiveDigest, d2);
 
   // Verify GET /api/v1/waves/:id/slo-report
   const reportRes = await apiFetch(baseUrl, token, `/api/v1/waves/${waveId}/slo-report`);
@@ -258,7 +255,7 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   const promPort = promServer.address().port;
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     allowLoopbackWebhooks: true,
     nowFn: () => new Date(fakeNowMs),
@@ -274,14 +271,14 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   const d1 = sha('breach-v1');
   const d2 = sha('breach-v2-bad-latency');
   const d3 = sha('breach-v3-prom-bad');
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'checkout', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d2, solution: 'checkout', solutionVersion: '2.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d3, solution: 'checkout', solutionVersion: '3.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'checkout', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d2, solution: 'checkout', solutionVersion: '2.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d3, solution: 'checkout', solutionVersion: '3.0.0', channel: 'release' });
 
   const kCan = makeEd25519KeyPair();
   const kBase = makeEd25519KeyPair();
   for (const [id, pub, priv] of [['inst-a-canary', kCan.pub, kCan.priv], ['inst-z-base', kBase.pub, kBase.priv]]) {
-    hub.registry.registerInstallation({
+    await hub.registry.registerInstallation({
       installationId: id,
       customer: id,
       stage: 'production',
@@ -291,7 +288,7 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
       desiredArchiveDigest: d1,
       publicKeyPem: pub,
     });
-    hub.registry.ingestReport(signSpokeReport({
+    await hub.registry.ingestReport(signSpokeReport({
       installationId: id,
       customer: id,
       reportedAt: new Date(fakeNowMs).toISOString(),
@@ -303,7 +300,7 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
       },
     }, priv));
   }
-  hub.registry.pause('inst-z-base', 'keep_baseline');
+  await hub.registry.pause('inst-z-base', 'keep_baseline');
 
   // Subcase A: Canary reports healthy status=healthy, but latencyP95Ms=260 (2.6x baseline) & errorRate=0.08 (+0.075 delta)
   const waveA = await apiFetch(baseUrl, token, '/api/v1/waves', {
@@ -326,7 +323,7 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   await apiFetch(baseUrl, token, `/api/v1/waves/${waveA.body.id}/tick`, { method: 'POST', body: '{}' });
 
   fakeNowMs += 5000;
-  hub.registry.ingestReport(signSpokeReport({
+  await hub.registry.ingestReport(signSpokeReport({
     installationId: 'inst-a-canary',
     customer: 'inst-a-canary',
     reportedAt: new Date(fakeNowMs).toISOString(),
@@ -349,10 +346,10 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   assert.ok(breachCodes.includes('max_error_rate_delta'));
   assert.ok(breachCodes.includes('max_latency_p95_ratio'));
 
-  const canAfter = hub.registry.statusOne('inst-a-canary');
+  const canAfter = await hub.registry.statusOne('inst-a-canary');
   assert.equal(canAfter.desired.archiveDigest, d1, 'Canary desired digest MUST be restored to prior v1');
   assert.equal(canAfter.paused, true, 'Canary MUST be paused after SLO breach');
-  assert.equal(hub.registry.getRelease(d2).recalled, true, 'v2 MUST be auto-recalled on canary SLO breach');
+  assert.equal((await hub.registry.getRelease(d2)).recalled, true, 'v2 MUST be auto-recalled on canary SLO breach');
 
   const sloReport = await apiFetch(baseUrl, token, `/api/v1/waves/${waveA.body.id}/slo-report`);
   assert.equal(sloReport.status, 200);
@@ -360,9 +357,9 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   assert.equal(sloReport.body.canaryDigestMetrics[0].rollingMetrics.sampleCount, 1);
 
   // Subcase B: Reconciler live Prometheus PromQL query triggers SLO breach even with minimal heartbeat metrics!
-  hub.registry.resume('inst-a-canary');
+  await hub.registry.resume('inst-a-canary');
   fakeNowMs += 5000;
-  hub.registry.ingestReport(signSpokeReport({
+  await hub.registry.ingestReport(signSpokeReport({
     installationId: 'inst-a-canary',
     customer: 'inst-a-canary',
     reportedAt: new Date(fakeNowMs).toISOString(),
@@ -394,7 +391,7 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   await hub.reconciler.reconcileTick({ now: new Date(fakeNowMs) });
 
   fakeNowMs += 5000;
-  hub.registry.ingestReport(signSpokeReport({
+  await hub.registry.ingestReport(signSpokeReport({
     installationId: 'inst-a-canary',
     customer: 'inst-a-canary',
     reportedAt: new Date(fakeNowMs).toISOString(),
@@ -403,11 +400,11 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
   }, kCan.priv));
 
   await hub.reconciler.reconcileTick({ now: new Date(fakeNowMs) });
-  const waveBAfter = hub.registry.getWave(waveB.body.id);
+  const waveBAfter = await hub.registry.getWave(waveB.body.id);
   assert.equal(waveBAfter.state, 'halted');
   assert.match(waveBAfter.haltReason, /slo_breach/);
   assert.equal(waveBAfter.sloEvaluation.prometheusMetrics.errorRate, 0.14);
-  assert.equal(hub.registry.getRelease(d3).recalled, true);
+  assert.equal((await hub.registry.getRelease(d3)).recalled, true);
 });
 
 // =============================================================================
@@ -416,7 +413,7 @@ test('W2.1B: Canary SLO breach via baseline-relative metrics AND live Prometheus
 // =============================================================================
 test('W2.2A/B: AES-256-GCM vault at rest, tamper detection, zero plaintext leakage, redacted config-diff, and governed config/secret updates + apply_config', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-v13-vault-gov-'));
-  const dbPath = join(dir, 'hub.sqlite');
+  const db = testDatabase(t);
   const vaultKek = randomBytes(32).toString('hex');
   const principals = [
     { id: 'op-alice', role: 'operator', token: 'tok-op-alice-v13-1234' },
@@ -424,7 +421,7 @@ test('W2.2A/B: AES-256-GCM vault at rest, tamper detection, zero plaintext leaka
   ];
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath,
+    ...db,
     principals,
     vaultKek,
     nowFn: () => new Date(fakeNowMs),
@@ -439,8 +436,8 @@ test('W2.2A/B: AES-256-GCM vault at rest, tamper detection, zero plaintext leaka
   const spoke = makeEd25519KeyPair();
   const spokeX25519 = makeX25519KeyPair();
   const d1 = sha('vault-app-1.0.0');
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'api-suite', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerInstallation({
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'api-suite', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerInstallation({
     installationId: 'inst-sec',
     customer: 'acme',
     stage: 'production',
@@ -488,12 +485,11 @@ test('W2.2A/B: AES-256-GCM vault at rest, tamper detection, zero plaintext leaka
   assert.equal(put2.body.version, 2);
   assert.equal(put2.body.digest, sha(secretV2));
 
-  // Verify at-rest ciphertext & GCM tamper detection directly against SQLite
-  const rawDb = new DatabaseSync(dbPath, { readOnly: true });
-  const rawRow = rawDb.prepare(
-    'SELECT * FROM fleet_secret_versions WHERE installation_id=? AND entity_id=? AND secret_name=? AND version=2',
-  ).get('inst-sec', 'api-svc', 'DB_PASSWORD');
-  rawDb.close();
+  // Inspect stored ciphertext independently of the secret resolution endpoint.
+  const { rows: [rawRow] } = await hub.registry.pool.query(
+    `SELECT * FROM ${hub.registry._t('fleet_secret_versions')} WHERE installation_id=$1 AND entity_id=$2 AND secret_name=$3 AND version=2`,
+    ['inst-sec', 'api-svc', 'DB_PASSWORD'],
+  );
   assert.ok(rawRow);
   assert.ok(!rawRow.ciphertext.includes(secretV2));
   assert.ok(!Buffer.from(rawRow.ciphertext, 'base64').toString('utf8').includes(secretV2));
@@ -692,31 +688,28 @@ test('W2.2A/B: AES-256-GCM vault at rest, tamper detection, zero plaintext leaka
 // Deliverable 2C: POST /spoke/v1/secrets/resolve (Ed25519 + X25519 / KEK + Cross-Tenant 403)
 // =============================================================================
 test('W2.2C: POST /spoke/v1/secrets/resolve Ed25519 body-bound auth, X25519 & KEK unseal, cross-tenant 403, missing key 400', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'apollo-v13-secrets-resolve-'));
+  const db = testDatabase(t);
   const vaultKek = randomBytes(32).toString('hex');
   const spokeKek = randomBytes(32).toString('hex');
   const token = 'tok-resolve-12345678';
   const now = new Date('2026-12-20T12:00:00Z');
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...db,
     operatorToken: token,
     vaultKek,
     nowFn: () => now,
   });
   const { port } = await hub.start(0, '127.0.0.1');
   const baseUrl = `http://127.0.0.1:${port}`;
-  t.after(async () => {
-    await hub.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  t.after(() => hub.close());
 
   const edA = makeEd25519KeyPair();
   const xA = makeX25519KeyPair();
   const edB = makeEd25519KeyPair();
   const d1 = sha('sec-resolve-sol');
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-a',
     customer: 'tenant-a',
     stage: 'production',
@@ -727,7 +720,7 @@ test('W2.2C: POST /spoke/v1/secrets/resolve Ed25519 body-bound auth, X25519 & KE
     publicKeyPem: edA.pub,
     encryptionPublicKeyPem: xA.pub,
   });
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-b',
     customer: 'tenant-b',
     stage: 'production',
@@ -738,25 +731,25 @@ test('W2.2C: POST /spoke/v1/secrets/resolve Ed25519 body-bound auth, X25519 & KE
     publicKeyPem: edB.pub,
   });
 
-  hub.registry.upsertEntity('inst-a', { entityId: 'svc-a', product: 'core', desiredDigest: d1 });
-  hub.registry.upsertEntity('inst-b', { entityId: 'svc-b', product: 'core', desiredDigest: d1 });
+  await hub.registry.upsertEntity('inst-a', { entityId: 'svc-a', product: 'core', desiredDigest: d1 });
+  await hub.registry.upsertEntity('inst-b', { entityId: 'svc-b', product: 'core', desiredDigest: d1 });
 
   const secretA = 'tenant-a-api-key-top-secret-12345';
   const secretUnbound = 'tenant-a-unbound-secret-do-not-expose';
   const secretB = 'tenant-b-private-key-99999';
 
-  hub.registry.putSecret('inst-a', 'svc-a', { name: 'API_KEY', value: secretA });
-  hub.registry.putSecret('inst-a', 'svc-a', { name: 'UNBOUND_SECRET', value: secretUnbound });
-  hub.registry.putSecret('inst-b', 'svc-b', { name: 'TENANT_B_KEY', value: secretB });
+  await hub.registry.putSecret('inst-a', 'svc-a', { name: 'API_KEY', value: secretA });
+  await hub.registry.putSecret('inst-a', 'svc-a', { name: 'UNBOUND_SECRET', value: secretUnbound });
+  await hub.registry.putSecret('inst-b', 'svc-b', { name: 'TENANT_B_KEY', value: secretB });
 
   // Bind ONLY API_KEY v1 on svc-a, and TENANT_B_KEY v1 on svc-b
-  hub.registry.upsertEntity('inst-a', {
+  await hub.registry.upsertEntity('inst-a', {
     entityId: 'svc-a',
     product: 'core',
     desiredDigest: d1,
     secretRefs: [{ name: 'API_KEY', version: 1, envVar: 'API_KEY', mountPath: 'api/key' }],
   });
-  hub.registry.upsertEntity('inst-b', {
+  await hub.registry.upsertEntity('inst-b', {
     entityId: 'svc-b',
     product: 'core',
     desiredDigest: d1,
@@ -830,7 +823,7 @@ test('W2.2C: POST /spoke/v1/secrets/resolve Ed25519 body-bound auth, X25519 & KE
 
   // 6. KEK-mode fallback on a Hub with spokeSecretKek configured
   const hubKek = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...db,
     operatorToken: token,
     vaultKek,
     spokeSecretKek: spokeKek,
@@ -871,7 +864,7 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
   const vaultKek = randomBytes(32).toString('hex');
   const now = new Date('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     vaultKek,
     nowFn: () => now,
@@ -903,16 +896,16 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
   const dAnaConflict = sha('analytics-conflict-3.0.0');
   const dBase = sha('suite-1.0.0');
 
-  hub.registry.registerRelease({ archiveDigest: dBase, solution: 'suite', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dLib1, solution: 'shared-lib', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dLib2, solution: 'shared-lib', solutionVersion: '2.1.0', kind: 'bundle', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dPay1, solution: 'payments', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^1.0.0' } });
-  hub.registry.registerRelease({ archiveDigest: dPay2, solution: 'payments', solutionVersion: '2.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^2.0.0' } });
-  hub.registry.registerRelease({ archiveDigest: dAna1, solution: 'analytics', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '>=1.0.0 <3.0.0' } });
-  hub.registry.registerRelease({ archiveDigest: dAna2, solution: 'analytics', solutionVersion: '2.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^2.0.0' } });
-  hub.registry.registerRelease({ archiveDigest: dAnaConflict, solution: 'analytics', solutionVersion: '3.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^1.0.0' } });
+  await hub.registry.registerRelease({ archiveDigest: dBase, solution: 'suite', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dLib1, solution: 'shared-lib', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dLib2, solution: 'shared-lib', solutionVersion: '2.1.0', kind: 'bundle', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dPay1, solution: 'payments', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^1.0.0' } });
+  await hub.registry.registerRelease({ archiveDigest: dPay2, solution: 'payments', solutionVersion: '2.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^2.0.0' } });
+  await hub.registry.registerRelease({ archiveDigest: dAna1, solution: 'analytics', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '>=1.0.0 <3.0.0' } });
+  await hub.registry.registerRelease({ archiveDigest: dAna2, solution: 'analytics', solutionVersion: '2.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^2.0.0' } });
+  await hub.registry.registerRelease({ archiveDigest: dAnaConflict, solution: 'analytics', solutionVersion: '3.0.0', kind: 'bundle', channel: 'release', dependencies: { 'shared-lib': '^1.0.0' } });
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-prod',
     customer: 'acme',
     stage: 'production',
@@ -927,7 +920,7 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
       analytics: { version: '1.0.0', archiveDigest: dAna1 },
     },
   });
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-dev',
     customer: 'acme',
     stage: 'dev',
@@ -938,7 +931,7 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
   });
 
   // Configure entities on inst-prod with desired upgrades + config/secret overrides
-  hub.registry.upsertEntity('inst-prod', {
+  await hub.registry.upsertEntity('inst-prod', {
     entityId: 'pay-svc',
     product: 'payments',
     kind: 'bundle',
@@ -947,8 +940,8 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
     desiredDigest: dPay2,
     configOverrides: { currency: 'USD' },
   });
-  hub.registry.putSecret('inst-prod', 'pay-svc', { name: 'STRIPE_KEY', value: 'sk_live_secret_12345' });
-  hub.registry.upsertEntity('inst-prod', {
+  await hub.registry.putSecret('inst-prod', 'pay-svc', { name: 'STRIPE_KEY', value: 'sk_live_secret_12345' });
+  await hub.registry.upsertEntity('inst-prod', {
     entityId: 'pay-svc',
     product: 'payments',
     kind: 'bundle',
@@ -958,7 +951,7 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
     configOverrides: { currency: 'USD' },
     secretRefs: [{ name: 'STRIPE_KEY', version: 1 }],
   });
-  hub.registry.upsertEntity('inst-prod', {
+  await hub.registry.upsertEntity('inst-prod', {
     entityId: 'ana-svc',
     product: 'analytics',
     kind: 'bundle',
@@ -1009,12 +1002,12 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
     body: JSON.stringify({ scope: 'product:payments', reason: 'freeze_payments_only' }),
   });
   assert.equal(payFreeze.status, 201);
-  assert.throws(
+  await assert.rejects(
     () => hub.registry.checkGate('inst-prod', { archiveDigest: dPay2, entityProduct: 'payments', now }),
     /product:payments freeze/i,
   );
   assert.equal(
-    hub.registry.checkGate('inst-prod', { archiveDigest: dAna2, entityProduct: 'analytics', now }).allowed,
+    (await hub.registry.checkGate('inst-prod', { archiveDigest: dAna2, entityProduct: 'analytics', now })).allowed,
     true,
     'product:payments freeze MUST NOT block unrelated product analytics',
   );
@@ -1033,23 +1026,22 @@ test('W2.3: product:<name> & channel:<name> freeze granularity and POST /api/v1/
     body: JSON.stringify({ scope: 'channel:release', reason: 'freeze_release_channel' }),
   });
   assert.equal(chanFreeze.status, 201);
-  assert.throws(
+  await assert.rejects(
     () => hub.registry.checkGate('inst-prod', { archiveDigest: dAna2, entityProduct: 'analytics', channel: 'release', now }),
     /channel:release freeze/i,
   );
   assert.equal(
-    hub.registry.checkGate('inst-dev', { archiveDigest: dPay2, now }).allowed,
+    (await hub.registry.checkGate('inst-dev', { archiveDigest: dPay2, now })).allowed,
     true,
     'channel:release freeze MUST NOT block dev-channel installation',
   );
 });
 
 // =============================================================================
-// Deliverable 4: SQLite-to-PG Migration & Live PostgreSQL 17 Parity
+// Deliverable 4: PostgreSQL restart and live Hub readback
 // =============================================================================
-test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock PG + live PG17 parity)', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'apollo-v13-pg-'));
-  const sqlitePath = join(dir, 'source.sqlite');
+test('W2.4: PostgreSQL persists Wave 2 metrics, encrypted secrets and policies across a restart', async t => {
+  const db = testDatabase(t);
   const vaultKek = randomBytes(32).toString('hex');
   const now = new Date('2026-12-20T12:00:00Z');
   const edKey = makeEd25519KeyPair();
@@ -1057,15 +1049,11 @@ test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock P
   const d1 = sha('pg-v1');
   const d2 = sha('pg-v2');
 
-  const reg = new FleetRegistry(sqlitePath, { vaultKek, nowFn: () => now });
-  t.after(() => {
-    reg.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  const reg = await testRegistry(t, { vaultKek, nowFn: () => now }, db);
 
-  reg.registerRelease({ archiveDigest: d1, solution: 'billing', solutionVersion: '1.0.0', channel: 'release' });
-  reg.registerRelease({ archiveDigest: d2, solution: 'billing', solutionVersion: '2.0.0', channel: 'release' });
-  reg.registerInstallation({
+  await reg.registerRelease({ archiveDigest: d1, solution: 'billing', solutionVersion: '1.0.0', channel: 'release' });
+  await reg.registerRelease({ archiveDigest: d2, solution: 'billing', solutionVersion: '2.0.0', channel: 'release' });
+  await reg.registerInstallation({
     installationId: 'inst-mig',
     customer: 'acme',
     stage: 'production',
@@ -1076,16 +1064,16 @@ test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock P
     publicKeyPem: edKey.pub,
     encryptionPublicKeyPem: xKey.pub,
   });
-  reg.upsertEntity('inst-mig', { entityId: 'svc-1', product: 'billing', desiredDigest: d1, configOverrides: { mode: 'strict' } });
-  reg.putSecret('inst-mig', 'svc-1', { name: 'JWT_SIGNING_KEY', value: 'mig-secret-value-42' });
-  reg.upsertEntity('inst-mig', {
+  await reg.upsertEntity('inst-mig', { entityId: 'svc-1', product: 'billing', desiredDigest: d1, configOverrides: { mode: 'strict' } });
+  await reg.putSecret('inst-mig', 'svc-1', { name: 'JWT_SIGNING_KEY', value: 'mig-secret-value-42' });
+  await reg.upsertEntity('inst-mig', {
     entityId: 'svc-1',
     product: 'billing',
     desiredDigest: d1,
     configOverrides: { mode: 'strict' },
     secretRefs: [{ name: 'JWT_SIGNING_KEY', version: 1 }],
   });
-  reg.ingestReport(signSpokeReport({
+  await reg.ingestReport(signSpokeReport({
     installationId: 'inst-mig',
     reportedAt: now.toISOString(),
     actual: { solution: 'billing', solutionVersion: '1.0.0', archiveDigest: d1 },
@@ -1095,7 +1083,7 @@ test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock P
       metrics: { errorRate: 0.002, latencyP95Ms: 70, latencyP99Ms: 110 },
     },
   }, edKey.priv));
-  reg.createWave({
+  await reg.createWave({
     solution: 'billing',
     archiveDigest: d2,
     batchSizes: [1],
@@ -1104,66 +1092,25 @@ test('W2.4: SQLite-to-PG migration script copies Wave 2 tables & columns (mock P
     now,
   });
 
-  // Mock PG migration check (always runs even without PG server)
-  const insertedTables = new Map();
-  const mockPg = {
-    schema: 'apollo_mig_mock',
-    async initialize() {},
-    async _withTx(fn) {
-      return fn({
-        async query(sql, params = []) {
-          const m = /INSERT INTO "apollo_mig_mock"\.([a-z_]+)/.exec(sql);
-          if (m) {
-            insertedTables.set(m[1], (insertedTables.get(m[1]) ?? 0) + 1);
-            if (m[1] === 'fleet_secret_versions') {
-              assert.ok(!JSON.stringify(params).includes('mig-secret-value-42'), 'Migrated secret row MUST remain encrypted');
-            }
-          }
-          return { rows: [], rowCount: 1 };
-        },
-      });
-    },
-    async verifyAuditChain() {
-      return { valid: true, checked: 5, headHash: 'ok' };
-    },
-    async close() {},
-  };
-  const migMock = await migrateSqliteToPostgres({ sqlitePath, databaseUrl: 'postgres://unused/unused', pgRegistry: mockPg });
-  assert.equal(migMock.migrated, true);
-  assert.equal(insertedTables.get('fleet_secrets'), 1);
-  assert.equal(insertedTables.get('fleet_secret_versions'), 1);
-  assert.equal(insertedTables.get('fleet_digest_metrics'), 1);
-  assert.equal(insertedTables.get('fleet_waves'), 1);
-
-  // Full Live PostgreSQL 17 Parity (runs whenever APOLLO_TEST_DATABASE_URL is configured)
-  const dbUrl = process.env.APOLLO_TEST_DATABASE_URL;
-  if (!dbUrl) return;
-
-  const schema = `apollo_v13_${randomBytes(4).toString('hex')}`;
-  const pgMig = await migrateSqliteToPostgres({ sqlitePath, databaseUrl: dbUrl, schema });
-  assert.equal(pgMig.migrated, true);
-  assert.equal(pgMig.auditChain.valid, true);
-  assert.equal(pgMig.counts.fleet_secrets, 1);
-  assert.equal(pgMig.counts.fleet_secret_versions, 1);
-  assert.equal(pgMig.counts.fleet_digest_metrics, 1);
+  assert.equal((await reg.verifyAuditChain()).valid, true);
+  for (const table of ['fleet_secrets', 'fleet_secret_versions', 'fleet_digest_metrics', 'fleet_waves']) {
+    const { rows } = await reg.pool.query(`SELECT * FROM ${reg._t(table)}`);
+    assert.equal(rows.length, 1);
+    assert.ok(!JSON.stringify(rows).includes('mig-secret-value-42'));
+  }
+  await reg.close();
 
   const pgHub = createApolloHubServer({
-    databaseUrl: dbUrl,
-    pgSchema: schema,
+    ...db,
     operatorToken: 'tok-pg-v13-12345678',
     vaultKek,
     nowFn: () => now,
   });
   const { port: pgPort } = await pgHub.start(0, '127.0.0.1');
   const pgBase = `http://127.0.0.1:${pgPort}`;
-  t.after(async () => {
-    try {
-      await pgHub.registry.pool?.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    } catch {}
-    await pgHub.close();
-  });
+  t.after(() => pgHub.close());
 
-  // Verify migrated secret resolves & decrypts over live PG17 Hub with X25519 envelope
+  // Verify stored secret resolves and decrypts over the live Hub with an X25519 envelope
   // (including omitted optional version in secretRefs!).
   const resolveBody = JSON.stringify({ entityId: 'svc-1', secretRefs: [{ name: 'JWT_SIGNING_KEY' }] });
   const pgResolve = await apiFetch(pgBase, null, '/spoke/v1/secrets/resolve', {
@@ -1244,7 +1191,7 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
   const token = 'tok-reg134-12345678';
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     operatorToken: token,
     vaultKek,
     nowFn: () => new Date(fakeNowMs),
@@ -1260,9 +1207,9 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
   const x = makeX25519KeyPair();
   const d1 = sha('reg134-v1');
   const d2 = sha('reg134-v2');
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'edge', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d2, solution: 'edge', solutionVersion: '2.0.0', channel: 'release' });
-  hub.registry.registerInstallation({
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'edge', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d2, solution: 'edge', solutionVersion: '2.0.0', channel: 'release' });
+  await hub.registry.registerInstallation({
     installationId: 'inst-reg',
     customer: 'acme',
     stage: 'production',
@@ -1273,7 +1220,7 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
     publicKeyPem: ed.pub,
     encryptionPublicKeyPem: x.pub,
   });
-  const ent0 = hub.registry.upsertEntity('inst-reg', {
+  const ent0 = await hub.registry.upsertEntity('inst-reg', {
     entityId: 'edge-svc',
     product: 'edge',
     desiredDigest: d1,
@@ -1288,8 +1235,8 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
   assert.equal(badColonSecret.status, 400);
 
   const secVal = 'reg134-secret-token-value';
-  hub.registry.putSecret('inst-reg', 'edge-svc', { name: 'EDGE_TOKEN', value: secVal });
-  const ent1 = hub.registry.upsertEntity('inst-reg', {
+  await hub.registry.putSecret('inst-reg', 'edge-svc', { name: 'EDGE_TOKEN', value: secVal });
+  const ent1 = await hub.registry.upsertEntity('inst-reg', {
     entityId: 'edge-svc',
     product: 'edge',
     desiredDigest: d1,
@@ -1448,7 +1395,7 @@ test('W2.6: Verifier #144 directive scoping (clean noop, root apply entityId hoi
   const token = 'tok-reg144-12345678';
   let fakeNowMs = Date.parse('2026-12-20T12:00:00Z');
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: token,
     vaultKek,
@@ -1473,11 +1420,11 @@ test('W2.6: Verifier #144 directive scoping (clean noop, root apply entityId hoi
   const d1 = await stage('erp-1.0.0');
   const d2 = await stage('erp-2.0.0');
   const dSidecar = await stage('sidecar-1.0.0');
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'erp-suite', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: d2, solution: 'erp-suite', solutionVersion: '2.0.0', channel: 'release' });
-  hub.registry.registerRelease({ archiveDigest: dSidecar, solution: 'sidecar', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'erp-suite', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: d2, solution: 'erp-suite', solutionVersion: '2.0.0', channel: 'release' });
+  await hub.registry.registerRelease({ archiveDigest: dSidecar, solution: 'sidecar', solutionVersion: '1.0.0', kind: 'bundle', channel: 'release' });
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'inst-144',
     customer: 'acme',
     stage: 'production',
@@ -1490,21 +1437,21 @@ test('W2.6: Verifier #144 directive scoping (clean noop, root apply entityId hoi
   });
 
   // Entity whose entityId ('acme-app') !== product ('erp-suite') + a second untargeted entity ('sidecar-svc')
-  hub.registry.upsertEntity('inst-144', {
+  await hub.registry.upsertEntity('inst-144', {
     entityId: 'acme-app',
     product: 'erp-suite',
     desiredDigest: d2,
     configOverrides: { region: 'us-east' },
   });
-  hub.registry.putSecret('inst-144', 'acme-app', { name: 'ERP_API_KEY', value: 'erp-secret-v1' });
-  const appEnt = hub.registry.upsertEntity('inst-144', {
+  await hub.registry.putSecret('inst-144', 'acme-app', { name: 'ERP_API_KEY', value: 'erp-secret-v1' });
+  const appEnt = await hub.registry.upsertEntity('inst-144', {
     entityId: 'acme-app',
     product: 'erp-suite',
     desiredDigest: d2,
     configOverrides: { region: 'us-east' },
     secretRefs: [{ name: 'ERP_API_KEY', version: 1 }],
   });
-  const sidecarEnt = hub.registry.upsertEntity('inst-144', {
+  const sidecarEnt = await hub.registry.upsertEntity('inst-144', {
     entityId: 'sidecar-svc',
     product: 'sidecar',
     kind: 'bundle',
@@ -1577,8 +1524,8 @@ test('W2.6: Verifier #144 directive scoping (clean noop, root apply entityId hoi
 
   // (c) `blocked` directive under active freeze:
   // MUST NOT leak unapproved entity configs/secrets in directive.entities OR top-level configOverrides!
-  hub.registry.createFreeze({ scope: 'product:sidecar', reason: 'freeze_sidecar' });
-  hub.registry.upsertEntity('inst-144', {
+  await hub.registry.createFreeze({ scope: 'product:sidecar', reason: 'freeze_sidecar' });
+  await hub.registry.upsertEntity('inst-144', {
     entityId: 'sidecar-svc',
     product: 'sidecar',
     kind: 'bundle',

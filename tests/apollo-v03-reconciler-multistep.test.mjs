@@ -1,11 +1,10 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FleetRegistry } from '../fleet.mjs';
-import { PgFleetRegistry } from '../pg-fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { ApolloReconciler } from '../reconciler.mjs';
 import { reconcileOnce } from '../spoke.mjs';
@@ -21,7 +20,7 @@ test('Apollo v0.3.0: Autonomous Reconciler (lease fencing, stale spoke wave halt
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   const cacheDir = join(dir, 'spoke-cache');
   mkdirSync(artifactDir, { recursive: true });
@@ -55,7 +54,7 @@ test('Apollo v0.3.0: Autonomous Reconciler (lease fencing, stale spoke wave halt
   const nowFn = () => new Date(fakeNowMs);
 
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken,
     publisherPublicKeys: pubPub,
@@ -200,7 +199,7 @@ console.log(JSON.stringify({
   assert.equal(ruleRes.status, 201);
 
   // Also test Change Request TTL expiry via reconciler!
-  const cr = hub.registry.createChangeRequest({
+  const cr = await hub.registry.createChangeRequest({
     installationId: 'cust-dev',
     archiveDigest: dEigosBad,
     reason: 'short lived CR',
@@ -216,7 +215,7 @@ console.log(JSON.stringify({
   assert.deepEqual(rec.body.expiredChangeRequests, [cr.id]);
   assert.equal(rec.body.autoPromotedReleases.length, 1);
   assert.equal(rec.body.autoPromotedReleases[0].toChannel, 'rc');
-  assert.equal(hub.registry.getRelease(dEigosV2).channel, 'rc');
+  assert.equal((await hub.registry.getRelease(dEigosV2)).channel, 'rc');
 
   // 3. Leader Lease Fencing: a second peer reconciler MUST skip while Hub's lease is active!
   const peer = new ApolloReconciler({ registry: hub.registry, hubId: 'peer-hub-2', leaseTtlMs: 30_000, nowFn });
@@ -256,7 +255,7 @@ console.log(JSON.stringify({
   assert.equal(rbRes.action, 'rolled_back');
   assert.equal(rbRes.postReport.health.status, 'degraded');
   assert.match(rbRes.postReport.blockedReason, /auto_rolled_back/);
-  assert.equal(hub.registry.statusOne('cust-dev').paused, true);
+  assert.equal((await hub.registry.statusOne('cust-dev')).paused, true);
 
   // 6. Stale Spoke Detection: resume & advance clock +200s (> 120s timeout) -> reconciler detects stale spoke!
   fakeNowMs += 200_000;
@@ -265,128 +264,114 @@ console.log(JSON.stringify({
   assert.equal(staleRec.body.staleInstallations[0].installationId, 'cust-dev');
 });
 
-for (const backend of ['sqlite', 'postgres']) {
-  test(`Reconciler fences a paused Hub and rolls back expired writes on ${backend}`, {
-    skip: backend === 'postgres' && !process.env.APOLLO_TEST_DATABASE_URL,
-    timeout: 15_000,
-  }, async t => {
-    let clock = Date.parse('2026-12-01T03:00:00Z');
-    const nowFn = () => new Date(clock);
-    const dir = mkdtempSync(join(tmpdir(), 'apollo-fence-'));
-    const schema = 'apollo_fence_' + randomUUID().slice(0, 8);
-    const events = [];
-    const options = { schema, nowFn, onEvent: e => events.push(e) };
-    const registry = backend === 'sqlite'
-      ? new FleetRegistry(join(dir, 'fleet.sqlite'), options)
-      : new PgFleetRegistry(process.env.APOLLO_TEST_DATABASE_URL, options);
-    t.after(async () => {
-      if (registry.pool) await registry.pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-      await registry.close();
-      rmSync(dir, { recursive: true, force: true });
-    });
-    if (backend === 'postgres') await registry.initialize();
-    const installationId = 'fenced';
-    const solution = 'eigos';
-    const channel = 'dev';
-    const original = sha('original');
-    const target = sha('target');
-    await registry.registerRelease({ solution, channel, solutionVersion: '1.0.0', archiveDigest: original });
-    await registry.registerRelease({ solution, channel, solutionVersion: '2.0.0', archiveDigest: target });
-    await registry.registerInstallation({
-      installationId, customer: 'acme', stage: 'prod', channel,
-      desiredSolution: solution, desiredSolutionVersion: '1.0.0', desiredArchiveDigest: original,
-      publicKeyPem: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }),
-    });
-    const wave = await registry.createWave({ solution, channel, archiveDigest: target, batchSizes: [1] });
-    const a = new ApolloReconciler({ registry, hubId: 'same-name', nowFn });
-    const b = new ApolloReconciler({ registry, hubId: 'same-name', nowFn });
-    const peer = new ApolloReconciler({ registry, hubId: 'peer', nowFn });
-    const realTick = registry.tickWave.bind(registry);
-    // Pause between the caller's preflight and the actual write transaction.
-    const entered = Promise.withResolvers();
-    const resume = Promise.withResolvers();
-    let commits = 0;
-    let delayed;
-    registry.tickWave = async (...args) => {
-      if (!delayed) {
-        delayed = args;
-        entered.resolve();
-        await resume.promise;
-      }
-      const result = await realTick(...args);
-      commits++;
-      return result;
-    };
-    const pending = a.reconcileTick();
-    await Promise.race([entered.promise, pending.then(() => assert.fail('did not reach wave'))]);
-    clock += 29_000;
-    assert.equal((await peer.reconcileTick()).reason, 'lease_held_by_peer');
-    clock += 2_000;
-    const takeover = await b.reconcileTick();
-    assert.equal(takeover.advancedWaves.length, 1);
-    assert.equal(takeover.advancedWaves[0].state, 'rolling');
-    resume.resolve();
-    const stale = await pending;
-    assert.equal(commits, 1);
-    assert.equal(stale.reason, 'lease_lost');
-    await a.stop();
-    // A caller-provided future evaluation timestamp cannot take a live lease.
-    assert.equal((await peer.reconcileTick({ now: new Date(clock + 60_000) })).reason, 'lease_held_by_peer');
-    assert.equal((await peer.reconcileTick()).reason, 'lease_held_by_peer');
-    await b.stop();
-
-    // Even the original instance gets a new generation when it takes over again.
-    await a.reconcileTick();
-    await assert.rejects(async () => realTick(...delayed), /lease lost/i);
-    await a.stop();
-    const oldEmit = registry._emitEvent.bind(registry);
-    const before = events.length;
-    registry._emitEvent = (...args) => {
-      clock += 31_000;
-      return oldEmit(...args);
-    };
-    // A stale target triggers an automatic halt. Expire the lease in the transaction.
-    const realStatus = registry.status.bind(registry);
-    registry.status = async (...args) => (await realStatus(...args)).map(inst => ({
-      ...inst, heartbeatTimeoutSeconds: 1, lastReportedAt: new Date(clock - 5000).toISOString(),
-    }));
-    registry.recordStaleObservation = () => false;
-    assert.equal((await peer.reconcileTick()).reason, 'lease_lost');
-    assert.equal((await registry.getWave(wave.id)).state, 'rolling');
-    assert.equal(events.length, before);
-    assert.equal((await registry.statusOne(installationId)).desired.archiveDigest, target);
-    await peer.stop();
-    await registry.haltWave(wave.id, 'manual stop');
-    assert.equal((await registry.getWave(wave.id)).state, 'halted');
-
-    // A healthy but long-running pass renews without holding a transaction across status().
-    registry._emitEvent = oldEmit;
-    const waiting = Promise.withResolvers();
-    const finish = Promise.withResolvers();
-    const renewed = Promise.withResolvers();
-    const renew = registry.renewReconcilerLease.bind(registry);
-    registry.renewReconcilerLease = async (...args) => {
-      const ok = await renew(...args);
-      renewed.resolve(ok);
-      return ok;
-    };
-    registry.status = async () => {
-      waiting.resolve();
-      await finish.promise;
-      return [];
-    };
-    t.mock.timers.enable({ apis: ['setInterval'] });
-    const slow = a.reconcileTick();
-    await waiting.promise;
-    clock += 20_000;
-    t.mock.timers.tick(20_000);
-    assert.equal(await renewed.promise, true);
-    // Allow the asynchronous renewal callback to observe its committed result.
-    await new Promise(resolve => setImmediate(resolve));
-    clock += 11_000;
-    assert.equal((await b.reconcileTick()).reason, 'lease_held_by_peer');
-    finish.resolve();
-    assert.equal((await slow).skipped, false);
-    await a.stop();
+test(`Reconciler fences a paused Hub and rolls back expired writes on PostgreSQL`, {
+  timeout: 15_000,
+}, async t => {
+  let clock = Date.parse('2026-12-01T03:00:00Z');
+  const nowFn = () => new Date(clock);
+  const events = [];
+  const registry = await testRegistry(t, { nowFn, onEvent: e => events.push(e) });
+  const installationId = 'fenced';
+  const solution = 'eigos';
+  const channel = 'dev';
+  const original = sha('original');
+  const target = sha('target');
+  await registry.registerRelease({ solution, channel, solutionVersion: '1.0.0', archiveDigest: original });
+  await registry.registerRelease({ solution, channel, solutionVersion: '2.0.0', archiveDigest: target });
+  await registry.registerInstallation({
+    installationId, customer: 'acme', stage: 'prod', channel,
+    desiredSolution: solution, desiredSolutionVersion: '1.0.0', desiredArchiveDigest: original,
+    publicKeyPem: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }),
   });
-}
+  const wave = await registry.createWave({ solution, channel, archiveDigest: target, batchSizes: [1] });
+  const a = new ApolloReconciler({ registry, hubId: 'same-name', nowFn });
+  const b = new ApolloReconciler({ registry, hubId: 'same-name', nowFn });
+  const peer = new ApolloReconciler({ registry, hubId: 'peer', nowFn });
+  const realTick = registry.tickWave.bind(registry);
+  // Pause between the caller's preflight and the actual write transaction.
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let commits = 0;
+  let delayed;
+  registry.tickWave = async (...args) => {
+    if (!delayed) {
+      delayed = args;
+      entered.resolve();
+      await resume.promise;
+    }
+    const result = await realTick(...args);
+    commits++;
+    return result;
+  };
+  const pending = a.reconcileTick();
+  await Promise.race([entered.promise, pending.then(() => assert.fail('did not reach wave'))]);
+  clock += 29_000;
+  assert.equal((await peer.reconcileTick()).reason, 'lease_held_by_peer');
+  clock += 2_000;
+  const takeover = await b.reconcileTick();
+  assert.equal(takeover.advancedWaves.length, 1);
+  assert.equal(takeover.advancedWaves[0].state, 'rolling');
+  resume.resolve();
+  const stale = await pending;
+  assert.equal(commits, 1);
+  assert.equal(stale.reason, 'lease_lost');
+  await a.stop();
+  // A caller-provided future evaluation timestamp cannot take a live lease.
+  assert.equal((await peer.reconcileTick({ now: new Date(clock + 60_000) })).reason, 'lease_held_by_peer');
+  assert.equal((await peer.reconcileTick()).reason, 'lease_held_by_peer');
+  await b.stop();
+
+  // Even the original instance gets a new generation when it takes over again.
+  await a.reconcileTick();
+  await assert.rejects(async () => realTick(...delayed), /lease lost/i);
+  await a.stop();
+  const oldEmit = registry._emitEvent.bind(registry);
+  const before = events.length;
+  registry._emitEvent = (...args) => {
+    clock += 31_000;
+    return oldEmit(...args);
+  };
+  // A stale target triggers an automatic halt. Expire the lease in the transaction.
+  const realStatus = registry.status.bind(registry);
+  registry.status = async (...args) => (await realStatus(...args)).map(inst => ({
+    ...inst, heartbeatTimeoutSeconds: 1, lastReportedAt: new Date(clock - 5000).toISOString(),
+  }));
+  registry.recordStaleObservation = () => false;
+  assert.equal((await peer.reconcileTick()).reason, 'lease_lost');
+  assert.equal((await registry.getWave(wave.id)).state, 'rolling');
+  assert.equal(events.length, before);
+  assert.equal((await registry.statusOne(installationId)).desired.archiveDigest, target);
+  await peer.stop();
+  await registry.haltWave(wave.id, 'manual stop');
+  assert.equal((await registry.getWave(wave.id)).state, 'halted');
+
+  // A healthy but long-running pass renews without holding a transaction across status().
+  registry._emitEvent = oldEmit;
+  const waiting = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const renewed = Promise.withResolvers();
+  const renew = registry.renewReconcilerLease.bind(registry);
+  registry.renewReconcilerLease = async (...args) => {
+    const ok = await renew(...args);
+    renewed.resolve(ok);
+    return ok;
+  };
+  registry.status = async () => {
+    waiting.resolve();
+    await finish.promise;
+    return [];
+  };
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const slow = a.reconcileTick();
+  await waiting.promise;
+  clock += 20_000;
+  t.mock.timers.tick(20_000);
+  assert.equal(await renewed.promise, true);
+  // Allow the asynchronous renewal callback to observe its committed result.
+  await new Promise(resolve => setImmediate(resolve));
+  clock += 11_000;
+  assert.equal((await b.reconcileTick()).reason, 'lease_held_by_peer');
+  finish.resolve();
+  assert.equal((await slow).skipped, false);
+  await a.stop();
+});

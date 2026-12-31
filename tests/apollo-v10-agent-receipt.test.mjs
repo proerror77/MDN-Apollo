@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
@@ -29,7 +30,7 @@ async function setup(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const publisher = keys(), spoke = keys();
   const operatorToken = 'local-test-operator-token';
-  const hub = createApolloHubServer({ dbPath: join(dir, 'hub.db'), artifactDir: dir, operatorToken,
+  const hub = createApolloHubServer({ ...testDatabase(t), artifactDir: dir, operatorToken,
     publisherPublicKeys: publisher.publicKey });
   const { port } = await hub.start(0, '127.0.0.1');
   t.after(() => hub.close());

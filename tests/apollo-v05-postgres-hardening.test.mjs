@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
@@ -5,21 +6,18 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FleetRegistry } from '../fleet.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { assertSafeWebhookUrl, isBlockedIp } from '../observability.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { pruneArchiveCache, reconcileOnce } from '../spoke.mjs';
-import { migrateSqliteToPostgres } from '../scripts/migrate-sqlite-to-pg.mjs';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 
-test('Apollo v0.5.0: 100% hash-chained audit log coverage (zero unhashed fleet_events)', () => {
+test('Apollo v0.5.0: 100% hash-chained audit log coverage (zero unhashed fleet_events)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-v05-audit-'));
-  const dbPath = join(dir, 'fleet.sqlite');
-  const reg = new FleetRegistry(dbPath);
+  const reg = await testRegistry(t);
   try {
     const pubKp = generateKeyPairSync('ed25519');
     const pubPub = pubKp.publicKey.export({ type: 'spki', format: 'pem' });
@@ -32,10 +30,10 @@ test('Apollo v0.5.0: 100% hash-chained audit log coverage (zero unhashed fleet_e
     const d1 = sha('audit-rel-1');
     const d2 = sha('audit-rel-2');
 
-    reg.addPublisherKey({ keyId: 'k1', publicKeyPem: pubPub, actor: 'sec' });
-    reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '0.1.0', channel: 'dev' });
-    reg.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '0.2.0', channel: 'dev' });
-    reg.registerInstallation({
+    await reg.addPublisherKey({ keyId: 'k1', publicKeyPem: pubPub, actor: 'sec' });
+    await reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '0.1.0', channel: 'dev' });
+    await reg.registerRelease({ archiveDigest: d2, solution: 'eigos', solutionVersion: '0.2.0', channel: 'dev' });
+    await reg.registerInstallation({
       installationId: 'inst-1',
       customer: 'acme',
       stage: 'prod',
@@ -45,22 +43,22 @@ test('Apollo v0.5.0: 100% hash-chained audit log coverage (zero unhashed fleet_e
       desiredArchiveDigest: d1,
       publicKeyPem: spokePub,
     });
-    reg.setDesired({ installationId: 'inst-1', desiredSolutionVersion: '0.2.0', desiredArchiveDigest: d2 });
-    reg.setMaintenanceWindow('inst-1', { daysOfWeek: [0, 1, 2, 3, 4, 5, 6], startHour: 0, startMinute: 0, durationMinutes: 1440 });
-    reg.setDesiredOverlay({ installationId: 'inst-1', overlayDigest: sha('ov-1'), overlayConfigDigest: sha('ov-cfg-1') });
-    reg.pause('inst-1', 'maintenance');
-    reg.resume('inst-1');
-    const freeze = reg.createFreeze({ scope: 'customer:acme', reason: 'year end', createdBy: 'ops' });
-    reg.liftFreeze(freeze.id);
-    const cr = reg.createChangeRequest({ installationId: 'inst-1', archiveDigest: d2, reason: 'upgrade', requestedBy: 'alice' });
-    reg.approveChangeRequest(cr.id, { approver: 'bob', comment: 'lgtm' });
-    reg.recallRelease({ archiveDigest: d1, reason: 'bug', actor: 'sec' });
-    reg.clearRecall(d1);
-    reg.rotateSpokeKey('inst-1', { nextPublicKeyPem: spokePub2, actor: 'sec' });
-    reg.rotateSpokeKey('inst-1', { promote: true, actor: 'sec' });
-    const hook = reg.registerWebhook({ url: 'https://hooks.example.com/apollo', events: ['*'], secret: 's3cr3t-webhook-1234', actor: 'sec' });
-    reg.deleteWebhook(hook.id, { actor: 'sec' });
-    reg.revokePublisherKey('k1', { reason: 'rotated', actor: 'sec' });
+    await reg.setDesired({ installationId: 'inst-1', desiredSolutionVersion: '0.2.0', desiredArchiveDigest: d2 });
+    await reg.setMaintenanceWindow('inst-1', { daysOfWeek: [0, 1, 2, 3, 4, 5, 6], startHour: 0, startMinute: 0, durationMinutes: 1440 });
+    await reg.setDesiredOverlay({ installationId: 'inst-1', overlayDigest: sha('ov-1'), overlayConfigDigest: sha('ov-cfg-1') });
+    await reg.pause('inst-1', 'maintenance');
+    await reg.resume('inst-1');
+    const freeze = await reg.createFreeze({ scope: 'customer:acme', reason: 'year end', createdBy: 'ops' });
+    await reg.liftFreeze(freeze.id);
+    const cr = await reg.createChangeRequest({ installationId: 'inst-1', archiveDigest: d2, reason: 'upgrade', requestedBy: 'alice' });
+    await reg.approveChangeRequest(cr.id, { approver: 'bob', comment: 'lgtm' });
+    await reg.recallRelease({ archiveDigest: d1, reason: 'bug', actor: 'sec' });
+    await reg.clearRecall(d1);
+    await reg.rotateSpokeKey('inst-1', { nextPublicKeyPem: spokePub2, actor: 'sec' });
+    await reg.rotateSpokeKey('inst-1', { promote: true, actor: 'sec' });
+    const hook = await reg.registerWebhook({ url: 'https://hooks.example.com/apollo', events: ['*'], secret: 's3cr3t-webhook-1234', actor: 'sec' });
+    await reg.deleteWebhook(hook.id, { actor: 'sec' });
+    await reg.revokePublisherKey('k1', { reason: 'rotated', actor: 'sec' });
 
     const report = buildFleetReport({
       installationId: 'inst-1',
@@ -72,25 +70,25 @@ test('Apollo v0.5.0: 100% hash-chained audit log coverage (zero unhashed fleet_e
       healthStatus: 'healthy',
       privateKeyPem: spokeKp2.privateKey.export({ type: 'pkcs8', format: 'pem' }),
     });
-    reg.ingestReport(report);
+    await reg.ingestReport(report);
 
     const d3 = sha('audit-rel-3');
-    reg.registerRelease({ archiveDigest: d3, solution: 'eigos', solutionVersion: '0.3.0', channel: 'dev' });
-    const wave = reg.createWave({ solution: 'eigos', solutionVersion: '0.3.0', archiveDigest: d3, channel: 'dev', batchSizes: [1] });
-    reg.haltWave(wave.id, 'manual stop');
+    await reg.registerRelease({ archiveDigest: d3, solution: 'eigos', solutionVersion: '0.3.0', channel: 'dev' });
+    const wave = await reg.createWave({ solution: 'eigos', solutionVersion: '0.3.0', archiveDigest: d3, channel: 'dev', batchSizes: [1] });
+    await reg.haltWave(wave.id, 'manual stop');
 
     // Assert literally ZERO unhashed rows exist in fleet_events!
-    const unhashed = reg.db.prepare('SELECT COUNT(*) AS c FROM fleet_events WHERE event_hash IS NULL OR prev_hash IS NULL').get().c;
+    const unhashed = (await reg.pool.query(`SELECT COUNT(*)::int AS c FROM ${reg._t('fleet_events')} WHERE event_hash IS NULL OR prev_hash IS NULL`)).rows[0].c;
     assert.equal(unhashed, 0, 'Every single fleet_events row must carry prev_hash and event_hash');
-    const total = reg.db.prepare('SELECT COUNT(*) AS c FROM fleet_events').get().c;
+    const total = (await reg.pool.query(`SELECT COUNT(*)::int AS c FROM ${reg._t('fleet_events')}`)).rows[0].c;
     assert.ok(total >= 18, `Expected >= 18 hashed audit events, got ${total}`);
-    const verified = reg.verifyAuditChain();
+    const verified = await reg.verifyAuditChain();
     assert.equal(verified.valid, true);
     assert.equal(verified.checked, total);
     // Keep reference so unused warning never triggers
     assert.ok(spokePriv);
   } finally {
-    reg.close();
+    await reg.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -179,7 +177,7 @@ test('Apollo v0.5.0: Zero-downtime Spoke dual-key rotation + Spoke archive cache
   assert.equal(existsSync(join(cacheDir, `${digests[2]}.tar.gz`)), false, 'Second oldest unpinned digest evicted');
 
   // 2. Spoke dual-key rotation E2E over live Hub
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   mkdirSync(artifactDir, { recursive: true });
   const dRel = sha('eigos-0.5.0-payload');
@@ -193,7 +191,7 @@ test('Apollo v0.5.0: Zero-downtime Spoke dual-key rotation + Spoke archive cache
   const newPub = kpNew.publicKey.export({ type: 'spki', format: 'pem' });
 
   const adminToken = 'v05-admin-secret-token-0123456789';
-  hub = createApolloHubServer({ dbPath, artifactDir, operatorToken: adminToken });
+  hub = createApolloHubServer({ ...db, artifactDir, operatorToken: adminToken });
   const { port } = await hub.start(0, '127.0.0.1');
   const hubUrl = `http://127.0.0.1:${port}`;
   const adminFetch = async (path, init = {}) => {
@@ -268,12 +266,11 @@ test('Apollo v0.5.0: Zero-downtime Spoke dual-key rotation + Spoke archive cache
 
 const pgDatabaseUrl = process.env.APOLLO_TEST_DATABASE_URL ?? null;
 
-test('Apollo v0.5.0: PostgreSQL 17 HA Multi-Hub (shared schema, lease failover, Spoke pull, webhooks, audit chain) + SQLite->PG migration', {
+test('Apollo v0.5.0: PostgreSQL 17 HA Multi-Hub (shared schema, lease failover, Spoke pull, webhooks, audit chain)', {
   skip: !pgDatabaseUrl ? 'APOLLO_TEST_DATABASE_URL not set (runs against postgres:17 in CI)' : false,
 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-v05-pg-'));
   const schemaHa = `apollo_ha_${randomUUID().slice(0, 8)}`;
-  const schemaMig = `apollo_mig_${randomUUID().slice(0, 8)}`;
   let hubA;
   let hubB;
   let webhookSrv;
@@ -290,7 +287,6 @@ test('Apollo v0.5.0: PostgreSQL 17 HA Multi-Hub (shared schema, lease failover, 
       const { default: pg } = await import('pg');
       pgAdmin = new pg.Pool({ connectionString: pgDatabaseUrl });
       await pgAdmin.query(`DROP SCHEMA IF EXISTS "${schemaHa}" CASCADE`);
-      await pgAdmin.query(`DROP SCHEMA IF EXISTS "${schemaMig}" CASCADE`);
       await pgAdmin.end();
     } catch {}
     rmSync(dir, { recursive: true, force: true });
@@ -460,42 +456,6 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, s
   assert.equal(verifyRes.body.valid, true);
   assert.ok(verifyRes.body.checked >= 5);
 
-  // --- SQLite -> PostgreSQL Migration E2E ---
-  const sqlitePath = join(dir, 'legacy.sqlite');
-  const sqReg = new FleetRegistry(sqlitePath);
-  sqReg.registerRelease({ archiveDigest: dRel, solution: 'eigos', solutionVersion: '0.5.0', channel: 'release' });
-  sqReg.registerInstallation({
-    installationId: 'migrated-cust',
-    customer: 'legacy-co',
-    stage: 'prod',
-    channel: 'release',
-    desiredSolution: 'eigos',
-    desiredSolutionVersion: '0.5.0',
-    desiredArchiveDigest: dRel,
-    publicKeyPem: spokePub,
-  });
-  sqReg.pause('migrated-cust', 'pre-migration snapshot');
-  sqReg.close();
-
-  const migResult = await migrateSqliteToPostgres({ sqlitePath, databaseUrl: pgDatabaseUrl, schema: schemaMig });
-  assert.equal(migResult.migrated, true);
-  assert.equal(migResult.counts.fleet_installations, 1);
-  assert.equal(migResult.counts.fleet_releases, 1);
-  assert.equal(migResult.auditChain.valid, true);
-
-  // Open PgFleetRegistry on migrated schema and append a new event — hash chain & sequence must continue seamlessly!
-  const pgMig = new PgFleetRegistry(pgDatabaseUrl, { schema: schemaMig });
-  await pgMig.initialize();
-  try {
-    await pgMig.resume('migrated-cust');
-    const postChain = await pgMig.verifyAuditChain();
-    assert.equal(postChain.valid, true);
-    assert.equal(postChain.checked, migResult.auditChain.checked + 1);
-    const st = await pgMig.statusOne('migrated-cust');
-    assert.equal(st.paused, false);
-  } finally {
-    await pgMig.close();
-  }
 });
 
 test('PostgreSQL fleet status batches version metadata without changing per-entity resolution', {

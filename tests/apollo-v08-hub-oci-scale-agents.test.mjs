@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -8,7 +9,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildFleetReport } from '../fleet-report.mjs';
-import { FleetRegistry } from '../fleet.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { deliverWebhook, dispatchEventWebhooks, signWebhookPayload } from '../observability.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
@@ -48,7 +48,7 @@ test('Apollo v0.8 (1): Streaming PUT /api/v1/artifacts/:digest, zero-rehash GET 
   const viewerToken = 'viewer-secret-token-123456';
   const operatorToken = 'operator-secret-token-123456';
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     maxArtifactBytes: 512 * 1024, // 512 KiB cap for limit test
     principals: [
@@ -180,7 +180,7 @@ test('Apollo v0.8 (1): Streaming PUT /api/v1/artifacts/:digest, zero-rehash GET 
 
   // Optional 307 redirect mode (APOLLO_ARTIFACT_REDIRECT_BASE_URL / artifactRedirectBaseUrl)
   const redirectHub = createApolloHubServer({
-    dbPath: join(dir, 'redirect-hub.sqlite'),
+    ...testDatabase(t),
     artifactRedirectBaseUrl: 'https://blobs.example.com/apollo-artifacts/',
     operatorToken,
   });
@@ -188,7 +188,7 @@ test('Apollo v0.8 (1): Streaming PUT /api/v1/artifacts/:digest, zero-rehash GET 
   t.after(async () => {
     await redirectHub.close();
   });
-  redirectHub.registry.registerInstallation({
+  await redirectHub.registry.registerInstallation({
     installationId: 'spoke-redir-1',
     customer: 'acme',
     stage: 'production',
@@ -296,7 +296,7 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
 
   // Hub OCI-only directive + compatibility.agents gating
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'empty-artifacts'),
     operatorToken,
     publisherPublicKeys: { 'pub-1': pubKey.pub },
@@ -311,9 +311,9 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
   });
 
   // Register signed OCI-backed mdn-agents release (no .tar.gz staged on Hub!)
-  const relReg = hub.registry.registerRelease({ signatureEnvelope: signedAgents050 });
+  const relReg = await hub.registry.registerRelease({ signatureEnvelope: signedAgents050 });
   assert.equal(relReg.ociImage, ociImageRef);
-  assert.throws(
+  await assert.rejects(
     () => hub.registry.registerRelease({
       signatureEnvelope: signedAgents050,
       ociImage: `ghcr.io/proerror77/other@sha256:${ociDigest}`,
@@ -321,7 +321,7 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
     /does not match signed attestation ociImage/i,
   );
 
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'k8s-agents-1',
     customer: 'acme',
     stage: 'production',
@@ -358,7 +358,7 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
   assert.equal(directive.releaseSignature.ociImage, ociImageRef);
 
   // compatibility.agents validation & gate checks
-  assert.throws(
+  await assert.rejects(
     () => hub.registry.registerRelease({
       signatureEnvelope: signReleaseAttestation({
         solution: 'bad-pack',
@@ -382,21 +382,21 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
     dependencies: { 'mdn-agents': '>=0.5.0 <1.0.0' },
     compatibility: { agents: '>=0.5.0 <1.0.0' },
   }, pubKey.priv, 'pub-1');
-  hub.registry.registerRelease({ signatureEnvelope: signedPack });
+  await hub.registry.registerRelease({ signatureEnvelope: signedPack });
 
   // Single-step gate on k8s-agents-1 (currently on mdn-agents 0.3.0) MUST block sales-pack!
-  assert.throws(
+  await assert.rejects(
     () => hub.registry.checkGate('k8s-agents-1', { archiveDigest: dPack, kind: 'agent-pack' }),
     /compatibility\.agents/i,
   );
 
   // Multi-step solved plan upgrades mdn-agents 0.3.0 -> 0.5.0 first, unlocking sales-pack@1.0.0 in checkPlanGate!
-  const multiPlan = hub.registry.solvePlan('k8s-agents-1', { targetProduct: 'sales-pack', targetDigest: dPack });
+  const multiPlan = await hub.registry.solvePlan('k8s-agents-1', { targetProduct: 'sales-pack', targetDigest: dPack });
   assert.deepEqual(multiPlan.steps.map(s => `${s.product}@${s.toVersion}`), [
     'mdn-agents@0.5.0',
     'sales-pack@1.0.0',
   ]);
-  const planGate = hub.registry.checkPlanGate('k8s-agents-1', multiPlan);
+  const planGate = await hub.registry.checkPlanGate('k8s-agents-1', multiPlan);
   assert.equal(planGate.allowed, true);
   assert.equal(planGate.requiresMaintenanceWindow, false);
 
@@ -404,7 +404,7 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
   // over /spoke/v1/heartbeat even while installation is still on mdn-agents 0.3.0!
   const dSolWithAgents = sha('eigos-2.0.0-needs-agents-0.5');
   const solOci = `ghcr.io/proerror77/eigos:v2.0.0@sha256:${sha('eigos-v2-oci')}`;
-  hub.registry.registerRelease({
+  await hub.registry.registerRelease({
     signatureEnvelope: signReleaseAttestation({
       solution: 'eigos',
       solutionVersion: '2.0.0',
@@ -417,7 +417,7 @@ test('Apollo v0.8 (2): Signed ociImage metadata, OCI-only Hub directives, and MD
       migration: { mode: 'online', reversible: true },
     }, pubKey.priv, 'pub-1'),
   });
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'k8s-sol-agents',
     customer: 'acme',
     stage: 'production',
@@ -475,7 +475,7 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
   const hookPort = hookServer.address().port;
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     operatorToken,
   });
   const { port } = await hub.start(0, '127.0.0.1');
@@ -554,7 +554,7 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
   assert.equal(redirectSocketClosed, true);
 
   // dispatchEventWebhooks end-to-end with pinned lookupFn
-  hub.registry.registerWebhook({
+  await hub.registry.registerWebhook({
     url: `http://localhost:${hookPort}/events`,
     events: ['*'],
     secret,
@@ -575,7 +575,7 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
 
   // 2. Fail-closed Spoke authentication on POST /spoke/v1/heartbeat:
   // Register installation WITHOUT publicKeyPem -> both unsigned and signed heartbeats MUST fail with 401 signature_required!
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'unsigned-inst',
     customer: 'acme',
     stage: 'production',
@@ -604,7 +604,7 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
   assert.match(hbUnsignedBody.error, /signature_required/);
 
   // Installation WITH publicKeyPem rejects unsigned report (401) and accepts valid Ed25519 signed report (200)
-  hub.registry.registerInstallation({
+  await hub.registry.registerInstallation({
     installationId: 'signed-inst',
     customer: 'acme',
     stage: 'production',
@@ -623,12 +623,12 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
 
   // 3. Incremental O(Δ) verifyAuditChain checkpoint caching
   for (let i = 0; i < 25; i++) {
-    hub.registry.pause('signed-inst', `pause-${i}`);
-    hub.registry.resume('signed-inst');
+    await hub.registry.pause('signed-inst', `pause-${i}`);
+    await hub.registry.resume('signed-inst');
   }
   hub.registry._auditCheckpoint = null;
   hub.registry._auditRowsHashed = 0;
-  const fullFirst = hub.registry.verifyAuditChain();
+  const fullFirst = await hub.registry.verifyAuditChain();
   assert.equal(fullFirst.valid, true);
   assert.ok(fullFirst.checked >= 50);
   const hashedAfterFirst = hub.registry._auditRowsHashed;
@@ -644,9 +644,9 @@ test('Apollo v0.8 (3): Webhook socket DNS-pinning TOCTOU defense, fail-closed he
   assert.equal(hub.registry._auditRowsHashed, hashedAfterFirst, 'Idle overview/metrics scrapes must hash 0 historical rows');
 
   // Append exactly 2 new events -> incremental verifyAuditChain hashes ONLY the 2 delta rows!
-  hub.registry.pause('signed-inst', 'delta-1');
-  hub.registry.resume('signed-inst');
-  const afterDelta = hub.registry.verifyAuditChain();
+  await hub.registry.pause('signed-inst', 'delta-1');
+  await hub.registry.resume('signed-inst');
+  const afterDelta = await hub.registry.verifyAuditChain();
   assert.equal(afterDelta.valid, true);
   assert.equal(afterDelta.checked, fullFirst.checked + 2);
   assert.equal(hub.registry._auditRowsHashed, hashedAfterFirst + 2, 'Incremental audit check must hash only Δ=2 new rows');

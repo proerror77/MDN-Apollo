@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -162,7 +163,7 @@ test('v0.8 Rust apollo-spoke E2E against live Hub: Ed25519 heartbeat, streaming 
   const probePort = await listenServer(probeSrv);
 
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: { 'pub-v08': publisher.pub },
@@ -401,7 +402,7 @@ test('v0.8 Non-blocking rollout state machine: background heartbeat keepalive pr
   writeFileSync(join(artifactDir, `${v2Digest}.tar.gz`), v2Bytes);
 
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: publisher.pub,
@@ -604,7 +605,7 @@ setTimeout(() => {
   assert.equal(concurrencyEvents.filter(l => l.startsWith('START:ka-rs-1:')).length, 1);
 
   // Verify background keepalive reports (_rolloutInProgress) were actually ingested into Hub!
-  const allEvents = hub.registry.listEvents({ limit: 100 });
+  const allEvents = await hub.registry.listEvents({ limit: 100 });
   const rsIngested = allEvents.filter(e => e.installationId === 'ka-rs-1' && e.kind === 'report_ingested');
   const jsIngested = allEvents.filter(e => e.installationId === 'ka-js-1' && e.kind === 'report_ingested');
   // Initial pre-wave + rollout pre-heartbeat + >=3 keepalive heartbeats + post-rollout heartbeat >= 5
@@ -613,7 +614,7 @@ setTimeout(() => {
 
   // Final reconciler tick completes the wave!
   await hub.reconciler.reconcileTick();
-  const finalWave = hub.registry.getWave(waveId);
+  const finalWave = await hub.registry.getWave(waveId);
   assert.equal(finalWave.state, 'completed');
   assert.equal(finalWave.haltReason, null);
 });
@@ -677,7 +678,7 @@ test('v0.8 Auto-rollback on post-apply probe failure in both spoke-rs & spoke.mj
   const livePort = await listenServer(badProbeSrv);
 
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: publisher.pub,
