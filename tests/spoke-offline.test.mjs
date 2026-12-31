@@ -624,3 +624,33 @@ test('a same-digest noop following a lifted recall removes stale quarantine with
   assert.equal(s.receipt().health.checks.recalled, undefined);
   assert.deepEqual(s.calls(), []);
 });
+
+test('a cached plan retains the migration mode of a step for later config-only repairs', async t => {
+  const s = await site(t);
+  const configDir = join(s.config.archiveCacheDir, 'configs');
+  const engine = { ...s.release('Engine', 'maintenance'), entityId: 'worker' };
+  const entity = { entityId: 'worker', product: 'Engine', channel: 'release',
+    desiredDigest: engine.archiveDigest, configOverrides: { threads: 2 } };
+  s.live({ ...plan(engine, s.release()), entities: [entity] });
+  assert.equal((await s.tick({ configDir })).action, 'applied_plan');
+  const file = join(configDir, 'worker', 'config.json');
+  rmSync(file);
+  s.disconnect();
+  const result = await s.tick({ configDir, maintenanceWindow: outside });
+  assert.equal(result.action, 'offline_deferred');
+  assert.equal(existsSync(file), false);
+  assert.equal(read(s.config.desiredStateCacheFile).entities.worker.migrationMode, 'maintenance');
+});
+
+test('a recall on the failed pull report supersedes the cached delivery before the next tick', async t => {
+  const s = await site(t);
+  const step = s.release();
+  rmSync(join(s.config.archiveCacheDir, `${step.archiveDigest}.tar.gz`));
+  s.live(apply(step), recall(oldDigest));
+  await assert.rejects(s.tick(), /404/);
+  s.disconnect();
+  assert.equal((await s.tick()).reason, 'recalled');
+  assert.equal(read(s.config.desiredStateCacheFile).directive.action, 'recalled');
+  assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
+  assert.deepEqual(s.calls(), []);
+});
