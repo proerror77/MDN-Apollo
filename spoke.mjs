@@ -54,6 +54,10 @@ import {
 import { isNamedApprovalActor } from './auth.mjs';
 import { SEALED_BUNDLE_MAGIC, unsealBundle } from './bundle-crypto.mjs';
 import { buildFleetReport, canonicalJson, validateHealthMetrics } from './fleet-report.mjs';
+import { validateFreezeScope } from './fleet-store.mjs';
+import {
+  isFreezeActiveFor, isWithinMaintenanceWindow, validateMaintenanceWindow, validateSuppressionWindow,
+} from './governance.mjs';
 import { defaultMigrationMode, fileSha256, verifyReleaseAttestation } from './signing.mjs';
 import { extractPreparedRejection, extractPreparedRejectionFromError, isFirstOnboardingHeldReceipt, preparedRecoveryHold, preparedRecoveryProduct, preparedUnlockFence, preparedVerifiedHold, preparedUnlockMarker, recoveryFingerprint, rolloutDiagnostics, validatePreparedForward, validatePreparedRecovery, validatePreparedUnlock } from './prepared-recovery.mjs';
 
@@ -933,64 +937,53 @@ function scopeDirectiveEntitySpecs(directive, specs, steps = null) {
   return specs;
 }
 
-function getLocalWallClockParts(nowMs, windowConfig) {
-  if (typeof windowConfig.timezone === 'string' && windowConfig.timezone.trim()) {
-    const dtf = new Intl.DateTimeFormat('en-US', {
-      timeZone: windowConfig.timezone.trim(),
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    });
-    const parts = Object.fromEntries(dtf.formatToParts(new Date(nowMs)).map(p => [p.type, p.value]));
-    const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    const localDay = dayMap[parts.weekday];
-    const hour = Number(parts.hour) % 24;
-    const minute = Number(parts.minute);
-    if (localDay !== undefined && Number.isInteger(hour) && Number.isInteger(minute)) {
-      return { localDay, localMinutes: hour * 60 + minute };
+// The Spoke also accepts scoped freezes with one or both bounds omitted.
+function localSuppression(raw) {
+  if (!isPlainObject(raw)) throw new Error('expected a suppression window object');
+  const startsAt = raw.startsAt ?? raw.startAt ?? raw.start;
+  const endsAt = raw.endsAt ?? raw.endAt ?? raw.end;
+  const scope = validateFreezeScope(raw.scope);
+  if (raw.active !== undefined && typeof raw.active !== 'boolean') throw new Error('active must be a boolean');
+  const freeze = { ...raw, active: raw.active ?? true, scope, startsAt, endsAt };
+  if (raw.daysOfWeek !== undefined || (startsAt !== undefined && endsAt !== undefined)) {
+    return { ...freeze, ...validateSuppressionWindow(freeze) };
+  }
+  if (startsAt === undefined && endsAt === undefined && raw.active === undefined) {
+    throw new Error('expected a schedule, time range or explicit active flag');
+  }
+  for (const [field, value] of Object.entries({ startsAt, endsAt })) {
+    if (value !== undefined && (typeof value !== 'string' || !Number.isFinite(Date.parse(value)))) {
+      throw new Error(`${field} must be a valid timestamp`);
     }
   }
-  const offset = Number(windowConfig.timezoneOffsetMinutes ?? 0) || 0;
-  const local = new Date(nowMs + offset * 60_000);
-  return {
-    localDay: local.getUTCDay(),
-    localMinutes: local.getUTCHours() * 60 + local.getUTCMinutes(),
-  };
+  return freeze;
+}
+
+function validateLocalWindows(cfg, env) {
+  function checked(field, fn) {
+    try { return fn(); } catch (error) {
+      throw new Error(`Invalid ${field}: ${error.message}`, { cause: error });
+    }
+  }
+  const maintenanceWindow = checked('maintenanceWindow', () => {
+    const raw = cfg.maintenanceWindow ?? (env.APOLLO_MAINTENANCE_WINDOW && JSON.parse(env.APOLLO_MAINTENANCE_WINDOW));
+    return raw === undefined ? undefined : validateMaintenanceWindow(raw);
+  });
+  const windows = checked('suppressionWindows', () => {
+    const raw = cfg.suppressionWindows ?? (env.APOLLO_SUPPRESSION_WINDOWS && JSON.parse(env.APOLLO_SUPPRESSION_WINDOWS));
+    if (raw !== undefined && !Array.isArray(raw)) throw new Error('expected an array');
+    return raw;
+  });
+  const suppressionWindows = windows?.map((sw, i) => checked(`suppressionWindows[${i}]`, () => localSuppression(sw)));
+  return { maintenanceWindow, suppressionWindows };
 }
 
 export function isWithinLocalWindow(windowConfig, nowInput = new Date()) {
-  if (!isPlainObject(windowConfig)) return true;
-  const nowMs = nowInput instanceof Date ? nowInput.getTime() : Date.parse(nowInput);
-  if (Number.isNaN(nowMs)) return false;
-
-  // Absolute ISO start/end window (common for ad-hoc suppression/blackout windows)
+  if (!windowConfig) return true;
   if (windowConfig.startsAt || windowConfig.endsAt) {
-    const startsMs = windowConfig.startsAt ? Date.parse(windowConfig.startsAt) : -Infinity;
-    const endsMs = windowConfig.endsAt ? Date.parse(windowConfig.endsAt) : Infinity;
-    if (Number.isNaN(startsMs) || Number.isNaN(endsMs)) return false;
-    return nowMs >= startsMs && nowMs < endsMs;
+    return isFreezeActiveFor(localSuppression(windowConfig), {}, nowInput);
   }
-
-  if (!Array.isArray(windowConfig.daysOfWeek) || windowConfig.daysOfWeek.length === 0) {
-    return true;
-  }
-  const { localDay, localMinutes } = getLocalWallClockParts(nowMs, windowConfig);
-  const startTotal = (Number(windowConfig.startHour) || 0) * 60 + (Number(windowConfig.startMinute) || 0);
-  const endTotal = startTotal + (Number(windowConfig.durationMinutes) || 0);
-  const days = new Set(windowConfig.daysOfWeek.map(Number));
-
-  if (days.has(localDay) && localMinutes >= startTotal && localMinutes < Math.min(endTotal, 1440)) {
-    return true;
-  }
-  if (endTotal > 1440) {
-    const prevDay = (localDay + 6) % 7;
-    const wrappedEnd = endTotal - 1440;
-    if (days.has(prevDay) && localMinutes < wrappedEnd) {
-      return true;
-    }
-  }
-  return false;
+  return isWithinMaintenanceWindow(validateMaintenanceWindow(windowConfig), nowInput);
 }
 
 export function evaluateLocalRolloutPolicy({
@@ -998,27 +991,27 @@ export function evaluateLocalRolloutPolicy({
   suppressionWindows = [],
   migrationMode = 'maintenance',
   now = new Date(),
+  ...scope
 } = {}) {
-  const suppressions = Array.isArray(suppressionWindows) ? suppressionWindows : [];
-  for (const sw of suppressions) {
-    if (!isPlainObject(sw) || sw.active === false) continue;
-    if (isWithinLocalWindow(sw, now)) {
-      return {
-        allowed: false,
-        reason: `suppressed_by_local_window${sw.name ? `:${sw.name}` : ''}`,
-        window: sw,
-      };
+  // Old desired-state caches predate startup validation. Never open an invalid window.
+  try {
+    for (const sw of suppressionWindows) {
+      const freeze = localSuppression(sw);
+      if (isFreezeActiveFor(freeze, scope, now) && (!freeze.daysOfWeek || isWithinMaintenanceWindow(freeze, now))) {
+        return {
+          allowed: false,
+          reason: `suppressed_by_local_window${sw.name ? `:${sw.name}` : ''}`,
+          window: sw,
+        };
+      }
     }
-  }
-  if (isPlainObject(maintenanceWindow)) {
-    const requiresWindow = migrationMode === 'maintenance' || maintenanceWindow.enforceForAll === true;
-    if (requiresWindow && !isWithinLocalWindow(maintenanceWindow, now)) {
-      return {
-        allowed: false,
-        reason: 'outside_local_maintenance_window',
-        window: maintenanceWindow,
-      };
+    if (maintenanceWindow && (migrationMode === 'maintenance' || maintenanceWindow.enforceForAll === true)) {
+      if (!isWithinLocalWindow(maintenanceWindow, now)) {
+        return { allowed: false, reason: 'outside_local_maintenance_window', window: maintenanceWindow };
+      }
     }
+  } catch (error) {
+    return { allowed: false, reason: `invalid_local_window: ${error.message}` };
   }
   return { allowed: true, reason: 'permitted', window: null };
 }
@@ -1048,10 +1041,8 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       ?? config.suppressionWindows
       ?? existing.suppressionWindows
       ?? [];
-    // Keep the last actionable binary desired directive (apply / apply_plan / rollback) if current tick is
-    // noop/blocked/recalled/apply_config with matching digest, or overwrite when a fresh actionable binary directive arrives.
-    const isBinaryActionable = directive && ['apply', 'apply_plan', 'rollback'].includes(directive.action);
-    const cachedDirective = isBinaryActionable
+    // A recall revokes the preceding apply even when the running digest has not changed.
+    const cachedDirective = isRolloutDirective(directive) || directive?.action === 'recalled'
       ? cloneJson(directive)
       : (directive?.action === 'noop' && directive?.archiveDigest
         ? (existing.directive?.archiveDigest === directive.archiveDigest ? existing.directive : cloneJson(directive))
@@ -3088,6 +3079,7 @@ async function streamResponseToFileWithSha256(webBody, destPath) {
 
 async function pullAndVerifyArtifact({
   baseUrl,
+  offline,
   installationId,
   step,
   archiveDigest,
@@ -3138,7 +3130,7 @@ async function pullAndVerifyArtifact({
     }
   }
 
-  if (!artifactPath) {
+  if (!artifactPath && (!offline || (ociImage && !offline.localArchivePath))) {
     if (ociImage) {
       const effectiveProv = extractEvolveProvenance(step) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
       if (effectiveProv) {
@@ -3203,15 +3195,20 @@ async function pullAndVerifyArtifact({
   };
 
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
-  if (step?.preferVerifiedCache && archiveCacheDir) {
-    const cached = findCachedArchiveFile(archiveCacheDir, archiveDigest);
+  if (offline || step?.preferVerifiedCache) {
+    const cached = offline?.localArchivePath ?? findCachedArchiveFile(archiveCacheDir, archiveDigest)
+      ?? findCachedArchiveFile(offline?.localAirgapDir, archiveDigest);
     if (cached) {
-      const cachedSha = await fileSha256(cached);
+      copyFileSync(cached, destPath);
+      chmodSync(destPath, 0o600);
+      const cachedSha = await fileSha256(destPath);
       if (cachedSha === archiveDigest) {
-        copyFileSync(cached, destPath);
-        chmodSync(destPath, 0o600);
         return await finalizeStagedFile(destPath, { sealedHint: cached.endsWith('.mdn-sealed') });
       }
+      if (offline) throw new Error(`Offline cached archive SHA-256 mismatch: expected ${archiveDigest}, got ${cachedSha}`);
+    }
+    if (offline) {
+      throw Object.assign(new Error('Cached archive unavailable'), { code: 'cached_archive_unavailable' });
     }
   }
   const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
@@ -3550,7 +3547,44 @@ function markEntitiesSecretDrift(baseEntities, secretDrift) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-async function reconcileOfflineFromCache(config, {
+function isRolloutDirective(directive) {
+  return ['apply', 'apply_plan', 'rollback'].includes(directive?.action);
+}
+
+function rolloutSteps(directive) {
+  const isRollbackDirective = directive.action === 'rollback';
+  const singleKind = directive.kind ?? 'solution';
+  if (directive.action === 'apply_plan') {
+    if (!Array.isArray(directive.steps)) {
+      throw new Error('apply_plan directive missing steps array');
+    }
+    if (directive.steps.length === 0) {
+      throw new Error('apply_plan directive has empty steps array');
+    }
+    return directive.steps;
+  }
+  return [{
+    order: 1,
+    product: directive.product ?? directive.solution,
+    kind: singleKind,
+    toVersion: directive.productVersion ?? directive.solutionVersion,
+    archiveDigest: directive.archiveDigest,
+    artifactPath: directive.artifactPath ?? null,
+    ociImage: directive.ociImage ?? null,
+    sealed: Boolean(directive.sealed),
+    plaintextSha256: validSha256(directive.plaintextSha256),
+    migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
+    reversible: directive.reversible,
+    isRollback: isRollbackDirective,
+    preferVerifiedCache: isRollbackDirective,
+    evolve_provenance: directive.evolve_provenance ?? null,
+    releaseSignature: directive.releaseSignature ?? null,
+  }];
+}
+
+// Resolve the local target and configuration drift. Binary work always goes through
+// the same rollback guard, staging, adapter loop and receipt handling as a live tick.
+async function selectOfflineRollout(config, {
   state,
   effectiveHealthStatus,
   effectiveLastVerifiedAt,
@@ -3559,20 +3593,7 @@ async function reconcileOfflineFromCache(config, {
   hubError,
   now,
 }) {
-  const {
-    installationId,
-    customer,
-    target = installationId,
-    adapter,
-    publisherPublicKeys = null,
-    requirePublisherSignature = false,
-    archiveCacheDir = null,
-    decryptionPrivateKeyPem = null,
-    decryptionKek = null,
-    decryptionRecipientId = null,
-    localAirgapDir = null,
-  } = config;
-
+  const { installationId, customer, publisherPublicKeys, requirePublisherSignature, localAirgapDir } = config;
   const cachePath = resolveDesiredStateCachePath(config);
   let cached = null;
   if (cachePath && existsSync(cachePath)) {
@@ -3588,7 +3609,14 @@ async function reconcileOfflineFromCache(config, {
 
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
   const hasCachedEntities = Boolean(cachedEntities && Object.keys(cachedEntities).length > 0);
-  const airgapCandidate = findLocalAirgapBundle(localAirgapDir, installationId);
+  let directive = cached?.directive;
+  // Older caches could retain an apply alongside lastDirectiveAction=recalled.
+  if (directive?.action === 'recalled' || cached?.lastDirectiveAction === 'recalled' ||
+      (state.blockedReason?.startsWith('recalled_quarantined:') &&
+       (!isRolloutDirective(directive) || directive.archiveDigest === state.archiveDigest))) {
+    return { action: 'offline_deferred', offline: true, reason: 'recalled', hubError: hubError.message };
+  }
+  const airgapCandidate = isRolloutDirective(directive) ? null : findLocalAirgapBundle(localAirgapDir, installationId);
   if (!cached?.directive && !hasCachedEntities && !airgapCandidate) {
     return null;
   }
@@ -3603,21 +3631,7 @@ async function reconcileOfflineFromCache(config, {
   const secretsDir = resolveSecretsDir(config);
   const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir });
 
-  // Build candidate rollout spec: prefer verified local airgap bundle if present, else cached Hub directive.
-  let source = 'desired_cache';
-  let targetDigest = null;
-  let productKind = 'solution';
-  let productName = state.solution;
-  let productVersion = state.solutionVersion;
-  let solutionName = state.solution;
-  let migrationMode = 'maintenance';
-  let releaseSignature = null;
-  let ociImage = null;
-  let evolveProvenance = null;
-  let sealedHint = false;
-  let expectedPlaintextSha256 = null;
-  let localArchivePath = null;
-
+  const source = airgapCandidate ? 'local_airgap_bundle' : 'desired_cache';
   if (airgapCandidate) {
     const { manifest, releaseSignature: agSig, archivePath } = airgapCandidate;
     // Verify airgap manifest signature fail-closed when publisher keys are configured.
@@ -3661,37 +3675,38 @@ async function reconcileOfflineFromCache(config, {
         hubError: hubError.message,
       };
     }
-    source = 'local_airgap_bundle';
-    targetDigest = manifest.archiveDigest;
-    productKind = manifest.productKind ?? agSig?.kind ?? 'solution';
-    productName = manifest.productName ?? agSig?.solution ?? manifest.solution;
-    productVersion = manifest.solutionVersion ?? agSig?.solutionVersion ?? state.solutionVersion;
-    solutionName = manifest.solution ?? state.solution;
-    migrationMode = manifest.migrationMode ?? agSig?.migration?.mode ?? spokeDefaultMigrationMode(productKind);
-    releaseSignature = agSig;
-    ociImage = manifest.ociImage ?? agSig?.ociImage ?? null;
-    evolveProvenance = manifest.evolve_provenance ?? agSig?.evolve_provenance ?? null;
-    sealedHint = Boolean(manifest.sealed || archivePath.endsWith('.mdn-sealed'));
-    expectedPlaintextSha256 = validSha256(manifest.plaintextSha256);
-    localArchivePath = archivePath;
-  } else if (cached?.directive && validSha256(cached.directive.archiveDigest)) {
-    const dir = cached.directive;
-    targetDigest = dir.archiveDigest;
-    productKind = dir.kind ?? 'solution';
-    productName = dir.product ?? dir.solution ?? state.solution;
-    productVersion = dir.productVersion ?? dir.solutionVersion ?? state.solutionVersion;
-    solutionName = dir.solution ?? state.solution;
-    migrationMode = dir.migrationMode ?? spokeDefaultMigrationMode(productKind);
-    releaseSignature = dir.releaseSignature ?? null;
-    ociImage = dir.ociImage ?? releaseSignature?.ociImage ?? null;
-    evolveProvenance = extractEvolveProvenance(dir) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
-    sealedHint = Boolean(dir.sealed);
-    expectedPlaintextSha256 = validSha256(dir.plaintextSha256);
+    const kind = manifest.productKind ?? agSig?.kind ?? 'solution';
+    directive = {
+      action: 'apply',
+      solution: manifest.solution ?? state.solution,
+      solutionVersion: manifest.solutionVersion ?? agSig?.solutionVersion ?? state.solutionVersion,
+      product: manifest.productName ?? agSig?.solution ?? manifest.solution,
+      kind,
+      archiveDigest: manifest.archiveDigest,
+      migrationMode: manifest.migrationMode ?? agSig?.migration?.mode ?? spokeDefaultMigrationMode(kind),
+      releaseSignature: agSig,
+      ociImage: manifest.ociImage ?? agSig?.ociImage ?? null,
+      evolve_provenance: manifest.evolve_provenance ?? agSig?.evolve_provenance ?? null,
+      sealed: Boolean(manifest.sealed || archivePath.endsWith('.mdn-sealed')),
+      plaintextSha256: validSha256(manifest.plaintextSha256),
+    };
   }
 
-  const isHotSmall = isHotSmallPackageKind(productKind);
-  const currentComparableDigest = isHotSmall ? state.overlayDigest : state.archiveDigest;
-  const hasDigestDrift = Boolean(targetDigest && currentComparableDigest !== targetDigest);
+  const steps = isRolloutDirective(directive) ? rolloutSteps(directive) : [];
+  const targetDigest = steps.length ? validSha256(directive.archiveDigest) : null;
+  if (steps.length && !targetDigest) throw new Error('Invalid cached rollout archiveDigest');
+  const currentDigest = isHotSmallPackageKind(directive?.kind) ? state.overlayDigest : state.archiveDigest;
+  // A bridge plan may update the same product twice. Only its final version
+  // should remain installed, though every intermediate step must be verified.
+  const targets = new Map();
+  if (directive?.action === 'apply_plan') {
+    for (const step of steps) targets.set(step.product, step.archiveDigest);
+  }
+  const componentDrift = [...targets].some(([product, digest]) => {
+    const installed = state.components?.[product];
+    return (installed?.archiveDigest ?? installed?.digest) !== digest;
+  });
+  const hasDigestDrift = Boolean(targetDigest && (currentDigest !== targetDigest || componentDrift));
   const needsSelfHeal = Boolean(
     targetDigest &&
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
@@ -3732,14 +3747,11 @@ async function reconcileOfflineFromCache(config, {
   // Config-only offline reconciliation (no binary drift/self-heal required)
   if (!needsArchiveAction) {
     if (driftedConfigs.length > 0) {
-      const configMigrationMode = driftedConfigs.some(d => d.migrationMode === 'maintenance') ? 'maintenance' : 'online';
-      const cfgPolicy = evaluateLocalRolloutPolicy({
-        maintenanceWindow,
-        suppressionWindows,
-        migrationMode: configMigrationMode,
-        now: nowDate,
-      });
-      if (!cfgPolicy.allowed) {
+      const cfgPolicy = driftedConfigs.map(item => evaluateLocalRolloutPolicy({
+        maintenanceWindow, suppressionWindows, installationId, customer, now: nowDate,
+        product: item.entity.product ?? item.entityId, migrationMode: item.migrationMode,
+      })).find(policy => !policy.allowed);
+      if (cfgPolicy) {
         return {
           action: 'offline_deferred',
           offline: true,
@@ -3854,304 +3866,12 @@ async function reconcileOfflineFromCache(config, {
     };
   }
 
-  if (state.failedTargetDigest && state.failedTargetDigest === targetDigest) {
-    return {
-      action: 'offline_blocked',
-      offline: true,
-      source,
-      reason: 'circuit_breaker_failed_target_digest',
-      archiveDigest: targetDigest,
-      hubError: hubError.message,
-    };
-  }
-
-  const policy = evaluateLocalRolloutPolicy({
-    maintenanceWindow,
-    suppressionWindows,
-    migrationMode,
-    now: nowDate,
-  });
-  if (!policy.allowed) {
-    return {
-      action: 'offline_deferred',
-      offline: true,
-      source,
-      reason: policy.reason,
-      archiveDigest: targetDigest,
-      hubError: hubError.message,
-    };
-  }
-
-  if (!adapter || !isAbsolute(adapter)) {
-    throw new Error('Offline reconciliation requires an absolute path to rollout adapter');
-  }
-
-  const stepSpec = {
-    product: productName,
-    kind: productKind,
-    toVersion: productVersion,
-    archiveDigest: targetDigest,
-    migrationMode,
-    ociImage,
-    evolve_provenance: evolveProvenance,
+  return {
+    directive, steps, maintenanceWindow, suppressionWindows, now: nowDate,
+    localArchivePath: airgapCandidate?.archivePath, localAirgapDir,
+    source, hubError: hubError.message, secretDrift, healDriftedConfigs,
+    reason: hasDigestDrift ? 'offline_drift_reconciled' : 'offline_self_heal',
   };
-  if (releaseSignature) {
-    assertStepMatchesReleaseSignature(stepSpec, releaseSignature);
-  }
-  if (publisherPublicKeys || requirePublisherSignature) {
-    if (!releaseSignature) {
-      throw new Error('Offline reconciliation refused: missing publisher Ed25519 release signature');
-    }
-    if (!publisherPublicKeys) {
-      throw new Error('Offline reconciliation refused: publisherPublicKeys not configured');
-    }
-    const sigCheck = verifyReleaseAttestationWithKeyring(releaseSignature, publisherPublicKeys);
-    if (!sigCheck.valid) {
-      throw new Error(`Offline reconciliation refused: publisher signature invalid (${sigCheck.reason})`);
-    }
-    if (sigCheck.archiveDigest !== targetDigest) {
-      throw new Error(`Offline reconciliation refused: release signature digest mismatch`);
-    }
-  }
-
-  const candidateArchive = localArchivePath ?? findCachedArchiveFile(archiveCacheDir, targetDigest);
-  if (!candidateArchive && !ociImage) {
-    return {
-      action: 'offline_blocked',
-      offline: true,
-      source,
-      reason: 'cached_archive_unavailable',
-      archiveDigest: targetDigest,
-      hubError: hubError.message,
-    };
-  }
-
-  // Also heal any drifted cached entity configs prior to invoking adapter so adapter observes canonical configs.
-  const healedConfigsResult = driftedConfigs.length > 0 ? healDriftedConfigs() : null;
-
-  const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-offline-'));
-  try {
-    let adapterArchivePath = '';
-    let adapterDigest = targetDigest;
-    let plaintextSha256 = null;
-
-    if (candidateArchive) {
-      const actualSha = await fileSha256(candidateArchive);
-      if (actualSha !== targetDigest) {
-        throw new Error(`Offline cached archive SHA-256 mismatch: expected ${targetDigest}, got ${actualSha}`);
-      }
-      const isSealed = Boolean(sealedHint || isSealedBundleFile(candidateArchive) || candidateArchive.endsWith('.mdn-sealed'));
-      if (isSealed) {
-        const unsealed = unsealStagedArtifact({
-          sealedPath: candidateArchive,
-          workDir,
-          archiveDigest: targetDigest,
-          expectedPlaintextSha256,
-          publisherPublicKeys,
-          decryptionPrivateKeyPem,
-          decryptionKek,
-          decryptionRecipientId,
-          expectedCustomer: customer,
-          expectedProduct: productName,
-        });
-        adapterArchivePath = unsealed.archivePath;
-        adapterDigest = unsealed.adapterDigest;
-        plaintextSha256 = unsealed.plaintextSha256;
-      } else {
-        const stagedCopy = join(workDir, `${targetDigest}.tar.gz`);
-        copyFileSync(candidateArchive, stagedCopy);
-        chmodSync(stagedCopy, 0o600);
-        adapterArchivePath = stagedCopy;
-      }
-      if (evolveProvenance) {
-        const archiveManifestAttestation = await inspectReleaseArchiveProvenance(adapterArchivePath, null);
-        assertEvolveProvenanceDigestIntegrity({
-          evolveProvenance,
-          archiveDigest: targetDigest,
-          plaintextSha256,
-          ociImage,
-          archiveManifestAttestation,
-        });
-      }
-    }
-
-    const mergedOfflineEntities = secretDrift.length > 0
-      ? markEntitiesSecretDrift(healedConfigsResult?.nextEntities ?? state.entities ?? null, secretDrift)
-      : (healedConfigsResult?.nextEntities ?? state.entities ?? null);
-    const primaryOfflineConfigDigest = (mergedOfflineEntities?.[solutionName]?.configDigest)
-      ?? state.configDigest
-      ?? null;
-
-    const out = await runAdapterAsync(
-      adapter,
-      ['apply', target, adapterDigest, adapterArchivePath],
-      buildAdapterEnv({
-        migrationMode,
-        productName,
-        productVersion,
-        productKind,
-        ociImage,
-        evolveProvenance,
-        isRollback: false,
-        configDir,
-        secretsDir,
-        entityId: productName,
-        configDigest: primaryOfflineConfigDigest,
-      }),
-      resolveAdapterTimeoutMs(config),
-    );
-    const receipt = JSON.parse(out);
-    if (receipt.target !== target || (receipt.digest !== adapterDigest && receipt.digest !== targetDigest)) {
-      throw new Error(`Offline adapter receipt mismatch for ${productName}@${productVersion}`);
-    }
-
-    const updatedComponents = isPlainObject(state.components) ? cloneJson(state.components) : {};
-    updatedComponents[productName] = {
-      version: productVersion,
-      archiveDigest: targetDigest,
-      kind: productKind,
-      ...(ociImage ? { ociImage } : {}),
-    };
-    mergeComponentsFromReceipt(updatedComponents, receipt);
-
-    // NEVER fabricate active_candidate_digest / evolve_provenance from signed directive when offline adapter omits live readback!
-    const offlineLiveCand = receipt?.installation?.active_candidate_digest
-      ?? receipt?.installation?.evolve_provenance?.candidate_digest
-      ?? null;
-    if (evolveProvenance && offlineLiveCand && offlineLiveCand !== evolveProvenance.candidate_digest) {
-      throw new Error(
-        `Offline adapter live active_candidate_digest (${offlineLiveCand}) does not match expected candidate_digest (${evolveProvenance.candidate_digest})`,
-      );
-    }
-    const offlineLiveProv = receipt?.installation?.evolve_provenance
-      ? validateEvolveProvenance(receipt.installation.evolve_provenance)
-      : (evolveProvenance && offlineLiveCand === evolveProvenance.candidate_digest ? evolveProvenance : null);
-    const offlineLiveProp = receipt?.installation?.active_proposal_id
-      ?? receipt?.installation?.evolve_provenance?.proposal_id
-      ?? (offlineLiveProv ? offlineLiveProv.proposal_id : null);
-    const offlineLiveEval = receipt?.installation?.active_eval_run_id
-      ?? receipt?.installation?.evolve_provenance?.eval_run_id
-      ?? (offlineLiveProv ? offlineLiveProv.eval_run_id : null);
-
-    const offlineInst = receipt?.installation ?? {};
-    const offlineFoundryVer = updatedComponents['mdn-foundry']?.version
-      ?? offlineInst?.foundry?.version
-      ?? state.foundryVersion
-      ?? null;
-    const offlineEngineCoreDigest = extractReceiptEngineCoreDigest(offlineInst)
-      ?? state.foundryEngineDigest
-      ?? null;
-    const offlineOntologyRelease = extractReceiptOntologyRelease(offlineInst)
-      ?? (isHotSmall ? state.ontologyRelease : (state.ontologyRelease ?? null));
-    const offlineDefinitionDigest = extractReceiptDefinitionDigest(offlineInst)
-      ?? (isHotSmall ? (state.definitionDigest ?? null) : null);
-    const offlineImplementationDigest = extractReceiptImplementationDigest(offlineInst)
-      ?? (isHotSmall ? (state.implementationDigest ?? null) : null);
-    const offlineFoundryCandidateDigest = extractReceiptCandidateBundleDigest(offlineInst)
-      ?? offlineLiveCand
-      ?? (isHotSmall ? (state.foundryCandidateDigest ?? state.active_candidate_digest ?? null) : null);
-    const offlineDomains = mergeReceiptDomains({
-      config,
-      priorDomains: state.domains,
-      inst: offlineInst,
-      isMainMutation: !isHotSmall,
-      primaryOntology: nonEmptyString(offlineInst?.alignment?.ontology ?? offlineInst?.ontology) ?? state.primaryOntology ?? null,
-      resolvedPrimaryPins: {
-        foundryVersion: typeof offlineFoundryVer === 'string' && offlineFoundryVer.trim()
-          ? offlineFoundryVer.trim().split('+')[0]
-          : null,
-        ontologyRelease: offlineOntologyRelease,
-        definitionDigest: offlineDefinitionDigest,
-        implementationDigest: offlineImplementationDigest,
-        engineCoreDigest: offlineEngineCoreDigest,
-        activeCandidateDigest: offlineFoundryCandidateDigest,
-      },
-    });
-
-    const appliedState = {
-      solution: solutionName,
-      solutionVersion: isHotSmall ? state.solutionVersion : productVersion,
-      archiveDigest: isHotSmall ? (state.archiveDigest ?? targetDigest) : targetDigest,
-      plaintextSha256: isHotSmall ? (state.plaintextSha256 ?? null) : (plaintextSha256 ?? null),
-      ociImage: isHotSmall ? (state.ociImage ?? null) : (ociImage ?? offlineInst?.ociImage ?? null),
-      foundryVersion: offlineFoundryVer,
-      foundryEngineDigest: offlineEngineCoreDigest,
-      ontologyRelease: offlineOntologyRelease,
-      definitionDigest: offlineDefinitionDigest,
-      implementationDigest: offlineImplementationDigest,
-      foundryCandidateDigest: offlineFoundryCandidateDigest,
-      domains: offlineDomains,
-      projectionFingerprint: offlineInst?.projection ?? state.projectionFingerprint ?? null,
-      overlayDigest: isHotSmall
-        ? (extractHotPackageDigest(offlineInst, productKind) ?? targetDigest)
-        : (resolvePreservedHotPackageDigest(offlineInst, state.overlayDigest) ?? state.overlayDigest ?? null),
-      overlayConfigDigest: nonEmptyString(offlineInst?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null,
-      configDigest: primaryOfflineConfigDigest,
-      secretDigests: state.secretDigests ?? null,
-      entities: mergedOfflineEntities,
-      active_candidate_digest: offlineLiveCand ?? (isHotSmall ? (state.active_candidate_digest ?? null) : null),
-      active_proposal_id: offlineLiveProp ?? (isHotSmall ? (state.active_proposal_id ?? null) : null),
-      active_eval_run_id: offlineLiveEval ?? (isHotSmall ? (state.active_eval_run_id ?? null) : null),
-      evolve_provenance: offlineLiveProv ?? (isHotSmall ? (state.evolve_provenance ?? null) : null),
-      components: updatedComponents,
-      lastResumeGeneration: state.lastResumeGeneration ?? 0,
-    };
-
-    const postProbe = await runConfiguredProbes(config, {
-      ...state,
-      archiveDigest: appliedState.archiveDigest,
-      foundryVersion: appliedState.foundryVersion,
-      foundryEngineDigest: appliedState.foundryEngineDigest,
-      ontologyRelease: appliedState.ontologyRelease,
-      definitionDigest: appliedState.definitionDigest,
-      implementationDigest: appliedState.implementationDigest,
-      foundryCandidateDigest: appliedState.foundryCandidateDigest,
-      domains: appliedState.domains,
-      active_candidate_digest: appliedState.active_candidate_digest,
-      lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-    }, now);
-    const probeOk = postProbe ? postProbe.ok : true;
-    const postHealthStatus = probeOk ? (secretDrift.length > 0 ? 'degraded' : (postProbe?.healthStatus ?? 'healthy')) : 'unhealthy';
-    const postVerifiedAt = probeOk ? (postProbe ? postProbe.lastVerifiedAt : now().toISOString()) : (effectiveLastVerifiedAt ?? null);
-    const postBlockedReason = probeOk ? (secretDrift.length > 0 ? 'offline_secret_drift_requires_hub' : null) : (postProbe?.blockedReason ?? 'offline_probe_failed');
-    const postChecks = {
-      ...(postProbe?.checks ?? { adapterApplyVerified: true }),
-      offlineReconcile: { source, reason: hasDigestDrift ? 'offline_drift_reconciled' : 'offline_self_heal', at: now().toISOString() },
-      ...(healedConfigsResult ? { offlineConfigReconcile: { healedEntities: healedConfigsResult.healed.map(h => h.entityId) } } : {}),
-      ...(secretDrift.length > 0 ? { secretDrift } : {}),
-    };
-
-    if (config.receiptFile) {
-      const prevRec = existsSync(config.receiptFile) ? JSON.parse(readFileSync(config.receiptFile, 'utf8')) : {};
-      writeJsonAtomic0600(
-        config.receiptFile,
-        buildPersistedReceipt(prevRec, receipt.installation ?? {}, appliedState, {
-          lastVerifiedAt: postVerifiedAt,
-          healthStatus: postHealthStatus,
-          checks: postChecks,
-          metrics: postProbe?.metrics ?? effectiveMetrics ?? undefined,
-          blockedReason: postBlockedReason,
-          failedTargetDigest: probeOk ? null : targetDigest,
-          lastResumeGeneration: state.lastResumeGeneration ?? 0,
-        }),
-      );
-    }
-
-    return {
-      action: probeOk ? 'offline_applied' : 'offline_failed',
-      offline: true,
-      source,
-      reason: hasDigestDrift ? 'offline_drift_reconciled' : 'offline_self_heal',
-      archiveDigest: targetDigest,
-      ...(healedConfigsResult ? { healedEntities: healedConfigsResult.healed.map(h => h.entityId) } : {}),
-      ...(secretDrift.length > 0 ? { secretDrift } : {}),
-      receipt,
-      probe: postProbe,
-      hubError: hubError.message,
-    };
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
 }
 
 export async function reconcileOnce(config) {
@@ -4277,43 +3997,39 @@ export async function reconcileOnce(config) {
   );
   let hbRes;
   let hbBody;
+  let offline;
   try {
     hbRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(initialReport),
     });
-    hbBody = await hbRes.json();
     if (!hbRes.ok) {
-      const err = new Error(`Hub heartbeat failed (${hbRes.status}): ${hbBody.error ?? 'unknown'}`);
-      err.statusCode = hbRes.status;
-      throw err;
+      const detail = await hbRes.json().catch(() => null);
+      const error = new Error(`Hub heartbeat failed (${hbRes.status}): ${detail?.error ?? 'unknown'}`);
+      error.statusCode = hbRes.status;
+      throw error;
     }
+    hbBody = await hbRes.json();
   } catch (hubErr) {
-    const isUnreachableOr5xx = !hubErr.statusCode || hubErr.statusCode >= 500;
-    if (offlineAutonomyEnabled && !recoveryHold && isUnreachableOr5xx) {
-      const offlineResult = await reconcileOfflineFromCache(config, {
-        state,
-        effectiveHealthStatus,
-        effectiveLastVerifiedAt,
-        effectiveChecks,
-        effectiveMetrics,
-        hubError: hubErr,
-        now,
-      });
-      if (offlineResult) return offlineResult;
-    }
-    throw hubErr;
+    // Only a missing response or a 5xx permits local work. A malformed body
+    // cannot turn a refusal (or a malformed successful response) into an outage.
+    if (!offlineAutonomyEnabled || recoveryHold || (hbRes && (hbRes.status < 500 || hbRes.status >= 600))) throw hubErr;
+    offline = await selectOfflineRollout(config, {
+      state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
+    });
+    if (!offline) throw hubErr;
+    if (offline.action) return offline;
   }
 
-  const directive = hbBody.directive;
+  const directive = offline?.directive ?? hbBody.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
   }
 
   // Persist last verified Hub directive & local window policy for autonomous offline reconciliation.
-  if (offlineAutonomyEnabled) {
+  if (!offline && offlineAutonomyEnabled) {
     persistDesiredStateCache(config, { installationId, directive, hbBody, cachedAt: heartbeatAt });
   }
 
@@ -4330,7 +4046,7 @@ export async function reconcileOnce(config) {
     (dirResumeGen !== null && dirResumeGen > currentResumeGen) ||
     (dirClearedFailed && state.failedTargetDigest && dirClearedFailed === state.failedTargetDigest),
   );
-  if (shouldUnlockCircuitBreaker) {
+  if (!offline && shouldUnlockCircuitBreaker) {
     state.failedTargetDigest = null;
     state.lastResumeGeneration = Math.max(currentResumeGen, dirResumeGen ?? currentResumeGen);
     if (isResumableFailureBlockedReason(state.blockedReason)) {
@@ -4675,9 +4391,14 @@ export async function reconcileOnce(config) {
   }
 
   const isRollbackDirective = directive.action === 'rollback';
-  if (directive.action !== 'apply' && directive.action !== 'apply_plan' && !isRollbackDirective) {
+  if (!isRolloutDirective(directive)) {
     return { action: directive.action ?? 'noop', reason: directive.reason ?? 'none', report: initialReport, directive };
   }
+
+  const offlineResult = (action, reason) => ({
+    action, reason, offline: true, source: offline.source, hubError: offline.hubError,
+    archiveDigest: directive.archiveDigest,
+  });
 
   // Irreversible recall rollback guard: NEVER bypass irreversible_migration_blocked just because
   // `isRollbackDirective` is true when the running release's migration is marked `reversible: false`,
@@ -4726,6 +4447,7 @@ export async function reconcileOnce(config) {
         // Ignore receipt persistence failure during irreversible rollback refusal
       }
     }
+    if (offline) return offlineResult('offline_blocked', 'irreversible_migration_blocked');
     const irrevTime = advanceClock(now().getTime());
     const irrevReport = buildFleetReport({
       installationId,
@@ -4773,6 +4495,7 @@ export async function reconcileOnce(config) {
 
   // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
   if (!isRollbackDirective && state.failedTargetDigest && directive.archiveDigest && state.failedTargetDigest === directive.archiveDigest) {
+    if (offline) return offlineResult('offline_blocked', 'circuit_breaker_failed_target_digest');
     const cbBlocked = truncateChars(
       `circuit_breaker: refusing to retry failed target digest ${directive.archiveDigest}`,
       480,
@@ -4832,36 +4555,8 @@ export async function reconcileOnce(config) {
     throw new Error('Spoke apply requires an absolute path to rollout adapter');
   }
 
-  const singleKind = directive.kind ?? 'solution';
-  const isHotSmallPackage = (directive.action === 'apply' || isRollbackDirective) && isHotSmallPackageKind(singleKind);
-  if (directive.action === 'apply_plan') {
-    if (!Array.isArray(directive.steps)) {
-      throw new Error('apply_plan directive missing steps array');
-    }
-    if (directive.steps.length === 0) {
-      throw new Error('apply_plan directive has empty steps array');
-    }
-  }
-  const steps = directive.action === 'apply_plan'
-    ? directive.steps
-    : [{
-      order: 1,
-      product: directive.product ?? directive.solution,
-      kind: singleKind,
-      toVersion: directive.productVersion ?? directive.solutionVersion,
-      archiveDigest: directive.archiveDigest,
-      artifactPath: directive.artifactPath ?? null,
-      ociImage: directive.ociImage ?? null,
-      sealed: Boolean(directive.sealed),
-      plaintextSha256: validSha256(directive.plaintextSha256),
-      migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
-      reversible: directive.reversible,
-      isRollback: isRollbackDirective,
-      preferVerifiedCache: isRollbackDirective,
-      evolve_provenance: directive.evolve_provenance ?? null,
-      releaseSignature: directive.releaseSignature ?? null,
-    }];
-
+  const steps = offline?.steps ?? rolloutSteps(directive);
+  const isHotSmallPackage = directive.action !== 'apply_plan' && isHotSmallPackageKind(directive.kind);
   const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
   const defaultKeepaliveMs = Math.max(100, Math.min(15000, Math.floor((Number(config.intervalMs) || 30000) / 2)));
@@ -4869,7 +4564,7 @@ export async function reconcileOnce(config) {
     ? Number(config.heartbeatKeepaliveMs)
     : defaultKeepaliveMs;
 
-  const stopKeepalive = startRolloutKeepalive({
+  const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
     baseUrl,
     keepaliveMs,
     advanceClock,
@@ -4927,8 +4622,17 @@ export async function reconcileOnce(config) {
           ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
           evolve_provenance: rawStepProv ?? sigProv ?? null,
         };
+        if (offline) {
+          const policy = evaluateLocalRolloutPolicy({
+            maintenanceWindow: offline.maintenanceWindow, suppressionWindows: offline.suppressionWindows,
+            now: offline.now, installationId, customer, product: normalizedStep.product,
+            channel: normalizedStep.releaseSignature?.channel, migrationMode: normalizedStep.migrationMode,
+          });
+          if (!policy.allowed) return offlineResult('offline_deferred', policy.reason);
+        }
         const staged = await pullAndVerifyArtifact({
           baseUrl,
+          offline,
           installationId,
           step: {
             ...normalizedStep,
@@ -4963,6 +4667,10 @@ export async function reconcileOnce(config) {
       }
     } catch (pullErr) {
       await stopKeepalive();
+      if (offline) {
+        if (pullErr.code === 'cached_archive_unavailable') return offlineResult('offline_blocked', pullErr.code);
+        throw pullErr;
+      }
       const pullBlockedReason = truncateChars(`artifact_pull_failed: ${pullErr.message}`, 480);
       const pullFailTime = advanceClock(now().getTime());
       try {
@@ -5039,14 +4747,18 @@ export async function reconcileOnce(config) {
 
     const configDir = resolveConfigDir(config);
     const secretsDir = resolveSecretsDir(config);
-    const directiveEntitySpecs = scopeDirectiveEntitySpecs(
+    // A disconnected rollout can heal cached configuration, but must never resolve secrets via the Hub.
+    const directiveEntitySpecs = offline ? [] : scopeDirectiveEntitySpecs(
       directive,
       extractDirectiveEntitySpecs(directive, state),
       stagedSteps,
     );
-    const materializedEntitiesMap = isPlainObject(state.entities) ? cloneJson(state.entities) : {};
-    const materializedEntityIds = [];
-    let materializedConfigDigest = state.configDigest ?? null;
+    const healed = offline?.healDriftedConfigs();
+    const healedEntities = healed?.healed.map(item => item.entityId) ?? [];
+    const secretDrift = offline?.secretDrift ?? [];
+    const materializedEntitiesMap = markEntitiesSecretDrift(healed?.nextEntities ?? state.entities, secretDrift) ?? {};
+    const materializedEntityIds = [...healedEntities];
+    let materializedConfigDigest = healed?.nextEntities[directive.solution]?.configDigest ?? state.configDigest ?? null;
     let materializedSecretDigests = state.secretDigests ? cloneJson(state.secretDigests) : null;
     const resolvePath = nonEmptyString(directive.secretsResolvePath) ?? '/spoke/v1/secrets/resolve';
     const primaryDirectiveEntityId = nonEmptyString(directive.entityId)
@@ -5333,9 +5045,10 @@ export async function reconcileOnce(config) {
             `Adapter live readback active_candidate_digest (${liveStepCandidateDigest}) does not match expected candidate_digest (${step.evolve_provenance.candidate_digest}) on step ${step.product}@${step.toVersion}`,
           );
         }
+        // A cached attestation alone is not evidence of a live candidate.
         const resolvedStepProv = receipt?.installation?.evolve_provenance
           ? validateEvolveProvenance(receipt.installation.evolve_provenance)
-          : (step.evolve_provenance ?? null);
+          : (offline && !liveStepCandidateDigest ? null : step.evolve_provenance ?? null);
         const resolvedStepCandidateDigest = liveStepCandidateDigest
           ?? resolvedStepProv?.candidate_digest
           ?? null;
@@ -5581,11 +5294,16 @@ export async function reconcileOnce(config) {
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const postHealthStatus = postProbe?.healthStatus ?? 'healthy';
-      const verifiedAtIso = postProbe
-        ? postProbe.lastVerifiedAt
-        : (isRollbackDirective ? (effectiveLastVerifiedAt ?? null) : postTime.toISOString());
-      const verifiedChecks = postProbe?.checks ?? { adapterApplyVerified: true };
+      const postHealthStatus = secretDrift.length ? 'degraded' : (postProbe?.healthStatus ?? 'healthy');
+      const verifiedAtIso = secretDrift.length || (isRollbackDirective && !postProbe)
+        ? effectiveLastVerifiedAt ?? null
+        : postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
+      const verifiedChecks = {
+        ...(postProbe?.checks ?? { adapterApplyVerified: true }),
+        ...(offline && { offlineReconcile: { source: offline.source, reason: offline.reason, at: postTime.toISOString() } }),
+        ...(healedEntities.length && { offlineConfigReconcile: { healedEntities } }),
+        ...(secretDrift.length && { secretDrift }),
+      };
 
       if (config.receiptFile && finalReceipt) {
         writeJsonAtomic0600(
@@ -5595,11 +5313,17 @@ export async function reconcileOnce(config) {
             healthStatus: postHealthStatus,
             checks: verifiedChecks,
             metrics: postMetrics ?? undefined,
-            blockedReason: null,
+            blockedReason: secretDrift.length ? 'offline_secret_drift_requires_hub' : null,
             failedTargetDigest: null,
             lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
+      }
+      if (offline) {
+        return {
+          ...offlineResult('offline_applied', offline.reason), receipt: finalReceipt, probe: postProbe,
+          ...(healedEntities.length && { healedEntities }), ...(secretDrift.length && { secretDrift }),
+        };
       }
 
       postReport = buildFleetReport({
@@ -6239,6 +5963,12 @@ export async function reconcileOnce(config) {
         }
       }
 
+      if (offline) {
+        return {
+          ...offlineResult('offline_failed', failBlockedReason), error: rolloutError.message,
+          rollback: rollbackSummary, receipt: finalReceipt,
+        };
+      }
       postReport = buildFleetReport({
         installationId,
         customer,
@@ -7053,10 +6783,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
       ? Boolean(cfg.offlineReconcile)
       : (env.APOLLO_OFFLINE_RECONCILE === 'true' || env.APOLLO_OFFLINE_RECONCILE === '1'));
   const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR ?? undefined;
-  const maintenanceWindow = cfg.maintenanceWindow
-    ?? (env.APOLLO_MAINTENANCE_WINDOW ? JSON.parse(env.APOLLO_MAINTENANCE_WINDOW) : undefined);
-  const suppressionWindows = cfg.suppressionWindows
-    ?? (env.APOLLO_SUPPRESSION_WINDOWS ? JSON.parse(env.APOLLO_SUPPRESSION_WINDOWS) : undefined);
+  const { maintenanceWindow, suppressionWindows } = validateLocalWindows(cfg, env);
   const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL ?? null;
   const healthProbes = cfg.healthProbes ?? cfg.probes ?? (env.APOLLO_HEALTH_PROBES ? JSON.parse(env.APOLLO_HEALTH_PROBES) : undefined);
   const metricsUrl = flags['metrics-url'] ?? cfg.metricsUrl ?? env.APOLLO_METRICS_URL ?? undefined;

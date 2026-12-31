@@ -173,6 +173,11 @@ node adapters/foundry/mdn-ontology-rollout.mjs apply local-mac "$ARCHIVE_SHA256"
 
 ### Air-gapped transfer
 
+Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
+During automatic offline reconciliation, the Node Spoke gives the cached Hub
+target priority, even when it is already installed. A local bundle is a fallback
+only when there is no cached target. A recall keeps the installation quarantined.
+
 ```sh
 # Export on the Hub side with APOLLO_DATABASE_URL set.
 node airgap.mjs export \

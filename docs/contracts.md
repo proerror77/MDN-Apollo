@@ -169,6 +169,19 @@ Keep these files on the target. They hold no fleet data.
 - **Export (`airgap.mjs export`)**: uses the PostgreSQL 17 (`--database-url` / `--pg-schema`) Hub registry, enforcing all fleet gates before export.
 - **Offline Apply (`airgap.mjs apply`)**: verifies both Ed25519 signatures, archive SHA-256, and target `installationId`; invokes the local adapter with `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and (when present) `MDN_OCI_IMAGE`; executes configured live health probes (`--probes-file` / `--health-url` via `runConfiguredProbes`); and writes a signed `mdn-fleet-report-v1` receipt for sneakernet ingestion into Hub.
 
+The Node Spoke can reconcile from its desired-state cache after a connection
+failure or an HTTP 5xx response. A 4xx response stops the tick regardless of
+the body. A cached recall defers all work. A cached rollback still requires a
+reversible migration or an explicit override and sets `MDN_ROLLBACK=true`.
+For a plan, the Spoke compares each installed component and checks every
+step's local window, release signature and archive before the first adapter
+call. It sends no rollout reports or secret requests while disconnected.
+
+The Spoke looks for `<digest>.tar.gz` or `<digest>.mdn-sealed` in
+`archiveCacheDir` and then in `localAirgapDir`. A signed bundle in
+`localAirgapDir` can supply a target only when there is no cached Hub target.
+Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
+
 A successful offline apply exits with status 0 even if a health probe fails.
 Callers must check `probeOk` and the signed receipt before advancing.
 
