@@ -255,15 +255,16 @@ export function validateMigration(migration) {
   return out;
 }
 
-// Older Spokes can report only a product checkpoint. Once a report names
-// any copy of a product, that checkpoint cannot describe its siblings.
+// A settings-only record carries no evidence of an installed copy. A
+// sibling with an archive digest makes the product checkpoint ambiguous.
 export function reportedEntityLookup(entry, mainProduct) {
   const actual = entry.actual ?? {};
   const entities = actual.entities ?? {};
-  const namedProducts = new Set(Object.values(entities).map(record => record?.product));
+  const installedProducts = new Set(Object.values(entities)
+    .filter(record => record?.archiveDigest).map(record => record.product));
   return ({ entityId, product }) => {
     const named = entities[entityId];
-    if (namedProducts.has(product)) return named ?? {};
+    if (installedProducts.has(product)) return named ?? {};
     const component = actual.components?.[product] ?? entry.components?.[product];
     const main = product === mainProduct ? actual : null;
     return {

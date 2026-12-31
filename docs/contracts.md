@@ -243,8 +243,15 @@ Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
 Installing a different version requires an outstanding `apply`, `apply_plan`
 or `rollback` for that target. A `noop` can retain delivery details for
 repair of the installed version. A block or recall revokes that permission.
-An `apply_config` reply or a block for an unrelated entity with a different
-digest leaves the main binary decision in place.
+A block for settings (`effectiveConfigDigest`) or an `apply_config`
+reply leaves the binary decision in place. A version block for an entity
+applies to a step for that entity or a product-wide step for its product.
+The Hub can repeat the site's archive digest in an unrelated settings reply.
+
+After a block the Spoke can repair a file whose configuration digest is
+already in the entity receipt. Unapplied settings from the blocked rollout
+wait for fresh permission. An `apply_config` for one entity grants permission
+only for that entity.
 
 Keepalive replies apply even without a cache file. Before the first
 adapter starts, a `blocked` or `recalled` reply for a step stops the rollout.
@@ -262,17 +269,24 @@ failure reason. An installed quarantine, a failed recovery or disabled
 rollback still requires attention. A late failure remains in the audit
 trail. The Hub compares `health.checks.rollback.targetArchiveDigest` with
 the current target for the main solution, independent overlay or named
-`targetEntityId` before opening the breaker or pausing the site. For older
-reports it checks the target digests in the rollback steps. Reports without
-a target digest retain the main solution's behavior.
+`targetEntityId` before opening the breaker or pausing the site. Without
+`targetArchiveDigest` the failure belongs to the current target. Older Spokes list only
+attempted steps, so a dependency failure can leave the target out of the list.
 
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across
-a process restart. Subsequent heartbeats report current probe health.
+a process restart. A successful HTTP response without a directive object
+and a string action stops the tick and leaves the failure pending.
+Subsequent heartbeats after acceptance report current probe health.
 The failed target remains protected by the circuit breaker until resume.
 An installed digest keeps its quarantine through configuration changes,
 failed delivery and automatic rollback to that digest. The Spoke clears it
-after the Hub lifts the recall or a different digest replaces it.
+when the Hub sends a `noop` or rollout naming that digest, including a
+step in a plan, or when a different digest replaces it.
+
+For a named entity with no archive digest, the Hub and Spoke can use the
+product checkpoint unless a sibling reports a digest for the same product.
+Settings alone do not identify which copy owns the installed binary.
 
 The Node Spoke exits with status 1 when `--once` returns `offline_failed`.
 A failed cached rollback stays blocked across restarts until the Hub gives
@@ -291,6 +305,18 @@ All adapters share a common CLI invocation contract:
 ```sh
 <adapter> <apply|verify> <target> <archive-sha256> [archive-path] [migration-mode] [product-kind]
 ```
+
+The adapter succeeds at `verify` only when the requested digest is active
+on the named target. It returns that target and digest in the receipt.
+After an interruption, the Spoke retries `apply` unless `verify` confirms
+the step. The adapter must support repeated `apply` calls and prevent
+overlapping runs on the same target.
+
+When a receipt file is configured, the Spoke records `applying` before
+starting the adapter. If it cannot write the marker, it stops that step
+and runs the failure path. Later checkpoint errors do not prevent rollback
+or a report to the Hub. A successful adapter can leave a service running.
+A failed exit, timeout or shutdown deadline stops the adapter process group.
 
 ### Environment Variables
 - `MDN_MIGRATION_MODE=maintenance|online` — controls maintenance vs zero-downtime rolling upgrades.

@@ -2002,6 +2002,64 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
   });
 }
 
+test('an older Spoke failing the first dependency halts the App wave on its first rollback report', async t => {
+  const { hub, hubUrl, installationId, node, main, release } =
+    await productSite(t, { mainDependencies: { Engine: '<2.0.0' } });
+  const { registry } = hub;
+  const old = await release('Engine', '1.0.0', 'engine');
+  const engine = await release('Engine', '2.0.0', 'engine');
+  const app = await release('App', '2.0.0', 'solution', { Engine: '>=2.0.0' });
+  async function heartbeat(extra = {}) {
+    const report = buildFleetReport({
+      installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv,
+      solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
+      components: { App: main, Engine: old }, healthStatus: 'healthy', ...extra,
+    });
+    const response = await fetch(hubUrl + '/spoke/v1/heartbeat', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).directive;
+  }
+  assert.equal((await heartbeat()).reason, 'in_sync');
+  const wave = await registry.createWave({ solution: 'App', archiveDigest: app.archiveDigest, batchSizes: [1], soakSeconds: 0 });
+  assert.equal((await registry.tickWave(wave.id)).state, 'rolling');
+  assert.deepEqual((await heartbeat()).steps.map(step => step.archiveDigest), [engine.archiveDigest, app.archiveDigest]);
+  // The old format lists only attempted steps. App was never attempted.
+  await heartbeat({
+    healthStatus: 'unhealthy', blockedReason: 'auto_rolled_back: Engine failed',
+    checks: { rollback: { fullRollback: true, steps: [{ product: 'Engine', targetArchiveDigest: engine.archiveDigest }] } },
+  });
+  const status = await registry.statusOne(installationId);
+  const after = await registry.tickWave(wave.id);
+  const target = await registry.getRelease(app.archiveDigest);
+  assert.deepEqual([status.paused, status.failedTargetDigest, after.state, target.recalled],
+    [true, app.archiveDigest, 'halted', true]);
+});
+
+for (const sibling of [false, true]) {
+  test(`Worker settings alone keep the known component installed, settings-only sibling=${sibling}`, async t => {
+    const { registry, installationId, prior, config, dir, receipt } = await addonSite(t);
+    config.configDir = join(dir, 'config');
+    if (sibling) writeFileSync(config.receiptFile, JSON.stringify({
+      ...receipt(), entities: { second: { product: 'Worker', kind: 'engine', configDigest: 'c'.repeat(64) } },
+    }));
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await registry.upsertEntity(installationId, {
+      entityId: 'first', product: 'Worker', kind: 'engine', channel: 'release',
+      desiredVersion: prior.version, desiredDigest: prior.archiveDigest, configOverrides: { level: 'info' },
+    });
+    const first = await reconcileOnce(config);
+    const next = await reconcileOnce(config);
+    assert.deepEqual([first.action, next.action, next.directive.reason], ['applied_config', 'noop', 'in_sync']);
+    assert.equal(existsSync(join(dir, 'calls.log')), false);
+    const [entity] = (await registry.computeJointReconcilePlan(installationId)).entities;
+    assert.equal(entity.currentDigest, prior.archiveDigest);
+    assert.equal(entity.digestDrifted, false);
+    assert.equal(entity.configDrifted, false);
+  });
+}
+
 for (const [promote, named] of [[false, false], [true, false], ['wave', false], [false, true]]) {
   test(`a late offline rollback is attributed to its failed digest, promoted=${promote} named=${named}`, async t => {
     const { hub, hubUrl, installationId, main, release, config, node, receipt } = await addonSite(t);
@@ -2252,6 +2310,7 @@ for (const owner of ['entity', 'overlay']) {
         components: receipt().components, overlayDigest: old.archiveDigest,
         blockedReason: 'spoke_apply_failed: adapter rejected the target',
         checks: { rollback: {
+          targetArchiveDigest: failed.archiveDigest,
           ...(owner === 'entity' && { targetEntityId: 'worker-a' }),
           steps: [{ product: failed.product, targetArchiveDigest: failed.archiveDigest }],
         } },
