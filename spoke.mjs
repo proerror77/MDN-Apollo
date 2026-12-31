@@ -719,7 +719,7 @@ function resolveSecretsDir(config) {
   return null;
 }
 
-function materializeEntityConfig(configDir, entityId, configOverrides, expectedConfigDigest = null) {
+function prepareEntityConfig(configDir, entityId, configOverrides, expectedConfigDigest = null) {
   validateSafeEntityId(entityId);
   if (!configDir) {
     throw new Error(`Cannot materialize config for entity "${entityId}": configDir or receiptFile must be configured`);
@@ -733,13 +733,15 @@ function materializeEntityConfig(configDir, entityId, configOverrides, expectedC
     );
   }
   const configPath = resolveSafeChildPath(configDir, entityId, 'config.json');
-  writeBytesAtomic0600(configPath, bytes, false);
-  const metaPath = resolveSafeChildPath(configDir, entityId, '.config-meta.json');
-  writeJsonAtomic0600(metaPath, {
-    entityId,
+  return {
+    configPath,
     configDigest: computedDigest,
-  });
-  return { configPath, configDigest: computedDigest };
+    publish() {
+      writeBytesAtomic0600(configPath, bytes, false);
+      const metaPath = resolveSafeChildPath(configDir, entityId, '.config-meta.json');
+      writeJsonAtomic0600(metaPath, { entityId, configDigest: computedDigest });
+    },
+  };
 }
 
 function materializeEntitySecrets(secretsDir, entityId, secrets) {
@@ -770,7 +772,7 @@ function materializeEntitySecrets(secretsDir, entityId, secrets) {
   return { secretDigests, materializedCount: secrets.length };
 }
 
-async function resolveAndMaterializeEntityConfigAndSecrets({
+async function prepareEntityConfigAndSecrets({
   baseUrl,
   installationId,
   entity,
@@ -790,12 +792,8 @@ async function resolveAndMaterializeEntityConfigAndSecrets({
   const expectedSecretDigests = sanitizeSecretDigestsMap(entity.secretDigests);
   const needsSecrets = Boolean(hasSecretRefs || expectedSecretDigests);
 
-  let materializedConfigDigest = expectedConfigDigest;
-  if (hasConfig) {
-    const mat = materializeEntityConfig(configDir, entityId, entity.configOverrides, expectedConfigDigest);
-    materializedConfigDigest = mat.configDigest;
-  }
-
+  const config = hasConfig ? prepareEntityConfig(configDir, entityId, entity.configOverrides, expectedConfigDigest) : null;
+  let secrets = null;
   let materializedSecretDigests = null;
   if (needsSecrets) {
     if (!decryptionPrivateKeyPem && (decryptionKek === null || decryptionKek === undefined || decryptionKek === '')) {
@@ -847,8 +845,8 @@ async function resolveAndMaterializeEntityConfigAndSecrets({
       decryptionKek,
       expectedSecretDigests: combinedExpectedDigests,
     });
-    const matSec = materializeEntitySecrets(secretsDir, entityId, decrypted.secrets);
-    materializedSecretDigests = Object.keys(matSec.secretDigests).length > 0 ? matSec.secretDigests : null;
+    secrets = decrypted.secrets;
+    materializedSecretDigests = sanitizeSecretDigestsMap(decrypted.secretDigests);
   }
 
   const computedEffective = computeEffectiveConfigDigest(
@@ -863,11 +861,16 @@ async function resolveAndMaterializeEntityConfigAndSecrets({
   }
 
   return {
+    publish() {
+      config?.publish();
+      if (secrets) materializeEntitySecrets(secretsDir, entityId, secrets);
+      secrets = null;
+    },
     entityId,
     product: nonEmptyString(entity.product) ?? null,
     kind: nonEmptyString(entity.kind) ?? null,
     archiveDigest: validSha256(entity.archiveDigest) ?? null,
-    configDigest: materializedConfigDigest ?? null,
+    configDigest: config?.configDigest ?? expectedConfigDigest,
     secretDigests: materializedSecretDigests,
     effectiveConfigDigest: computedEffective ?? expectedEffective ?? null,
     status: 'converged',
@@ -4007,7 +4010,8 @@ async function selectOfflineRollout(config, {
     const nextEntities = isPlainObject(state.entities) ? cloneJson(state.entities) : {};
     for (const item of driftedConfigs) {
       if (deferredConfigs.has(item.entityId)) continue;
-      const mat = materializeEntityConfig(configDir, item.entityId, item.configOverrides, item.expectedDigest);
+      const mat = prepareEntityConfig(configDir, item.entityId, item.configOverrides, item.expectedDigest);
+      mat.publish();
       const verifiedSha = sha256HexBuffer(readFileSync(mat.configPath));
       if (verifiedSha !== item.expectedDigest) {
         throw new Error(`Offline config self-heal verification mismatch for entity "${item.entityId}"`);
@@ -4461,7 +4465,7 @@ export async function reconcileOnce(config) {
       const nextEntities = isPlainObject(state.entities) ? cloneJson(state.entities) : {};
       let primaryResult = null;
       for (const entSpec of targetEntities) {
-        const resEnt = await resolveAndMaterializeEntityConfigAndSecrets({
+        const resEnt = await prepareEntityConfigAndSecrets({
           baseUrl,
           installationId,
           entity: entSpec,
@@ -4474,6 +4478,7 @@ export async function reconcileOnce(config) {
           secretsDir,
           now,
         });
+        resEnt.publish();
         const prevEnt = isPlainObject(nextEntities[resEnt.entityId]) ? nextEntities[resEnt.entityId] : {};
         // Never advance installed archiveDigest from desiredDigest during config-only apply_config.
         const prevArchiveDigest = validSha256(prevEnt.archiveDigest);
@@ -4862,7 +4867,9 @@ export async function reconcileOnce(config) {
   });
 
   function withdrawal(started = false) {
-    const answer = config.decisions.latest;
+    const { latest, quarantines } = config.decisions;
+    const recalled = steps.map(step => quarantines.get(step.archiveDigest)).find(Boolean);
+    const answer = recalled ? { ...recalled, action: 'recalled' } : latest;
     if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
     const archiveDigest = answer.recalledDigest ?? answer.archiveDigest;
     if (!archiveDigest || !steps.some(step => step.archiveDigest === archiveDigest &&
@@ -5124,7 +5131,9 @@ export async function reconcileOnce(config) {
     };
 
     try {
-      // Materialize any entity configs/secrets attached to the apply/apply_plan directive before invoking the adapter.
+      // A keepalive can withdraw this rollout during any secret request.
+      // Finish all network reads before publishing even the first file.
+      const pendingEntities = [];
       for (const entSpec of directiveEntitySpecs) {
         const hasEntConfig = entSpec.configOverrides !== undefined && entSpec.configOverrides !== null;
         const hasEntSecrets = Boolean(
@@ -5132,19 +5141,23 @@ export async function reconcileOnce(config) {
           sanitizeSecretDigestsMap(entSpec.secretDigests),
         );
         if (!hasEntConfig && !hasEntSecrets) continue;
-        const resEnt = await resolveAndMaterializeEntityConfigAndSecrets({
-          baseUrl,
-          installationId,
-          entity: entSpec,
-          secretsResolvePath: resolvePath,
-          privateKeyPem,
-          decryptionPrivateKeyPem,
-          decryptionKek,
-          decryptionRecipientId,
-          configDir,
-          secretsDir,
-          now,
-        });
+        try {
+          pendingEntities.push(await prepareEntityConfigAndSecrets({
+            baseUrl, installationId, entity: entSpec, secretsResolvePath: resolvePath,
+            privateKeyPem, decryptionPrivateKeyPem, decryptionKek, decryptionRecipientId,
+            configDir, secretsDir, now,
+          }));
+        } catch (error) {
+          // A withdrawn rollout can lose permission to fetch its secrets too.
+          const withdrawn = withdrawal();
+          if (withdrawn) return reportWithdrawal(withdrawn);
+          throw error;
+        }
+        const withdrawn = withdrawal();
+        if (withdrawn) return reportWithdrawal(withdrawn);
+      }
+      for (const resEnt of pendingEntities) {
+        resEnt.publish();
         const prevEnt = isPlainObject(materializedEntitiesMap[resEnt.entityId]) ? materializedEntitiesMap[resEnt.entityId] : {};
         // Do NOT claim desired archiveDigest as installed before the adapter applies the binary.
         const preAdapterEnt = {
@@ -5884,8 +5897,9 @@ export async function reconcileOnce(config) {
             ? 'probe_failed'
             : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed')))));
       const rollbackSummary = {
-        // A plan may stop before its root appears among the touched steps.
-        ...(directive.action === 'apply_plan' && { targetArchiveDigest: directive.archiveDigest }),
+        // A plan can stop before its root. Sibling entities may have different targets.
+        targetArchiveDigest: directive.archiveDigest,
+        ...(directive.entityId && { targetEntityId: directive.entityId }),
         enabled: Boolean(!foundryRecovery && rollbackOnFailure && !isRollbackDirective),
         status: rollbackStatus,
         fullRollback,
