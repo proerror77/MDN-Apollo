@@ -3529,10 +3529,9 @@ function validateHubUrl(value) {
 
 function hubUnavailable(error) {
   if (error.statusCode) return error.statusCode >= 500 && error.statusCode < 600;
-  return isTransientSocketError(error) || [
-    'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH',
-    'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
-  ].includes(error.cause?.code ?? error.code);
+  // No response (including a TLS or transport failure) permits cached
+  // work. A different protocol on the port is an invalid response.
+  return !/^HPE_/.test(error.cause?.code ?? error.code);
 }
 
 async function sendSpokeReport(config, report, { label = 'Hub', signal, bestEffort = false } = {}) {
