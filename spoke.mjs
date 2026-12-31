@@ -1020,10 +1020,10 @@ function validateLocalWindows(cfg, envJson) {
     : checked('maintenanceWindow', () => validateMaintenanceWindow(rawMaintenance));
   const fromFile = cfg.suppressionWindows;
   const useEnv = fromFile == null || (Array.isArray(fromFile) && fromFile.length === 0);
-  const windows = useEnv ? envJson('APOLLO_SUPPRESSION_WINDOWS') ?? fromFile : fromFile;
+  const windows = useEnv ? envJson('APOLLO_SUPPRESSION_WINDOWS') : fromFile;
   const source = useEnv ? 'APOLLO_SUPPRESSION_WINDOWS' : 'suppressionWindows';
-  if (windows != null && !Array.isArray(windows)) throw new Error(`Invalid ${source}: expected an array`);
-  const suppressionWindows = windows?.map((sw, i) => checked(`${source}[${i}]`, () => localSuppression(sw)));
+  if (windows !== undefined && !Array.isArray(windows)) throw new Error(`Invalid ${source}: expected an array`);
+  const suppressionWindows = (windows ?? fromFile)?.map((sw, i) => checked(`${source}[${i}]`, () => localSuppression(sw)));
   return { maintenanceWindow, suppressionWindows };
 }
 
