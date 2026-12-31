@@ -449,7 +449,7 @@ current[product] =`));
     s.live(slow === 'Engine' ? directive : apply(app));
     const ticks = [];
     for (let i = 0; i < 3; i++) ticks.push((await onceInNewProcess(s.config)).action);
-    assert.deepEqual(ticks, ['applied_plan', 'noop', 'noop']);
+    assert.deepEqual(ticks, [slow === 'Engine' ? 'applied_plan' : 'applied', 'noop', 'noop']);
     assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
     assert.equal(read(live).App.archiveDigest, app.archiveDigest);
     assert.equal(s.receipt().rolloutProgress, undefined);
@@ -578,10 +578,12 @@ let readOnly = false;
 fs.renameSync = (from, to) => {
   if (to !== ${JSON.stringify(s.config.receiptFile)}) return renameSync(from, to);
   const progress = JSON.parse(fs.readFileSync(from)).rolloutProgress;
-  if (progress?.phase === 'applying' && (stage === 'retry marker' || stage === (progress.undo.at(-1)?.product === 'App' ? 'second marker' : 'first marker')) ||
-      stage === 'completed step' && progress?.phase === 'verifying' ||
+  const applying = progress?.phase === 'applying';
+  const marker = progress?.undo.at(-1)?.product === 'App' ? 'second marker' : 'first marker';
+  if (applying && stage === marker || stage === 'completed step' && progress?.phase === 'verifying' ||
       stage === 'rollback' && progress?.phase === 'rollingBack') readOnly = true;
-  if (readOnly) {
+  // A refused retry can still start undo if its own marker can be saved.
+  if (readOnly || (applying && stage === 'retry marker')) {
     fs.writeFileSync(${JSON.stringify(failed)}, 'failed');
     throw new Error('receipt volume read-only');
   }
@@ -944,6 +946,17 @@ test('a stale applying marker after a reported undo cannot revive the blocked ta
   await onceInNewProcess({ ...s.config, ...auto });
   assert.deepEqual(s.calls().slice(count).map(c => c.digest), [old.archiveDigest]);
   assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, block(app));
+});
+
+test('a permanently read-only receipt on a retry starts neither forward work nor undo', async t => {
+  const { s, cut, directive } = await interruptedPlan(t);
+  await cut('before App');
+  const before = s.receipt();
+  const calls = s.calls();
+  s.live(directive);
+  await assert.rejects(runOnce(s, { extra: auto, preload: refuseReceipt(s) }), /Cannot checkpoint rollout progress/);
+  assert.deepEqual(s.receipt(), before);
+  assert.deepEqual(s.calls(), calls);
 });
 
 for (const phase of ['applying', 'verifying', 'rollingBack']) {
