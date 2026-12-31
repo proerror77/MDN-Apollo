@@ -1925,6 +1925,17 @@ for (const [afterBlock, expectedApp, expectedWorker] of [
   });
 }
 
+test('an older blocked cache with no per-entity permission cannot install new settings after restart', async t => {
+  const s = await site(t);
+  const configDir = join(s.config.archiveCacheDir, 'configs');
+  s.cache({ action: 'blocked', archiveDigest: oldDigest }, {
+    lastBinaryAction: 'blocked',
+    entities: { app: { product: 'App', configOverrides: { level: 'new' } } },
+  });
+  await onceInNewProcess({ ...s.config, configDir });
+  assert.equal(existsSync(join(configDir, 'app', 'config.json')), false);
+});
+
 test('a block still allows repairing the config digest in the receipt after restart', async t => {
   const s = await site(t);
   const configDir = join(s.config.archiveCacheDir, 'configs');
@@ -1954,7 +1965,7 @@ for (const [reason, block, targetEntity, stop, later] of [
     const step = s.release('App', 'online', '2.0.0');
     const target = { ...apply(step), ...(targetEntity && { entityId: targetEntity }) };
     const answer = { action: 'blocked', reason: 'withdrawn_by_hub', archiveDigest: step.archiveDigest, ...block };
-    const cfg = duringRollout(s, target, answer, { followUp: later && { ...later, archiveDigest: step.archiveDigest } });
+    const cfg = duringRollout(s, target, answer, { followUp: later && { ...later, archiveDigest: oldDigest } });
     assert.equal((await s.tick(cfg)).action, stop ? 'blocked' : 'applied');
     assert.equal(s.calls().length, stop ? 0 : 1);
     if (stop) assert.equal(signedReport(s, s.reports.length - 1).health.checks.withdrawn.action, 'blocked');
