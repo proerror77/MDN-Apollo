@@ -1301,7 +1301,8 @@ test('P0-4 & P1-5 static contracts: Dockerfile.spoke pins Node & kubectl/helm SH
     }
     if (norm.includes('SELECT archive_digest FROM "apollo"."fleet_recalls"')) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_recalls" WHERE archive_digest=$1')) return { rows: [], rowCount: 0 };
-    if (norm.includes('FROM "apollo"."fleet_installations" WHERE installation_id=$1')) {
+    if (norm.includes('FROM "apollo"."fleet_installations" WHERE installation_id=$1') ||
+        norm.includes('WHERE i.installation_id=$1 FOR UPDATE OF i')) {
       const inst = pgState.insts.get(params[0]);
       return { rows: inst ? [inst] : [], rowCount: inst ? 1 : 0 };
     }

@@ -254,17 +254,31 @@ export function validateMigration(migration) {
   return out;
 }
 
-export function computeDrift(installation, latestReport, activeRecalls) {
+// A hot package can be the installation target while the main solution
+// stays in place. The named component wins even when overlayDigest
+// disagrees, since the latter may describe a different hot package.
+export function installedReleaseDigest(actual, release) {
+  if (!ADDON_PRODUCT_KINDS.has(release?.kind)) return actual?.archiveDigest ?? null;
+  const component = actual?.components?.[release.solution];
+  const digest = component?.archiveDigest ?? component?.digest;
+  return typeof digest === 'string' && sha256Regex.test(digest) ? digest : null;
+}
+
+export function computeDrift(installation, latestReport, activeRecalls, release = null) {
   if (installation.paused) return 'paused';
   if (!latestReport) return 'unreported';
   if (latestReport.blocked_reason) return 'blocked';
   const actual = parseMaybeJson(latestReport.actual_json, {});
-  if (actual.archiveDigest && activeRecalls.has(actual.archiveDigest)) return 'recalled';
+  const installed = installedReleaseDigest(actual, release);
+  const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
+  if (activeRecalls.has(actual.archiveDigest) || activeRecalls.has(installed) ||
+      (addon && release.revoked && installed === installation.desired_archive_digest)) return 'recalled';
   if (actual.solution !== installation.desired_solution) return 'solution_mismatch';
-  if (installation.desired_archive_digest && actual.archiveDigest !== installation.desired_archive_digest) {
+  if (installation.desired_archive_digest && installed !== installation.desired_archive_digest) {
     return 'outdated';
   }
-  if (actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
+  // A wave may carry the add-on version here. The signed digest identifies it.
+  if (!addon && actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
   if (installation.desired_overlay_digest && actual.overlayDigest !== installation.desired_overlay_digest) {
     return 'overlay_outdated';
   }

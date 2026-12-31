@@ -84,6 +84,7 @@ function makeAdapter(dir, name, {
   failFlagFile = null,
   failDigest = null,
   expectedPlaintextSha = null,
+  productReadbacks = null,
 } = {}) {
   const adapterPath = join(dir, name);
   writeFileSync(adapterPath, `#!/usr/bin/env node
@@ -96,7 +97,13 @@ const failDigest = ${JSON.stringify(failDigest)};
 const expectedPlainSha = ${JSON.stringify(expectedPlaintextSha)};
 const logFile = ${JSON.stringify(logFile)};
 
-appendFileSync(logFile, [op, target, digest, process.env.MDN_ROLLBACK || '0'].join('|') + '\\n');
+const product = process.env.MDN_PRODUCT_NAME;
+const readbacks = ${JSON.stringify(productReadbacks)};
+const details = readbacks ? [product, process.env.MDN_PRODUCT_VERSION] : [];
+if (readbacks && createHash('sha256').update(readFileSync(archivePath)).digest('hex') !== digest) {
+  throw new Error('Unexpected archive bytes for ' + product);
+}
+appendFileSync(logFile, [op, target, digest, process.env.MDN_ROLLBACK || '0', ...details].join('|') + '\\n');
 
 if (failFlag && failDigest && digest === failDigest && existsSync(failFlag)) {
   console.error('Simulated rollout failure for ' + digest);
@@ -115,7 +122,8 @@ console.log(JSON.stringify({
   target,
   digest,
   installation: {
-    solution: process.env.MDN_PRODUCT_NAME || 'eigos',
+    ...(readbacks?.[digest] ?? readbacks?.[product]),
+    solution: product || 'eigos',
     solutionVersion: process.env.MDN_PRODUCT_VERSION || '1.0.0',
     digest,
   },
@@ -972,4 +980,191 @@ test('Integrated (d): Cross-tenant GET /spoke/v1/artifacts/:digest returns 403 a
   const bOvOk = await pull('tenant-b-inst', tenantBKey.priv, betaOverlay.digest);
   assert.equal(bOvOk.status, 200);
   assert.deepEqual(bOvOk.buf, betaOverlay.bytes);
+});
+
+async function productSite(t, { channel = 'release', mainVersion = '1.0.0' } = {}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-entity-')));
+  const node = makeEd25519();
+  const pub = makeEd25519();
+  const addon = makeEd25519();
+  const operatorToken = 'op-entity-test-12345678';
+  const publisherPublicKeys = { fixture: pub.pub, addon: addon.pub };
+  const hub = createApolloHubServer({
+    ...testDatabase(t), artifactDir: join(dir, 'registry'), operatorToken, publisherPublicKeys, requireSignature: true,
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  const hubUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await hub.registry.addPublisherKey({ keyId: 'addon', publicKeyPem: addon.pub });
+  const archiveCacheDir = join(dir, 'cache');
+  mkdirSync(archiveCacheDir);
+  async function release(solution, solutionVersion, kind, dependencies) {
+    const bytes = Buffer.from(`${solution} ${solutionVersion}`);
+    const archiveDigest = sha(bytes);
+    const pack = solution === 'Pack';
+    const signatureEnvelope = signReleaseAttestation({
+      ...(dependencies && { dependencies }),
+      solution, solutionVersion, kind, archiveDigest, channel, migration: { mode: 'online', reversible: true },
+    }, pack ? addon.priv : pub.priv, pack ? 'addon' : 'fixture');
+    const uploaded = await opApi(hubUrl, operatorToken, `/api/v1/artifacts/${archiveDigest}`, { method: 'PUT', body: bytes });
+    assert.equal(uploaded.status, 201);
+    await hub.registry.registerRelease({ signatureEnvelope });
+    if (solutionVersion === '1.0.0' || (solution === 'App' && solutionVersion === mainVersion)) {
+      writeFileSync(join(archiveCacheDir, `${archiveDigest}.tar.gz`), bytes);
+    }
+    return { product: solution, version: solutionVersion, kind, archiveDigest };
+  }
+  const main = await release('App', mainVersion, 'solution');
+  const installationId = 'entity-node';
+  await hub.registry.registerInstallation({
+    installationId, customer: 'acme', stage: 'production', channel, publicKeyPem: node.pub,
+    desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
+  });
+  return { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release };
+}
+
+async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release' } = {}) {
+  const site = await productSite(t, { channel });
+  const { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release } = site;
+  const prior = await release('Worker', '1.0.0', 'engine');
+  const next = await release('Worker', '2.0.0', 'engine');
+  const old = await release('Pack', '1.0.0', kind);
+  const pack = await release('Pack', '2.0.0', kind, plan && { Worker: '>=2.0.0' });
+  const receiptFile = join(dir, 'receipt.json');
+  const logFile = join(dir, 'calls.log');
+  const failFlagFile = join(dir, 'fail');
+  const oldIdentity = { active_candidate_digest: 'a'.repeat(64), active_proposal_id: 'app', active_eval_run_id: 'app-run' };
+  const identity = { active_candidate_digest: 'b'.repeat(64), active_proposal_id: 'pack', active_eval_run_id: 'pack-run' };
+  writeFileSync(receiptFile, JSON.stringify({
+    solution: main.product, solutionVersion: main.version, digest: main.archiveDigest, ...oldIdentity,
+    overlayDigest: old.archiveDigest, components: { App: { ...main, ...oldIdentity }, Worker: prior, Pack: old },
+  }));
+  const adapter = makeAdapter(dir, 'adapter.mjs', {
+    logFile, failFlagFile, failDigest: pack.archiveDigest,
+    productReadbacks: { [pack.archiveDigest]: { overlayDigest: pack.archiveDigest, ...identity } },
+  });
+  const config = { hubUrl, installationId, customer: 'acme', solution: 'App', privateKeyPem: node.priv,
+    publisherPublicKeys, requirePublisherSignature: true, archiveCacheDir, adapter, receiptFile,
+    offlineReconcile: true, desiredStateCacheFile: join(dir, 'desired.json'), rollbackOnFailure: true,
+    healthProbes: { http: [{ url: hubUrl + '/health' }] } };
+  const calls = () => readFileSync(logFile, 'utf8').trim().split('\n').map(line => line.split('|').slice(4).join(' '));
+  const target = { solution: 'App', archiveDigest: pack.archiveDigest, batchSizes: [1], soakSeconds: 0,
+    sloPolicy: { minSampleCount: 1, maxErrorRate: 0.05 } };
+  const receipt = () => JSON.parse(readFileSync(receiptFile));
+  const registry = hub.registry;
+  async function startWave() {
+    assert.equal((await reconcileOnce(config)).action, 'noop');
+    const wave = await registry.createWave(target);
+    assert.equal((await registry.tickWave(wave.id)).state, 'rolling');
+    return wave.id;
+  }
+  return { ...site, registry, prior, next, old, pack, oldIdentity, identity, failFlagFile, config, calls, receipt, target, startWave };
+}
+
+for (const plan of [false, true]) {
+  test(`a real add-on wave installs ${plan ? 'Worker then Pack' : 'Pack'} once and completes`, async t => {
+    const s = await addonSite(t, { plan, kind: plan ? 'overlay' : 'agent-pack' });
+    const { registry, config, pack, installationId } = s;
+    if (!plan) {
+      // The site-level overlay digest and another package can both match.
+      // Only the named product proves that the target is installed.
+      const current = s.receipt();
+      current.overlayDigest = pack.archiveDigest;
+      current.components.Another = { ...pack, product: 'Another' };
+      writeFileSync(config.receiptFile, JSON.stringify(current));
+    }
+    const waveId = await s.startWave();
+    assert.equal((await registry.statusOne(installationId)).drift, 'outdated');
+    if (plan) {
+      const unrelated = await s.release('Another', '2.0.0', 'function');
+      for (const [release, expected] of [[s.next, 200], [unrelated, 403]]) {
+        const headers = signSpokeArtifactHeaders(installationId, release.archiveDigest, config.privateKeyPem);
+        const res = await fetch(`${s.hubUrl}/spoke/v1/artifacts/${release.archiveDigest}`, { headers });
+        await res.arrayBuffer();
+        assert.equal(res.status, expected, release.product);
+      }
+    }
+    const actions = [];
+    for (let i = 0; i < 3; i++) actions.push((await reconcileOnce(config)).action);
+    assert.deepEqual(actions, [plan ? 'applied_plan' : 'applied', 'noop', 'noop']);
+    assert.deepEqual(s.calls(), plan ? ['Worker 2.0.0', 'Pack 2.0.0'] : ['Pack 2.0.0']);
+    const entry = await registry.statusOne(installationId);
+    assert.equal(entry.actual.components.Pack.archiveDigest, pack.archiveDigest);
+    assert.equal(entry.drift, 'in_sync');
+    assert.equal((await registry.status())[0].drift, 'in_sync');
+    assert.ok(await registry.getContinuousHealthySinceMs(installationId, pack.archiveDigest));
+    const completed = await registry.tickWave(waveId);
+    assert.equal(completed.state, 'completed');
+    assert.equal(completed.sloEvaluation.verdict, 'pass');
+    const slo = await registry.getWaveSloReport(waveId);
+    assert.equal(slo.liveEvaluation.verdict, 'pass');
+    assert.ok(slo.canaryDigestMetrics[0].rollingMetrics?.sampleCount > 0);
+    assert.equal((await registry.planWave(s.target)).skipped[0]?.reason, 'already_in_sync');
+  });
+}
+
+test('a failed add-on install records its digest and halts the canary wave', async t => {
+  const s = await addonSite(t);
+  const waveId = await s.startWave();
+  writeFileSync(s.failFlagFile, 'fail');
+  assert.equal((await reconcileOnce(s.config)).action, 'rolled_back');
+  const failed = await s.registry.statusOne(s.installationId);
+  assert.equal(failed.failedTargetDigest, s.pack.archiveDigest);
+  assert.equal(failed.paused, true);
+  assert.equal(failed.actual.components.Pack.archiveDigest, s.old.archiveDigest);
+  assert.equal((await s.registry.tickWave(waveId)).state, 'halted');
+  assert.equal((await s.registry.getRelease(s.pack.archiveDigest)).recalled, true);
+});
+
+for (const reason of ['recall', 'revoked key']) {
+  test(`the Hub reports an installed add-on affected by a ${reason}`, async t => {
+    const { config, registry, installationId, pack, main, calls, receipt } = await addonSite(t, { kind: 'function' });
+    await registry.setDesired({ installationId, desiredArchiveDigest: pack.archiveDigest, desiredSolutionVersion: main.version });
+    assert.equal((await reconcileOnce(config)).action, 'applied');
+    if (reason === 'recall') await registry.recallRelease({ archiveDigest: pack.archiveDigest, reason });
+    else await registry.revokePublisherKey('addon');
+    const answer = await reconcileOnce(config);
+    assert.equal(answer.action, 'recalled');
+    assert.equal(answer.directive.archiveDigest, pack.archiveDigest);
+    assert.equal((await registry.statusOne(installationId)).drift, 'recalled');
+    assert.equal((await registry.status())[0].drift, 'recalled');
+    assert.deepEqual(calls(), ['Pack 2.0.0']);
+    assert.equal(receipt().digest, main.archiveDigest);
+    assert.equal(receipt().components.Pack.archiveDigest, pack.archiveDigest);
+    assert.equal(JSON.parse(readFileSync(config.desiredStateCacheFile)).directive.action, 'recalled');
+  });
+}
+
+test('an add-on channel rule counts a healthy installation of the add-on on another solution', async t => {
+  const { hub, registry, installationId, main, pack, config } = await addonSite(t, { channel: 'dev' });
+  await registry.setDesired({ installationId, desiredArchiveDigest: pack.archiveDigest, desiredSolutionVersion: main.version });
+  assert.equal((await reconcileOnce(config)).action, 'applied');
+  await registry.setChannelRule({ solution: 'Pack', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 0 });
+  const tick = await hub.reconciler.reconcileTick({ now: new Date() });
+  assert.deepEqual(tick.autoPromotedReleases.map(r => r.archiveDigest), [pack.archiveDigest]);
+});
+
+test('an add-on wave compares metrics only with sites running another version of that product', async t => {
+  const { registry, node, main, pack, old, startWave } = await addonSite(t);
+  const waveId = await startWave();
+  for (const [installationId, installed] of [['prior', old], ['updated', pack], ['absent', null]]) {
+    await registry.registerInstallation({
+      installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+      desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: pack.archiveDigest,
+    });
+    const report = buildFleetReport({
+      installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv,
+      solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
+      healthStatus: 'healthy', metrics: { errorRate: 0.002 },
+      components: { App: main, ...(installed && { Pack: installed }) },
+    });
+    await registry.ingestReport(report, { requireSignature: true });
+  }
+  const slo = await registry.getWaveSloReport(waveId);
+  assert.deepEqual(slo.liveEvaluation.baselineInstallations, ['prior']);
+  assert.ok(await registry.getContinuousHealthySinceMs('prior', old.archiveDigest));
+  assert.equal(await registry.getContinuousHealthySinceMs('absent', pack.archiveDigest), null);
 });

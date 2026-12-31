@@ -19,7 +19,7 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
-import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
+import { ADDON_PRODUCT_KINDS, installedReleaseDigest, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
@@ -612,6 +612,13 @@ export function createApolloHubServer({
     };
   }
 
+  function solveDesiredPlan(entry, release) {
+    return registry.solvePlan(entry.installationId, {
+      targetProduct: ADDON_PRODUCT_KINDS.has(release?.kind) ? release.solution : entry.desired.solution,
+      targetDigest: entry.desired.archiveDigest,
+    });
+  }
+
   async function isInstallationAuthorizedForDigest(installationId, digest) {
     let entry;
     try {
@@ -627,10 +634,8 @@ export function createApolloHubServer({
     // Check active desired multi-step plan steps (base solution + any entity desiredDigest).
     if (entry.desired?.archiveDigest) {
       try {
-        const solved = await registry.solvePlan(installationId, {
-          targetProduct: entry.desired.solution,
-          targetDigest: entry.desired.archiveDigest,
-        });
+        const release = await registry.getRelease(entry.desired.archiveDigest);
+        const solved = await solveDesiredPlan(entry, release);
         if (solved.steps.some(s => s.archiveDigest === digest)) return true;
       } catch {
         // Ignore unsolvable plan errors when authorizing digest.
@@ -817,10 +822,11 @@ export function createApolloHubServer({
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return or license block so compromised spokes always receive remediation.
+    let actualRel = null;
     if (actualDigest) {
       const recalls = await registry.listRecalls();
       const actualRecall = recalls.find(r => r.archiveDigest === actualDigest) ?? null;
-      const actualRel = await registry.getRelease(actualDigest);
+      actualRel = await registry.getRelease(actualDigest);
       const actualKeyId = actualRel?.signature?.signature?.keyId ?? null;
       const actualRevokedReason = actualKeyId
         ? await registry._isPublisherKeyRevoked(actualKeyId)
@@ -901,7 +907,15 @@ export function createApolloHubServer({
     if (!desiredDigest) {
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
-    if (actualDigest === desiredDigest) {
+    const release = actualDigest === desiredDigest ? actualRel : await registry.getRelease(desiredDigest);
+    if (installedReleaseDigest(entry.actual, release) === desiredDigest) {
+      if (release?.recalled) {
+        return { action: 'recalled', reason: release.recallReason, archiveDigest: desiredDigest };
+      }
+      const addonKey = ADDON_PRODUCT_KINDS.has(release?.kind) && release.signature?.signature?.keyId;
+      if (addonKey && await registry._isPublisherKeyRevoked(addonKey)) {
+        return { action: 'recalled', reason: 'publisher_key_revoked', archiveDigest: desiredDigest };
+      }
       const isOfflineSecretDriftHeal =
         entry.healthStatus !== 'unhealthy' &&
         entry.blockedReason === 'offline_secret_drift_requires_hub';
@@ -1137,7 +1151,6 @@ export function createApolloHubServer({
       };
     }
     try {
-      const release = await registry.getRelease(desiredDigest);
       if (entry.businessGate) {
         await registry.verifyInstallationBusinessGate(installationId, release, { now });
       }
@@ -1147,10 +1160,7 @@ export function createApolloHubServer({
         if (!ADDON_PRODUCT_KINDS.has(rootKind) && release.solution && release.solution !== entry.desired.solution) {
           throw new Error(`Promotion blocked: Release solution ${release.solution} does not match installation solution ${entry.desired.solution}`);
         }
-        const solved = await registry.solvePlan(installationId, {
-          targetProduct: release.solution ?? entry.desired.solution,
-          targetDigest: desiredDigest,
-        });
+        const solved = await solveDesiredPlan(entry, release);
         singleStepPlanDigest = solved.steps.length > 0 ? (solved.planDigest ?? null) : null;
         if (solved.steps.length > 1 || (solved.steps.length === 1 && solved.steps[0].archiveDigest !== desiredDigest)) {
           const planGate = await registry.checkPlanGate(installationId, solved, { now });

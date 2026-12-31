@@ -97,6 +97,11 @@ expects the environment variable.
 ### Upgrade a fleet
 
 PostgreSQL fleets can upgrade in place. Back up the fleet schema first.
+Upgrade the Hub before the Spokes. When an add-on is the installation target,
+the Hub checks that product in the signed component report. Older Hubs compare
+the target with the main archive and can repeatedly send the same update.
+This change needs no schema migration.
+
 Apollo 0.11.0 rejects old SQLite fleet settings, including mixed configurations.
 If you use `deploy.mjs`, **settle interrupted deployments before editing any
 controller configuration**. The journal records a hash of the exact file bytes.
