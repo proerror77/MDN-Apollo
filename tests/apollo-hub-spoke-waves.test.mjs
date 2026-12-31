@@ -1,7 +1,9 @@
+import { testDatabase } from './postgres.mjs';
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApolloHubServer } from '../hub.mjs';
@@ -15,7 +17,7 @@ test('Apollo Hub + Spoke Pull Agent + Fleet Console UI + Autonomous Wave Soak & 
   const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-e2e-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const artifactDir = join(dir, 'artifacts');
   const operatorToken = 'apollo-test-operator-secret-token-2026';
 
@@ -55,14 +57,14 @@ test('Apollo Hub + Spoke Pull Agent + Fleet Console UI + Autonomous Wave Soak & 
   const nowFn = () => new Date(fakeNowMs);
 
   const hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir,
     operatorToken,
     publisherPublicKeys: pubPubPem,
     nowFn,
   });
   const { port } = await hub.start(0, '127.0.0.1');
-  t.after(() => hub.close());
+  t.after(() => hub.server.listening && hub.close());
   const hubUrl = `http://127.0.0.1:${port}`;
 
   const opFetch = async (path, init = {}) => {
@@ -299,7 +301,7 @@ console.log(JSON.stringify({
   const airgapOut = join(dir, 'offline-bundle');
   const receiptOut = join(dir, 'offline-receipt.json');
   const manifest = await exportAirgapBundle({
-    fleetDbPath: dbPath,
+    ...db,
     installationId: 'cust-airgap-prod',
     archivePath: archiveV2,
     archiveDigest: d2,
@@ -309,6 +311,9 @@ console.log(JSON.stringify({
     now: nowFn(),
   });
   assert.equal(manifest.archiveDigest, d2);
+
+  await hub.close();
+  assert.equal(hub.server.listening, false);
 
   // Wrong installationId MUST be rejected offline
   await assert.rejects(() => applyAirgapBundle({
@@ -320,20 +325,22 @@ console.log(JSON.stringify({
     now: nowFn(),
   }), /targets installation cust-airgap-prod/);
 
-  // Apply cleanly completely offline -> emits signed receipt
-  const appliedOffline = await applyAirgapBundle({
-    bundleDir: airgapOut,
-    installationId: 'cust-airgap-prod',
-    adapter,
-    publisherPublicKeys: pubPubPem,
-    spokePrivateKeyPem: keys.airgap.priv,
-    receiptOutPath: receiptOut,
-    now: nowFn(),
-  });
+  // Only the bundle, local adapter and signing material travel to the site.
+  const publisherFile = join(dir, 'publisher.pub');
+  const keyFile = join(dir, 'site.key');
+  writeFileSync(publisherFile, pubPubPem);
+  writeFileSync(keyFile, keys.airgap.priv, { mode: 0o600 });
+  const appliedOffline = JSON.parse(execFileSync(process.execPath, [
+    'airgap.mjs', 'apply', '--bundle', airgapOut, '--installation-id', 'cust-airgap-prod',
+    '--adapter', adapter, '--publisher-public-key', publisherFile, '--spoke-sign-key', keyFile,
+    '--receipt-out', receiptOut,
+  ], { env: { PATH: process.env.PATH }, encoding: 'utf8' }));
   assert.equal(appliedOffline.applied, true);
 
-  // Import offline receipt back into Hub -> cust-airgap-prod becomes in_sync!
-  const imported = hub.registry.ingestReport(JSON.parse(readFileSync(receiptOut, 'utf8')));
+  // Reconnect to the original fleet only after returning the signed receipt.
+  const imported = JSON.parse(execFileSync(process.execPath, [
+    'fleet.mjs', 'ingest-report', '--database-url', db.databaseUrl, '--pg-schema', db.pgSchema, receiptOut,
+  ], { encoding: 'utf8' }));
   assert.equal(imported.status.drift, 'in_sync');
   assert.equal(imported.status.signatureVerified, true);
 });

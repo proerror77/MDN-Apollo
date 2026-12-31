@@ -1,5 +1,5 @@
 // Shared validation, compatibility, drift, release-registration, and incremental audit-chain helpers
-// used by both FleetRegistry (SQLite) and PgFleetRegistry (PostgreSQL 17).
+// for the PostgreSQL fleet registry.
 import { createHash, createPublicKey } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -11,7 +11,6 @@ import {
   extractEvolveProvenance,
   extractExpectedCandidateDigest,
   inspectReleaseArchiveProvenance,
-  inspectReleaseArchiveProvenanceSync,
   resolveActiveEvolveReadback,
   validateEvolveProvenance,
   verifyCandidateDeliveryConvergence,
@@ -22,11 +21,21 @@ import { validateOciImage, verifyReleaseAttestation } from './signing.mjs';
 import { PRODUCT_KINDS } from './solver.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+// Reject mixed settings too. Silently connecting to an empty fleet would bypass its gates.
+export function rejectLegacyFleetSettings(settings = {}) {
+  const obsolete = { ...settings, APOLLO_HUB_DB: process.env.APOLLO_HUB_DB };
+  for (const [name, value] of Object.entries(obsolete)) {
+    if (value !== undefined) {
+      throw new Error(`SQLite fleet setting ${name} is no longer supported. The last migration tag is v0.10.0 (scripts/migrate-sqlite-to-pg.mjs). For newer schemas see the README before switching to PostgreSQL.`);
+    }
+  }
+}
+
 export const DEFAULT_APOLLO_VERSION = (() => {
   try {
-    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.10.0';
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.11.0';
   } catch {
-    return '0.10.0';
+    return '0.11.0';
   }
 })();
 
@@ -36,7 +45,6 @@ export {
   extractEvolveProvenance,
   extractExpectedCandidateDigest,
   inspectReleaseArchiveProvenance,
-  inspectReleaseArchiveProvenanceSync,
   resolveActiveEvolveReadback,
   validateEvolveProvenance,
   validateOciImage,

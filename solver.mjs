@@ -196,7 +196,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  * @param {string} params.targetProduct
  * @param {string} [params.targetVersion] - semver or range (defaults to '*')
  * @param {string} [params.targetDigest] - optional exact archiveDigest pin
- * @param {Array<object>} params.catalog - list of release objects from FleetRegistry
+ * @param {Array<object>} params.catalog - list of release objects from the fleet registry
  * @param {'dev'|'rc'|'release'} [params.channel='release']
  * @param {Set<string>} [params.recalls]
  * @param {number} [params.maxSteps=10000] - bounded backtracking step cap

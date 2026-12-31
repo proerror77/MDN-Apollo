@@ -1,10 +1,10 @@
+import { testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FleetRegistry } from '../fleet.mjs';
 import { isWithinMaintenanceWindow } from '../governance.mjs';
 import { signReleaseAttestation, verifyReleaseAttestation, verifySignedArchive } from '../signing.mjs';
 import { solveUpgradePlan } from '../solver.mjs';
@@ -46,11 +46,8 @@ test('Supply-chain Ed25519 release signing verifies valid archives and rejects t
   assert.match(tampered.reason, /archive_digest_mismatch/);
 });
 
-test('Multi-product dependency constraint solver orders engine -> solution -> overlay -> function and detects cycles/recalls', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-solver-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const registry = new FleetRegistry(join(dir, 'fleet.sqlite'));
-  t.after(() => registry.close());
+test('Multi-product dependency constraint solver orders engine -> solution -> overlay -> function and detects cycles/recalls', async t => {
+  const registry = await testRegistry(t);
 
   const dFoundry012 = sha('mdn-foundry-0.12.0');
   const dFoundry013Bad = sha('mdn-foundry-0.13.0');
@@ -58,7 +55,7 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
   const dEigos03 = sha('eigos-0.3.0');
   const dOverlay11 = sha('cust-a-overlay-1.1.0');
 
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dFoundry012,
     solution: 'mdn-foundry',
     solutionVersion: '0.12.0',
@@ -66,16 +63,16 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
     channel: 'release',
     migration: { mode: 'maintenance', reversible: false, minFromVersion: '0.11.0' },
   });
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dFoundry013Bad,
     solution: 'mdn-foundry',
     solutionVersion: '0.13.0',
     kind: 'engine',
     channel: 'release',
   });
-  registry.recallRelease({ archiveDigest: dFoundry013Bad, reason: 'regression_in_0_13' });
+  await registry.recallRelease({ archiveDigest: dFoundry013Bad, reason: 'regression_in_0_13' });
 
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dWasm10,
     solution: 'wasm-pricing',
     solutionVersion: '1.0.0',
@@ -84,7 +81,7 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
     dependencies: { 'mdn-foundry': '>=0.12.0 <1.0.0' },
     migration: { mode: 'online', reversible: true },
   });
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dEigos03,
     solution: 'eigos',
     solutionVersion: '0.3.0',
@@ -93,7 +90,7 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
     dependencies: { 'mdn-foundry': '>=0.12.0 <1.0.0', 'wasm-pricing': '^1.0.0' },
     migration: { mode: 'online', reversible: true },
   });
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dOverlay11,
     solution: 'cust-a-overlay',
     solutionVersion: '1.1.0',
@@ -103,7 +100,7 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
     migration: { mode: 'online', reversible: true },
   });
 
-  registry.registerInstallation({
+  await registry.registerInstallation({
     installationId: 'cust-a-prod',
     customer: 'customer-a',
     stage: 'production',
@@ -117,7 +114,7 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
     },
   });
 
-  const plan = registry.solvePlan('cust-a-prod', { targetProduct: 'cust-a-overlay', targetVersion: '^1.1.0' });
+  const plan = await registry.solvePlan('cust-a-prod', { targetProduct: 'cust-a-overlay', targetVersion: '^1.1.0' });
   assert.equal(plan.upToDate, false);
   assert.equal(plan.requiresMaintenanceWindow, true);
   // Topological order: mdn-foundry (skips recalled 0.13.0, picks 0.12.0) -> wasm-pricing -> eigos -> cust-a-overlay
@@ -140,7 +137,7 @@ test('Multi-product dependency constraint solver orders engine -> solution -> ov
   }), /Cyclic product dependency/);
 });
 
-test('Declarative governance enforces maintenance windows (including timezone & midnight wrap), freezes, and dual-approval change requests', t => {
+test('Declarative governance enforces maintenance windows (including timezone & midnight wrap), freezes, and dual-approval change requests', async t => {
   // Timezone +08:00, Saturday 23:00 for 180 min -> wraps into Sunday 02:00 local time
   const win = { daysOfWeek: [6], startHour: 23, startMinute: 0, durationMinutes: 180, timezoneOffsetMinutes: 480, enforceForAll: false };
   // 2026-12-05 is Saturday. Saturday 23:30 UTC+8 = 2026-12-05T15:30:00Z
@@ -150,21 +147,18 @@ test('Declarative governance enforces maintenance windows (including timezone & 
   // Sunday 02:30 UTC+8 = 2026-12-05T18:30:00Z (outside window)
   assert.equal(isWithinMaintenanceWindow(win, '2026-12-05T18:30:00Z'), false);
 
-  const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-gov-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const registry = new FleetRegistry(join(dir, 'fleet.sqlite'));
-  t.after(() => registry.close());
+  const registry = await testRegistry(t);
 
   const dMaint = sha('eigos-maint');
   const dOnline = sha('eigos-online');
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dMaint,
     solution: 'eigos',
     solutionVersion: '0.3.0',
     channel: 'release',
     migration: { mode: 'maintenance', reversible: false },
   });
-  registry.registerRelease({
+  await registry.registerRelease({
     archiveDigest: dOnline,
     solution: 'eigos',
     solutionVersion: '0.3.1',
@@ -172,7 +166,7 @@ test('Declarative governance enforces maintenance windows (including timezone & 
     migration: { mode: 'online', reversible: true },
   });
 
-  registry.registerInstallation({
+  await registry.registerInstallation({
     installationId: 'ent-prod',
     customer: 'enterprise-1',
     stage: 'production',
@@ -186,31 +180,31 @@ test('Declarative governance enforces maintenance windows (including timezone & 
   });
 
   // 1. Outside maintenance window -> maintenance release blocked
-  assert.throws(() => registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T18:30:00Z' }), /outside maintenance window/);
+  await assert.rejects(() => registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T18:30:00Z' }), /outside maintenance window/);
 
   // 2. Inside maintenance window, but no approved CR -> blocked
-  assert.throws(() => registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T15:30:00Z' }), /requires an approved change request/);
+  await assert.rejects(() => registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T15:30:00Z' }), /requires an approved change request/);
 
   // 3. Create CR with minApprovals=2: self-approval rejected, duplicate approver rejected, 2 distinct approvers unlocks!
-  const cr = registry.createChangeRequest({
+  const cr = await registry.createChangeRequest({
     installationId: 'ent-prod',
     archiveDigest: dMaint,
     reason: 'Scheduled Q4 upgrade',
     requestedBy: 'alice',
   });
   assert.equal(cr.state, 'pending');
-  assert.throws(() => registry.approveChangeRequest(cr.id, { approver: 'alice' }), /Self-approval prohibited/);
-  const afterOne = registry.approveChangeRequest(cr.id, { approver: 'bob', comment: 'LGTM' });
+  await assert.rejects(() => registry.approveChangeRequest(cr.id, { approver: 'alice' }), /Self-approval prohibited/);
+  const afterOne = await registry.approveChangeRequest(cr.id, { approver: 'bob', comment: 'LGTM' });
   assert.equal(afterOne.state, 'pending');
-  assert.throws(() => registry.approveChangeRequest(cr.id, { approver: 'bob' }), /already approved/);
-  const afterTwo = registry.approveChangeRequest(cr.id, { approver: 'carol', comment: 'Approved' });
+  await assert.rejects(() => registry.approveChangeRequest(cr.id, { approver: 'bob' }), /already approved/);
+  const afterTwo = await registry.approveChangeRequest(cr.id, { approver: 'carol', comment: 'Approved' });
   assert.equal(afterTwo.state, 'approved');
 
   // Inside window + approved CR -> allowed!
-  assert.equal(registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T15:30:00Z' }).allowed, true);
+  assert.equal((await registry.checkGate('ent-prod', { archiveDigest: dMaint, now: '2026-12-05T15:30:00Z' })).allowed, true);
 
   // Online migration passes even OUTSIDE maintenance window (once CR approved; minApprovals cannot be weakened below installation's 2)
-  const crOnline = registry.createChangeRequest({
+  const crOnline = await registry.createChangeRequest({
     installationId: 'ent-prod',
     archiveDigest: dOnline,
     reason: 'Hotfix online rollout',
@@ -218,13 +212,13 @@ test('Declarative governance enforces maintenance windows (including timezone & 
     minApprovals: 1,
   });
   assert.equal(crOnline.minApprovals, 2);
-  registry.approveChangeRequest(crOnline.id, { approver: 'bob' });
-  registry.approveChangeRequest(crOnline.id, { approver: 'carol' });
-  assert.equal(registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T18:30:00Z' }).allowed, true);
+  await registry.approveChangeRequest(crOnline.id, { approver: 'bob' });
+  await registry.approveChangeRequest(crOnline.id, { approver: 'carol' });
+  assert.equal((await registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T18:30:00Z' })).allowed, true);
 
   // 4. Global or customer freeze immediately blocks even approved online rollouts
-  const freeze = registry.createFreeze({ scope: 'customer:enterprise-1', reason: 'Peak holiday freeze', createdBy: 'ops' });
-  assert.throws(() => registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T15:30:00Z' }), /active customer:enterprise-1 freeze/);
-  registry.liftFreeze(freeze.id);
-  assert.equal(registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T15:30:00Z' }).allowed, true);
+  const freeze = await registry.createFreeze({ scope: 'customer:enterprise-1', reason: 'Peak holiday freeze', createdBy: 'ops' });
+  await assert.rejects(() => registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T15:30:00Z' }), /active customer:enterprise-1 freeze/);
+  await registry.liftFreeze(freeze.id);
+  assert.equal((await registry.checkGate('ent-prod', { archiveDigest: dOnline, now: '2026-12-05T15:30:00Z' })).allowed, true);
 });

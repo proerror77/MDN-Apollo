@@ -1,9 +1,9 @@
 {
   "name": "@mdn-apollo/control-plane",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
-  "description": "MDN Apollo — enterprise autonomous continuous delivery control plane with PostgreSQL 17 HA + SQLite storage, RBAC Hub/Spoke pull agents, dual-key rotation, DNS-pinned SSRF protection, 100% hash-chained audit log, K8s/VM online rolling upgrades, Overlay/WASM small-package hot-apply channels, reconciler, keyring rotation, alerting webhooks, Prometheus metrics, dependency solver, autonomous waves, air-gapped sync, and Fleet Console UI",
+  "description": "MDN Apollo — enterprise autonomous continuous delivery control plane with PostgreSQL 17 fleet storage, RBAC Hub/Spoke pull agents, dual-key rotation, DNS-pinned SSRF protection, 100% hash-chained audit log, K8s/VM online rolling upgrades, Overlay/WASM small-package hot-apply channels, reconciler, keyring rotation, alerting webhooks, Prometheus metrics, dependency solver, autonomous waves, air-gapped sync, and Fleet Console UI",
   "engines": {
     "node": ">=22.13.0"
   },
@@ -18,7 +18,6 @@
   "scripts": {
     "test": "node --test --test-concurrency=2 tests/*.test.mjs",
     "start:hub": "node hub.mjs",
-    "migrate:pg": "node scripts/migrate-sqlite-to-pg.mjs",
     "pack:release": "node scripts/pack-release.mjs",
     "pack:commercial": "node scripts/pack-release.mjs --commercial",
     "verify:release": "node scripts/verify-release-packs.mjs"

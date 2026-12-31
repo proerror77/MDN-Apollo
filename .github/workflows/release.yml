@@ -92,15 +92,25 @@ jobs:
           [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
 
           # Smoke-test the exact built image ID before pushing anything to GHCR.
+          network="apollo-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cleanup() {
-            docker rm -f apollo-hub-smoke >/dev/null 2>&1 || true
+            docker rm -f -v apollo-hub-smoke apollo-pg-smoke >/dev/null 2>&1 || true
+            docker network rm "$network" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
+          docker network create "$network"
+          docker run -d --name apollo-pg-smoke --network "$network" \
+            -e POSTGRES_PASSWORD=synthetic-only -e POSTGRES_DB=apollo_test postgres:17
+          for _ in $(seq 1 30); do
+            if docker exec apollo-pg-smoke pg_isready -h 127.0.0.1 -U postgres -d apollo_test; then break; fi
+            sleep 1
+          done
+          docker exec apollo-pg-smoke pg_isready -h 127.0.0.1 -U postgres -d apollo_test
           SMOKE_TOKEN="apollo-smoke-verify-${GITHUB_SHA}"
           docker run -d \
-            --name apollo-hub-smoke \
+            --name apollo-hub-smoke --network "$network" \
             -p 127.0.0.1:18090:8090 \
-            -e APOLLO_HUB_DB=/var/lib/mdn-apollo/data/smoke.sqlite \
+            -e APOLLO_DATABASE_URL=postgres://postgres:synthetic-only@apollo-pg-smoke:5432/apollo_test \
             -e "APOLLO_OPERATOR_TOKEN=${SMOKE_TOKEN}" \
             "$IMAGE_ID"
 

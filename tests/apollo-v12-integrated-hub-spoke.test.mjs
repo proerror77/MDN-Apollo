@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
@@ -144,7 +145,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   const rustKey = makeEd25519();
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken,
     publisherPublicKeys: { 'pub-int': pubKey.pub },
@@ -416,7 +417,7 @@ test('Integrated (b): Hub recall rollback enforces actualRel.migration.reversibl
   const pubKey = makeEd25519();
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken,
     publisherPublicKeys: { 'pub-recall': pubKey.pub },
@@ -657,7 +658,7 @@ test('Integrated (c): Hub stages & serves .mdn-sealed (MDNSB1) bundle with seale
   const recipientKey = generateRecipientKeyPair();
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken,
     publisherPublicKeys: { 'pub-sealed': pubKey.pub },
@@ -857,7 +858,7 @@ test('Integrated (d): Cross-tenant GET /spoke/v1/artifacts/:digest returns 403 a
   const tenantBKey = makeEd25519();
 
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'hub.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken,
     publisherPublicKeys: { 'pub-xt': pubKey.pub },

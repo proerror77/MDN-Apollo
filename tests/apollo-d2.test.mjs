@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -10,7 +11,7 @@ test('Apollo D2: release catalog, recall blocklist, channel & compatibility gate
   const dir = mkdtempSync(join(tmpdir(), 'mdn-apollo-d2-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const fleetDb = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   const deployDb = join(dir, 'deploy.sqlite');
   const adapterPath = join(dir, 'adapter');
   const configPath = join(dir, 'config.json');
@@ -57,14 +58,14 @@ console.log(JSON.stringify({
     adapter: adapterPath,
     targets: { dev: 'cust-a-dev', staging: 'cust-a-stage', production: 'cust-a-prod' },
     fleet: {
-      database: fleetDb,
+      ...db,
       autoPauseOnFailure: true,
       installations: { dev: 'cust-a-dev', staging: 'cust-a-stage', production: 'cust-a-prod' },
     },
   }));
 
   const fleet = (...args) => JSON.parse(
-    execFileSync(process.execPath, ['fleet.mjs', args[0], fleetDb, ...args.slice(1)], {
+    execFileSync(process.execPath, ['fleet.mjs', args[0], '--database-url', db.databaseUrl, '--pg-schema', db.pgSchema, ...args.slice(1)], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }),

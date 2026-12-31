@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -361,11 +362,11 @@ test('validateBusinessAcceptance rejects health-only checks and accepts full bus
   }
 });
 
-test('Apollo Hub HTTP API persists platform baselines, plans upgrades, records business acceptance & keeps audit chain valid', async () => {
+test('Apollo Hub HTTP API persists platform baselines, plans upgrades, records business acceptance & keeps audit chain valid', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-platform-baseline-'));
   const token = 'test-op-token-platform-baseline-12345678';
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken: token,
     reconcileIntervalMs: 600_000,

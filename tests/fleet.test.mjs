@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -9,7 +10,7 @@ import { join } from 'node:path';
 test('Apollo Fleet Registry tracks two isolated customer installations, verifies signatures, detects drift, and isolates pause gates', t => {
   const dir = mkdtempSync(join(tmpdir(), 'mdn-fleet-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
 
   const keyA = generateKeyPairSync('ed25519');
   const keyB = generateKeyPairSync('ed25519');
@@ -27,7 +28,7 @@ test('Apollo Fleet Registry tracks two isolated customer installations, verifies
   const digest120 = sha('mdn-crm-1.2.0');
 
   const fleet = (...args) => JSON.parse(
-    execFileSync(process.execPath, ['fleet.mjs', args[0], dbPath, ...args.slice(1)], {
+    execFileSync(process.execPath, ['fleet.mjs', args[0], '--database-url', db.databaseUrl, '--pg-schema', db.pgSchema, ...args.slice(1)], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }),

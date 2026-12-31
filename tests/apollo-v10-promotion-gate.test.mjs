@@ -1,18 +1,12 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import test from 'node:test';
-import { FleetRegistry } from '../fleet.mjs';
-import { PgFleetRegistry } from '../pg-fleet.mjs';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { describe, test } from 'node:test';
 import { ApolloReconciler } from '../reconciler.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { assertPromotionEvidence, validatePlatformBaseline } from '../platform-baseline.mjs';
-import { migrateSqliteToPostgres } from '../scripts/migrate-sqlite-to-pg.mjs';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
-const url = process.env.APOLLO_TEST_DATABASE_URL;
 const release = { solution: 'demo', solutionVersion: '1.0.0', archiveDigest: sha('artifact'), channel: 'dev' };
 const rule = { solution: release.solution, fromChannel: 'dev', toChannel: 'release', soakSeconds: 0 };
 const baseline = validatePlatformBaseline({
@@ -83,33 +77,16 @@ test('binds release, scope, coverage, readback, and p95 to operator policy', () 
   }
 });
 
-function sqlite(t, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'gate-'));
-  const sqlitePath = join(root, 'fleet.sqlite');
-  const registry = new FleetRegistry(sqlitePath, options);
-  t.after(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
-  return { registry, sqlitePath };
-}
-async function postgres(t, options = {}) {
-  const schema = 'gate_' + randomUUID().replaceAll('-', '');
-  const registry = new PgFleetRegistry(url, { schema, ...options });
-  await registry.initialize();
-  t.after(async () => {
-    try { await registry.pool.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await registry.close(); }
-  });
-  return registry;
-}
-
 async function prepare(registry) {
   await registry.registerRelease(release);
   await registry.setChannelRule({ ...rule, businessGate });
   await registry.registerPlatformBaseline(baseline);
 }
 
-for (const backend of ['sqlite', 'pg']) {
-  test(backend + ': healthy signed canary stays blocked until fresh complete evidence, recall still wins',
-    { skip: backend === 'pg' && !url }, async t => {
-      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+describe('PostgreSQL', () => {
+  test('healthy signed canary stays blocked until fresh complete evidence, recall still wins',
+    async t => {
+      const registry = await testRegistry(t);
       await prepare(registry);
       const saved = await registry.setChannelRule(rule);
       assert.deepEqual(saved.businessGate, businessGate);
@@ -192,9 +169,9 @@ for (const backend of ['sqlite', 'pg']) {
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
 
-  test(backend + ': incomplete formal observations revoke promotion until a newer complete readback',
-    { skip: backend === 'pg' && !url }, async t => {
-      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+  test('incomplete formal observations revoke promotion until a newer complete readback',
+    async t => {
+      const registry = await testRegistry(t);
       await prepare(registry);
       let clock = Date.now() - 60_000;
       const fresh = () => evidence(new Date(++clock).toISOString());
@@ -299,9 +276,9 @@ for (const backend of ['sqlite', 'pg']) {
     ['workflowsVerified', 'total', 'matchedActiveRelease'],
     ['realExecution', 'executedCount', 'passedCount'],
   ]) {
-    test(`${backend}: insufficient ${passed} revokes acceptance even without a valid ${total}`,
-      { skip: backend === 'pg' && !url }, async t => {
-        const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+    test(`insufficient ${passed} revokes acceptance even without a valid ${total}`,
+      async t => {
+        const registry = await testRegistry(t);
         await prepare(registry);
         let clock = Date.now() - 60_000;
         const fresh = () => evidence(new Date(++clock).toISOString());
@@ -327,9 +304,9 @@ for (const backend of ['sqlite', 'pg']) {
       });
   }
 
-  test(backend + ': the run list establishes a lower bound on passes even with a retry and missing count',
-    { skip: backend === 'pg' && !url }, async t => {
-      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+  test('the run list establishes a lower bound on passes even with a retry and missing count',
+    async t => {
+      const registry = await testRegistry(t);
       await prepare(registry);
       await registry.recordPlatformAcceptance(baselineId, evidence(new Date(Date.now() - 1000).toISOString()));
       const report = evidence();
@@ -339,9 +316,9 @@ for (const backend of ['sqlite', 'pg']) {
       assert.equal((await registry.getPlatformBaseline(baselineId)).latestAcceptanceId, null);
     });
 
-  test(backend + ': partial identities can only account for distinct compatible workflows',
-    { skip: backend === 'pg' && !url }, async t => {
-      const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+  test('partial identities can only account for distinct compatible workflows',
+    async t => {
+      const registry = await testRegistry(t);
       const cross = validatePlatformBaseline({
         ...baseline,
         solutions: [...baseline.solutions, { ...baseline.solutions[0], ontology: 'Other', solutionId: 'other' }],
@@ -384,9 +361,9 @@ for (const backend of ['sqlite', 'pg']) {
   for (const [field, malformed] of [
     ['generation', 'invalid'], ['publishedRelease', 'invalid'], ['publishedRevision', '2'],
   ]) {
-    test(`${backend}: an invalid ${field} cannot hide a known duplicate workflow`,
-      { skip: backend === 'pg' && !url }, async t => {
-        const registry = backend === 'pg' ? await postgres(t) : sqlite(t).registry;
+    test(`an invalid ${field} cannot hide a known duplicate workflow`,
+      async t => {
+        const registry = await testRegistry(t);
         await prepare(registry);
         let clock = Date.now() - 60_000;
         const fresh = () => evidence(new Date(++clock).toISOString());
@@ -417,11 +394,11 @@ for (const backend of ['sqlite', 'pg']) {
       });
   }
 
-  test(backend + ': invalid, zero, or negative verifiedAt on failure advances watermark to registry clock and blocks delayed green',
-    { skip: backend === 'pg' && !url }, async t => {
+  test('invalid, zero, or negative verifiedAt on failure advances watermark to registry clock and blocks delayed green',
+    async t => {
       let clockMs = Date.parse('2026-12-26T12:00:00.000Z');
       const nowFn = () => new Date(clockMs);
-      const registry = backend === 'pg' ? await postgres(t, { nowFn }) : sqlite(t, { nowFn }).registry;
+      const registry = await testRegistry(t, { nowFn });
       await prepare(registry);
       const keys = generateKeyPairSync('ed25519');
       const installation = { installationId: 'demo-clock-1', customer: 'demo', stage: 'dev' };
@@ -503,15 +480,16 @@ for (const backend of ['sqlite', 'pg']) {
       assert.equal((await registry.getRelease(release.archiveDigest)).channel, 'release');
       assert.equal((await registry.verifyAuditChain()).valid, true);
     });
-}
+});
 
-test('migration retains policy and current receipt', { skip: !url }, async t => {
-  const { registry, sqlitePath } = sqlite(t);
+test('a registry restart retains policy and current receipt', async t => {
+  const db = testDatabase(t);
+  const registry = await testRegistry(t, {}, db);
   await prepare(registry);
   const original = evidence();
   await registry.recordPlatformAcceptance(baselineId, original);
-  const pg = await postgres(t);
-  await migrateSqliteToPostgres({ sqlitePath, databaseUrl: url, schema: pg.schema });
+  await registry.close();
+  const pg = await testRegistry(t, {}, db);
   await assert.rejects(pg.recordPlatformAcceptance(baselineId, original), /verifiedAt must be newer/);
   assert.deepEqual((await pg.listChannelRules())[0].businessGate, businessGate);
   assert.equal((await pg.promoteReleaseChannel(release.archiveDigest, 'release')).channel, 'release');

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Run on the trusted release controller. Adapter paths and target names are operator-owned.
-// Supports optional Hub Fleet Registry gate enforcement (SQLite `fleet.database` or PostgreSQL `databaseUrl` / `APOLLO_DATABASE_URL`):
+// Supports optional Hub Fleet Registry gate enforcement (PostgreSQL `databaseUrl` / `APOLLO_DATABASE_URL`):
 // pause, recall, channel, and compatibility checks.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { basename, isAbsolute } from 'node:path';
 import { enrollTargets, ensureBindingTable, requireBinding } from './infrastructure/bindings.mjs';
 import { probeResource, validateTargets } from './infrastructure/providers.mjs';
-import { FleetRegistry } from './fleet.mjs';
+import { rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 
 const [command, configFile, ...args] = process.argv.slice(2);
@@ -18,6 +18,7 @@ if (!configFile) throw Error('Usage: deploy.mjs register|attest|plan|apply|verif
 process.umask(0o077);
 const configBytes = await readFile(configFile);
 const config = JSON.parse(configBytes);
+rejectLegacyFleetSettings({ 'fleet.database': config.fleet?.database });
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const configHash = hash(configBytes);
 const allStages = ['dev', 'staging', 'production'];
@@ -45,21 +46,12 @@ if (config.fleet !== undefined && config.fleet !== null) {
   if (typeof config.fleet !== 'object' || Array.isArray(config.fleet)) {
     throw Error('Invalid fleet controller configuration');
   }
-  const hasPg = typeof fleetDatabaseUrl === 'string' && pgUrlRegex.test(fleetDatabaseUrl);
-  const hasSqlite = typeof config.fleet.database === 'string' && isAbsolute(config.fleet.database);
-  if (!hasPg && !hasSqlite) {
-    throw Error('Invalid fleet controller configuration');
-  }
-} else if (config.databaseUrl !== undefined && config.databaseUrl !== null) {
-  if (typeof config.databaseUrl !== 'string' || !pgUrlRegex.test(config.databaseUrl)) {
-    throw Error('Invalid fleet databaseUrl configuration');
-  }
+  if (!fleetDatabaseUrl) throw Error('Fleet gate requires databaseUrl or APOLLO_DATABASE_URL');
 }
-
-const fleetConfigured = Boolean(
-  (config.fleet && (config.fleet.database || fleetDatabaseUrl)) ||
-  fleetDatabaseUrl,
-);
+if (fleetDatabaseUrl !== null && (typeof fleetDatabaseUrl !== 'string' || !pgUrlRegex.test(fleetDatabaseUrl))) {
+  throw Error('Invalid fleet databaseUrl configuration');
+}
+const fleetConfigured = Boolean(fleetDatabaseUrl);
 
 const readOnly = command === 'attest';
 const db = new DatabaseSync(config.database, { readOnly });
@@ -96,12 +88,14 @@ function fleetInstallationForStage(stage) {
   return config.fleet?.installations?.[stage] ?? config.installations?.[stage] ?? null;
 }
 async function openFleetRegistry() {
-  if (fleetDatabaseUrl) {
-    const pgReg = new PgFleetRegistry(fleetDatabaseUrl, { schema: fleetPgSchema });
-    await pgReg.initialize();
-    return pgReg;
+  const registry = new PgFleetRegistry(fleetDatabaseUrl, { schema: fleetPgSchema });
+  try {
+    await registry.initialize();
+    return registry;
+  } catch (error) {
+    await registry.close();
+    throw error;
   }
-  return new FleetRegistry(config.fleet.database);
 }
 async function checkFleetGate(stage, digest) {
   if (!fleetConfigured) return;

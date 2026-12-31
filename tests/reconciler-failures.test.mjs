@@ -1,38 +1,26 @@
+import { testDatabase } from './postgres.mjs';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import test from 'node:test';
+import { describe, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { queryPrometheusMetrics } from '../canary-slo.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 
-const url = process.env.APOLLO_TEST_DATABASE_URL;
 const old = { solution: 'example', solutionVersion: '1.0.0', archiveDigest: 'a'.repeat(64) };
 const next = { ...old, solutionVersion: '2.0.0', archiveDigest: 'b'.repeat(64) };
 const site = { installationId: 'canary', stage: 'dev', customer: 'test' };
 const clock = Date.parse('2026-12-01T00:00:00Z');
 
-async function startHub(t, backend) {
-  const dir = mkdtempSync(join(tmpdir(), 'apollo-ticks-'));
-  const pgSchema = 'ticks_' + randomUUID().replaceAll('-', '');
+async function startHub(t) {
   const operatorToken = 'test-only-operator-token';
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'), databaseUrl: backend === 'postgres' ? url : null, pgSchema,
+    ...testDatabase(t),
     operatorToken, hubId: 'test-hub', allowLoopbackWebhooks: true, nowFn: () => new Date(clock),
   });
   const { port } = await hub.start(0);
-  t.after(async () => {
-    try {
-      if (hub.registry.pool) await hub.registry.pool.query(`DROP SCHEMA "${pgSchema}" CASCADE`);
-    } finally {
-      await hub.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  t.after(() => hub.close());
   const logs = [];
   t.mock.method(console, 'error', line => logs.push(JSON.parse(line)));
   async function metrics() {
@@ -75,7 +63,9 @@ test('Prometheus null, blank and empty samples do not become successful zeroes',
 });
 
 test('scheduled failures log once, skips preserve the streak, and the next success resets it', async t => {
-  const { registry, reconciler, logs, metrics } = await startHub(t, 'sqlite');
+  // Install mock timers before capturing the reconciler log so Node can emit its warning.
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { registry, reconciler, logs, metrics } = await startHub(t);
   const acquire = registry.acquireReconcilerLease.bind(registry);
   let attempts = 0;
   registry.acquireReconcilerLease = (...args) => {
@@ -85,7 +75,6 @@ test('scheduled failures log once, skips preserve the streak, and the next succe
     if (attempts === 3) throw new Error('connection lost');
     return acquire(...args);
   };
-  t.mock.timers.enable({ apis: ['setInterval'] });
   reconciler.start(50);
   for (let i = 0; i < 3; i++) {
     t.mock.timers.tick(50);
@@ -118,11 +107,10 @@ test('scheduled failures log once, skips preserve the streak, and the next succe
   assert.equal((await metrics())['apollo_reconciler_ticks_total{outcome="skipped"}'], '2');
 });
 
-for (const backend of ['sqlite', 'postgres']) {
-  const options = { skip: backend === 'postgres' && !url };
+describe('PostgreSQL', () => {
   for (const failureMode of ['empty', 'http']) {
-    test(backend + ': preserve an observed breach alongside a query failure (' + failureMode + ')', options, async t => {
-      const { registry, reconciler, logs } = await startHub(t, backend);
+    test('preserve an observed breach alongside a query failure (' + failureMode + ')', async t => {
+      const { registry, reconciler, logs } = await startHub(t);
       const report = await seed(registry, false);
       const server = createServer((req, res) => {
         if (req.url.includes('errors')) {
@@ -158,8 +146,8 @@ for (const backend of ['sqlite', 'postgres']) {
     });
   }
 
-  test(backend + ': healthy Spoke samples alone cannot complete a wave with a missing PromQL result', options, async t => {
-    const { registry } = await startHub(t, backend);
+  test('healthy Spoke samples alone cannot complete a wave with a missing PromQL result', async t => {
+    const { registry } = await startHub(t);
     const report = await seed(registry, false);
     const wave = await registry.createWave({
       ...next, soakSeconds: 0, sloPolicy: {
@@ -176,8 +164,8 @@ for (const backend of ['sqlite', 'postgres']) {
     assert.equal((await registry.tickWave(wave.id, { now })).state, 'halted');
   });
 
-  test(backend + ': planning failures leave the first installation unchanged and upgrade the second', options, async t => {
-    const { registry, reconciler, logs, metrics } = await startHub(t, backend);
+  test('planning failures leave the first installation unchanged and upgrade the second', async t => {
+    const { registry, reconciler, logs, metrics } = await startHub(t);
     await seed(registry, true);
     await registry.registerInstallation({
       ...site, installationId: 'second', desiredSolution: old.solution, desiredSolutionVersion: old.solutionVersion,
@@ -218,8 +206,8 @@ for (const backend of ['sqlite', 'postgres']) {
     await assert.rejects(reconciler.reconcileTick(), /approval write failed/);
   });
 
-  test(backend + ': planning failures identify each failed entity and count once per tick', options, async t => {
-    const { registry, reconciler, logs, metrics } = await startHub(t, backend);
+  test('planning failures identify each failed entity and count once per tick', async t => {
+    const { registry, reconciler, logs, metrics } = await startHub(t);
     await seed(registry, false);
     for (const entityId of ['a', 'b', 'c']) {
       await registry.upsertEntity(site.installationId, {
@@ -243,8 +231,8 @@ for (const backend of ['sqlite', 'postgres']) {
     await assert.rejects(reconciler.reconcileTick(), /entity write failed/);
   });
 
-  test(backend + ': planning retries a conflict but reports storage and solver errors', options, async t => {
-    const { registry, reconciler, logs, metrics } = await startHub(t, backend);
+  test('planning retries a conflict but reports storage and solver errors', async t => {
+    const { registry, reconciler, logs, metrics } = await startHub(t);
     const report = await seed(registry, true);
     await report(old);
     const broken = { ...old, solutionVersion: '3.0.0', archiveDigest: 'c'.repeat(64), dependencies: { absent: '^1.0.0' } };
@@ -290,8 +278,8 @@ for (const backend of ['sqlite', 'postgres']) {
     assert.equal(logs.length, 2);
   });
 
-  test(backend + ': missing Prometheus data holds pending and healthy waves until every query recovers', options, async t => {
-    const { registry, reconciler, logs, metrics } = await startHub(t, backend);
+  test('missing Prometheus data holds pending and healthy waves until every query recovers', async t => {
+    const { registry, reconciler, logs, metrics } = await startHub(t);
     const report = await seed(registry, false);
     let mode = 'down';
     const server = createServer((req, res) => {
@@ -336,4 +324,4 @@ for (const backend of ['sqlite', 'postgres']) {
     await reconciler.reconcileTick();
     assert.equal((await registry.getWave(wave.id)).state, 'completed');
   });
-}
+});

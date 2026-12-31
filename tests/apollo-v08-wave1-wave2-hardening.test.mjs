@@ -1,3 +1,4 @@
+import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -18,7 +19,6 @@ import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-import { FleetRegistry } from '../fleet.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { evaluateCompatibility } from '../fleet-store.mjs';
 import { classifyHubError, createApolloHubServer } from '../hub.mjs';
@@ -151,7 +151,7 @@ test('P0-1: createChangeRequest clamps minApprovals & forces preventSelfApproval
   const pub = makeEd25519();
   const adminToken = 'p01-admin-token-0123456789abcdef';
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir: join(dir, 'artifacts'),
     operatorToken: adminToken,
     publisherPublicKeys: pub.pub,
@@ -198,15 +198,14 @@ test('P0-1: createChangeRequest clamps minApprovals & forces preventSelfApproval
   assert.equal(okReg.body.channel, 'dev');
 
   // Unsigned registry: re-registering existing digest with higher channel MUST NOT advance channel!
-  const unsignedReg = new FleetRegistry(join(dir, 'unsigned.sqlite'));
-  t.after(() => unsignedReg.close());
-  unsignedReg.registerRelease({
+  const unsignedReg = await testRegistry(t);
+  await unsignedReg.registerRelease({
     archiveDigest: d1,
     solution: 'eigos',
     solutionVersion: '1.0.0',
     channel: 'dev',
   });
-  assert.throws(
+  await assert.rejects(
     () => unsignedReg.registerRelease({
       archiveDigest: d1,
       solution: 'eigos',
@@ -215,12 +214,12 @@ test('P0-1: createChangeRequest clamps minApprovals & forces preventSelfApproval
     }),
     /Cannot advance release channel/i,
   );
-  assert.equal(unsignedReg.getRelease(d1).channel, 'dev');
+  assert.equal((await unsignedReg.getRelease(d1)).channel, 'dev');
   // Promote exclusively through promoteReleaseChannel
-  unsignedReg.promoteReleaseChannel(d1, 'release', { reason: 'qa_soak_complete' });
-  assert.equal(unsignedReg.getRelease(d1).channel, 'release');
+  await unsignedReg.promoteReleaseChannel(d1, 'release', { reason: 'qa_soak_complete' });
+  assert.equal((await unsignedReg.getRelease(d1)).channel, 'release');
   // Idempotent re-registration of dev metadata MUST NOT downgrade release back to dev
-  const idempotent = unsignedReg.registerRelease({
+  const idempotent = await unsignedReg.registerRelease({
     archiveDigest: d1,
     solution: 'eigos',
     solutionVersion: '1.0.0',
@@ -282,22 +281,22 @@ test('P0-1: createChangeRequest clamps minApprovals & forces preventSelfApproval
 // =============================================================================
 // P0-3: Foundry Compatibility Gate Self-Check & Fail-Open
 // =============================================================================
-test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVersion and fails closed when installation lacks Foundry version', () => {
+test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVersion and fails closed when installation lacks Foundry version', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p03-')));
-  const reg = new FleetRegistry(join(dir, 'fleet.sqlite'));
+  const reg = await testRegistry(t);
   try {
     const dSol = sha('p03-eigos-2.0.0');
     const dEng1 = sha('p03-foundry-1.0.0');
     const dEng2 = sha('p03-foundry-2.0.0');
 
-    reg.registerRelease({
+    await reg.registerRelease({
       archiveDigest: dEng1,
       solution: 'mdn-foundry',
       solutionVersion: '1.0.0',
       kind: 'engine',
       channel: 'release',
     });
-    reg.registerRelease({
+    await reg.registerRelease({
       archiveDigest: dEng2,
       solution: 'mdn-foundry',
       solutionVersion: '2.0.0',
@@ -305,7 +304,7 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
       channel: 'release',
     });
     // Release claims foundryVersion: 2.0.0 AND requires compatibility.foundry >=2.0.0
-    reg.registerRelease({
+    await reg.registerRelease({
       archiveDigest: dSol,
       solution: 'eigos',
       solutionVersion: '2.0.0',
@@ -316,7 +315,7 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
     });
 
     // 1. Installation with NO known Foundry version -> MUST FAIL CLOSED!
-    reg.registerInstallation({
+    await reg.registerInstallation({
       installationId: 'inst-no-foundry',
       customer: 'acme',
       stage: 'production',
@@ -325,15 +324,15 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
       desiredSolutionVersion: '2.0.0',
       desiredArchiveDigest: dSol,
     });
-    assert.throws(
+    await assert.rejects(
       () => reg.checkGate('inst-no-foundry', { archiveDigest: dSol }),
       /lacks installed mdn-foundry version required by compatibility\.foundry/i,
     );
-    const noFoundryCompat = evaluateCompatibility(reg.statusOne('inst-no-foundry'), reg.getRelease(dSol));
+    const noFoundryCompat = evaluateCompatibility(await reg.statusOne('inst-no-foundry'), await reg.getRelease(dSol));
     assert.match(noFoundryCompat, /lacks installed mdn-foundry version/i);
 
     // 2. Installation running old Foundry 1.0.0 -> MUST FAIL even though releaseMeta.foundryVersion === 2.0.0!
-    reg.registerInstallation({
+    await reg.registerInstallation({
       installationId: 'inst-old-foundry',
       customer: 'acme',
       stage: 'production',
@@ -343,20 +342,20 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
       desiredArchiveDigest: dSol,
       components: { 'mdn-foundry': { version: '1.0.0', archiveDigest: dEng1, kind: 'engine' } },
     });
-    assert.throws(
+    await assert.rejects(
       () => reg.checkGate('inst-old-foundry', { archiveDigest: dSol }),
       /Installed foundryVersion 1\.0\.0 does not satisfy compatibility\.foundry >=2\.0\.0 <3\.0\.0/i,
     );
 
     // 3. checkPlanGate MUST fail closed if plan does not upgrade Foundry and installation lacks compatible Foundry
-    assert.throws(
+    await assert.rejects(
       () => reg.checkPlanGate('inst-old-foundry', {
         planDigest: sha('plan-bad'),
         steps: [{ order: 1, product: 'eigos', kind: 'solution', toVersion: '2.0.0', archiveDigest: dSol }],
       }),
       /foundryVersion 1\.0\.0 does not satisfy compatibility\.foundry/i,
     );
-    assert.throws(
+    await assert.rejects(
       () => reg.checkPlanGate('inst-no-foundry', {
         planDigest: sha('plan-missing'),
         steps: [{ order: 1, product: 'eigos', kind: 'solution', toVersion: '2.0.0', archiveDigest: dSol }],
@@ -365,7 +364,7 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
     );
 
     // 4. checkPlanGate SUCCEEDS when an earlier plan step upgrades mdn-foundry to 2.0.0!
-    const okPlan = reg.checkPlanGate('inst-old-foundry', {
+    const okPlan = await reg.checkPlanGate('inst-old-foundry', {
       planDigest: sha('plan-good'),
       steps: [
         { order: 1, product: 'mdn-foundry', kind: 'engine', toVersion: '2.0.0', archiveDigest: dEng2 },
@@ -374,7 +373,7 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
     });
     assert.equal(okPlan.allowed, true);
   } finally {
-    reg.close();
+    await reg.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -406,7 +405,7 @@ test('P0-2a: Active recall & revoked key propagate BEFORE in_sync noop -> rollba
 
   const adminToken = 'p02-admin-token-0123456789abcdef';
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     requireSignature: true,
@@ -567,7 +566,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     assert.equal(res.action, 'recalled', `${id} must handle recalled quarantine directive explicitly`);
     assert.equal(res.quarantined, true);
     assert.equal(res.directive.quarantine, true);
-    const hubSt = hub.registry.statusOne(id);
+    const hubSt = await hub.registry.statusOne(id);
     assert.equal(hubSt.paused, true);
     assert.match(hubSt.blockedReason, /^recalled_quarantined:/);
     assert.equal(hubSt.healthStatus, 'unhealthy');
@@ -596,7 +595,7 @@ test('P0-2b: Corrupted cached rollback archive refused, reversible:false refused
 
   const adminToken = 'p02b-admin-token-0123456789abcdef';
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: pub.pub,
@@ -746,7 +745,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     }));
     const lines = readFileSync(join(stateDir, `${id}.log`), 'utf8').trim().split('\n');
     assert.equal(lines.length, 1, `${id}: irreversible step MUST NOT run rollback adapter`);
-    const st = hub.registry.statusOne(id);
+    const st = await hub.registry.statusOne(id);
     assert.equal(st.healthStatus, 'unhealthy');
     assert.match(st.blockedReason, /irreversible_migration_blocked.*manual\/forward remediation/i);
   }
@@ -837,7 +836,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     assert.equal(readLocalState({ receiptFile, solution: 'eigos' }).failedTargetDigest, d2Rev);
 
     // Hub auto-paused & recorded failedTargetDigest even though autoPauseOnUnhealthy was false!
-    const st1 = hub.registry.statusOne(id);
+    const st1 = await hub.registry.statusOne(id);
     assert.equal(st1.paused, true);
     assert.equal(st1.failedTargetDigest, d2Rev);
 
@@ -866,7 +865,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
 // =============================================================================
 // P1-1 / P1-2: WAL Mode, Audit Decoupling, Retention Pruning, Soak > 12.5m, Quiet Daemon
 // =============================================================================
-test('P1-1 / P1-2: SQLite WAL, steady-state heartbeat audit decoupling, report retention pruning, >12.5m soak tracking, and quiet daemon noop stdout', async t => {
+test('P1-1 / P1-2: steady-state heartbeat audit decoupling, report retention pruning, >12.5m soak tracking, and quiet daemon noop stdout', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p11-')));
   let hub;
   t.after(async () => {
@@ -876,24 +875,18 @@ test('P1-1 / P1-2: SQLite WAL, steady-state heartbeat audit decoupling, report r
 
   let fakeNowMs = Date.parse('2026-12-08T00:00:00.000Z');
   const nowFn = () => new Date(fakeNowMs);
-  const dbPath = join(dir, 'fleet.sqlite');
   const d1 = sha('soak-v1');
 
-  const reg = new FleetRegistry(dbPath, {
+  const reg = await testRegistry(t, {
     nowFn,
     heartbeatAuditCheckpointMs: 3_600_000, // 1h checkpoint
     maxReportsPerInstallation: 10,
   });
-  t.after(() => reg.close());
 
-  // 1. Verify WAL journal mode is enabled
-  const jMode = reg.db.prepare('PRAGMA journal_mode').get().journal_mode;
-  assert.equal(String(jMode).toLowerCase(), 'wal');
-
-  reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'dev' });
-  reg.setChannelRule({ solution: 'eigos', fromChannel: 'dev', toChannel: 'rc', minHealthyInstallations: 1, soakSeconds: 1800 });
+  await reg.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'dev' });
+  await reg.setChannelRule({ solution: 'eigos', fromChannel: 'dev', toChannel: 'rc', minHealthyInstallations: 1, soakSeconds: 1800 });
   const sk = makeEd25519();
-  reg.registerInstallation({
+  await reg.registerInstallation({
     installationId: 'soak-dev-1',
     customer: 'acme',
     stage: 'dev',
@@ -921,20 +914,20 @@ test('P1-1 / P1-2: SQLite WAL, steady-state heartbeat audit decoupling, report r
       lastVerifiedAt: new Date(fakeNowMs).toISOString(),
       privateKeyPem: sk.priv,
     });
-    const out = reg.ingestReport(rep, { requireSignature: true, nowMs: fakeNowMs });
+    const out = await reg.ingestReport(rep, { requireSignature: true, nowMs: fakeNowMs });
     if (out.auditRecorded) auditedCount += 1;
   }
 
   // Only the VERY FIRST report (transition to in_sync) should have appended a fleet_events row!
   assert.equal(auditedCount, 1, `Expected 1 audited report across 80 steady-state heartbeats, got ${auditedCount}`);
-  assert.equal(reg.verifyAuditChain().valid, true);
+  assert.equal((await reg.verifyAuditChain()).valid, true);
 
   // Retention pruning kept fleet_reports capped at 10 rows!
-  const reportRows = reg.db.prepare("SELECT COUNT(*) AS c FROM fleet_reports WHERE installation_id='soak-dev-1'").get().c;
+  const reportRows = (await reg.pool.query(`SELECT COUNT(*)::int AS c FROM ${reg._t('fleet_reports')} WHERE installation_id='soak-dev-1'`)).rows[0].c;
   assert.equal(reportRows, 10, 'fleet_reports must be pruned to configured maxReportsPerInstallation');
 
   // Even with only 10 rows retained (and > 50 total heartbeats), continuous_healthy_since_ms is STILL t0!
-  assert.equal(reg.getContinuousHealthySinceMs('soak-dev-1', d1), t0);
+  assert.equal(await reg.getContinuousHealthySinceMs('soak-dev-1', d1), t0);
 
   // Advance to +35 min (2100s >= 1800s soak rule) -> reconciler auto-promotes dev -> rc!
   fakeNowMs = t0 + 35 * 60_000;
@@ -950,7 +943,7 @@ test('P1-1 / P1-2: SQLite WAL, steady-state heartbeat audit decoupling, report r
     lastVerifiedAt: new Date(fakeNowMs).toISOString(),
     privateKeyPem: sk.priv,
   });
-  reg.ingestReport(rep35, { requireSignature: true, nowMs: fakeNowMs });
+  await reg.ingestReport(rep35, { requireSignature: true, nowMs: fakeNowMs });
   const reconciler = new ApolloReconciler({ registry: reg, hubId: 'hub-soak', nowFn });
   const tick = await reconciler.reconcileTick({ now: nowFn() });
   assert.equal(tick.autoPromotedReleases.length, 1);
@@ -971,9 +964,9 @@ test('P1-1 / P1-2: SQLite WAL, steady-state heartbeat audit decoupling, report r
     lastVerifiedAt: null,
     privateKeyPem: sk.priv,
   });
-  const badOut = reg.ingestReport(badRep, { requireSignature: true, nowMs: fakeNowMs });
+  const badOut = await reg.ingestReport(badRep, { requireSignature: true, nowMs: fakeNowMs });
   assert.equal(badOut.auditRecorded, true);
-  assert.equal(reg.getContinuousHealthySinceMs('soak-dev-1', d1), null);
+  assert.equal(await reg.getContinuousHealthySinceMs('soak-dev-1', d1), null);
 
   // Quiet daemon stdout check in Node spoke.mjs (non-verbose suppresses full JSON & repeated noop ticks)
   const logged = [];
@@ -1020,9 +1013,9 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
 
   // 1. Clock skew rejection (±5 min) + /livez + /readyz + DB error classification
   const adminToken = 'p13-admin-token-0123456789abcdef';
-  const dbPath = join(dir, 'fleet.sqlite');
+  const db = testDatabase(t);
   hub = createApolloHubServer({
-    dbPath,
+    ...db,
     artifactDir: join(dir, 'artifacts'),
     operatorToken: adminToken,
   });
@@ -1034,8 +1027,8 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
 
   const sk = makeEd25519();
   const d1 = sha('p13-rel-1');
-  hub.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
-  hub.registry.registerInstallation({
+  await hub.registry.registerRelease({ archiveDigest: d1, solution: 'eigos', solutionVersion: '1.0.0', channel: 'release' });
+  await hub.registry.registerInstallation({
     installationId: 'skew-1',
     customer: 'acme',
     stage: 'production',
@@ -1088,9 +1081,6 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
   const c503 = classifyHubError(pgConnErr);
   assert.equal(c503.statusCode, 503);
   assert.ok(!c503.message.includes('FATAL'));
-
-  const sqliteBusy = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
-  assert.equal(classifyHubError(sqliteBusy).statusCode, 503);
 
   const pgSyntax = Object.assign(new Error('relation "apollo.secret_table" does not exist'), { code: '42P01' });
   const c500 = classifyHubError(pgSyntax);
@@ -1258,17 +1248,15 @@ setTimeout(() => {
   }
 
   // 5. /readyz returns 503 when DB is closed/unavailable while /livez stays 200!
-  hub.registry.close();
+  await hub.registry.close();
   assert.equal((await fetch(`${hubUrl}/livez`)).status, 200);
   const readyAfterClose = await fetch(`${hubUrl}/readyz`);
   assert.equal(readyAfterClose.status, 503);
   const readyBody = await readyAfterClose.json();
   assert.equal(readyBody.ok, false);
-  // Re-open or null out so t.after hub.close() doesn't fail on already-closed DB
-  hub.registry.close = () => {};
 });
 
-test('P0-4 & P1-5 static contracts: Dockerfile.spoke pins Node & kubectl/helm SHA-256, deployment.yaml uses /readyz & /livez, migrate-sqlite-to-pg includes oci_image, and PgFleetRegistry parity', async () => {
+test('P0-4 & P1-5 static contracts: Dockerfile.spoke pins Node & kubectl/helm SHA-256, deployment.yaml uses /readyz & /livez, and PgFleetRegistry parity', async () => {
   const dockerfile = readFileSync(join(repoRoot, 'deploy/Dockerfile.spoke'), 'utf8');
   assert.match(dockerfile, /node:22\.22\.3-bookworm-slim/);
   assert.match(dockerfile, /KUBECTL_SHA256_AMD64=/);
@@ -1282,11 +1270,6 @@ test('P0-4 & P1-5 static contracts: Dockerfile.spoke pins Node & kubectl/helm SH
   const deployYaml = readFileSync(join(repoRoot, 'deploy/chart/apollo-hub/templates/deployment.yaml'), 'utf8');
   assert.match(deployYaml, /readinessProbe:\s+httpGet:\s+path: \/readyz/m);
   assert.match(deployYaml, /livenessProbe:\s+httpGet:\s+path: \/livez/m);
-
-  const migrateScript = readFileSync(join(repoRoot, 'scripts/migrate-sqlite-to-pg.mjs'), 'utf8');
-  assert.match(migrateScript, /'oci_image'/);
-  assert.match(migrateScript, /'continuous_healthy_digest'/);
-  assert.match(migrateScript, /'continuous_healthy_since_ms'/);
 
   // Verify PgFleetRegistry parity for P0-1, P1-1 (advisory lock skipped on steady-state in_sync), P1-2 (soak > 50 reports), and P1-3 (clock skew) via mock pool
   let advisoryLocks = 0;

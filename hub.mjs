@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.10.0).
-// Supports PostgreSQL 17 HA backend (--database-url / APOLLO_DATABASE_URL) or zero-dep SQLite (--db / APOLLO_HUB_DB).
+// MDN Apollo Hub HTTP Control Plane Service & Fleet Console Host (v0.11.0).
+// Supports PostgreSQL 17 HA backend (--database-url / APOLLO_DATABASE_URL).
 // - /api/v1/* & /metrics : Multi-principal RBAC (viewer/operator/approver/admin) via Bearer token (SHA-256 + timing-safe).
 // - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures (fail-closed, dual-key rotation supported).
 // - / & /console/* : Strict-CSP Fleet Console Web UI.
@@ -18,8 +18,7 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
-import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp } from './fleet-store.mjs';
-import { FleetRegistry } from './fleet.mjs';
+import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
@@ -36,9 +35,9 @@ import { findPreparedConfirmationId, findPreparedRequestId, preparedUnlockFence,
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HUB_VERSION = (() => {
   try {
-    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.10.0';
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || '0.11.0';
   } catch {
-    return '0.10.0';
+    return '0.11.0';
   }
 })();
 const sha256Regex = /^[a-f0-9]{64}$/;
@@ -187,8 +186,6 @@ const TRANSIENT_STORAGE_ERROR_CODES = new Set([
   'ENOTFOUND',
   'EHOSTUNREACH',
   'ENETUNREACH',
-  'SQLITE_BUSY',
-  'SQLITE_LOCKED',
 ]);
 const INTERNAL_OS_ERROR_CODES = new Set([
   'EACCES',
@@ -238,19 +235,11 @@ export function classifyHubError(error) {
   );
   const isPgError = isPgSqlState || Boolean(error?.severity && error?.routine);
 
-  // Node SQLite errors
-  const isSqliteError = errCode === 'ERR_SQLITE_ERROR' ||
-    error?.errcode !== undefined ||
-    /\bSQLITE_[A-Z_]+\b|database is locked|database is not open|disk I\/O error/i.test(msg);
-  const isSqliteBusy = /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database is not open/i.test(msg) ||
-    error?.errcode === 5 ||
-    error?.errcode === 6;
-
   // Connection / pool unavailable errors
   const isConnUnavailable = Boolean(errCode && TRANSIENT_STORAGE_ERROR_CODES.has(errCode)) ||
     /connection terminated|timeout exceeded when trying to connect|cannot use a pool after calling end|client has encountered a connection error|sorry, too many clients/i.test(msg);
 
-  if (isPgUnavailable || isSqliteBusy || isConnUnavailable) {
+  if (isPgUnavailable || isConnUnavailable) {
     return {
       statusCode: 503,
       message: 'Storage backend temporarily unavailable',
@@ -260,7 +249,6 @@ export function classifyHubError(error) {
 
   if (
     isPgError ||
-    isSqliteError ||
     (errCode && INTERNAL_OS_ERROR_CODES.has(errCode)) ||
     error instanceof TypeError ||
     error instanceof ReferenceError ||
@@ -289,7 +277,7 @@ export function classifyHubError(error) {
 }
 
 export function createApolloHubServer({
-  dbPath = null,
+  dbPath,
   databaseUrl = null,
   pgSchema = 'apollo',
   artifactDir = null,
@@ -318,12 +306,11 @@ export function createApolloHubServer({
   spokeSecretKek = process.env.APOLLO_SPOKE_SECRET_KEK ?? null,
   nowFn = () => new Date(),
 }) {
+  rejectLegacyFleetSettings({ dbPath });
+  if (!databaseUrl) throw new Error('Apollo Hub requires a PostgreSQL databaseUrl (--database-url or APOLLO_DATABASE_URL)');
   const authenticator = new ApolloAuthenticator({ operatorToken, principals });
   if (artifactDir && !isAbsolute(artifactDir)) {
     throw new Error('artifactDir must be an absolute path');
-  }
-  if (!databaseUrl && !dbPath) {
-    throw new Error('createApolloHubServer requires either databaseUrl (PostgreSQL) or dbPath (SQLite)');
   }
   const normalizedRedirectBaseUrl = normalizeArtifactRedirectBaseUrl(artifactRedirectBaseUrl);
   const effectiveMaxArtifactBytes = Math.max(1024, Number(maxArtifactBytes) || DEFAULT_MAX_ARTIFACT_BYTES);
@@ -567,7 +554,7 @@ export function createApolloHubServer({
     pendingWebhooks.add(p);
   };
 
-  const storageBackend = databaseUrl ? 'postgresql' : 'sqlite';
+  const storageBackend = 'postgresql';
   const registryOpts = {
     publisherPublicKeys,
     requireSignature,
@@ -581,9 +568,7 @@ export function createApolloHubServer({
     ...(maxReportsPerInstallation !== undefined ? { maxReportsPerInstallation } : {}),
     ...(reportRetentionMs !== undefined ? { reportRetentionMs } : {}),
   };
-  const registry = databaseUrl
-    ? new PgFleetRegistry(databaseUrl, { schema: pgSchema, ...registryOpts })
-    : new FleetRegistry(dbPath, registryOpts);
+  const registry = new PgFleetRegistry(databaseUrl, { schema: pgSchema, ...registryOpts });
 
   const reconciler = new ApolloReconciler({
     registry,
@@ -2412,9 +2397,7 @@ export function createApolloHubServer({
       await Promise.all([...pendingWebhooks]);
     },
     async start(port = 8090, host = '127.0.0.1') {
-      if (typeof registry.initialize === 'function') {
-        await registry.initialize();
-      }
+      await registry.initialize();
       return new Promise((resolvePromise, rejectPromise) => {
         server.once('error', rejectPromise);
         server.listen(port, host, () => {
@@ -2454,7 +2437,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const flags = parseFlags(process.argv.slice(2));
   const databaseUrl = flags['database-url'] ?? process.env.APOLLO_DATABASE_URL ?? null;
   const pgSchema = flags['pg-schema'] ?? process.env.APOLLO_PG_SCHEMA ?? 'apollo';
-  const dbPath = flags.db ?? process.env.APOLLO_HUB_DB ?? null;
+  rejectLegacyFleetSettings({ '--db': flags.db });
   const artifactDir = flags.artifacts ?? process.env.APOLLO_ARTIFACT_DIR ?? null;
   const artifactRedirectBaseUrl = flags['artifact-redirect-base-url'] ?? process.env.APOLLO_ARTIFACT_REDIRECT_BASE_URL ?? null;
   const operatorToken = process.env.APOLLO_OPERATOR_TOKEN ?? null;
@@ -2474,11 +2457,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const licensePublicKeyFile = flags['license-public-key'] ?? process.env.APOLLO_LICENSE_PUBLIC_KEY_FILE ?? null;
   const vaultKek = flags['vault-kek'] ?? process.env.APOLLO_VAULT_KEK ?? null;
   const spokeSecretKek = flags['spoke-secret-kek'] ?? process.env.APOLLO_SPOKE_SECRET_KEK ?? null;
-  if (!databaseUrl && !dbPath) {
-    throw new Error('Apollo Hub requires --database-url / APOLLO_DATABASE_URL (PostgreSQL) or --db / APOLLO_HUB_DB (SQLite)');
-  }
   const hub = createApolloHubServer({
-    dbPath,
     databaseUrl,
     pgSchema,
     artifactDir,
@@ -2502,8 +2481,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     storageBackend: hub.storageBackend,
     hubId: hub.reconciler.hubId,
     listening,
-    pgSchema: databaseUrl ? pgSchema : null,
-    dbPath: databaseUrl ? null : dbPath,
+    pgSchema,
     artifactDir,
     artifactRedirectBaseUrl,
     reconcileIntervalMs,

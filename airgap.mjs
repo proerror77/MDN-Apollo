@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Air-Gapped / Disconnected Bundle Sync (`mdn-apollo-airgap-v1`).
 // Exports a signed, tamper-evident offline rollout bundle (single-step or multi-step dependency plan,
-// plaintext or sealed `mdn-sealed-bundle-v1`) from Apollo Hub (SQLite or PostgreSQL 17, enforcing
+// plaintext or sealed `mdn-sealed-bundle-v1`) from Apollo Hub (PostgreSQL 17, enforcing
 // Fleet gates) and applies it on a zero-network target host, enforcing `expectedPreviousDigest`,
 // publisher keyrings & revocations, sealed-bundle unsealing, configured health probes, and producing
 // a signed `mdn-fleet-report-v1` receipt for sneakernet import back into Hub.
@@ -26,7 +26,7 @@ import {
   inspectReleaseArchiveProvenance,
   validateEvolveProvenance,
 } from './evolve-provenance.mjs';
-import { FleetRegistry } from './fleet.mjs';
+import { rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 import {
@@ -173,7 +173,7 @@ function findArchiveForStep(digest, { archivePaths = null, artifactsDir = null }
 }
 
 export async function exportAirgapBundle({
-  fleetDbPath = null,
+  fleetDbPath,
   databaseUrl = null,
   pgSchema = 'apollo',
   registry: injectedRegistry = null,
@@ -193,23 +193,15 @@ export async function exportAirgapBundle({
   keyId = 'publisher-default',
   now = new Date(),
 }) {
+  rejectLegacyFleetSettings({ fleetDbPath });
   if (!isAbsolute(outputDir)) throw new Error('outputDir must be an absolute path');
-  if (!injectedRegistry && !databaseUrl && !fleetDbPath) {
-    throw new Error('exportAirgapBundle requires fleetDbPath (SQLite), databaseUrl (PostgreSQL), or a registry instance');
+  if (!injectedRegistry && !databaseUrl) {
+    throw new Error('exportAirgapBundle requires a PostgreSQL databaseUrl or a registry instance');
   }
-
-  let registry = injectedRegistry;
+  const registry = injectedRegistry ?? new PgFleetRegistry(databaseUrl, { schema: pgSchema });
   const ownsRegistry = !injectedRegistry;
-  if (!registry) {
-    if (databaseUrl) {
-      registry = new PgFleetRegistry(databaseUrl, { schema: pgSchema });
-      await registry.initialize();
-    } else {
-      registry = new FleetRegistry(fleetDbPath);
-    }
-  }
-
   try {
+    if (ownsRegistry) await registry.initialize();
     const entry = await registry.statusOne(installationId);
     const isPlanMode = Boolean(includePlan || (Array.isArray(explicitSteps) && explicitSteps.length > 0));
 
@@ -863,11 +855,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   process.umask(0o077);
   const [command, ...rest] = process.argv.slice(2);
   const flags = parseFlags(rest);
+  rejectLegacyFleetSettings({ '--fleet-db': flags['fleet-db'] });
   if (command === 'export' || command === 'export-plan') {
     const includePlan = command === 'export-plan' || Boolean(flags.plan);
     const archivePaths = flags['archive-map'] ? JSON.parse(readFileSync(flags['archive-map'], 'utf8')) : null;
     const out = await exportAirgapBundle({
-      fleetDbPath: flags['fleet-db'] ?? process.env.APOLLO_HUB_DB ?? null,
       databaseUrl: flags['database-url'] ?? process.env.APOLLO_DATABASE_URL ?? null,
       pgSchema: flags['pg-schema'] ?? process.env.APOLLO_PG_SCHEMA ?? 'apollo',
       installationId: flags['installation-id'],

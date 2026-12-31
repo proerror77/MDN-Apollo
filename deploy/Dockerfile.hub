@@ -12,9 +12,8 @@ COPY bin ./bin
 COPY infrastructure ./infrastructure
 RUN node --check infrastructure/resident.mjs
 COPY ui ./ui
-COPY scripts/migrate-sqlite-to-pg.mjs ./scripts/migrate-sqlite-to-pg.mjs
 
-RUN mkdir -p /var/lib/mdn-apollo/artifacts /var/lib/mdn-apollo/data \
+RUN mkdir -p /var/lib/mdn-apollo/artifacts \
   && chown -R node:node /opt/mdn-apollo /var/lib/mdn-apollo
 
 USER node

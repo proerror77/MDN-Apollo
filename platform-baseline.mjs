@@ -524,7 +524,7 @@ export function planPlatformHotUpgrade({ currentBaseline = null, targetBaseline,
     [
       'pg_dump_company_and_personal',
       'pg_dump_agents',
-      'sqlite_backup_apollo_fleet',
+      'pg_dump_apollo_fleet',
       'verify_zero_blocking_runs',
       'preserve_pending_approvals_and_audit_canceled_runs',
     ],
@@ -536,8 +536,8 @@ export function planPlatformHotUpgrade({ currentBaseline = null, targetBaseline,
       'P1_APOLLO_CONTROL_PLANE',
       `Upgrade Apollo Hub & Spoke to ${target.apollo.version}${target.apollo.commitSha ? '+' + target.apollo.commitSha.slice(0, 7) : ''}`,
       'apollo',
-      ['shadow_verify_apollo_against_sqlite_backup', 'atomic_switch_hub_and_spoke_launchd', 'verify_hub_health_and_audit_chain'],
-      'Keep prior release directory on disk and atomically restore LaunchAgent plist + SQLite backup',
+      ['shadow_verify_apollo_against_pg_restore', 'atomic_switch_hub_and_spoke_launchd', 'verify_hub_health_and_audit_chain'],
+      'Keep prior release directory on disk and atomically restore LaunchAgent plist and the PostgreSQL fleet backup',
     );
   }
 

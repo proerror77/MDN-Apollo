@@ -1,23 +1,23 @@
 # MDN Apollo
 
-**MDN Apollo** (`v0.10.0`) is the standalone autonomous continuous delivery control plane, Hub/Spoke pull engine, multi-product dependency constraint solver, hardened release governance engine, autonomous wave orchestrator, air-gapped sync toolkit, commercial IP protection & licensing layer, and strict-CSP Fleet Console UI for the **MDN Platform** ([MDN Foundry](https://github.com/proerror77/MDN-Foundry) + **MDN Apollo** + [MDN Agents](https://github.com/proerror77/MDN-Agents)) and downstream domain Solutions (such as [EIGOS](https://github.com/proerror77/eigos)).
+**MDN Apollo** (`v0.11.0`) is the standalone autonomous continuous delivery control plane, Hub/Spoke pull engine, multi-product dependency constraint solver, hardened release governance engine, autonomous wave orchestrator, air-gapped sync toolkit, commercial IP protection & licensing layer, and strict-CSP Fleet Console UI for the **MDN Platform** ([MDN Foundry](https://github.com/proerror77/MDN-Foundry) + **MDN Apollo** + [MDN Agents](https://github.com/proerror77/MDN-Agents)) and downstream domain Solutions (such as [EIGOS](https://github.com/proerror77/eigos)).
 
 ## MDN Platform Architecture (3-Repo Core + Solutions)
 
 MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, and CLI contracts ([`docs/contracts.md`](docs/contracts.md)) and never imports runtime code from other repositories:
 
 - **MDN Foundry (`proerror77/MDN-Foundry`)** — Generic data-plane, storage, and Ontology runtime engine (`kind: engine`) plus HTTP Ontology/Solution control plane.
-- **MDN Apollo (`proerror77/MDN-Apollo`)** — Enterprise autonomous continuous delivery & fleet control plane (`v0.10.0`), governing releases, recalls, rollouts, health verification, commercial licensing/sealing, and auditability across VMs, macOS hosts, Kubernetes clusters, and air-gapped sites.
+- **MDN Apollo (`proerror77/MDN-Apollo`)** — Enterprise autonomous continuous delivery & fleet control plane (`v0.11.0`), governing releases, recalls, rollouts, health verification, commercial licensing/sealing, and auditability across VMs, macOS hosts, Kubernetes clusters, and air-gapped sites.
 - **MDN Agents (`proerror77/MDN-Agents`)** — Agent OS runtime (`kind: agent`), workflow/skill packs (`kind: agent-pack`), harness, Evals/Evolve, and proposal-only AI FDE platform.
 - **Solution Repositories (e.g. `proerror77/eigos`)** — Domain Ontologies, overlays, WASM functions, external connectors, Workbench extensions, and verified VM/OCI bundles conforming to [`docs/contracts.md`](docs/contracts.md).
 
-## Core Capabilities (`v0.10.0`)
+## Core Capabilities (`v0.11.0`)
 
 ### 1. High-Scale Hub Control Plane & Storage (`hub.mjs`, `fleet.mjs`, `pg-fleet.mjs`, `reconciler.mjs`, `auth.mjs`)
-- **PostgreSQL 17 HA + SQLite WAL Storage**: Multi-Hub High-Availability PostgreSQL 17 backend (`--database-url` / `APOLLO_DATABASE_URL`) with batched zero-N+1 queries, `pg_advisory_xact_lock` audit-chain serialization, and atomic leader-election leases — plus zero-dependency SQLite WAL (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`) for single-node/CLI/airgap deployments and one-shot SQLite→PostgreSQL migration (`scripts/migrate-sqlite-to-pg.mjs`).
+- **PostgreSQL 17 fleet storage**. A single Hub and a high-availability fleet use the same registry. Hubs share a schema, serialize audit writes with advisory locks, and elect a reconciler through a lease.
 - **High-Scale Heartbeat & Soak Architecture**:
-  - Steady-state `in_sync` heartbeats are decoupled from the hash-chained `fleet_events` table, eliminating global advisory-lock contention and SQLite audit bloat while preserving every state transition and configurable periodic audit checkpoints, alongside configurable `fleet_reports` retention pruning.
-  - Persists `continuous_healthy_digest` and `continuous_healthy_since_ms` on `fleet_installations` (SQLite & PostgreSQL), enabling accurate channel auto-promotion and wave soak evaluation well beyond 12.5 minutes without bounded report-history scans.
+  - Steady-state `in_sync` heartbeats are decoupled from the hash-chained `fleet_events` table, eliminating global advisory-lock contention while preserving every state transition and configurable periodic audit checkpoints, alongside configurable `fleet_reports` retention pruning.
+  - Persists `continuous_healthy_digest` and `continuous_healthy_since_ms` on `fleet_installations`, enabling accurate channel auto-promotion and wave soak evaluation well beyond 12.5 minutes without bounded report-history scans.
   - Rejects heartbeat `reportedAt` outside `±5 min` of Hub clock and classifies `4xx` domain validation errors separately from `500`/`503` storage failures.
 - **O(1) `/metrics` & Health Endpoints**: `/metrics` and `/api/v1/overview` run in strictly O(1) time without synchronous audit-table scans, exposing incremental/cached Prometheus gauges (`apollo_audit_chain_valid`, `apollo_audit_chain_verified`, `apollo_audit_chain_checked_events`) refreshed on audit writes and explicit `GET /api/v1/audit/verify`. `/livez` provides lightweight liveness and `/readyz` verifies live storage connectivity (`SELECT 1`).
 - **Multi-Principal RBAC, Streaming Artifacts & OCI Support**: Bearer token RBAC (`viewer` / `operator` / `approver` / `admin`), streaming `PUT /api/v1/artifacts/:digest`, zero-rehash verified `GET` cache, optional stateless `307` S3/OSS/CDN redirects, and signed immutable `ociImage` (`repo@sha256:...`) directives.
@@ -28,7 +28,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Signed-Channel Locking**: `registerRelease` rejects any mismatch between `input.channel` and the signed `signatureEnvelope.channel` (`400`) and prevents channel escalation on upsert (`ON CONFLICT`), requiring explicit `promoteReleaseChannel` for all `dev -> rc -> release` promotion.
 - **Fail-Closed Compatibility Gates**: Evaluates `compatibility` (`foundry`, `agents`, `node`, `postgres`, `apollo`) strictly against planned or reported installation component versions (never trusting `releaseMeta.foundryVersion` self-attestation) and fails closed whenever a declared constraint lacks a known or planned version.
 - **Bounded Backtracking Dependency Solver**: Topologically solves upgrades across `engine`, `solution`, `agent`, `overlay`, `function`, `agent-pack`, and `bundle` products while honoring channels, skipping recalls, and detecting cycles/conflicts.
-- **Autonomous Waves with Rollback Preservation**: Multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with canary auto-recall on Batch 0 failure. Persists `previous_desired_version`, `previous_desired_archive_digest`, and `previous_desired_oci_image` on `fleet_wave_targets` (SQLite & PostgreSQL) to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering subsequent manual operator changes.
+- **Autonomous Waves with Rollback Preservation**: Multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with canary auto-recall on Batch 0 failure. Persists `previous_desired_version`, `previous_desired_archive_digest`, and `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering subsequent manual operator changes.
 - **Maintenance Windows & Scoped Freezes**: Timezone-aware maintenance windows (including cross-midnight wrap and `online` vs `maintenance` migration differentiation) and time-bounded freezes (`global`, `customer:<id>`, `installation:<id>`).
 
 ### 3. Truthful Recall Propagation, Rollback & Spoke Pull Agents (`spoke.mjs`, `spoke-rs/`)
@@ -50,7 +50,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 ### 5. Fleet Console Web UI, Supply-Chain Security & Air-Gap Sync (`ui/`, `signing.mjs`, `observability.mjs`, `airgap.mjs`)
 - **Strict-CSP Fleet Console UI (`/console/`)**: Zero inline scripts and zero `innerHTML`, live Hub version badge from `/health`, full installation telemetry (`blockedReason`, `components`, `ociImage`, `continuousHealthySince`, `rollbackStatus`, `healthChecks`, `failedTargetDigest`), and RBAC-aware operator actions (Logout, Pause/Resume, Approve/Reject CR, Halt & Restore wave, on-demand Audit Chain verification).
 - **Publisher Keyring, DNS-Pinned Webhooks & Tamper-Evident Audit Log**: Ed25519 key rotation & instant revocation, HMAC-SHA256 signed outbound webhooks with socket-level DNS-pinned SSRF protection blocking private/metadata/CGNAT/IPv4-mapped IPv6 targets, SHA-256 hash-chained `fleet_events`, and JSON/NDJSON compliance export.
-- **Air-Gapped Offline Sync (`airgap.mjs`)**: Supports both SQLite (`--fleet-db`) and PostgreSQL 17 (`--database-url` / `--pg-schema`) exports, forwards `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and `MDN_OCI_IMAGE` to local adapters, verifies publisher signatures + SHA-256 offline, executes configured live health probes (`--probes-file` / `--health-url`), and produces signed `mdn-fleet-report-v1` receipts for sneakernet Hub ingestion.
+- **Air-Gapped Offline Sync (`airgap.mjs`)**: Supports PostgreSQL 17 (`--database-url` / `--pg-schema`) exports, forwards `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and `MDN_OCI_IMAGE` to local adapters, verifies publisher signatures + SHA-256 offline, executes configured live health probes (`--probes-file` / `--health-url`), and produces signed `mdn-fleet-report-v1` receipts for sneakernet Hub ingestion.
 
 ### 6. Commercial Distribution & IP Protection (Layer 3) (`license.mjs`, `bundle-crypto.mjs`, `bin/apollo-license.mjs`, `bin/apollo-seal.mjs`, `scripts/pack-release.mjs`)
 - **Offline Ed25519 Commercial Licensing (`mdn-license-v1`)**: Zero-dependency (`node:crypto`) canonical-JSON customer licenses with fail-closed verification (schema -> Ed25519 signature & multi-key rotation/revocation -> scope expectations -> strict/advisory/unbound host `machineFingerprint` or `clusterUid` binding -> validity window & grace period), read-only degradation signaling (`full` / `grace_warning` / `read_only` / `deny`), feature and numeric quota entitlement evaluation (`evaluateEntitlement`), and the `apollo-license` CLI (`keygen`, `fingerprint`, `issue`, `verify`, `inspect`).
@@ -67,18 +67,50 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 
 ## Quickstart
 
-### Start Apollo Hub & Fleet Console UI (PostgreSQL HA or SQLite WAL)
+### Start one Hub with one PostgreSQL 17 container
+
+Run these commands in the repository root with Docker, Node.js 22.13+ and npm.
+Keep the generated PostgreSQL password for reuse with this volume.
 
 ```sh
-export APOLLO_OPERATOR_TOKEN="<min-16-char-secret>"
-# Production HA (multi-Hub sharing PostgreSQL 17):
-node hub.mjs --database-url="postgres://apollo:secret@127.0.0.1:5432/apollo" --pg-schema=apollo --artifacts=/var/lib/mdn-apollo/artifacts --host=0.0.0.0 --port=8090
-# Single-host / dev SQLite (WAL mode):
-node hub.mjs --db=/var/lib/mdn-apollo/fleet.sqlite --artifacts=/var/lib/mdn-apollo/artifacts --host=127.0.0.1 --port=8090
-# Migrate an existing SQLite registry to PostgreSQL:
-node scripts/migrate-sqlite-to-pg.mjs /var/lib/mdn-apollo/fleet.sqlite "postgres://apollo:secret@127.0.0.1:5432/apollo" apollo
-# Open http://127.0.0.1:8090/console/
+npm ci
+export POSTGRES_PASSWORD="$(node -p "require('node:crypto').randomBytes(24).toString('hex')")"
+export APOLLO_OPERATOR_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
+docker run -d --name apollo-postgres -p 127.0.0.1:55432:5432 \
+  -v apollo-data:/var/lib/postgresql/data -e POSTGRES_PASSWORD -e POSTGRES_DB=apollo postgres:17
+until docker exec apollo-postgres pg_isready -h 127.0.0.1 -U postgres -d apollo; do sleep 1; done
+export APOLLO_DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@127.0.0.1:55432/apollo"
+node hub.mjs --host=127.0.0.1 --port=8090 --artifacts="$PWD/artifacts"
 ```
+
+Open [Fleet Console](http://127.0.0.1:8090/console/) and use the operator token.
+The Hub creates the `apollo` schema on first start. To share a different schema,
+set `APOLLO_PG_SCHEMA` consistently across Hubs, fleet commands and exports.
+For production use a dedicated PostgreSQL role and managed credentials.
+
+All `fleet.mjs` commands accept `--database-url` and `--pg-schema` or the same
+environment variables as the Hub. For example, run `node fleet.mjs status` in
+a shell with those variables. The optional `deploy.mjs` fleet gate uses
+`fleet.databaseUrl` or `APOLLO_DATABASE_URL`. The example configuration
+expects the environment variable.
+
+### Upgrade a fleet
+
+PostgreSQL fleets can upgrade in place. Back up the fleet schema first.
+Apollo 0.11.0 rejects old SQLite fleet settings, including mixed configurations.
+Stop all fleet writers and back up the old database before migration.
+[v0.10.0](https://github.com/proerror77/MDN-Apollo/tree/v0.10.0) is the last
+tag with `scripts/migrate-sqlite-to-pg.mjs`. For a fleet that ran newer
+development builds, the tagged script omits later tables such as secrets and
+platform acceptances. Use the [last pre-removal checkout](https://github.com/proerror77/MDN-Apollo/tree/14ad526cc9ee110b61e4e5193a89f5df9a2e3d4b)
+with its matching migration script. Verify counts, desired states and the audit
+chain in a fresh PostgreSQL schema before switching writers. Remove the old
+fleet settings only after verification. Keep the source backup for rollback.
+
+A target needs no database server. Leave its local SQLite files in place.
+The top-level `config.database` holds deployment history, locks, infrastructure
+lifecycle state and bindings. Both Spokes coordinate prepared recovery through
+`<receipt>.prepared-recovery.sqlite`. None of these files contains the fleet.
 
 ### Run Spoke Pull Agent (Node.js or Static Rust `apollo-spoke`)
 
@@ -102,22 +134,22 @@ node adapters/foundry/mdn-foundry-rollout.mjs apply local-mac "$ARCHIVE_SHA256" 
 node adapters/foundry/mdn-ontology-rollout.mjs apply local-mac "$ARCHIVE_SHA256" /path/to/solution-pack.tgz online solution --config /etc/mdn-foundry/topology.json
 ```
 
-### Air-Gapped / Disconnected Transfer (SQLite or PostgreSQL)
+### Air-gapped transfer
 
 ```sh
-# Export from PostgreSQL Hub (or pass --fleet-db=/var/lib/mdn-apollo/fleet.sqlite):
-node airgap.mjs export --database-url="postgres://apollo:secret@127.0.0.1:5432/apollo" --pg-schema=apollo \
+# Export on the Hub side with APOLLO_DATABASE_URL set.
+node airgap.mjs export \
   --installation-id=cust-airgap --archive=/registry/eigos.tar.gz --digest="$SHA256" \
   --output=/mnt/transfer/bundle --sign-key=/etc/apollo/publisher.priv.pem
 
-# On disconnected target host (with post-apply health probes):
+# Apply at the disconnected site with no Hub or PostgreSQL connection.
 node airgap.mjs apply --bundle=/mnt/transfer/bundle --installation-id=cust-airgap \
   --adapter=/usr/local/sbin/mdn-rollout --publisher-public-key=/etc/apollo/publisher.pub.pem \
   --spoke-sign-key=/etc/apollo/spoke.priv.pem --probes-file=/etc/mdn-apollo/probes.json \
   --receipt-out=/mnt/transfer/receipt.json
 
-# Back on Hub:
-node fleet.mjs ingest-report /var/lib/mdn-apollo/fleet.sqlite --report=/mnt/transfer/receipt.json
+# Return the signed receipt to the same PostgreSQL fleet.
+node fleet.mjs ingest-report --report=/mnt/transfer/receipt.json
 ```
 
 ### Commercial Licensing, Envelope Sealing & Stripped Packaging
@@ -130,10 +162,14 @@ node bin/apollo-license.mjs verify --license ./acme-license.json --keyring ./pub
 
 # Build a stripped commercial tarball (and optionally seal per customer via mdn-sealed-bundle-v1):
 npm run pack:commercial
-node bin/apollo-seal.mjs verify --bundle ./dist/acme-apollo-0.10.0.mdn-sealed --publisher-key ./pub-keys/pub-2026.ed25519.public.pem
+node bin/apollo-seal.mjs verify --bundle ./dist/acme-apollo-0.11.0.mdn-sealed --publisher-key ./pub-keys/pub-2026.ed25519.public.pem
 ```
 
 ### Verification & Release Packaging
+
+Fleet tests require `APOLLO_TEST_DATABASE_URL` pointing to a disposable PostgreSQL 17
+database with permission to create and drop schemas. Each test isolates its
+fleet in a new schema. Keep this database separate from your Hub.
 
 CI checks out the upstream MDN Agents main branch alongside Apollo and tests
 signed archives through both VM and Kubernetes adapter harnesses. The test log

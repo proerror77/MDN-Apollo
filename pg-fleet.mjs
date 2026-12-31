@@ -1154,6 +1154,7 @@ export class PgFleetRegistry {
   }
 
   async liftFreeze(freezeId, { actor = 'approver' } = {}) {
+    if (typeof freezeId !== 'string' || !freezeId.trim()) throw new Error('Invalid freezeId');
     await this._withTx(async (client, events) => {
       const res = await client.query(
         `UPDATE ${this._t('fleet_freezes')} SET active=FALSE, lifted_at=NOW() WHERE id=$1 AND active=TRUE`,

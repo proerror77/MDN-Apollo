@@ -1,3 +1,4 @@
+import { testDatabase } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -130,7 +131,7 @@ async function runSpoke({
   });
 }
 
-async function setupMultiStepHub(dir, {
+async function setupMultiStepHub(t, dir, {
   publisher,
   dEngine1,
   dEngine2,
@@ -147,7 +148,7 @@ async function setupMultiStepHub(dir, {
 
   const adminToken = 'apollo-partial-rb-token-0123456789abcdef';
   const hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: publisher.pub,
@@ -236,7 +237,7 @@ test('Multi-step mid-flight failure with missing prior Engine archive -> partial
   const dApp1 = sha256('app-1.0.0');
   const dApp2 = sha256('app-2.0.0');
 
-  const setup = await setupMultiStepHub(dir, {
+  const setup = await setupMultiStepHub(t, dir, {
     publisher,
     dEngine1,
     dEngine2,
@@ -386,7 +387,7 @@ process.exit(2);
     assert.equal(reloaded.components.eigos.version, '1.0.0');
 
     // 6. Live Hub registry state matches truth & auto-paused the installation
-    const hubStatus = hub.registry.statusOne(id);
+    const hubStatus = await hub.registry.statusOne(id);
     assert.equal(hubStatus.healthStatus, 'unhealthy');
     assert.equal(hubStatus.paused, true);
     assert.match(hubStatus.blockedReason, /^partial_rollback:/);
@@ -413,7 +414,7 @@ test('Multi-step mid-flight failure with prior Engine archive cached -> full rev
   const dApp1 = sha256('app-1.0.0');
   const dApp2 = sha256('app-2.0.0');
 
-  const setup = await setupMultiStepHub(dir, {
+  const setup = await setupMultiStepHub(t, dir, {
     publisher,
     dEngine1,
     dEngine2,
@@ -563,7 +564,7 @@ process.exit(2);
     assert.equal(diskReceipt.health.checks.rollback.status, 'full');
     assert.match(diskReceipt.blockedReason, /^auto_rolled_back:/);
 
-    const hubStatus = hub.registry.statusOne(id);
+    const hubStatus = await hub.registry.statusOne(id);
     assert.equal(hubStatus.healthStatus, 'degraded');
     assert.equal(hubStatus.paused, true);
     assert.match(hubStatus.blockedReason, /^auto_rolled_back:/);
@@ -594,7 +595,7 @@ test('Multi-step post-apply probe failure: partial rollback with authoritative r
   const dApp1 = sha256('app-1.0.0');
   const dApp2 = sha256('app-2.0.0');
 
-  const setup = await setupMultiStepHub(dir, {
+  const setup = await setupMultiStepHub(t, dir, {
     publisher,
     dEngine1,
     dEngine2,
@@ -763,7 +764,7 @@ console.log(JSON.stringify({
     assert.equal(diskReceipt.health.checks.rollback.status, 'disabled');
     assert.match(diskReceipt.blockedReason, /^spoke_apply_failed:/);
 
-    const hubStatus = hub.registry.statusOne(id);
+    const hubStatus = await hub.registry.statusOne(id);
     assert.equal(hubStatus.healthStatus, 'unhealthy');
     assert.match(hubStatus.blockedReason, /^spoke_apply_failed:/);
     assert.equal(hubStatus.actual.solutionVersion, '2.0.0');
@@ -800,7 +801,7 @@ test('Post-probe full rollback with minimal { target, digest } rollback receipt 
 
   const adminToken = 'apollo-min-rb-token-0123456789abcdef';
   hub = createApolloHubServer({
-    dbPath: join(dir, 'fleet.sqlite'),
+    ...testDatabase(t),
     artifactDir,
     operatorToken: adminToken,
     publisherPublicKeys: publisher.pub,

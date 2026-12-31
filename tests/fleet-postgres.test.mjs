@@ -57,3 +57,31 @@ test('fleet commands share an explicit PostgreSQL schema and keep the freeze id 
   assert.equal(run('lift-freeze', '--id', freeze.id).active, false);
   assert.deepEqual(await registry.listFreezes(), []);
 });
+
+test('fleet CLI persists governance, solver decisions and rollout state across processes', t => {
+  const db = testDatabase(t);
+  const run = (command, ...args) => JSON.parse(execFileSync(process.execPath, [
+    'fleet.mjs', command, '--database-url', db.databaseUrl, '--pg-schema', db.pgSchema, ...args,
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  const site = '--installation-id=canary';
+  const solution = '--solution=example';
+  const digest = '--digest=' + 'a'.repeat(64);
+  run('register-release', solution, digest, '--version=1.1.0', '--channel=dev');
+  assert.equal(run('list-releases', solution)[0].solutionVersion, '1.1.0');
+  assert.deepEqual(run('list-recalls'), []);
+  run('register-installation', site, solution, '--customer=test', '--desired-version=1.0.0', '--channel=dev');
+  run('set-desired', site, '--desired-version=1.0.1');
+  run('set-window', site, '--window={"daysOfWeek":[1],"startHour":0,"startMinute":0,"durationMinutes":30}');
+  assert.equal(run('set-window', site, '--clear').maintenanceWindow, null);
+  assert.equal(run('solve-plan', site, digest).steps[0].toVersion, '1.1.0');
+  const rejected = run('create-cr', site, digest, '--reason=review');
+  assert.equal(run('reject-cr', '--id', rejected.id, '--approver=reviewer', '--reason=deferred').state, 'rejected');
+  const approved = run('create-cr', site, digest, '--reason=ready');
+  assert.equal(run('approve-cr', '--id', approved.id, '--approver=reviewer').state, 'approved');
+  assert.equal(run('list-crs', site).length, 2);
+  const wave = run('create-wave', solution, digest, '--batch-sizes=1');
+  assert.equal(run('tick-wave', '--id', wave.id).state, 'rolling');
+  run('halt-wave', '--id', wave.id, '--reason=stop');
+  assert.equal(run('list-waves')[0].state, 'halted');
+  assert.equal(run('status', site).desired.solutionVersion, '1.0.1');
+});

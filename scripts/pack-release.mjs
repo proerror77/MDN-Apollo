@@ -120,8 +120,6 @@ export function packRelease(options = {}) {
   for (const file of filesToCopy) {
     cpSync(resolve(rootDir, file), resolve(stage, file));
   }
-  mkdirSync(resolve(stage, 'scripts'), { recursive: true });
-  cpSync(resolve(rootDir, 'scripts/migrate-sqlite-to-pg.mjs'), resolve(stage, 'scripts/migrate-sqlite-to-pg.mjs'));
   cpSync(resolve(rootDir, 'bin'), resolve(stage, 'bin'), { recursive: true });
   cpSync(resolve(rootDir, 'adapters'), resolve(stage, 'adapters'), { recursive: true });
   cpSync(resolve(rootDir, 'infrastructure'), resolve(stage, 'infrastructure'), { recursive: true });
