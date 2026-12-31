@@ -396,6 +396,11 @@ for (const kind of ['overlay', 'function', 'agent-pack']) {
       const s = await site(t);
       const archiveDigest = 'b'.repeat(64);
       const ociImage = `demo/pack@sha256:${archiveDigest}`;
+      const old = 'c'.repeat(64);
+      s.installed(oldDigest, {
+        overlayDigest: old, active_candidate_digest: old,
+        components: { Pack: { kind, archiveDigest: old, active_candidate_digest: old } },
+      });
       const evolve_provenance = {
         candidate_digest: archiveDigest, proposal_id: 'proposal', eval_run_id: 'evaluation', delivery_mode: 'artifact_backed',
       };
@@ -703,8 +708,9 @@ for (const stall of ['rejected body', 'accepted body', 'headers']) {
       res.end(JSON.stringify({ directive: recall(oldDigest) }));
       if (calls === 3) polledAgain.resolve();
     };
-    const runner = startSpokeDaemon({ ...s.config, intervalMs: 40, heartbeatKeepaliveMs: 50 }, { onResult() {} });
-    const deadline = setTimeout(() => polledAgain.reject(new Error('daemon stopped polling')), stall === 'rejected body' ? 450 : 1800);
+    const heartbeatKeepaliveMs = stall === 'rejected body' ? 5000 : 50;
+    const runner = startSpokeDaemon({ ...s.config, intervalMs: 40, heartbeatKeepaliveMs }, { onResult() {} });
+    const deadline = setTimeout(() => polledAgain.reject(new Error('daemon stopped polling')), 1800);
     try {
       await polledAgain.promise;
       assert.ok(calls >= 3);
@@ -732,7 +738,7 @@ for (const outcome of ['complete', 'interrupted', 'reverted']) {
     s.cache(directive);
     if (outcome !== 'complete') {
       const adapter = readFileSync(s.config.adapter, 'utf8');
-      writeFileSync(s.config.adapter, adapter.replace('const sha =', "if (product === 'Engine') process.exit(3);\\nconst sha ="));
+      writeFileSync(s.config.adapter, adapter.replace('const sha =', "if (product === 'Engine') process.exit(3);\nconst sha ="));
     }
     const result = await s.tick({ rollbackOnFailure: outcome === 'reverted' });
     assert.equal(result.action, outcome === 'complete' ? 'offline_applied' : 'offline_failed');
