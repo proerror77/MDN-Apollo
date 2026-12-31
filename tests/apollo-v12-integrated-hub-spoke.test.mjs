@@ -1617,7 +1617,7 @@ test('solution convergence preserves the complete live response on a match and m
   assert.equal(status.active_product, 'App');
 });
 
-for (const phase of ['read after upgrade', 'next report']) {
+for (const phase of ['read after upgrade', 'next report', 'same timestamp', 'same timestamp twice']) {
   test(`an old Hub report breaks only the Pack soak on ${phase}`, async t => {
     const s = await addonSite(t, { channel: 'dev' });
     const { registry, installationId, main, old, pack } = s;
@@ -1627,6 +1627,7 @@ for (const phase of ['read after upgrade', 'next report']) {
     await send(old, 150);
     await targetRelease(s, pack);
     await send(pack, 120);
+    if (phase.startsWith('same timestamp')) await send(pack, 20);
     assert.equal(await since(pack), now - 120_000);
     // The previous Hub writes the signed report and heartbeat while leaving
     // the add-on columns untouched. Restore just those columns after ingest.
@@ -1634,25 +1635,43 @@ for (const phase of ['read after upgrade', 'next report']) {
     const { rows: [before] } = await registry.pool.query(`SELECT * FROM ${table} WHERE installation_id=$1`, [installationId]);
     await targetRelease(s, main);
     await send(old, 20);
-    const columns = ['addon_healthy_digest', 'addon_healthy_since_ms', 'addon_healthy_seen_ms'].filter(key => key in before);
+    if (phase === 'same timestamp twice') await send(pack, 20);
+    const columns = Object.keys(before).filter(key => key.startsWith('addon_healthy_'));
     await registry.pool.query(
       `UPDATE ${table} SET ${columns.map((key, i) => key + '=$' + (i + 2)).join(', ')} WHERE installation_id=$1`,
       [installationId, ...columns.map(key => before[key])],
     );
     assert.equal(await since(main), now - 150_000);
+    const firstRead = await since(pack);
     if (phase === 'read after upgrade') {
-      assert.equal(await since(pack), null);
+      assert.equal(firstRead, null);
       return;
     }
     await targetRelease(s, pack);
-    await send(pack, 0);
+    if (phase !== 'same timestamp twice') await send(pack, 0);
     await registry.setChannelRule({ solution: 'Pack', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 90 });
     const tick = await s.hub.reconciler.reconcileTick({ now: new Date(now + 1000) });
     assert.deepEqual(tick.autoPromotedReleases, []);
-    assert.equal(await since(pack), now);
+    assert.equal(firstRead, null);
+    assert.equal(await since(pack), phase === 'same timestamp twice' ? null : now);
     assert.equal(await since(main), now - 150_000);
   });
 }
+
+test('the Pack clock survives a duplicate but not a missing latest report', async t => {
+  const s = await addonSite(t);
+  const { registry, installationId, main, pack } = s;
+  const now = Date.now();
+  await targetRelease(s, pack);
+  const report = await reportProducts(s, main, pack, new Date(now - 30_000).toISOString());
+  const since = () => registry.getContinuousHealthySinceMs(installationId, pack.archiveDigest);
+  assert.equal((await registry.ingestReport(report, { requireSignature: true })).duplicate, true);
+  assert.equal(await since(), now - 30_000);
+  await registry.pool.query(`DELETE FROM ${registry._t('fleet_reports')} WHERE installation_id=$1`, [installationId]);
+  assert.equal(await since(), null);
+  await reportProducts(s, main, pack, new Date(now).toISOString());
+  assert.equal(await since(), now);
+});
 
 test('a revoked Pack promotion leaves Worker planning in the same tick', async t => {
   const s = await addonSite(t, { channel: 'dev' });
