@@ -841,7 +841,11 @@ for (const source of ['live', 'cached']) {
       const report = source === 'live' ? result.postReport : null;
       if (report) assert.equal(verifyFleetReportSignature(report, createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' })), true);
       const actual = source === 'live' ? report.actual : await s.reconnect();
-      for (const { entities } of [s.receipt(), actual]) {
+      for (const doc of [s.receipt(), actual]) {
+        const { entities } = doc;
+        assert.equal(doc.digest ?? doc.archiveDigest, oldDigest);
+        assert.equal(doc.components.App.archiveDigest, oldDigest);
+        assert.equal(doc.components.Worker.archiveDigest, v2.archiveDigest);
         assert.equal(entities['worker-a'].archiveDigest, v2.archiveDigest);
         assert.equal(entities['worker-b'].archiveDigest, prior.archiveDigest);
         assert.equal(entities['worker-a'].version, '2.0.0');
@@ -860,6 +864,22 @@ test('a product-wide step still updates both siblings', async t => {
   assert.equal((await s.tick()).action, 'offline_applied');
   for (const entity of Object.values(s.receipt().entities)) assert.equal(entity.archiveDigest, v2.archiveDigest);
   assert.equal(s.calls()[0].entityId, 'Worker');
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.equal(s.calls().length, 1);
+});
+
+test('an offline secondary step with no entity receipt converges on its component', async t => {
+  const s = await site(t);
+  const { directive, v2 } = workers(s);
+  const installed = s.receipt();
+  delete installed.entities;
+  write(s.config.receiptFile, installed);
+  s.cache(directive);
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal(s.receipt().digest, oldDigest);
+  assert.equal(s.receipt().components.Worker.archiveDigest, v2.archiveDigest);
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.equal(s.calls().length, 1);
 });
 
 test('a config repair for a sibling does not wait for an unrelated failed step', async t => {
