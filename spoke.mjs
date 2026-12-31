@@ -7039,11 +7039,10 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const publisherPublicKeys = cfg.publisherPublicKeys ?? parsePublisherKeys(
     publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : env.APOLLO_PUBLISHER_PUBLIC_KEYS,
   );
+  const signaturePolicy = env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE?.trim();
   const requirePublisherSignature = cfg.requirePublisherSignature !== undefined
     ? Boolean(cfg.requirePublisherSignature)
-    : (env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE !== undefined
-      ? env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE === 'true'
-      : Boolean(publisherPublicKeys));
+    : (signaturePolicy ? signaturePolicy === 'true' : Boolean(publisherPublicKeys));
   const rollbackOnFailure = cfg.rollbackOnFailure !== undefined
     ? Boolean(cfg.rollbackOnFailure)
     : env.APOLLO_ROLLBACK_ON_FAILURE === 'true';
@@ -7054,7 +7053,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
       : (env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === 'true' || env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === '1'));
   const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE ?? null;
   const decryptionPrivateKeyPem = cfg.decryptionPrivateKeyPem
-    ?? env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM
+    ?? nonEmptyString(env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM)
     ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : (env.APOLLO_DECRYPTION_PRIVATE_KEY ?? null));
   const cliKek = flags['decryption-kek'];
   if (cliKek !== undefined && (typeof cliKek !== 'string' || !cliKek.trim())) {
