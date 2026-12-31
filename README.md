@@ -193,6 +193,12 @@ If the target offers both an archive and an immutable OCI image, the Spoke
 checks the local archive first. It uses the image only when the archive is
 absent. A corrupt archive stops the rollout.
 
+The last Hub decision for a release controls offline installation. If the
+Hub stops an update because the maintenance window closed, the Spoke waits
+for fresh permission from the Hub, even after the local window reopens.
+A `noop` can retain the signed delivery details needed to repair the installed
+version. A block or recall for that version also stops automatic repair.
+
 At a site with a Spoke, stop it before applying the bundle. Pass the path of
 its existing receipt in `--receipt-file` so the installer can check the previous
 digest. The installer writes a separate signed report and leaves the Spoke's

@@ -1015,6 +1015,7 @@ export function evaluateLocalRolloutPolicy({
   try {
     for (const sw of suppressionWindows) {
       const freeze = localSuppression(sw);
+      if (freeze.enforceForAll === false && migrationMode !== 'maintenance') continue;
       // Freezes follow the installation channel, which is absent from cached
       // directives. Until known, honor every active channel freeze.
       if (!scope.channel && freeze.scope.startsWith('channel:')) freeze.scope = 'global';
@@ -1047,6 +1048,32 @@ function resolveDesiredStateCachePath(config) {
   return null;
 }
 
+function lastBinaryAction(cache) {
+  // Older caches could retain a rollout even after a block or a noop.
+  const last = cache?.lastBinaryAction ?? cache?.lastDirectiveAction;
+  return !last || last === 'apply_config' ? cache?.directive?.action : last;
+}
+
+function cacheBinaryDecision(existing, directive) {
+  const prior = existing.directive;
+  const { action, entityId, archiveDigest } = directive;
+  const otherEntityBlocked = action === 'blocked' && entityId && validSha256(archiveDigest) &&
+    entityId !== prior?.entityId && archiveDigest !== prior?.archiveDigest &&
+    !prior?.steps?.some(s => s.entityId === entityId || s.archiveDigest === archiveDigest);
+  if (action === 'apply_config' || otherEntityBlocked) {
+    return { directive: prior ?? null, lastBinaryAction: lastBinaryAction(existing) ?? 'noop' };
+  }
+  if (action === 'noop' && isRolloutDirective(prior) && (!archiveDigest || archiveDigest === prior.archiveDigest) &&
+      !['blocked', 'recalled'].includes(lastBinaryAction(existing))) {
+    // Retain the signed delivery details for repair, never permission to install.
+    return { directive: prior, lastBinaryAction: action };
+  }
+  return {
+    directive: isRolloutDirective(directive) || action === 'recalled' ? directive : { action, archiveDigest },
+    lastBinaryAction: action,
+  };
+}
+
 function persistDesiredStateCache(config, { installationId, directive, hbBody = null, cachedAt }) {
   const cachePath = resolveDesiredStateCachePath(config);
   if (!cachePath) return;
@@ -1062,14 +1089,6 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       ?? config.suppressionWindows
       ?? existing.suppressionWindows
       ?? [];
-    // A recall revokes the preceding apply even when the running digest has not changed.
-    const cachedDirective = isRolloutDirective(directive) || directive?.action === 'recalled'
-      ? cloneJson(directive)
-      : (directive?.action === 'noop' && directive?.archiveDigest
-        ? (existing.directive?.archiveDigest === directive.archiveDigest && existing.directive.action !== 'recalled'
-          ? existing.directive : cloneJson(directive))
-        : (existing.directive ?? cloneJson(directive)));
-
     // Preserve and merge per-entity desired state ONLY on authorized directives (NEVER on blocked/recalled
     // or unhealthy_on_desired_digest, and NEVER persist secret plaintext; only configOverrides + digests).
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
@@ -1117,7 +1136,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       format: 'mdn-apollo-spoke-desired-cache-v1',
       installationId,
       cachedAt,
-      directive: cachedDirective ?? null,
+      ...cacheBinaryDecision(existing, directive),
       ...(Object.keys(cachedEntities).length > 0 ? { entities: cachedEntities } : {}),
       lastDirectiveAction: directive?.action ?? null,
       lastArchiveDigest: directive?.archiveDigest ?? existing.lastArchiveDigest ?? null,
@@ -1640,6 +1659,7 @@ export function readLocalState(config) {
     checks: receipt.health?.checks ?? {},
     metrics: isPlainObject(receipt.health?.metrics) ? cloneJson(receipt.health.metrics) : null,
     blockedReason,
+    offlineFailurePending: receipt.offlineFailurePending === true,
     failedTargetDigest: validSha256(receipt.failedTargetDigest),
     lastResumeGeneration: Number.isInteger(receipt.lastResumeGeneration) && receipt.lastResumeGeneration >= 0
       ? receipt.lastResumeGeneration
@@ -3405,8 +3425,7 @@ function recallBlock(directive, digest) {
 }
 
 function rememberHubReply(config, report, body) {
-  const directive = body?.directive;
-  if (!directive) return;
+  const directive = body?.directive ?? { action: 'noop' };
   persistDesiredStateCache(config, {
     installationId: config.installationId, directive, hbBody: body, cachedAt: report.reportedAt,
   });
@@ -3442,9 +3461,25 @@ function rememberHubReply(config, report, body) {
   writeJsonAtomic0600(receiptFile, receipt);
 }
 
+function validateHubUrl(value) {
+  const url = typeof value === 'string' && /^https?:\/\//i.test(value) && URL.canParse(value) ? new URL(value) : null;
+  if (!url?.hostname || url.username || url.password || url.search || url.hash || url.port === '0') {
+    throw new Error('Invalid hubUrl: expected an HTTP or HTTPS base URL without credentials, query or fragment');
+  }
+}
+
+function hubUnavailable(error) {
+  if (error.statusCode) return error.statusCode >= 500 && error.statusCode < 600;
+  return isTransientSocketError(error) || [
+    'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH',
+    'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  ].includes(error.cause?.code ?? error.code);
+}
+
 async function sendSpokeReport(config, report, { label = 'Hub', signal, bestEffort = false } = {}) {
   const response = await spokeFetch(`${config.hubUrl.replace(/\/$/, '')}/spoke/v1/heartbeat`, {
     method: 'POST',
+    redirect: 'manual',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(report),
     signal,
@@ -3705,12 +3740,13 @@ async function selectOfflineRollout(config, {
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
   const hasCachedEntities = Boolean(cachedEntities && Object.keys(cachedEntities).length > 0);
   let directive = cached?.directive;
-  // Older caches could retain an apply alongside lastDirectiveAction=recalled.
-  if (directive?.action === 'recalled' || cached?.lastDirectiveAction === 'recalled' ||
+  const binaryAction = lastBinaryAction(cached);
+  if (directive?.action === 'recalled' || binaryAction === 'recalled' ||
       (state.blockedReason?.startsWith('recalled_quarantined:') &&
        (!isRolloutDirective(directive) || directive.archiveDigest === state.archiveDigest))) {
     return { action: 'offline_deferred', offline: true, reason: 'recalled', hubError: hubError.message };
   }
+  if (binaryAction === 'blocked') directive = { action: 'blocked', archiveDigest: directive?.archiveDigest };
   // A noop or blocked response can pin the Hub target without permitting an install.
   const hasHubTarget = isRolloutDirective(directive) || validSha256(directive?.archiveDigest) || validSha256(cached?.lastArchiveDigest);
   const airgapCandidate = hasHubTarget ? null : findLocalAirgapBundle(localAirgapDir, installationId);
@@ -3812,6 +3848,9 @@ async function selectOfflineRollout(config, {
   }
   const componentDrift = [...targets.values()].some(step => installedProductDigest(step) !== step.archiveDigest);
   const hasDigestDrift = Boolean(targetDigest && (currentDigest !== targetDigest || componentDrift));
+  if (!airgapCandidate && hasDigestDrift && !isRolloutDirective({ action: binaryAction })) {
+    return { action: 'offline_deferred', offline: true, source, reason: 'awaiting_hub_rollout', hubError: hubError.message };
+  }
   const needsSelfHeal = Boolean(
     targetDigest &&
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
@@ -3991,6 +4030,24 @@ async function selectOfflineRollout(config, {
   };
 }
 
+function acknowledgeOfflineFailure(config, state, probe) {
+  const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+  delete receipt.offlineFailurePending;
+  // The reply may already have installed a new quarantine. Only retire the
+  // outcome that was just reported. The failed target still requires resume.
+  if (receipt.blockedReason === state.blockedReason) {
+    receipt.blockedReason = probe?.blockedReason ?? null;
+    receipt.lastVerifiedAt = probe?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
+    receipt.health = {
+      status: probe?.healthStatus ?? 'unknown',
+      lastVerifiedAt: receipt.lastVerifiedAt,
+      checks: probe?.checks ?? {},
+      ...(probe?.metrics && { metrics: probe.metrics }),
+    };
+  }
+  writeJsonAtomic0600(config.receiptFile, receipt);
+}
+
 export async function reconcileOnce(config) {
   const {
     hubUrl,
@@ -4017,6 +4074,7 @@ export async function reconcileOnce(config) {
     throw new Error('Spoke config requires hubUrl, installationId, customer, and privateKeyPem');
   }
 
+  validateHubUrl(hubUrl);
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
@@ -4039,7 +4097,8 @@ export async function reconcileOnce(config) {
   let effectiveBlockedReason;
   let effectiveMetrics = null;
 
-  if (probeResult) {
+  const preserveDecision = state.offlineFailurePending || state.blockedReason?.startsWith('recalled_quarantined:');
+  if (probeResult && !preserveDecision) {
     const preserveSecretDrift = probeResult.ok && state.blockedReason === 'offline_secret_drift_requires_hub';
     effectiveHealthStatus = preserveSecretDrift ? 'degraded' : probeResult.healthStatus;
     effectiveLastVerifiedAt = probeResult.lastVerifiedAt;
@@ -4069,7 +4128,9 @@ export async function reconcileOnce(config) {
       : (effectiveHealthStatus === 'healthy' ? heartbeatAt : null);
     effectiveChecks = state.checks ?? {};
     effectiveBlockedReason = state.blockedReason ?? null;
-    if (!recoveryHold && resolveMetricsEndpoint(config)) {
+    if (probeResult) {
+      effectiveMetrics = probeResult.metrics ?? null;
+    } else if (!recoveryHold && resolveMetricsEndpoint(config)) {
       effectiveMetrics = await collectSloMetrics(config, null);
     } else {
       effectiveMetrics = state.metrics ?? null;
@@ -4117,8 +4178,11 @@ export async function reconcileOnce(config) {
   try {
     hbBody = await sendSpokeReport(config, initialReport);
   } catch (hubErr) {
-    const status = hubErr.statusCode;
-    if (!offlineAutonomyEnabled || recoveryHold || (status && (status < 500 || status >= 600))) throw hubErr;
+    if (!offlineAutonomyEnabled || recoveryHold || !hubUnavailable(hubErr)) throw hubErr;
+    if (state.offlineFailurePending) {
+      return { action: 'offline_blocked', offline: true, reason: 'circuit_breaker_failed_target_digest',
+        archiveDigest: state.failedTargetDigest, hubError: hubErr.message };
+    }
     offline = await selectOfflineRollout(config, {
       state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
     });
@@ -4126,7 +4190,8 @@ export async function reconcileOnce(config) {
     if (offline.action) return offline;
   }
 
-  const directive = offline?.directive ?? hbBody.directive;
+  if (state.offlineFailurePending) acknowledgeOfflineFailure(config, state, probeResult);
+  const directive = offline?.directive ?? hbBody?.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
@@ -5916,7 +5981,9 @@ export async function reconcileOnce(config) {
       const failMetrics = rollbackProbe?.metrics ?? rolloutError.probeMetrics ?? effectiveMetrics ?? null;
       if (config.receiptFile && (foundryRecovery || initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
         try {
-          const baseReceipt = initialReceipt ?? {};
+          const baseReceipt = offline && !foundryRecovery
+            ? { ...initialReceipt, offlineFailurePending: true }
+            : initialReceipt ?? {};
           writeJsonAtomic0600(
             config.receiptFile,
             buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
@@ -6784,6 +6851,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     );
   }
 
+  validateHubUrl(hubUrl);
   return {
     ...cfg,
     hubUrl,

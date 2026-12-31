@@ -170,8 +170,10 @@ Keep these files on the target. They hold no fleet data.
 - **Offline Apply (`airgap.mjs apply`)**: verifies both Ed25519 signatures, archive SHA-256, and target `installationId`; invokes the local adapter with `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and (when present) `MDN_OCI_IMAGE`; executes configured live health probes (`--probes-file` / `--health-url` via `runConfiguredProbes`); and writes a signed `mdn-fleet-report-v1` receipt for sneakernet ingestion into Hub.
 
 The Node Spoke can reconcile from its desired-state cache after a connection
-failure or an HTTP 5xx response. A 4xx response stops the tick regardless of
-the body. A cached recall defers all work. A cached rollback still requires a
+failure or an HTTP 5xx response. A heartbeat redirect or 4xx stops the tick
+regardless of the body. Set `hubUrl` to the direct HTTP or HTTPS base URL
+without credentials, query or fragment. Invalid URLs stop startup.
+A cached recall defers all work. A cached rollback still requires a
 reversible migration or an explicit override and sets `MDN_ROLLBACK=true`.
 For a plan, the Spoke compares each installed component and checks every
 step's local window, release signature and archive before the first adapter
@@ -185,12 +187,25 @@ the installation channel is unknown. The release signature identifies only
 the release channel. During a binary rollout each configuration is subject
 to its own product and migration policy. The result lists configurations
 left untouched by policy in `deferredEntities`.
+A suppression with `enforceForAll: false` applies only to maintenance
+migrations. A maintenance step can therefore hold an entire plan.
 
 The Spoke looks for `<digest>.tar.gz` or `<digest>.mdn-sealed` in
 `archiveCacheDir` and then in `localAirgapDir`. A signed bundle in
 `localAirgapDir` can supply a target only when there is no cached Hub target.
 Even a cached `noop` or `blocked` answer with a digest takes priority.
 Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
+
+Installing a different version requires an outstanding `apply`, `apply_plan`
+or `rollback` for that target. A `noop` can retain delivery details for
+repair of the installed version. A block or recall revokes that permission.
+An `apply_config` reply or a block for an unrelated entity with a different
+digest leaves the main binary decision in place.
+
+Local probes cannot lift quarantine. The first accepted heartbeat after an
+offline failure carries the failure reason and rollback checks, even across
+a process restart. Subsequent heartbeats report current probe health.
+The failed target remains protected by the circuit breaker until resume.
 
 The Node Spoke exits with status 1 when `--once` returns `offline_failed`.
 A failed cached rollback stays blocked across restarts until the Hub gives
