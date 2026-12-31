@@ -1722,3 +1722,19 @@ test('a revoked download and matching recall before apply report the withdrawal'
   assert.equal(report.blockedReason, null);
   assert.deepEqual(report.health.checks.withdrawn, decision);
 });
+
+test('the Hub can clear only the failed target without advancing the resume generation', async t => {
+  const s = await site(t);
+  const step = s.release('App', 'online', '2.0.0');
+  s.installed(oldDigest, { failedTargetDigest: step.archiveDigest, lastResumeGeneration: 4 });
+  const directive = { ...apply(step), resumeGeneration: 4 };
+  s.live({ ...directive, clearedFailedTargetDigest: oldDigest });
+  await s.tick();
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+  assert.deepEqual(s.calls(), []);
+  s.live({ ...directive, clearedFailedTargetDigest: step.archiveDigest });
+  assert.equal((await s.tick()).action, 'applied');
+  assert.deepEqual(s.calls().map(c => c.digest), [step.archiveDigest]);
+  assert.equal(s.receipt().failedTargetDigest, undefined);
+  assert.equal(s.receipt().lastResumeGeneration, 4);
+});

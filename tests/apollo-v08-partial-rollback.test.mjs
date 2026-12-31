@@ -567,6 +567,7 @@ test('Multi-step post-apply probe failure: partial rollback with authoritative r
   const publisher = makeEd25519();
   const jsPartialKey = makeEd25519();
   const cliPartialKey = makeEd25519();
+  const engineOnlyKey = makeEd25519();
   const jsNoRbKey = makeEd25519();
   const cliNoRbKey = makeEd25519();
   const dEngine1 = sha256('engine-1.0.0');
@@ -583,6 +584,7 @@ test('Multi-step post-apply probe failure: partial rollback with authoritative r
     installations: [
       { id: 'probe-partial-js', pub: jsPartialKey.pub },
       { id: 'probe-partial-cli', pub: cliPartialKey.pub },
+      { id: 'probe-engine-only', pub: engineOnlyKey.pub },
       { id: 'probe-norb-js', pub: jsNoRbKey.pub },
       { id: 'probe-norb-cli', pub: cliNoRbKey.pub },
     ],
@@ -614,6 +616,8 @@ const hostFile = path.join(${JSON.stringify(stateDir)}, target + '.json');
 const host = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
 if (digest === ${JSON.stringify(dEngine2)}) {
   host['mdn-foundry'] = { version: '2.0.0', archiveDigest: digest, kind: 'engine' };
+} else if (digest === ${JSON.stringify(dEngine1)}) {
+  host['mdn-foundry'] = { version: '1.0.0', archiveDigest: digest, kind: 'engine' };
 } else if (digest === ${JSON.stringify(dApp2)}) {
   host['eigos'] = { version: '2.0.0', archiveDigest: digest, kind: 'solution' };
 } else if (digest === ${JSON.stringify(dApp1)}) {
@@ -632,14 +636,16 @@ console.log(JSON.stringify({
 }));
 `, { mode: 0o755 });
 
-  // Part A: Post-probe failure with missing prior Engine archive -> partial rollback + authoritative readback
-  for (const [id, spokeKey, useLauncher] of [
-    ['probe-partial-js', jsPartialKey, false],
-    ['probe-partial-cli', cliPartialKey, true],
+  // Exercise both possible partial rollbacks with just one prior archive.
+  for (const [id, spokeKey, useLauncher, engineOnly] of [
+    ['probe-partial-js', jsPartialKey, false, false],
+    ['probe-partial-cli', cliPartialKey, true, false],
+    ['probe-engine-only', engineOnlyKey, true, true],
   ]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
-    writeFileSync(join(cacheDir, `${dApp1}.tar.gz`), 'app-1.0.0');
+    const [digest, bytes] = engineOnly ? [dEngine1, 'engine-1.0.0'] : [dApp1, 'app-1.0.0'];
+    writeFileSync(join(cacheDir, `${digest}.tar.gz`), bytes);
 
     writeFileSync(join(stateDir, `${id}.json`), JSON.stringify({
       'mdn-foundry': { version: '1.0.0', archiveDigest: dEngine1, kind: 'engine' },
@@ -677,17 +683,16 @@ console.log(JSON.stringify({
     assert.equal(res.postReport.health.status, 'unhealthy');
     assert.equal(res.postReport.health.checks.gateway.ok, false);
     assert.equal(res.postReport.health.checks.rollback.status, 'partial');
-    assert.equal(res.postReport.actual.foundryVersion, '2.0.0');
-    assert.equal(res.postReport.actual.components['mdn-foundry'].version, '2.0.0');
-    assert.equal(res.postReport.actual.components.eigos.version, '1.0.0');
-    assert.equal(res.postReport.actual.components.eigos.rollbackVerified, true);
-    assert.equal(res.postReport.actual.archiveDigest, dApp1);
-    assert.equal(res.postReport.actual.solutionVersion, '1.0.0');
-
     const diskReceipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
-    assert.equal(diskReceipt.components['mdn-foundry'].version, '2.0.0');
-    assert.equal(diskReceipt.components.eigos.rollbackVerified, true);
-    assert.equal(diskReceipt.foundryVersion, '2.0.0');
+    const { actual } = await hub.registry.statusOne(id);
+    for (const state of [res.postReport.actual, diskReceipt, actual]) {
+      assert.equal(state.foundryVersion, engineOnly ? '1.0.0' : '2.0.0');
+      assert.equal(state.components['mdn-foundry'].version, engineOnly ? '1.0.0' : '2.0.0');
+      assert.equal(state.components.eigos.version, engineOnly ? '2.0.0' : '1.0.0');
+      assert.equal(state === diskReceipt ? state.digest : state.archiveDigest, engineOnly ? dApp2 : dApp1);
+      assert.equal(state.solutionVersion, engineOnly ? '2.0.0' : '1.0.0');
+      if (!engineOnly) assert.equal(state.components.eigos.rollbackVerified, true);
+    }
     assert.equal(diskReceipt.health.checks.gateway.ok, false);
     assert.equal(diskReceipt.health.checks.rollback.status, 'partial');
   }

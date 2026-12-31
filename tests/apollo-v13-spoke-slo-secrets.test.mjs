@@ -350,7 +350,7 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
   appSrv = createServer((req, res) => {
     if (req.url === '/health-plain') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, status: 'healthy' }));
+      return setTimeout(() => res.end(JSON.stringify({ ok: true, status: 'healthy' })), 20);
     }
     if (req.url === '/health-with-metrics') {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -457,10 +457,12 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
     });
     assert.equal(repProbe.health.status, 'healthy');
     assert.equal(typeof repProbe.health.checks.default.latencyMs, 'number');
-    assert.ok(repProbe.health.checks.default.latencyMs >= 0);
+    assert.ok(repProbe.health.checks.default.latencyMs >= 5);
     assert.equal(repProbe.health.metrics.errorRate, 0);
     assert.equal(typeof repProbe.health.metrics.latencyP95Ms, 'number');
     assert.equal(typeof repProbe.health.metrics.latencyP99Ms, 'number');
+    assert.ok(repProbe.health.metrics.latencyP95Ms >= 5);
+    assert.ok(repProbe.health.metrics.latencyP99Ms >= 5);
 
     // (b) JSON metricsUrl overrides /health metrics + probe defaults
     const repJson = await runScenario(mode, 'json', {

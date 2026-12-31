@@ -19,7 +19,7 @@ import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-import { buildFleetReport } from '../fleet-report.mjs';
+import { buildFleetReport, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { evaluateCompatibility } from '../fleet-store.mjs';
 import { classifyHubError, createApolloHubServer } from '../hub.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
@@ -1174,6 +1174,9 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target } 
       receiptFile,
       spokeKey: rKey,
     }));
+    const failures = hubReceivedPullErrors.filter(report => report.installationId === id);
+    assert.ok(failures.length > 0);
+    for (const report of failures) assert.ok(verifyFleetReportSignature(report, rKey.pub));
   }
   assert.ok(hubReceivedPullErrors.some(r => r.installationId === 'pullerr-js' && /artifact_pull_failed:.*SHA-256 mismatch/i.test(r.blockedReason)));
   assert.ok(hubReceivedPullErrors.some(r => r.installationId === 'pullerr-cli' && /artifact_pull_failed:.*SHA-256 mismatch/i.test(r.blockedReason)));

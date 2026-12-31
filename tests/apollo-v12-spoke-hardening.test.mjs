@@ -11,6 +11,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -1486,7 +1487,7 @@ if (actualSha !== ${JSON.stringify(plainSha)}) {
   console.error('Expected plaintext tar sha ' + ${JSON.stringify(plainSha)} + ' got ' + actualSha);
   process.exit(2);
 }
-appendFileSync(${JSON.stringify(adapterVerifyLog)}, target + '|' + digest + '|' + actualSha + '\\n');
+appendFileSync(${JSON.stringify(adapterVerifyLog)}, JSON.stringify({ target, digest, actualSha, archivePath }) + '\\n');
 console.log(JSON.stringify({
   target,
   digest,
@@ -1536,6 +1537,20 @@ console.log(JSON.stringify({
   const hubAfterNode = await opApi('/api/v1/installations/sealed-node-1');
   assert.equal(hubAfterNode.body.drift, 'in_sync');
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).plaintextSha256, plainSha);
+  const staged = JSON.parse(readFileSync(adapterVerifyLog, 'utf8'));
+  assert.equal(staged.digest, plainSha);
+  assert.equal(staged.actualSha, plainSha);
+  assert.equal(existsSync(staged.archivePath), false, 'temporary plaintext must be gone after apply');
+
+  // Rehearse the README rollback step with real encrypted bytes in the Node cache.
+  const current = join(nodeCache, `${sealedSha}.mdn-sealed`);
+  const previous = join(nodeCache, `${sealedSha}.tar.gz`);
+  assert.equal(existsSync(previous), false);
+  execFileSync('ln', [current, previous]);
+  assert.deepEqual(readFileSync(previous), sealed.bundle);
+  assert.equal(statSync(previous).mode & 0o777, 0o600);
+  assert.ok(readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+    .includes('ln "$APOLLO_ARCHIVE_CACHE/$digest.mdn-sealed" "$APOLLO_ARCHIVE_CACHE/$digest.tar.gz"'));
 
   // 7c. Sealed airgap bundle export & apply (fail-closed without key, succeeds with key)
   const agReg = await testRegistry(t, { publisherPublicKeys: { 'pub-sealed': pubKey.pub } });
