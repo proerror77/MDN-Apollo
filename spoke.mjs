@@ -1006,23 +1006,21 @@ function localSuppression(raw) {
   return freeze;
 }
 
-function validateLocalWindows(cfg, env) {
+function validateLocalWindows(cfg, envJson) {
   function checked(field, fn) {
     try { return fn(); } catch (error) {
       throw new Error(`Invalid ${field}: ${error.message}`, { cause: error });
     }
   }
-  const fromEnv = value => value?.trim() ? JSON.parse(value) : undefined;
-  const maintenanceWindow = checked('maintenanceWindow', () => {
-    const raw = cfg.maintenanceWindow ?? fromEnv(env.APOLLO_MAINTENANCE_WINDOW);
-    return raw === undefined ? undefined : validateMaintenanceWindow(raw);
-  });
-  const windows = checked('suppressionWindows', () => {
-    const raw = cfg.suppressionWindows ?? fromEnv(env.APOLLO_SUPPRESSION_WINDOWS);
-    if (raw !== undefined && !Array.isArray(raw)) throw new Error('expected an array');
-    return raw;
-  });
-  const suppressionWindows = windows?.map((sw, i) => checked(`suppressionWindows[${i}]`, () => localSuppression(sw)));
+  const rawMaintenance = cfg.maintenanceWindow ?? envJson('APOLLO_MAINTENANCE_WINDOW');
+  const maintenanceWindow = rawMaintenance === undefined ? undefined
+    : checked('maintenanceWindow', () => validateMaintenanceWindow(rawMaintenance));
+  const fromFile = cfg.suppressionWindows;
+  const useEnv = fromFile == null || (Array.isArray(fromFile) && fromFile.length === 0);
+  const windows = useEnv ? envJson('APOLLO_SUPPRESSION_WINDOWS') ?? fromFile : fromFile;
+  const source = useEnv ? 'APOLLO_SUPPRESSION_WINDOWS' : 'suppressionWindows';
+  if (windows != null && !Array.isArray(windows)) throw new Error(`Invalid ${source}: expected an array`);
+  const suppressionWindows = windows?.map((sw, i) => checked(`${source}[${i}]`, () => localSuppression(sw)));
   return { maintenanceWindow, suppressionWindows };
 }
 
@@ -1759,9 +1757,10 @@ export function readLocalState(config) {
     overlayConfigDigest: nonEmptyString(receipt.overlayConfigDigest)
       ?? nonEmptyString(receipt.installation?.overlayConfigDigest)
       ?? null,
-    configDigest: validSha256(receipt.configDigest) ?? null,
-    secretDigests: sanitizeSecretDigestsMap(receipt.secretDigests),
-    entities: sanitizeEntitiesMapForPersistence(receipt.entities),
+    pipelineDigests: isPlainObject(receipt.pipelineDigests) ? receipt.pipelineDigests : {},
+    configDigest: validSha256(receipt.configDigest ?? receipt.installation?.configDigest),
+    secretDigests: sanitizeSecretDigestsMap(receipt.secretDigests ?? receipt.installation?.secretDigests),
+    entities: sanitizeEntitiesMapForPersistence(receipt.entities ?? receipt.installation?.entities),
     plaintextSha256: validSha256(receipt.plaintextSha256),
     components: receipt.components ?? null,
     active_candidate_digest: receipt.active_candidate_digest
@@ -3603,6 +3602,7 @@ function writeSpokeReceipt(config, receipt) {
 
 function buildSpokeReport(config, options) {
   return buildFleetReport({
+    pipelineDigests: config.pipelineDigests,
     ...options,
     ...quarantineFields(config, options.archiveDigest, options.checks, options.blockedReason),
   });
@@ -4333,7 +4333,7 @@ export async function reconcileOnce(config) {
       quarantined: true, recalledDigest: state.archiveDigest, reason: state.blockedReason.slice('recalled_quarantined:'.length).trim(),
     });
   }
-  config = { ...config, decisions: { latest: null, quarantines } };
+  config = { ...config, pipelineDigests: state.pipelineDigests, decisions: { latest: null, quarantines } };
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
@@ -6876,6 +6876,9 @@ function parsePublisherKeys(raw) {
     raw = parseSpokeJson(raw, 'publisher keyring');
   }
   const keys = isPlainObject(raw.keys) ? raw.keys : raw;
+  if (isPlainObject(keys) && !Object.keys(keys).length) {
+    throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
+  }
   const revoked = raw.revokedKeyIds;
   if (!isPlainObject(keys) || !Object.values(keys).every(nonEmptyString) ||
       (revoked !== undefined && (!Array.isArray(revoked) || !revoked.every(nonEmptyString)))) {
@@ -6974,7 +6977,7 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR;
   const offlineReconcile = enabled('offlineReconcile', 'APOLLO_OFFLINE_RECONCILE', 'offline-reconcile')
     ?? Boolean(desiredStateCacheFile || localAirgapDir);
-  const { maintenanceWindow, suppressionWindows } = validateLocalWindows(cfg, env);
+  const { maintenanceWindow, suppressionWindows } = validateLocalWindows(cfg, envJson);
   const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL;
   const fileProbes = cfg.healthProbes ?? cfg.probes;
   const healthProbes = fileProbes ?? envJson('APOLLO_HEALTH_PROBES');
@@ -7002,7 +7005,7 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const shutdownGraceMs = spokeNumber([
     ['--shutdown-grace-ms', flags['shutdown-grace-ms']], ['shutdownGraceMs', cfg.shutdownGraceMs],
     ['APOLLO_SHUTDOWN_GRACE_MS', env.APOLLO_SHUTDOWN_GRACE_MS],
-  ], 30000);
+  ], DEFAULT_SHUTDOWN_GRACE_MS);
   const verbose = enabled('verbose', 'APOLLO_VERBOSE', 'verbose') ?? false;
   const daemonRequested = enabled('daemon', 'APOLLO_DAEMON', 'daemon') ?? false;
   const daemon = spokeSwitch(flags.once, '--once') ? false : daemonRequested;
