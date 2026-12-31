@@ -1054,6 +1054,33 @@ test('cut and uncut package undo keep the main candidate and configuration', asy
   }
 });
 
+test('after undoing a failed App, a later Pack undo preserves the restored App candidate', async t => {
+  for (const interrupted of [false, true]) {
+    const { s, old, app, cut } = await interruptedPlan(t);
+    const pack = s.release('Pack');
+    const update = s.release('Pack', 'online', '2.0.0');
+    const components = s.receipt().components;
+    components.Pack = { archiveDigest: pack.archiveDigest, version: pack.toVersion, kind: pack.kind };
+    s.installed(old.archiveDigest, { components, overlayDigest: pack.archiveDigest, active_candidate_digest: 'c'.repeat(64) });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('const sha =', `
+if (product === 'App' && !rollback) process.exit(1);
+const sha =`).replace('installation: { solution: product, solutionVersion: version,', `installation: {
+  active_candidate_digest: (product === 'App' ? 'c' : rollback ? 'e' : 'f').repeat(64),
+  solution: product, solutionVersion: version,`));
+    s.live(plan(update, app));
+    if (interrupted) {
+      await cut('undo Pack', auto);
+      assert.equal(s.receipt().active_candidate_digest, 'c'.repeat(64));
+      s.live(block(app));
+    }
+    const result = await onceInNewProcess({ ...s.config, ...auto });
+    assert.equal(result.action, 'rolled_back');
+    assert.equal(s.receipt().active_candidate_digest, 'c'.repeat(64));
+    assert.equal(s.reports.at(-1).actual.active_candidate_digest, 'c'.repeat(64));
+  }
+});
+
 test('a verifying rollback without probes retains the last verified time', async t => {
   const { s, app, old, cut } = await interruptedPlan(t);
   const at = '2026-01-01T01:00:00.000Z';
