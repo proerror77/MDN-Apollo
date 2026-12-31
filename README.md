@@ -191,9 +191,9 @@ Keep the total below the service manager's deadline (20 seconds for launchd
 by default).
 
 Keep the receipt and archive cache across restarts. The receipt names each
-product whose version is uncertain. A completed step stays installed. The
-Spoke reports `unknown` while a step is open. It finishes an undo already
-under way first, even offline.
+product whose last step was interrupted. A completed step stays installed.
+The Spoke cannot report the site as healthy while a step is open. An undo
+already under way finishes first, even offline.
 
 A new Hub order runs from the beginning. Each successful step closes the
 matching open entries. A block waits. A `noop` or a recall of an open

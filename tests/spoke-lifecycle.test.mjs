@@ -825,10 +825,9 @@ for (const first of ['applied', 'irreversible applied', 'irreversible open', 're
     const { s, old, engine, app, cut, live } = await interruptedPlan(t);
     const reversible = !['irreversible applied', 'irreversible repeat', 'irreversible open'].includes(first);
     const order = plan({ ...engine, reversible }, app);
-    for (const point of first.endsWith('repeat') ? ['before App', 'before Engine'] : [first === 'irreversible open' ? 'before Engine' : 'before App']) {
-      s.live(order);
-      await cut(point);
-    }
+    s.live(order, order);
+    await cut(first === 'irreversible open' ? 'before Engine' : 'before App');
+    if (first.endsWith('repeat')) await cut('before Engine');
     const engine3 = s.release('Engine', 'online', '3.0.0');
     const app3 = s.release('App', 'online', '3.0.0');
     const refused = first === 'irreversible open' || first === 'irreversible replacement';
@@ -850,7 +849,8 @@ for (const outcome of ['offline', 'success', 'failure', 'two cuts']) {
     const prior = read(live).Engine.archiveDigest;
     s.cache(apply(app));
     await cut('before App');
-    (outcome === 'offline' ? s.cache : s.live)(engineOnly(engine));
+    if (outcome === 'offline') s.cache(engineOnly(engine));
+    else s.live(engineOnly(engine));
     if (outcome === 'failure') failApply(s, engine);
     if (outcome === 'two cuts') {
       await cut('before Engine');

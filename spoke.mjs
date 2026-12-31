@@ -3676,7 +3676,7 @@ function quarantineFields(config, digest, checks, blockedReason) {
   if (!recalled || blockedReason?.startsWith('foundry_recovery_hold:')) return {};
   return {
     checks: { ...checks, recalled },
-    healthStatus: checks?._rolloutInProgress ? 'unknown' : 'unhealthy',
+    healthStatus: 'unhealthy',
     blockedReason: blockedReason ?? truncateChars(`recalled_quarantined: ${recalled.reason}`, 480),
   };
 }
@@ -4686,7 +4686,7 @@ export async function reconcileOnce(config) {
           active_proposal_id: state.active_proposal_id ?? null,
           active_eval_run_id: state.active_eval_run_id ?? null,
           evolve_provenance: state.evolve_provenance ?? null,
-          healthStatus: interrupted ? 'unknown' : 'unhealthy',
+          healthStatus: 'unhealthy',
           checks: withResumeGenerationCheck({
             ...effectiveChecks,
             recalled: {
@@ -6404,12 +6404,12 @@ export async function reconcileOnce(config) {
         : priorFailedTarget;
 
       const failMetrics = rollbackProbe?.metrics ?? rolloutError.probeMetrics ?? effectiveMetrics ?? null;
-      if (config.receiptFile && (adapterStarted || resumingRollback || foundryRecovery || (initialReceipt && !interrupted))) {
+      if (config.receiptFile && (initialReceipt || adapterStarted || foundryRecovery)) {
         try {
           const baseReceipt = {
             ...initialReceipt,
             ...(offline && !foundryRecovery && { offlineFailurePending: true }),
-            ...(open.length && { rolloutProgress: marker('applying') }),
+            ...(open.length && { rolloutProgress: adapterStarted || resumingRollback ? marker('applying') : interrupted }),
           };
           writeSpokeReceipt(
             config,
