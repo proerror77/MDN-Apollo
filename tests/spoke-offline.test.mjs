@@ -654,3 +654,35 @@ test('a recall on the failed pull report supersedes the cached delivery before t
   assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
   assert.deepEqual(s.calls(), []);
 });
+
+for (const scenario of ['missing archive', 'wrong provenance', 'corrupt archive']) {
+  test(`offline dual-format release with ${scenario} verifies the local source before apply`, async t => {
+    const s = await site(t);
+    const archiveDigest = 'b'.repeat(64);
+    const imageDigest = 'c'.repeat(64);
+    const ociImage = `demo/pack@sha256:${imageDigest}`;
+    const evolve_provenance = {
+      candidate_digest: scenario === 'wrong provenance' ? 'd'.repeat(64) : imageDigest,
+      proposal_id: 'proposal', eval_run_id: 'evaluation', delivery_mode: 'artifact_backed',
+    };
+    const release = { solution: 'App', solutionVersion: '2.0.0', kind: 'solution', archiveDigest, ociImage, evolve_provenance };
+    const releaseSignature = signReleaseAttestation({
+      ...release, migration: { mode: 'online', reversible: true },
+    }, publisher.privateKey, 'ci');
+    s.cache({ action: 'apply', ...release, releaseSignature, migrationMode: 'online',
+      artifactPath: `/spoke/v1/artifacts/${archiveDigest}` });
+    if (scenario === 'corrupt archive') {
+      writeFileSync(join(s.config.archiveCacheDir, `${archiveDigest}.tar.gz`), 'different');
+      return assert.rejects(s.tick(), /SHA-256 mismatch/);
+    }
+    if (scenario === 'wrong provenance') return assert.rejects(s.tick(), /digest integrity violation/);
+    writeFileSync(s.config.adapter, `#!/usr/bin/env node
+const [, , , target, digest, archive] = process.argv;
+if (archive !== '' || process.env.MDN_OCI_IMAGE !== ${JSON.stringify(ociImage)}) process.exit(2);
+console.log(JSON.stringify({ target, digest, installation: {} }));
+`);
+    assert.equal((await s.tick()).action, 'offline_applied');
+    assert.equal(s.receipt().digest, archiveDigest);
+    assert.equal(s.receipt().ociImage, ociImage);
+  });
+}
