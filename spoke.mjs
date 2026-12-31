@@ -1087,13 +1087,21 @@ function lastBinaryAction(cache) {
   return !last || last === 'apply_config' ? cache?.directive?.action : last;
 }
 
+// A settings gate can carry the site's archive digest. Match the Hub's
+// entity first, or its product for a product-wide step.
+function isBinaryDecision(directive, rollout) {
+  if (directive.action === 'apply_config') return false;
+  if (directive.action !== 'blocked') return true;
+  if (Object.hasOwn(directive, 'effectiveConfigDigest')) return false;
+  if (!directive.entityId) return true;
+  return isRolloutDirective(rollout) && rolloutSteps(rollout).some(step =>
+    stepTargetsEntity(step, directive.entityId, directive.product));
+}
+
 function cacheBinaryDecision(existing, directive) {
   const prior = existing.directive;
-  const { action, entityId, archiveDigest } = directive;
-  const otherEntityBlocked = action === 'blocked' && entityId && validSha256(archiveDigest) &&
-    entityId !== prior?.entityId && archiveDigest !== prior?.archiveDigest &&
-    !prior?.steps?.some(s => s.entityId === entityId || s.archiveDigest === archiveDigest);
-  if (action === 'apply_config' || otherEntityBlocked) {
+  const { action, archiveDigest } = directive;
+  if (!isBinaryDecision(directive, prior)) {
     return { directive: prior ?? null, lastBinaryAction: lastBinaryAction(existing) ?? 'noop' };
   }
   if (action === 'noop' && isRolloutDirective(prior) && (!archiveDigest || archiveDigest === prior.archiveDigest) &&
@@ -1125,6 +1133,17 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
     // Preserve and merge per-entity desired state ONLY on authorized directives (NEVER on blocked/recalled
     // or unhealthy_on_desired_digest, and NEVER persist secret plaintext; only configOverrides + digests).
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
+    const binary = cacheBinaryDecision(existing, directive);
+    // An unapplied rollout cannot leave its settings authorized once the
+    // Hub withdraws or replaces it. Independent settings have their own grant.
+    const withdrawn = ['blocked', 'recalled'].includes(binary.lastBinaryAction) ||
+      binary.directive?.archiveDigest !== existing.directive?.archiveDigest;
+    for (const [id, entity] of Object.entries(cachedEntities)) {
+      if (!isPlainObject(entity)) continue;
+      const blocked = directive.action === 'blocked' && directive.entityId === id;
+      const fromRollout = entity.configAction !== 'apply_config' && entity.configAction !== 'noop';
+      if (blocked || (fromRollout && withdrawn)) entity.configAction = 'blocked';
+    }
     const incomingSpecs = isAuthorizedForEntityCache(directive)
       ? scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null))
       : [];
@@ -1155,7 +1174,10 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
         ...(spec.kind ?? prev.kind ? { kind: spec.kind ?? prev.kind } : {}),
         ...(spec.channel ?? prev.channel ? { channel: spec.channel ?? prev.channel } : {}),
         ...(spec.archiveDigest ?? validSha256(prev.archiveDigest) ? { archiveDigest: spec.archiveDigest ?? validSha256(prev.archiveDigest) } : {}),
-        ...(nextConfigOverrides !== undefined ? { configOverrides: nextConfigOverrides } : {}),
+        ...(nextConfigOverrides !== undefined ? {
+          configOverrides: nextConfigOverrides,
+          configAction: spec.configOverrides != null ? directive.action : prev.configAction,
+        } : {}),
         ...(nextConfigDigest ? { configDigest: nextConfigDigest } : {}),
         ...(nextSecretDigests ? { secretDigests: nextSecretDigests } : {}),
         ...(nextEffectiveDigest ? { effectiveConfigDigest: nextEffectiveDigest } : {}),
@@ -1169,7 +1191,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       format: 'mdn-apollo-spoke-desired-cache-v1',
       installationId,
       cachedAt,
-      ...cacheBinaryDecision(existing, directive),
+      ...binary,
       ...(Object.keys(cachedEntities).length > 0 ? { entities: cachedEntities } : {}),
       lastDirectiveAction: directive?.action ?? null,
       lastArchiveDigest: directive?.archiveDigest ?? existing.lastArchiveDigest ?? null,
@@ -1252,11 +1274,10 @@ function stepMutatesMainSolution(step, directive, state) {
   return !isHotSmallPackageKind(step.kind) && step.product === (directive.solution ?? state.solution);
 }
 
-// A product checkpoint describes no particular copy. Only legacy reports
-// without a named sibling can use it for convergence or rollback.
+// A settings-only sibling does not identify the owner of the product checkpoint.
 function hasReportedSibling(step, entities) {
   return step.entityId && Object.entries(entities ?? {}).some(([id, record]) =>
-    id !== step.entityId && record?.product === step.product);
+    id !== step.entityId && record?.product === step.product && record.archiveDigest);
 }
 
 function installedProductDigest(step, directive, state) {
@@ -1271,13 +1292,13 @@ function installedProductDigest(step, directive, state) {
 
 const PROTECTED_COMPONENT_STRING_FIELDS = new Set(['version', 'archiveDigest', 'kind', 'ociImage']);
 
-function mergeComponentsFromReceipt(targetMap, receipt, step) {
+function mergeComponentsFromReceipt(targetMap, receipt, step, plannedProducts) {
   const instComponents = receipt?.installation?.components;
   if (!isPlainObject(instComponents)) return;
   for (const [k, v] of Object.entries(instComponents)) {
-    // A secondary adapter can report the whole installation. It can only
-    // establish a new checkpoint for the product it actually touched.
-    if (!step.mutatesMain && k !== step.product) continue;
+    // A solution can discover additional components, but a product with
+    // its own step always supplies its own checkpoint.
+    if (k !== step.product && (!step.mutatesMain || plannedProducts.has(k))) continue;
     if (!isPlainObject(v)) continue;
     const existing = targetMap[k];
     if (isPlainObject(existing)) {
@@ -1491,9 +1512,9 @@ function readFoundryPins(config, prior, step, inst, candidate, components = inst
       if (key !== 'domains' && prior[key] === step.pinsAfter[key]) prior[key] = step.priorPins[key];
     }
   }
-  // A solution bundle can name an older engine in foundry.version
-  // even when the installed engine could not be rolled back.
-  const version = nonEmptyString(inst?.foundryVersion ?? components?.['mdn-foundry']?.version ?? inst?.foundry?.version);
+  // A solution adapter can repeat an old version in either alias. Use
+  // the installed engine component first, just as readLocalState does.
+  const version = nonEmptyString(components?.['mdn-foundry']?.version ?? inst?.foundryVersion ?? inst?.foundry?.version);
   const core = engine
     ? nonEmptyString(inst?.engineCoreDigest ?? inst?.foundry?.engineCoreDigest) ?? extractReceiptEngineCoreDigest(inst)
     : extractReceiptEngineCoreDigest(inst);
@@ -3624,7 +3645,10 @@ function rolloutDecision(directive) {
 }
 
 function rememberHubReply(config, report, body) {
-  const reply = body?.directive ?? { action: 'noop' };
+  const reply = body?.directive;
+  if (!isPlainObject(reply) || typeof reply.action !== 'string') {
+    throw new Error('Invalid Hub heartbeat: expected a directive with a string action');
+  }
   const { decisions, receiptFile } = config;
   persistDesiredStateCache(config, {
     installationId: config.installationId, directive: reply, hbBody: body, cachedAt: report.reportedAt,
@@ -3633,24 +3657,35 @@ function rememberHubReply(config, report, body) {
   // Its verified receipt stays under the prepared hold until unlock.
   if (!decisions) return;
   const directive = rolloutDecision(reply);
-  decisions.latest = directive;
+  if (isBinaryDecision(directive, decisions.rollout)) decisions.latest = directive;
   const recalled = directive.action === 'recalled';
-  const digest = recalled ? directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest
-    : directive.archiveDigest;
-  if (!digest) return;
+  const changed = new Set();
   if (recalled) {
+    const digest = directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest;
+    if (!digest) return;
     decisions.quarantines.set(digest, {
       quarantined: true, recalledDigest: digest, reason: directive.reason ?? 'release_recalled',
     });
-  } else if (directive.action !== 'noop' || !decisions.quarantines.delete(digest)) {
-    return;
+    changed.add(digest);
   }
-  if (!receiptFile || !existsSync(receiptFile)) return;
+  if (reply.action === 'noop' || isRolloutDirective(reply)) {
+    // A fresh rollout can be the first answer after a recall is lifted.
+    // Never clear an unrelated quarantine, including the source of a rollback.
+    const permit = digest => {
+      if (decisions.quarantines.delete(digest)) changed.add(digest);
+    };
+    permit(reply.archiveDigest);
+    if (reply.action === 'apply_plan' && Array.isArray(reply.steps)) {
+      for (const step of reply.steps) permit(step?.archiveDigest);
+    }
+  }
+  if (!changed.size || !receiptFile || !existsSync(receiptFile)) return;
   const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
-  if ((receipt.digest ?? receipt.archiveDigest) !== digest) return;
+  const digest = receipt.digest ?? receipt.archiveDigest;
+  if (!changed.has(digest)) return;
   // Prepared recovery and unlock own their receipt until the Hub releases the hold.
   if (receipt.blockedReason?.startsWith('foundry_recovery_hold:') || receipt.preparedUnlockPending) return;
-  if (recalled) {
+  if (decisions.quarantines.has(digest)) {
     receipt.blockedReason = recallBlock(directive, digest);
   } else {
     if (receipt.blockedReason?.startsWith('recalled_quarantined:')) {
@@ -3748,7 +3783,7 @@ function startRolloutKeepalive({
   };
 }
 
-function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, entities }) {
+function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, entities, binaryAction }) {
   const driftedConfigs = [];
   const secretDrift = [];
   if (!isPlainObject(cachedEntities)) return { driftedConfigs, secretDrift };
@@ -3756,7 +3791,11 @@ function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, enti
   for (const [eid, ent] of Object.entries(cachedEntities)) {
     if (!SAFE_ENTITY_ID_REGEX.test(eid) || !isPlainObject(ent)) continue;
 
-    if (ent.configOverrides !== undefined && ent.configOverrides !== null && configDir) {
+    // A previously applied digest can always be repaired. Older caches
+    // have only the last binary decision, with no per-entity grants.
+    const blocked = (ent.configAction ?? binaryAction) === 'blocked';
+    const installed = validSha256(entities?.[eid]?.configDigest);
+    if (ent.configOverrides != null && configDir && (!blocked || (installed && installed === ent.configDigest))) {
       const expectedDigest = validSha256(ent.configDigest) ?? computeConfigDigest(ent.configOverrides);
       const cfgPath = resolveSafeChildPath(configDir, eid, 'config.json');
       if (!existsSync(cfgPath)) {
@@ -4013,7 +4052,9 @@ async function selectOfflineRollout(config, {
   ];
   const configDir = resolveConfigDir(config);
   const secretsDir = resolveSecretsDir(config);
-  const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, entities: state.entities });
+  const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cachedEntities, {
+    configDir, secretsDir, entities: state.entities, binaryAction,
+  });
 
   const source = airgapCandidate ? 'local_airgap_bundle' : 'desired_cache';
   if (airgapCandidate) {
@@ -4354,6 +4395,7 @@ export async function reconcileOnce(config) {
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
   let interrupted = interruptedPlan(state.rolloutProgress, installationId, target);
+  config.decisions.rollout = interrupted?.directive;
   const probeResult = recoveryHold || interrupted ? null : await runConfiguredProbes(config, state, now);
   if (!recoveryHold) finishInterruptedRollout(config, state, probeResult, now);
   const initialDate = now();
@@ -4491,9 +4533,6 @@ export async function reconcileOnce(config) {
   }
   const directive = interrupted?.directive ?? offline?.directive ?? hbBody?.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
-  if (!directive) {
-    return { action: 'noop', reason: 'none', report: initialReport, directive };
-  }
 
   // Hub resume() circuit-breaker unlock protocol: clear local failedTargetDigest whenever Hub advances
   // `resumeGeneration` past our persisted `lastResumeGeneration` (or explicitly clears our failed target).
@@ -4973,6 +5012,7 @@ export async function reconcileOnce(config) {
   const secondaryOnly = !isHotSmallPackage && !steps.some(step => stepMutatesMainSolution(step, directive, state));
   const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
+  config.decisions.rollout = directive;
   const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
     config,
     advanceClock,
@@ -5021,12 +5061,11 @@ export async function reconcileOnce(config) {
     const answer = interruptedRecall ?? (recalled ? { ...recalled, action: 'recalled' } : latest);
     if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
     const archiveDigest = answer.recalledDigest ?? answer.archiveDigest;
-    if (!archiveDigest || !steps.some(step => step.archiveDigest === archiveDigest &&
-        (!answer.entityId || !step.entityId || answer.entityId === step.entityId))) return null;
+    if (answer.action === 'recalled' && !steps.some(step => step.archiveDigest === archiveDigest)) return null;
     const decision = {
       action: answer.action,
       reason: truncateChars(answer.reason ?? 'rollout_withdrawn', 480),
-      archiveDigest,
+      archiveDigest: archiveDigest ?? directive.archiveDigest,
     };
     if (!started) return decision;
     // Start gates cannot leave dependencies half-upgraded. A recall of
@@ -5259,21 +5298,84 @@ export async function reconcileOnce(config) {
       }
     }
 
-    // The main step owns the installation identity. Keep the per-kind
-    // digests from verified package steps, including reverse rollback.
-    const packageDigests = {};
-    function recordPackageDigest(kind, digest) {
-      if (kind === 'agent-pack') packageDigests.agentPackDigest = digest;
-      if (kind === 'function') packageDigests.functionDigest = digest;
+    // A package supersedes the App snapshot, including fields it omitted.
+    // A later App can fill those gaps, but cannot replace a package readback.
+    const plannedProducts = new Set(stagedSteps.map(step => step.product));
+    const packageFields = {};
+    const appliedByProduct = new Map();
+    const appliedProduct = item => item?.product ?? item?.componentId ?? item?.solution ?? item?.name ?? item?.id;
+    const appliedEntries = inst => Array.isArray(inst?.appliedComponents) ? inst.appliedComponents : [];
+    let previousPackageConfig = state.overlayConfigDigest ?? null;
+    let appRevision = 0;
+    let currentApp;
+    function recordStepReadback(step, installation) {
+      if (step.mutatesMain) {
+        currentApp = installation;
+        appRevision++;
+      }
+      if (!step.mutatesOverlay) return;
+      const kind = step.reverted ? step.priorKind : step.kind;
+      const owner = { installation, appRevision, previousPackageConfig };
+      previousPackageConfig = nonEmptyString(installation?.overlayConfigDigest) ?? previousPackageConfig;
+      packageFields.overlayConfigDigest = owner;
+      if (kind === 'agent-pack') {
+        for (const key of ['agentPackDigest', 'packsDir', 'packsConfigMap']) packageFields[key] = owner;
+      }
+      if (kind === 'function') packageFields.functionDigest = owner;
+      appliedByProduct.set(step.product, owner);
+    }
+    // Resolve gaps at write time. A rollback can replace the App while
+    // leaving an irreversible package in place.
+    const laterApp = owner => owner?.appRevision < appRevision ? currentApp : null;
+    function packageValue(key) {
+      const owner = packageFields[key];
+      if (key === 'overlayConfigDigest') {
+        return nonEmptyString(owner?.installation?.[key]) ?? nonEmptyString(laterApp(owner)?.[key])
+          ?? owner?.previousPackageConfig ?? state.overlayConfigDigest ?? null;
+      }
+      return owner.installation?.[key] ?? laterApp(owner)?.[key];
     }
     for (const step of touchedSteps) {
+      recordStepReadback(step, initialReceipt);
       if (step.mutatesOverlay) {
-        recordPackageDigest(step.kind, extractHotPackageDigest(initialReceipt, step.kind) ?? step.archiveDigest);
+        liveOverlay = {
+          ...state.components?.[step.product], product: step.product,
+          digest: state.overlayDigest ?? step.archiveDigest, receipt: { installation: initialReceipt },
+        };
       }
     }
     function installationReadback(main, overlay, recovery = null) {
-      const source = recovery ?? (main ?? overlay)?.receipt?.installation;
-      return { ...(isPlainObject(source) ? source : {}), ...packageDigests };
+      const source = recovery ?? (main ? main.receipt?.installation : initialReceipt ?? overlay?.receipt?.installation);
+      return isPlainObject(source) ? source : {};
+    }
+    function rolloutReceipt(previous, installation, active, options) {
+      const doc = buildPersistedReceipt(previous, installation, active, options);
+      if (!appliedByProduct.size) return doc;
+      // Apply omissions after merging the old receipt. A legacy nested snapshot
+      // must not bring them back on restart.
+      const entries = appliedEntries(doc);
+      const seen = new Set([...appliedByProduct.keys(), ...entries.map(appliedProduct)]);
+      const applied = entries.filter(item => !appliedByProduct.has(appliedProduct(item)));
+      for (const prior of appliedEntries(initialReceipt)) {
+        if (!seen.has(appliedProduct(prior))) applied.push(prior);
+      }
+      for (const [product, owner] of appliedByProduct) {
+        const matches = item => appliedProduct(item) === product;
+        const owned = appliedEntries(owner.installation).filter(matches);
+        applied.push(...(owned.length ? owned : appliedEntries(laterApp(owner)).filter(matches)));
+      }
+      for (const target of [doc, doc.installation]) {
+        if (!isPlainObject(target)) continue;
+        target.overlayDigest = doc.overlayDigest;
+        for (const key of Object.keys(packageFields)) {
+          const value = packageValue(key);
+          if (value != null) target[key] = value;
+          else delete target[key];
+        }
+        if (applied.length) target.appliedComponents = applied;
+        else delete target.appliedComponents;
+      }
+      return doc;
     }
 
     const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason, progress) => {
@@ -5299,7 +5401,7 @@ export async function reconcileOnce(config) {
           ociImage: activeOci,
           ...pins,
           overlayDigest: currentLiveOverlay?.digest ?? state.overlayDigest ?? null,
-          overlayConfigDigest: currentLiveOverlay?.configDigest ?? state.overlayConfigDigest ?? null,
+          overlayConfigDigest: packageValue('overlayConfigDigest'),
           configDigest: materializedConfigDigest,
           secretDigests: materializedSecretDigests,
           entities: Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null,
@@ -5310,7 +5412,7 @@ export async function reconcileOnce(config) {
         if (!config.receiptFile) return;
         writeSpokeReceipt(
           config,
-          buildPersistedReceipt({ ...initialReceipt, rolloutProgress: progress }, instObj, checkpointState, {
+          rolloutReceipt({ ...initialReceipt, rolloutProgress: progress }, instObj, checkpointState, {
             ...(progress?.phase === 'rollingBack' && { failedTargetDigest: progress.targetDigest }),
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: blockedReason ? 'unhealthy' : 'unknown',
@@ -5548,7 +5650,7 @@ export async function reconcileOnce(config) {
           ...(resolvedStepEvalRunId ? { active_eval_run_id: resolvedStepEvalRunId } : {}),
           ...(resolvedStepProv ? { evolve_provenance: resolvedStepProv } : {}),
         };
-        mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord);
+        mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord, plannedProducts);
         pins = readFoundryPins(config, pins, stepRecord, receipt.installation, resolvedStepCandidateDigest, updatedComponents);
         if (stepRecord.priorPins) stepRecord.pinsAfter = pins;
         if (mutatesMain) {
@@ -5569,18 +5671,14 @@ export async function reconcileOnce(config) {
           liveOverlay = {
             product: step.product,
             digest: extractHotPackageDigest(receipt?.installation, stepKind) ?? step.archiveDigest,
-            configDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest)
-              ?? liveOverlay?.configDigest
-              ?? state.overlayConfigDigest
-              ?? null,
             active_candidate_digest: resolvedStepCandidateDigest,
             active_proposal_id: resolvedStepProposalId,
             active_eval_run_id: resolvedStepEvalRunId,
             evolve_provenance: resolvedStepProv,
             receipt,
           };
-          recordPackageDigest(stepKind, liveOverlay.digest);
         }
+        recordStepReadback(stepRecord, receipt.installation);
         // The first durable result of a recovery is the hold with its
         // diagnostics. A verifying checkpoint could pass probes on restart.
         finalReceipt = receipt;
@@ -5607,9 +5705,9 @@ export async function reconcileOnce(config) {
       const reportedOverlayDigest = liveOverlay?.digest
         ?? resolvePreservedHotPackageDigest(finalInst, state.overlayDigest)
         ?? (isHotSmallPackage ? directive.archiveDigest : state.overlayDigest ?? null);
-      const reportedOverlayConfigDigest = liveOverlay?.configDigest
-        ?? nonEmptyString(finalInst.overlayConfigDigest)
-        ?? state.overlayConfigDigest ?? null;
+      const reportedOverlayConfigDigest = liveOverlay
+        ? packageValue('overlayConfigDigest')
+        : nonEmptyString(finalInst.overlayConfigDigest) ?? state.overlayConfigDigest ?? null;
       const mergedComponents = cloneJson(updatedComponents);
       const identity = rolloutIdentity(state, liveMain, liveOverlay);
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
@@ -5637,7 +5735,7 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && finalReceipt) {
         tryWriteSpokeReceipt(
           config,
-          buildPersistedReceipt({
+          rolloutReceipt({
             ...(secondaryOnly && initialReceipt), rolloutProgress: marker('verifying', stagedSteps.length),
           }, finalInst, appliedState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -5686,7 +5784,7 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && finalReceipt) {
         tryWriteSpokeReceipt(
           config,
-          buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
+          rolloutReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
             checks: verifiedChecks,
@@ -5755,6 +5853,8 @@ export async function reconcileOnce(config) {
       let foundryRecoveryStep = null;
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
+      // Rollback starts a new sequence. Never borrow config from the failed release.
+      previousPackageConfig = state.overlayConfigDigest ?? null;
 
       const canRollBack = !foundryRecovery && !isRollbackDirective && rollbackOnFailure;
       if (canRollBack && touchedSteps.length > 0) {
@@ -5933,23 +6033,20 @@ export async function reconcileOnce(config) {
                   ?? priorDigest
                   ?? state.overlayDigest
                   ?? null,
-                configDigest: nonEmptyString(rbReceipt?.installation?.overlayConfigDigest)
-                  ?? state.overlayConfigDigest
-                  ?? null,
                 active_candidate_digest: rbCandidateDigest,
                 active_proposal_id: rbProposalId,
                 active_eval_run_id: rbEvalRunId,
                 evolve_provenance: rbEvolveProv,
                 receipt: rbReceipt,
               };
-              recordPackageDigest(step.priorKind, liveOverlayAfter.digest);
             }
+            recordStepReadback(step, rbReceipt.installation);
             if (step.hadPriorComponent) {
               postFailureComponents[step.product] = cloneJson(step.priorComponent);
             } else {
               delete postFailureComponents[step.product];
             }
-            mergeComponentsFromReceipt(postFailureComponents, rbReceipt, step);
+            mergeComponentsFromReceipt(postFailureComponents, rbReceipt, step, plannedProducts);
             pins = readFoundryPins(config, pins, step, rbReceipt.installation, rbCandidateDigest, postFailureComponents);
             // Guarantee component archiveDigest matches verified rollback digest if component exists.
             if (isPlainObject(postFailureComponents[step.product])) {
@@ -6049,12 +6146,7 @@ export async function reconcileOnce(config) {
           : (overlayStepReverted
             ? (extractHotPackageDigest(overlayRollbackReceipt?.installation) ?? state.overlayDigest ?? null)
             : (state.overlayDigest ?? null)));
-      const activeOverlayConfigDigest = liveOverlayAfter?.configDigest
-        ?? (overlayRemainsUpgraded
-          ? (nonEmptyString(lastAppliedOverlayStep.receipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
-          : (overlayStepReverted
-            ? (nonEmptyString(overlayRollbackReceipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
-            : (state.overlayConfigDigest ?? null)));
+      const activeOverlayConfigDigest = packageValue('overlayConfigDigest');
 
       const activeInstallation = installationReadback(liveMainAfter, liveOverlayAfter, recoveryInstallation);
       const identity = rolloutIdentity(state, liveMainAfter, liveOverlayAfter);
@@ -6188,7 +6280,7 @@ export async function reconcileOnce(config) {
             : initialReceipt ?? {};
           writeSpokeReceipt(
             config,
-            buildPersistedReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
+            rolloutReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
               lastVerifiedAt: failVerifiedAt,
               healthStatus: failStatus,
               checks: failChecks,

@@ -244,6 +244,7 @@ Once the first adapter starts, a closed window, a freeze or another
 `blocked` reply lets the full plan finish. A dependency can be incompatible
 with the old application until its next step runs. A `recalled` reply for
 any step stops further installs and requests rollback in reverse order.
+Entity settings stay at the values requested by the Hub.
 Check the reported remaining steps if rollback is disabled or incomplete.
 A revoked publisher key can produce `blocked` during a rollout. The plan
 then finishes and the next poll checks the installed release for recovery.
