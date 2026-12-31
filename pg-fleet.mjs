@@ -87,8 +87,8 @@ import {
 const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 
 // An older Hub can accept a heartbeat without advancing the add-on clock.
-function addonClockCurrent(inst) {
-  return inst.addon_healthy_seen_ms != null && inst.addon_healthy_seen_ms === inst.last_heartbeat_at_ms;
+function addonClockCurrent(inst, latestReportId) {
+  return latestReportId != null && inst.addon_healthy_report_id === latestReportId;
 }
 
 function resolvedSecretRef(ref, version) {
@@ -213,7 +213,7 @@ export class PgFleetRegistry {
         continuous_healthy_since_ms BIGINT,
         addon_healthy_digest TEXT,
         addon_healthy_since_ms BIGINT,
-        addon_healthy_seen_ms BIGINT,
+        addon_healthy_report_id TEXT,
         last_heartbeat_at TIMESTAMPTZ,
         last_heartbeat_at_ms BIGINT,
         last_audit_event_at_ms BIGINT,
@@ -516,7 +516,7 @@ export class PgFleetRegistry {
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_since_ms BIGINT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_digest TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_since_ms BIGINT;
-      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_seen_ms BIGINT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_report_id TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at_ms BIGINT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_audit_event_at_ms BIGINT;
@@ -2550,7 +2550,7 @@ export class PgFleetRegistry {
       }
 
       const prevRes = await client.query(
-        `SELECT reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json FROM ${this._t('fleet_reports')}
+        `SELECT id, reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json FROM ${this._t('fleet_reports')}
          WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 1`,
         [report.installationId],
       );
@@ -2588,13 +2588,18 @@ export class PgFleetRegistry {
       };
       const prevActual = prev ? parseMaybeJson(prev.actual_json, {}) : null;
       const prevChecks = prev ? parseMaybeJson(prev.health_checks_json, null) : null;
+      const reported = reportedReleases(report.actual);
       const activeRecalls = await this.releaseAlerts([
-        ...reportedReleases(prevActual), ...reportedReleases(report.actual),
+        ...reportedReleases(prevActual), ...reported,
       ], client);
       const release = { kind: inst.desired_kind, solution: inst.desired_product };
       const installed = installedReleaseDigest(report.actual, release);
       const mainDigest = report.actual.archiveDigest;
-      const addonDigest = ADDON_PRODUCT_KINDS.has(release.kind) ? installed : null;
+      // A wave can still be soaking after the operator retargets the site to App.
+      // Keep watching its last add-on while the signed report still names it.
+      const targetsAddon = ADDON_PRODUCT_KINDS.has(release.kind);
+      const addonDigest = targetsAddon ? installed
+        : reported.find(r => r.archiveDigest === inst.addon_healthy_digest)?.archiveDigest ?? null;
       const prevDrift = prev ? computeDrift(inst, prev, activeRecalls, release) : null;
       const nextDrift = computeDrift(inst, nextReportRow, activeRecalls, release);
       const isSteadyStateUnchanged = Boolean(
@@ -2630,7 +2635,7 @@ export class PgFleetRegistry {
         ],
       );
       // The site's metrics continue to feed the main baseline during add-on waves.
-      const metricDigests = healthMetrics ? new Set([mainDigest, addonDigest].filter(Boolean)) : [];
+      const metricDigests = healthMetrics ? new Set([mainDigest, targetsAddon && addonDigest].filter(Boolean)) : [];
       for (const metricDigest of metricDigests) {
         const rollRes = await client.query(
           `SELECT * FROM ${this._t('fleet_digest_metrics')} WHERE installation_id=$1 AND archive_digest=$2 FOR UPDATE`,
@@ -2715,7 +2720,8 @@ export class PgFleetRegistry {
         return digest === previousDigest && previousSince != null ? Number(previousSince) : reportedAtMs;
       }
       const mainSince = healthySince(mainDigest, inst.continuous_healthy_digest, inst.continuous_healthy_since_ms);
-      const addonSince = healthySince(addonDigest, addonClockCurrent(inst) ? inst.addon_healthy_digest : null, inst.addon_healthy_since_ms);
+      const addonSince = healthySince(addonDigest,
+        addonClockCurrent(inst, prev?.id) ? inst.addon_healthy_digest : null, inst.addon_healthy_since_ms);
 
       const blockedStr = report.blockedReason ?? '';
       const rawReportedGen = report.health?.checks?._resumeGeneration;
@@ -2755,7 +2761,7 @@ export class PgFleetRegistry {
              continuous_healthy_since_ms = $3,
              addon_healthy_digest = $9,
              addon_healthy_since_ms = $10,
-             addon_healthy_seen_ms = $5,
+             addon_healthy_report_id = $11,
              last_heartbeat_at = $4,
              last_heartbeat_at_ms = $5,
              last_audit_event_at_ms = COALESCE($6, last_audit_event_at_ms),
@@ -2772,8 +2778,9 @@ export class PgFleetRegistry {
           auditRecorded ? reportedAtMs : null,
           nextFailedTargetDigest,
           report.installationId,
-          addonSince == null ? null : addonDigest,
+          addonDigest,
           addonSince,
+          id,
         ],
       );
 
@@ -4194,7 +4201,7 @@ export class PgFleetRegistry {
         const prevSinceMs = t.healthy_since_ms !== null && t.healthy_since_ms !== undefined ? Number(t.healthy_since_ms) : null;
         const healthySinceMs = continuousSinceMs !== null
           ? (prevSinceMs !== null ? Math.max(prevSinceMs, continuousSinceMs) : continuousSinceMs)
-          : (prevSinceMs ?? nowMs);
+          : (ADDON_PRODUCT_KINDS.has(releaseMeta?.kind) ? nowMs : prevSinceMs ?? nowMs);
         if (prevSinceMs === null || prevSinceMs !== healthySinceMs) {
           await client.query(
             `UPDATE ${this._t('fleet_wave_targets')} SET state='soaking', healthy_since_ms=$1, updated_at=NOW() WHERE wave_id=$2 AND installation_id=$3`,
@@ -4459,7 +4466,9 @@ export class PgFleetRegistry {
   async getContinuousHealthySinceMs(installationId, archiveDigest, client = this.pool) {
     const res = await client.query(
       `SELECT continuous_healthy_digest, continuous_healthy_since_ms, addon_healthy_digest, addon_healthy_since_ms,
-              addon_healthy_seen_ms, last_heartbeat_at_ms
+              addon_healthy_report_id,
+              (SELECT id FROM ${this._t('fleet_reports')} WHERE installation_id=$1
+               ORDER BY reported_at_ms DESC, received_at DESC LIMIT 1) AS latest_report_id
        FROM ${this._t('fleet_installations')} WHERE installation_id=$1`,
       [installationId],
     );
@@ -4468,7 +4477,7 @@ export class PgFleetRegistry {
     if (inst.continuous_healthy_digest === archiveDigest && inst.continuous_healthy_since_ms != null) {
       return Number(inst.continuous_healthy_since_ms);
     }
-    if (addonClockCurrent(inst) && inst.addon_healthy_digest === archiveDigest && inst.addon_healthy_since_ms != null) {
+    if (addonClockCurrent(inst, inst.latest_report_id) && inst.addon_healthy_digest === archiveDigest && inst.addon_healthy_since_ms != null) {
       return Number(inst.addon_healthy_since_ms);
     }
     return null;
@@ -4542,6 +4551,7 @@ export class PgFleetRegistry {
         recalled: Boolean(recalls.get(inst.desired_archive_digest)?.recalled),
       },
       actual,
+      active_product: activeReadback.active_product ?? inst.desired_solution,
       active_candidate_digest: activeReadback.active_candidate_digest,
       active_proposal_id: activeReadback.active_proposal_id,
       active_eval_run_id: activeReadback.active_eval_run_id,
