@@ -926,3 +926,73 @@ for (const rollback of [false, true]) {
       (rollback ? [v2, v1] : [v2]).map(step => ['worker-b', step.archiveDigest]));
   });
 }
+
+for (const source of ['archive', 'missing', 'matching state', 'matching component']) {
+  test(`named entity rollback uses only the prior digest's identity with ${source}`, async t => {
+    const s = await site(t);
+    const v1 = s.release();
+    const v2 = s.release('App', 'online', '2.0.0');
+    const v3 = s.release('App', 'online', '3.0.0');
+    const identity = n => ({
+      ociImage: `demo/app@sha256:${n.repeat(64)}`,
+      active_candidate_digest: n.repeat(64), active_proposal_id: `proposal-${n}`, active_eval_run_id: `eval-${n}`,
+      evolve_provenance: { candidate_digest: n.repeat(64), proposal_id: `proposal-${n}`,
+        eval_run_id: `eval-${n}`, delivery_mode: 'artifact_backed' },
+    });
+    const entity = step => ({ product: 'App', version: step.toVersion, kind: 'solution', archiveDigest: step.archiveDigest, status: 'converged' });
+    const main = source === 'matching state' ? v1 : v2;
+    const component = source === 'matching component' ? v1 : v2;
+    s.installed(main.archiveDigest, {
+      solutionVersion: main.toVersion, ...identity(main === v1 ? '1' : '2'),
+      components: { App: { ...entity(component), ...identity(component === v1 ? '1' : '2') } },
+      entities: { 'app-a': entity(v2), 'app-b': entity(v1) },
+    });
+    const code = readFileSync(s.config.adapter, 'utf8').replace('product, digest, rollback, entityId:',
+      'product, digest, rollback, image: process.env.MDN_OCI_IMAGE, candidate: process.env.MDN_EVOLVE_CANDIDATE_DIGEST, entityId:');
+    writeFileSync(s.config.adapter, code);
+    if (source === 'missing') rmSync(join(s.config.archiveCacheDir, `${v1.archiveDigest}.tar.gz`));
+    s.live({ ...apply(v3), entityId: 'app-b' });
+    const options = { rollbackOnFailure: true, healthProbes: failOnDigest(s, v3.archiveDigest) };
+    if (source === 'missing') {
+      await assert.rejects(s.tick(options), /health_probe_failed/);
+      assert.equal(s.receipt().health.checks.rollback.steps[0].status, 'missing_prior_archive');
+      assert.equal(s.calls().length, 1);
+      return;
+    }
+    const result = await s.tick(options);
+    assert.equal(result.action, 'rolled_back');
+    const expected = source === 'archive' ? {} : identity('1');
+    const [, rollback] = s.calls();
+    assert.equal(rollback.entityId, 'app-b');
+    assert.equal(rollback.digest, v1.archiveDigest);
+    assert.equal(rollback.image, expected.ociImage);
+    assert.equal(rollback.candidate, expected.active_candidate_digest);
+    const receipt = s.receipt();
+    assert.equal(receipt.digest, v1.archiveDigest);
+    assert.deepEqual(receipt.entities['app-a'], entity(v2));
+    for (const doc of [receipt, result.postReport.actual, await s.reconnect()]) {
+      for (const key of Object.keys(identity('1'))) {
+        assert.deepEqual(doc[key], expected[key], key);
+        if (source === 'archive') assert.equal(doc.components.App[key], undefined, key);
+      }
+    }
+  });
+}
+
+for (const online of [false, true]) {
+  test(`a named plan without an entity receipt stays in sync after ${online ? 'online' : 'offline'} installation`, async t => {
+    const s = await site(t);
+    const { directive, v2 } = workers(s);
+    const installed = s.receipt();
+    delete installed.entities;
+    write(s.config.receiptFile, installed);
+    const steps = plan({ ...v2, entityId: directive.entityId }, s.release('App', 'online', '2.0.0'));
+    if (online) s.live(steps);
+    else s.cache(steps);
+    await s.tick();
+    s.disconnect();
+    s.cache(steps);
+    for (let i = 0; i < 2; i++) assert.equal((await s.tick()).action, 'offline_noop');
+    assert.deepEqual(s.calls().map(c => c.product), ['Worker', 'App']);
+  });
+}
