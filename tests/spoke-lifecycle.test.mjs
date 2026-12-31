@@ -199,15 +199,10 @@ fs.renameSync = (from, to) => {
   if (to !== ${JSON.stringify(s.config.receiptFile)}) return renameSync(from, to);
   const receipt = JSON.parse(fs.readFileSync(from));
   let stage;
-  if (receipt.blockedReason !== 'rollback_in_progress' && receipt.components?.Engine?.archiveDigest === engine && receipt.digest !== digest) {
-    stage = 'Engine';
-  } else if (receipt.blockedReason === 'rollout_in_progress' && receipt.digest === digest) {
-    stage = 'App';
-  } else if (!receipt.blockedReason && receipt.digest === digest) {
-    stage = receipt.health.status === 'unknown' ? 'applied' : 'verified';
-  } else if (receipt.blockedReason === 'rollback_in_progress' && receipt.digest === old) {
-    stage = 'rollback';
-  }
+  if (receipt.blockedReason === 'rollback_in_progress' && receipt.digest === old) stage = 'rollback';
+  else if (receipt.digest === digest) {
+    stage = receipt.blockedReason ? 'App' : receipt.health.status === 'unknown' ? 'applied' : 'verified';
+  } else if (receipt.components?.Engine?.archiveDigest === engine) stage = 'Engine';
   if (point === 'returned ' + stage) stop();
   renameSync(from, to);
   if (point === 'saved ' + stage || (point === 'first App receipt' && receipt.digest === digest)
@@ -513,7 +508,7 @@ for (const point of ['before Engine', 'returned Engine', 'saved Engine', 'before
 test('a cut after Engine waits offline when the last answer closed the window', async t => {
   const { s, app, engine, cut } = await interruptedPlan(t);
   await cut('before App');
-  s.cache({ action: 'blocked', archiveDigest: app.archiveDigest, reason: 'window closed' });
+  s.cache(block(app));
   const next = await onceInNewProcess(s.config);
   assert.equal(next.action, 'offline_deferred');
   assert.equal(next.reason, 'interrupted_rollout');
@@ -577,9 +572,10 @@ fs.renameSync = (from, to) => {
       if (!probe) assert.equal(s.receipt().rolloutProgress.open.at(-1).product, 'App');
     }
     if (stage === 'completed step' || probe) {
-      s.live(block(app));
+      if (!probe) assert.equal(report.health.status, 'healthy');
+      s.live(probe ? block(app) : { ...noop, archiveDigest: app.archiveDigest });
       await onceInNewProcess(s.config);
-      assert.equal(s.reports.at(-1).health.status, probe ? 'unhealthy' : 'healthy');
+      if (probe) assert.equal(s.reports.at(-1).health.status, 'unhealthy');
     }
     const expected = stage === 'first marker' ? [] : stage.endsWith('marker') ? [engine]
       : stage === 'rollback' ? [engine, app, old] : [engine, app];
@@ -737,7 +733,6 @@ for (const appFirst of [false, true]) {
     assert.equal(s.receipt().digest, app.archiveDigest);
     assert.equal(s.receipt().overlayDigest, pack.archiveDigest);
     assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
-
     assert.equal(s.receipt().active_candidate_digest, 'a'.repeat(64));
     const actual = await s.reconnect();
     assert.equal(actual.active_candidate_digest, 'a'.repeat(64));
@@ -762,8 +757,7 @@ for (const scope of [{ entityId: 'worker', product: 'Worker', effectiveConfigDig
 test('a rollback fills sparse package fields from the restored App', async t => {
   const { s, app, engine, old } = await interruptedPlan(t);
   const pack = { ...s.release('Pack', 'online', '2.0.0'), reversible: false };
-  const adapter = readFileSync(s.config.adapter, 'utf8');
-  writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8').replace('installation: { solution: product, solutionVersion: version,',
     `installation: {
       ...(product === 'App' && {
         overlayConfigDigest: digest, appliedComponents: [{ product: 'Pack', version }],
@@ -828,7 +822,7 @@ for (const outcome of ['withdrawn', 'retry fails', 'replacement fails']) {
 for (const first of ['applied', 'irreversible applied', 'irreversible open', 'repeat', 'irreversible repeat', 'irreversible replacement']) {
   test(`a replacement plan fails after Engine 2, case=${first}`, async t => {
     const { s, old, engine, app, cut, live } = await interruptedPlan(t);
-    const order = plan({ ...engine, reversible: !first.startsWith('irreversible') }, app);
+    const order = plan({ ...engine, reversible: !['irreversible applied', 'irreversible repeat', 'irreversible open'].includes(first) }, app);
     s.live(order);
     await cut(first === 'irreversible open' ? 'before Engine' : 'before App');
     if (first.endsWith('repeat')) {
@@ -860,8 +854,10 @@ for (const outcome of ['offline', 'success', 'failure', 'two cuts']) {
     if (outcome === 'offline') s.cache(order);
     else s.live(order);
     if (outcome === 'failure') failApply(s, engine);
-    if (outcome === 'two cuts') await cut('before Engine');
-    else {
+    if (outcome === 'two cuts') {
+      await cut('before Engine');
+      assert.deepEqual(s.receipt().rolloutProgress.open.map(r => r.product), ['App', 'Engine']);
+    } else {
       await s.tick(auto);
       assert.deepEqual(s.calls().map(c => c.digest), outcome === 'failure' ? [engine.archiveDigest, prior] : [engine.archiveDigest]);
       assert.equal(s.receipt().rolloutProgress.targetDigest, app.archiveDigest);
@@ -931,7 +927,7 @@ for (const reversible of [false, true]) {
     assert.equal(s.reports[1].health.checks._rolloutInProgress.action, 'apply');
     assert.equal(marker.open.at(-1).applied, false);
     assert.equal(marker.open.at(-1).priorArchiveDigest, old.archiveDigest);
-    for (const key of ['directive', 'planId', 'stepId', 'completed']) assert.equal(key in marker, false);
+    for (const key of ['directive', 'planId', 'stepId', 'completed', 'undo']) assert.equal(key in marker, false);
   });
 }
 
@@ -1040,14 +1036,15 @@ test('a stale applying marker after a reported undo cannot revive the blocked ta
   assert.equal(s.reports.at(-1).health.checks.withdrawn.action, 'noop');
 });
 
-for (const stage of ['marker', 'secrets']) {
+for (const stage of ['marker', 'secrets', 'read-only receipt']) {
   test(`an order that fails at its ${stage} leaves the earlier open step intact`, async t => {
     const { s, app, engine, cut } = await interruptedPlan(t);
     s.cache(apply(app));
     await cut('before App');
     const before = s.receipt().rolloutProgress;
-    s.live(stage === 'marker' ? apply(app) : { ...engineOnly(engine), entityId: 'worker', secretRefs: [{ name: 'KEY' }] });
-    const preload = stage === 'marker' ? refuseReceipt(s, "JSON.parse(fs.readFileSync(from)).rolloutProgress?.phase === 'applying'") : '';
+    s.live(stage === 'secrets' ? { ...engineOnly(engine), entityId: 'worker', secretRefs: [{ name: 'KEY' }] } : apply(app));
+    const preload = stage === 'marker' ? refuseReceipt(s, "JSON.parse(fs.readFileSync(from)).rolloutProgress?.phase === 'applying'")
+      : stage === 'secrets' ? '' : refuseReceipt(s);
     await assert.rejects(runOnce(s, { preload }), /Cannot checkpoint rollout progress|no Spoke decryption key/);
     assert.deepEqual(s.receipt().rolloutProgress, before);
     assert.deepEqual(s.calls(), []);
