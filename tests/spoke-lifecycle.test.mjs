@@ -129,3 +129,161 @@ fs.renameSync = (from, to) => {
     });
   }
 }
+
+async function interruptedPlan(t) {
+  const s = await site(t);
+  const old = s.release();
+  const oldEngine = s.release('Engine');
+  const engine = s.release('Engine', 'online', '2.0.0');
+  const app = s.release('App', 'online', '2.0.0');
+  const directive = plan(engine, app);
+  const components = {
+    App: { archiveDigest: old.archiveDigest, version: '1.0.0', kind: 'solution' },
+    Engine: { archiveDigest: oldEngine.archiveDigest, version: '1.0.0', kind: 'engine' },
+  };
+  s.installed(old.archiveDigest, { components });
+  s.cache(directive);
+  // Adapter readback is independent of the Spoke receipt even if the Spoke
+  // died immediately after the adapter changed the installed version.
+  const live = join(s.config.archiveCacheDir, 'live.json');
+  write(live, components);
+  const adapter = readFileSync(s.config.adapter, 'utf8').replace('const sha =', `
+const file = ${JSON.stringify(live)};
+const current = JSON.parse(fs.readFileSync(file));
+if (op === 'verify') {
+  const actual = current[product];
+  console.log(JSON.stringify({ target, digest: actual.archiveDigest,
+    installation: { solution: product, solutionVersion: actual.version, digest: actual.archiveDigest } }));
+  process.exit(0);
+}
+current[product] = { version, archiveDigest: digest };
+fs.writeFileSync(file, JSON.stringify(current));
+const sha =`);
+  writeFileSync(s.config.adapter, adapter);
+  const cut = async (point, extra = {}) => {
+    const preload = instrument(`
+import cp from 'node:child_process';
+const point = ${JSON.stringify(point)};
+const digest = ${JSON.stringify(app.archiveDigest)};
+const engine = ${JSON.stringify(engine.archiveDigest)};
+const old = ${JSON.stringify(old.archiveDigest)};
+const stop = () => process.kill(process.pid, 'SIGKILL');
+const { copyFileSync } = fs;
+fs.copyFileSync = (from, to, ...rest) => {
+  const result = copyFileSync(from, to, ...rest);
+  if (point === 'copied Engine' && from.includes(engine) || point === 'copied App' && from.includes(digest)) stop();
+  return result;
+};
+const { spawn } = cp;
+cp.spawn = (cmd, args, opts) => {
+  if (cmd === ${JSON.stringify(s.config.adapter)} && args[0] === 'apply') {
+    if (point === 'before rollback' && opts.env.MDN_ROLLBACK === 'true') stop();
+    if (point === 'before ' + opts.env.MDN_PRODUCT_NAME) stop();
+  }
+  return spawn(cmd, args, opts);
+};
+fs.renameSync = (from, to) => {
+  if (point === 'config' && to.endsWith('/config.json')) {
+    renameSync(from, to);
+    stop();
+  }
+  if (to !== ${JSON.stringify(s.config.receiptFile)}) return renameSync(from, to);
+  const receipt = JSON.parse(fs.readFileSync(from));
+  let stage;
+  if (receipt.blockedReason === 'rollout_in_progress' && receipt.components?.Engine?.archiveDigest === engine) {
+    stage = receipt.digest === digest ? 'App' : 'Engine';
+  } else if (!receipt.blockedReason && receipt.digest === digest) {
+    stage = receipt.health.status === 'unknown' ? 'applied' : 'verified';
+  } else if (receipt.blockedReason === 'rollback_in_progress' && receipt.digest === old) {
+    stage = 'rollback';
+  }
+  if (point === 'returned ' + stage) stop();
+  renameSync(from, to);
+  if (point === 'saved ' + stage) stop();
+};`);
+    await assert.rejects(runOnce(s, { preload, extra }), err => err.signal === 'SIGKILL');
+  };
+  return { s, old, engine, app, directive, cut, live };
+}
+
+for (const connected of [false, true]) {
+  for (const point of [
+    'copied Engine', 'copied App', 'before Engine', 'returned Engine', 'saved Engine',
+    'before App', 'returned App', 'saved App', 'saved applied', 'saved verified',
+  ]) {
+    test(`${connected ? 'online' : 'offline'} restart after ${point} applies each step exactly once`, async t => {
+      const { s, engine, app, directive, cut, live } = await interruptedPlan(t);
+      await cut(point);
+      const saved = s.receipt();
+      if (connected) {
+        s.live(saved.digest === app.archiveDigest ? { action: 'noop', archiveDigest: saved.digest }
+          : saved.components.Engine.archiveDigest === engine.archiveDigest ? apply(app) : directive);
+      }
+      await onceInNewProcess(s.config);
+      assert.deepEqual(s.calls().map(c => c.product), ['Engine', 'App']);
+      assert.equal(read(live).App.archiveDigest, app.archiveDigest);
+      assert.equal(s.receipt().digest, app.archiveDigest);
+      assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
+      assert.equal(s.receipt().blockedReason, null);
+      assert.equal(s.receipt().health.status, 'healthy');
+    });
+  }
+}
+
+test('after a config write and a cut, the matching file still gets a receipt for its entity', async t => {
+  const { s, directive, cut, engine } = await interruptedPlan(t);
+  const configDir = join(s.config.archiveCacheDir, 'configs');
+  s.cache(directive, { entities: { worker: { product: 'Engine', archiveDigest: engine.archiveDigest, configOverrides: { replicas: 2 } } } });
+  await cut('config', { configDir });
+  assert.deepEqual(read(join(configDir, 'worker', 'config.json')), { replicas: 2 });
+  await onceInNewProcess({ ...s.config, configDir });
+  const entity = s.receipt().entities?.worker;
+  assert.equal(entity?.archiveDigest, engine.archiveDigest);
+  assert.match(entity.configDigest, /^[a-f0-9]{64}$/);
+  assert.equal(entity.status, 'converged');
+});
+
+test('a failed probe after the last checkpoint cannot replay or roll a target back to itself', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  await cut('saved App');
+  const extra = { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) };
+  await onceInNewProcess({ ...s.config, ...extra });
+  assert.deepEqual(s.calls().map(c => c.product), ['Engine', 'App']);
+  assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
+  assert.notEqual(s.receipt().health.checks.rollback?.fullRollback, true);
+  assert.equal(s.receipt().health.status, 'unhealthy');
+});
+
+for (const point of ['before rollback', 'saved rollback']) {
+  test(`restart after ${point} cannot reinstall the failed target`, async t => {
+    const { s, app, old, cut } = await interruptedPlan(t);
+    s.cache(apply(app));
+    const extra = { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) };
+    await cut(point, extra);
+    const calls = s.calls();
+    await onceInNewProcess({ ...s.config, ...extra });
+    assert.deepEqual(s.calls(), calls);
+    assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
+    assert.equal(s.receipt().digest, point === 'saved rollback' ? old.archiveDigest : app.archiveDigest);
+    assert.notEqual(s.receipt().health.status, 'healthy');
+    s.live({ action: 'blocked', archiveDigest: app.archiveDigest });
+    await onceInNewProcess({ ...s.config, ...extra });
+    assert.match(s.reports.at(-1).blockedReason, /rollback|rolled_back/);
+  });
+}
+
+test('the first failed apply with no receipt is held across restart', async t => {
+  const s = await site(t);
+  rmSync(s.config.receiptFile);
+  const step = s.release();
+  s.cache(apply(step));
+  const counter = join(s.config.archiveCacheDir, 'attempts');
+  writeFileSync(s.config.adapter, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(counter)}, 'x');
+process.exit(3);
+`);
+  assert.equal((await onceInNewProcess(s.config)).action, 'offline_failed');
+  await onceInNewProcess(s.config);
+  assert.equal(readFileSync(counter, 'utf8'), 'x');
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+});
