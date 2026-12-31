@@ -79,6 +79,10 @@ export function renderPrometheusMetrics(overview, counters = {}) {
   lines.push(`apollo_webhook_deliveries_total{outcome="ok"} ${counters.webhooksOk ?? 0}`);
   lines.push(`apollo_webhook_deliveries_total{outcome="error"} ${counters.webhooksErr ?? 0}`);
 
+  lines.push('# HELP apollo_webhook_dispatch_errors_total Webhook dispatch failures outside individual delivery attempts.');
+  lines.push('# TYPE apollo_webhook_dispatch_errors_total counter');
+  lines.push(`apollo_webhook_dispatch_errors_total ${counters.webhookDispatchErrors ?? 0}`);
+
   const auditChain = overview.auditChain ?? null;
   const auditValidVal = auditChain ? (auditChain.valid === false ? 0 : 1) : 1;
   const auditVerifiedVal = auditChain?.verified ? 1 : 0;

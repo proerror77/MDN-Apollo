@@ -145,9 +145,35 @@ export class PgFleetRegistry {
       throw new Error(`PostgreSQL backend requires the "pg" package installed: ${err.message}`);
     }
     const Pool = pg.Pool ?? pg.default?.Pool;
-    this.pool = new Pool({ connectionString: this.databaseUrl, max: this.poolMax });
+    const Client = pg.Client ?? pg.default?.Client;
+    // A pool-level connectionTimeoutMillis also expires requests waiting for a
+    // checked-out client. Only time the handshake on a new physical connection.
+    class FleetClient extends Client {
+      constructor(config) {
+        super({ ...config, connectionTimeoutMillis: 5_000 });
+      }
+    }
+    this.pool = new Pool({ connectionString: this.databaseUrl, max: this.poolMax, Client: FleetClient });
+    try {
+      await this._initializeSchema();
+      this._initialized = true;
+    } catch (error) {
+      await this.close();
+      if (error.code === '55P03') {
+        throw new Error('Timed out waiting for a PostgreSQL schema lock. Retry after the conflicting transaction finishes.');
+      }
+      if (error.code === 'ETIMEDOUT' || error.message === 'timeout expired') {
+        throw new Error('PostgreSQL connection timed out. Check database availability.');
+      }
+      throw error;
+    }
+  }
+
+  async _initializeSchema() {
     const s = this.schema;
     await this.pool.query(`
+      BEGIN;
+      SET LOCAL lock_timeout = '5s';
       CREATE SCHEMA IF NOT EXISTS "${s}";
       CREATE TABLE IF NOT EXISTS "${s}".fleet_installations (
         installation_id TEXT PRIMARY KEY,
@@ -489,8 +515,8 @@ export class PgFleetRegistry {
       ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_version TEXT;
       ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_archive_digest TEXT;
       ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_oci_image TEXT;
+      COMMIT;
     `);
-    this._initialized = true;
   }
 
   async close() {

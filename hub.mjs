@@ -5,6 +5,7 @@
 // - /spoke/v1/* : Spoke Pull Agent APIs authenticated via Ed25519 signatures (fail-closed, dual-key rotation supported).
 // - / & /console/* : Strict-CSP Fleet Console Web UI.
 import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { createHash, createPublicKey, randomUUID, verify as cryptoVerify } from 'node:crypto';
 import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -237,7 +238,7 @@ export function classifyHubError(error) {
 
   // Connection / pool unavailable errors
   const isConnUnavailable = Boolean(errCode && TRANSIENT_STORAGE_ERROR_CODES.has(errCode)) ||
-    /connection terminated|timeout exceeded when trying to connect|cannot use a pool after calling end|client has encountered a connection error|sorry, too many clients/i.test(msg);
+    /connection terminated|^timeout expired$|timeout exceeded when trying to connect|cannot use a pool after calling end|client has encountered a connection error|sorry, too many clients/i.test(msg);
 
   if (isPgUnavailable || isConnUnavailable) {
     return {
@@ -413,7 +414,7 @@ export function createApolloHubServer({
     }
   }
 
-  const counters = { heartbeats: 0, webhooksOk: 0, webhooksErr: 0, artifactHashComputations: 0 };
+  const counters = { heartbeats: 0, webhooksOk: 0, webhooksErr: 0, webhookDispatchErrors: 0, artifactHashComputations: 0 };
   const pendingWebhooks = new Set();
   // Memoizes verified immutable staged archives by `(filePath) -> { ino, size, mtimeMs, digest }`
   // so multi-hundred-MB archives are never re-hashed across repeated Spoke pulls unless modified on disk.
@@ -550,6 +551,10 @@ export function createApolloHubServer({
       event,
       allowLoopback: allowLoopbackWebhooks,
       counters,
+    }).catch(() => {
+      // Dispatch runs after commit. Database errors may carry credentials or payloads.
+      counters.webhookDispatchErrors++;
+      console.error('Apollo webhook dispatch failed after the fleet event was committed.');
     }).finally(() => pendingWebhooks.delete(p));
     pendingWebhooks.add(p);
   };
@@ -2384,6 +2389,22 @@ export function createApolloHubServer({
     }
   });
 
+  async function close() {
+    try {
+      await reconciler.stop();
+      await Promise.all([...pendingWebhooks]);
+    } finally {
+      try {
+        await new Promise(resolve => {
+          server.close(resolve);
+          server.closeAllConnections?.();
+        });
+      } finally {
+        await registry.close();
+      }
+    }
+  }
+
   return {
     server,
     registry,
@@ -2397,25 +2418,19 @@ export function createApolloHubServer({
       await Promise.all([...pendingWebhooks]);
     },
     async start(port = 8090, host = '127.0.0.1') {
-      await registry.initialize();
-      return new Promise((resolvePromise, rejectPromise) => {
-        server.once('error', rejectPromise);
-        server.listen(port, host, () => {
-          if (reconcileIntervalMs > 0) reconciler.start(reconcileIntervalMs);
-          const addr = server.address();
-          resolvePromise({ host, port: typeof addr === 'object' && addr ? addr.port : port });
-        });
-      });
+      try {
+        await registry.initialize();
+        server.listen(port, host);
+        await once(server, 'listening');
+        if (reconcileIntervalMs > 0) reconciler.start(reconcileIntervalMs);
+        const addr = server.address();
+        return { host, port: typeof addr === 'object' && addr ? addr.port : port };
+      } catch (error) {
+        await close();
+        throw error;
+      }
     },
-    async close() {
-      await reconciler.stop();
-      await Promise.all([...pendingWebhooks]);
-      server.closeAllConnections?.();
-      await new Promise(resolvePromise => {
-        server.close(() => resolvePromise());
-      });
-      await registry.close();
-    },
+    close,
   };
 }
 
