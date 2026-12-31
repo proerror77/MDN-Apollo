@@ -1232,9 +1232,17 @@ function stepMutatesMainSolution(step, directive, state) {
   return !isHotSmallPackageKind(step.kind) && step.product === (directive.solution ?? state.solution);
 }
 
+// A product checkpoint describes no particular copy. Only legacy reports
+// without a named sibling can use it for convergence or rollback.
+function hasReportedSibling(step, entities) {
+  return step.entityId && Object.entries(entities ?? {}).some(([id, record]) =>
+    id !== step.entityId && record?.product === step.product);
+}
+
 function installedProductDigest(step, directive, state) {
   const named = step.entityId ? state.entities?.[step.entityId] : null;
   if (named?.archiveDigest) return named.archiveDigest;
+  if (hasReportedSibling(step, state.entities)) return null;
   if (stepMutatesMainSolution(step, directive, state)) return state.archiveDigest;
   if (isHotSmallPackageKind(step.kind)) return state.overlayDigest;
   const component = state.components?.[step.product];
@@ -4796,6 +4804,7 @@ export async function reconcileOnce(config) {
     try {
       for (const step of steps) {
         const stepKind = step.kind ?? 'solution';
+        if (step.entityId) validateSafeEntityId(step.entityId);
         const rawStepProv = extractEvolveProvenance(step);
         const sigProv = validateEvolveProvenance(step.releaseSignature?.evolve_provenance ?? null);
         const normalizedStep = {
@@ -5115,9 +5124,10 @@ export async function reconcileOnce(config) {
               && validSha256(comp.archiveDigest ?? comp.digest) === stateOverlayDigest,
           ),
         );
-        const priorArchiveDigest = validSha256(priorEntity?.archiveDigest) ?? priorCompDigest
-          ?? (mutatesMain ? validSha256(state.archiveDigest) : null)
-          ?? (mutatesOverlay && !stateOverlayOwnedByOther ? stateOverlayDigest : null);
+        const priorArchiveDigest = validSha256(priorEntity?.archiveDigest) ??
+          (hasReportedSibling(step, materializedEntitiesMap) ? null : priorCompDigest
+            ?? (mutatesMain ? validSha256(state.archiveDigest) : null)
+            ?? (mutatesOverlay && !stateOverlayOwnedByOther ? stateOverlayDigest : null));
         // The product checkpoint and the site can belong to a newer sibling.
         // Only records for the rollback digest can supply delivery metadata.
         const sources = [priorEntity, productCheckpoint, mutatesMain ? state : null].filter(record =>
@@ -5167,6 +5177,11 @@ export async function reconcileOnce(config) {
           reverted: false,
           receipt: null,
         };
+        // A binary-only entity has no materialization step. Record it as
+        // pending even if the first adapter attempt fails.
+        if (step.entityId && !isPlainObject(priorEntity)) {
+          materializedEntitiesMap[step.entityId] = { product: step.product, kind: stepKind };
+        }
         for (const [eid, entity] of Object.entries(materializedEntitiesMap)) {
           if (isPlainObject(entity) && entity.status !== 'secret_drift' && stepTargetsEntity(step, eid, entity.product)) {
             entity.status = 'pending';
