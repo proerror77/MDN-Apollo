@@ -1956,6 +1956,10 @@ for (const [reason, block, targetEntity, stop, later] of [
   ['another product', { entityId: 'worker', product: 'Worker' }, null, false],
   ['a sibling', { entityId: 'app-b', product: 'App' }, 'app-a', false],
   ['the named entity', { entityId: 'app-a', product: 'App' }, 'app-a', true],
+  ['an unstaged entity artifact with settings', {
+    entityId: 'app-a', product: 'App', reason: 'entity_artifact_not_staged_on_hub',
+    effectiveConfigDigest: oldDigest, artifactPath: null,
+  }, 'app-a', true],
   ['the whole product', { entityId: 'app-a', product: 'App' }, null, true],
   ['the site then apply_config', {}, null, true, { action: 'apply_config', entityId: 'w', product: 'Worker' }],
   ['the site then another block', {}, null, true, { action: 'blocked', entityId: 'w', product: 'Worker' }],
