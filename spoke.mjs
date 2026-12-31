@@ -1201,7 +1201,7 @@ function stepMutatesMainSolution(step, directive, state, isHotSmallPackage) {
     return false;
   }
   if (directive.action !== 'apply_plan') {
-    return true;
+    return step.product === (state.solution ?? directive.solution);
   }
   const targetSolution = directive.solution ?? state.solution;
   return (
@@ -4609,6 +4609,8 @@ export async function reconcileOnce(config) {
 
   const steps = offline?.steps ?? rolloutSteps(directive);
   const isHotSmallPackage = directive.action !== 'apply_plan' && isHotSmallPackageKind(directive.kind);
+  const secondaryOnly = !isHotSmallPackage && directive.action !== 'apply_plan' &&
+    !stepMutatesMainSolution(steps[0], directive, state, isHotSmallPackage);
   const adapterTimeoutMs = resolveAdapterTimeoutMs(config);
 
   const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
@@ -4844,7 +4846,7 @@ export async function reconcileOnce(config) {
           : (state.ociImage ?? null);
         const instObj = isPlainObject(currentLiveMain?.receipt?.installation)
           ? currentLiveMain.receipt.installation
-          : (isPlainObject(lastReceipt?.installation) ? lastReceipt.installation : {});
+          : (!secondaryOnly && isPlainObject(lastReceipt?.installation) ? lastReceipt.installation : {});
         const activeFoundry = componentsMap?.['mdn-foundry']?.version
           ?? instObj?.foundry?.version
           ?? state.foundryVersion
@@ -4965,7 +4967,7 @@ export async function reconcileOnce(config) {
           delete preAdapterEnt.archiveDigest;
         }
         materializedEntitiesMap[resEnt.entityId] = preAdapterEnt;
-        if (resEnt.entityId === primaryDirectiveEntityId || materializedConfigDigest === null) {
+        if (!secondaryOnly && (resEnt.entityId === primaryDirectiveEntityId || materializedConfigDigest === null)) {
           if (resEnt.configDigest) materializedConfigDigest = resEnt.configDigest;
           if (resEnt.secretDigests) materializedSecretDigests = resEnt.secretDigests;
         }
@@ -5168,30 +5170,35 @@ export async function reconcileOnce(config) {
         if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
       }
 
-      const reportedArchiveDigest = isHotSmallPackage
-        ? (state.archiveDigest ?? finalReceipt?.installation?.digest ?? directive.archiveDigest)
+      // A co-located product reports its own installation. Only its component
+      // and entity can advance. The main receipt remains the site's anchor.
+      const finalInst = secondaryOnly ? {} : finalReceipt?.installation ?? {};
+      const main = secondaryOnly ? state : liveMain;
+      const preserveSolution = secondaryOnly || isHotSmallPackage;
+      const reportedArchiveDigest = secondaryOnly ? state.archiveDigest : isHotSmallPackage
+        ? (state.archiveDigest ?? finalInst.digest ?? directive.archiveDigest)
         : directive.archiveDigest;
-      const reportedPlaintextSha256 = liveMain
-        ? (liveMain.plaintextSha256 ?? null)
+      const reportedPlaintextSha256 = main
+        ? (main.plaintextSha256 ?? null)
         : (state.plaintextSha256 ?? null);
-      const reportedSolutionVersion = isHotSmallPackage
+      const reportedSolutionVersion = preserveSolution
         ? (state.solutionVersion ?? directive.solutionVersion)
         : directive.solutionVersion;
-      const reportedOciImage = liveMain
-        ? (liveMain.ociImage ?? null)
-        : (finalReceipt?.installation?.ociImage ?? state.ociImage ?? null);
+      const reportedOciImage = main
+        ? (main.ociImage ?? null)
+        : (finalInst.ociImage ?? state.ociImage ?? null);
       const reportedOverlayDigest = liveOverlay?.digest
-        ?? resolvePreservedHotPackageDigest(finalReceipt?.installation, state.overlayDigest)
+        ?? resolvePreservedHotPackageDigest(finalInst, state.overlayDigest)
         ?? (isHotSmallPackage ? directive.archiveDigest : state.overlayDigest ?? null);
       const reportedOverlayConfigDigest = liveOverlay?.configDigest
-        ?? nonEmptyString(finalReceipt?.installation?.overlayConfigDigest)
+        ?? nonEmptyString(finalInst.overlayConfigDigest)
         ?? state.overlayConfigDigest ?? null;
       const mergedComponents = cloneJson(updatedComponents);
       mergeComponentsFromReceipt(mergedComponents, finalReceipt);
-      const postOntologyRelease = finalReceipt?.installation?.release ?? state.ontologyRelease ?? null;
-      const postProjection = finalReceipt?.installation?.projection ?? state.projectionFingerprint ?? null;
+      const postOntologyRelease = finalInst.release ?? state.ontologyRelease ?? null;
+      const postProjection = finalInst.projection ?? state.projectionFingerprint ?? null;
       const postFoundryVersion = mergedComponents['mdn-foundry']?.version
-        ?? finalReceipt?.installation?.foundry?.version
+        ?? finalInst.foundry?.version
         ?? state.foundryVersion
         ?? null;
       // Keep the cached attestation on each step for verification and adapter
@@ -5200,58 +5207,57 @@ export async function reconcileOnce(config) {
       const fallbackProvenance = offline ? null : directive.evolve_provenance;
       const reportedActiveCandidateDigest = isHotSmallPackage
         ? (liveOverlay?.active_candidate_digest
-          ?? finalReceipt?.installation?.active_candidate_digest
+          ?? finalInst.active_candidate_digest
           ?? fallbackProvenance?.candidate_digest
           ?? retained.active_candidate_digest
           ?? null)
-        : (liveMain
-          ? (liveMain.active_candidate_digest ?? null)
-          : (finalReceipt?.installation?.active_candidate_digest ?? fallbackProvenance?.candidate_digest ?? null));
+        : (main
+          ? (main.active_candidate_digest ?? null)
+          : (finalInst.active_candidate_digest ?? fallbackProvenance?.candidate_digest ?? null));
       const reportedActiveProposalId = isHotSmallPackage
         ? (liveOverlay?.active_proposal_id
-          ?? finalReceipt?.installation?.active_proposal_id
+          ?? finalInst.active_proposal_id
           ?? fallbackProvenance?.proposal_id
           ?? retained.active_proposal_id
           ?? null)
-        : (liveMain
-          ? (liveMain.active_proposal_id ?? null)
-          : (finalReceipt?.installation?.active_proposal_id ?? fallbackProvenance?.proposal_id ?? null));
+        : (main
+          ? (main.active_proposal_id ?? null)
+          : (finalInst.active_proposal_id ?? fallbackProvenance?.proposal_id ?? null));
       const reportedActiveEvalRunId = isHotSmallPackage
         ? (liveOverlay?.active_eval_run_id
-          ?? finalReceipt?.installation?.active_eval_run_id
+          ?? finalInst.active_eval_run_id
           ?? fallbackProvenance?.eval_run_id
           ?? retained.active_eval_run_id
           ?? null)
-        : (liveMain
-          ? (liveMain.active_eval_run_id ?? null)
-          : (finalReceipt?.installation?.active_eval_run_id ?? fallbackProvenance?.eval_run_id ?? null));
+        : (main
+          ? (main.active_eval_run_id ?? null)
+          : (finalInst.active_eval_run_id ?? fallbackProvenance?.eval_run_id ?? null));
       const reportedEvolveProvenance = isHotSmallPackage
         ? (liveOverlay?.evolve_provenance
-          ?? finalReceipt?.installation?.evolve_provenance
+          ?? finalInst.evolve_provenance
           ?? fallbackProvenance
           ?? retained.evolve_provenance
           ?? null)
-        : (liveMain
-          ? (liveMain.evolve_provenance ?? null)
-          : (finalReceipt?.installation?.evolve_provenance ?? fallbackProvenance ?? null));
+        : (main
+          ? (main.evolve_provenance ?? null)
+          : (finalInst.evolve_provenance ?? fallbackProvenance ?? null));
 
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
-      const finalInst = finalReceipt?.installation ?? {};
       const postFoundryEngineDigest = extractReceiptEngineCoreDigest(finalInst)
         ?? state.foundryEngineDigest
         ?? undefined;
       const postDefinitionDigest = extractReceiptDefinitionDigest(finalInst)
-        ?? (isHotSmallPackage ? state.definitionDigest : null);
+        ?? (preserveSolution ? state.definitionDigest : null);
       const postImplementationDigest = extractReceiptImplementationDigest(finalInst)
-        ?? (isHotSmallPackage ? state.implementationDigest : null);
+        ?? (preserveSolution ? state.implementationDigest : null);
       const postFoundryCandidateDigest = extractReceiptCandidateBundleDigest(finalInst)
         ?? reportedActiveCandidateDigest
-        ?? (isHotSmallPackage ? (state.foundryCandidateDigest ?? state.active_candidate_digest ?? null) : null);
+        ?? (preserveSolution ? (state.foundryCandidateDigest ?? state.active_candidate_digest ?? null) : null);
       const postDomains = mergeReceiptDomains({
         config,
         priorDomains: state.domains,
         inst: finalInst,
-        isMainMutation: !isHotSmallPackage,
+        isMainMutation: !preserveSolution,
         primaryOntology: nonEmptyString(finalInst?.alignment?.ontology ?? finalInst?.ontology) ?? state.primaryOntology ?? null,
         resolvedPrimaryPins: {
           foundryVersion: typeof postFoundryVersion === 'string' && postFoundryVersion.trim()
@@ -5266,7 +5272,7 @@ export async function reconcileOnce(config) {
       });
 
       appliedState = {
-        solution: directive.solution,
+        solution: secondaryOnly ? state.solution : directive.solution,
         solutionVersion: reportedSolutionVersion,
         archiveDigest: reportedArchiveDigest,
         plaintextSha256: reportedPlaintextSha256,
@@ -5289,7 +5295,7 @@ export async function reconcileOnce(config) {
         active_eval_run_id: reportedActiveEvalRunId,
         evolve_provenance: reportedEvolveProvenance,
         components: mergedComponents,
-        installation: finalReceipt?.installation ?? {},
+        installation: finalInst,
         lastResumeGeneration: state.lastResumeGeneration ?? 0,
       };
       allStepsApplied = true;
@@ -5299,7 +5305,7 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && finalReceipt) {
         writeJsonAtomic0600(
           config.receiptFile,
-          buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
+          buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: 'unknown',
             checks: undefined,
@@ -5351,7 +5357,7 @@ export async function reconcileOnce(config) {
       if (config.receiptFile && finalReceipt) {
         writeJsonAtomic0600(
           config.receiptFile,
-          buildPersistedReceipt({}, finalReceipt.installation, appliedState, {
+          buildPersistedReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
             checks: verifiedChecks,
@@ -5781,7 +5787,8 @@ export async function reconcileOnce(config) {
           : {};
       }
 
-      if (recoveryInstallation) activeInstallation = recoveryInstallation;
+      if (secondaryOnly) activeInstallation = {};
+      else if (recoveryInstallation) activeInstallation = recoveryInstallation;
       const activeOntologyRelease = extractReceiptOntologyRelease(activeInstallation) ?? state.ontologyRelease ?? null;
       const activeProjectionFingerprint = activeInstallation?.projection ?? state.projectionFingerprint ?? null;
       const activeFoundryVersion = activeComponents?.['mdn-foundry']?.version
