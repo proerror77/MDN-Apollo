@@ -58,7 +58,7 @@ const [, , op, target, digest, archive] = process.argv;
 const { MDN_PRODUCT_NAME: product, MDN_PRODUCT_VERSION: version, MDN_ROLLBACK: rollback } = process.env;
 const sha = require('node:crypto').createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
 if (op !== 'apply' || sha !== digest) process.exit(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ product, digest, rollback }) + '\\n');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ product, digest, rollback, entityId: process.env.MDN_ENTITY_ID }) + '\\n');
 console.log(JSON.stringify({ target, digest, installation: { solution: product, solutionVersion: version, digest } }));
 `, { mode: 0o755 });
   const calls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -181,7 +181,7 @@ test('a permitted cached rollback invokes the adapter in rollback mode', async t
   const step = s.release();
   s.cache({ ...apply(step), action: 'rollback', reversible: true });
   assert.equal((await s.tick()).action, 'offline_applied');
-  assert.deepEqual(s.calls(), [{ product: 'App', digest: step.archiveDigest, rollback: 'true' }]);
+  assert.deepEqual(s.calls(), [{ product: 'App', entityId: 'App', digest: step.archiveDigest, rollback: 'true' }]);
 });
 
 function plan(engine, app) {
@@ -244,7 +244,7 @@ test('a plain text 503 permits a cached rollout with an archive stored by digest
   const step = s.release('App', 'online', '1.0.0', s.config.localAirgapDir);
   s.cache(apply(step));
   assert.equal((await s.tick()).action, 'offline_applied');
-  assert.deepEqual(s.calls(), [{ product: 'App', digest: step.archiveDigest }]);
+  assert.deepEqual(s.calls(), [{ product: 'App', entityId: 'App', digest: step.archiveDigest }]);
 });
 
 test('an empty maintenance day set in a cache never opens a maintenance window', async t => {
@@ -310,7 +310,7 @@ test('without a cached target the offline tick checks the signed bundle predeces
   assert.equal(result.action, 'offline_applied');
   assert.equal(result.source, 'local_airgap_bundle');
   assert.equal(s.receipt().digest, digest);
-  assert.deepEqual(s.calls(), [{ product: 'App', digest }]);
+  assert.deepEqual(s.calls(), [{ product: 'App', entityId: 'App', digest }]);
 });
 
 test('a plan with a bridge version compares the final target of each product on the next tick', async t => {
@@ -527,8 +527,8 @@ test('local automatic rollback can recover a verified archive from the airgap di
   const failed = await s.tick({ rollbackOnFailure: true, healthProbes: failOnDigest(s, step.archiveDigest) });
   assert.equal(failed.action, 'offline_failed');
   assert.deepEqual(s.calls(), [
-    { product: 'App', digest: step.archiveDigest },
-    { product: 'App', digest: prior.archiveDigest, rollback: 'true' },
+    { product: 'App', entityId: 'App', digest: step.archiveDigest },
+    { product: 'App', entityId: 'App', digest: prior.archiveDigest, rollback: 'true' },
   ]);
   assert.equal(s.receipt().digest, prior.archiveDigest);
   assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
@@ -686,3 +686,78 @@ console.log(JSON.stringify({ target, digest, installation: {} }));
     assert.equal(s.receipt().ociImage, ociImage);
   });
 }
+
+function workers(s) {
+  const v1 = s.release('Worker');
+  const v2 = s.release('Worker', 'online', '2.0.0');
+  const prior = { product: 'Worker', archiveDigest: v1.archiveDigest, version: v1.toVersion, status: 'converged' };
+  s.installed(oldDigest, {
+    components: {
+      App: { version: '1.0.0', kind: 'solution', archiveDigest: oldDigest },
+      Worker: { version: v1.toVersion, kind: 'engine', archiveDigest: v1.archiveDigest },
+    },
+    entities: { 'worker-a': prior, 'worker-b': prior },
+  });
+  const directive = {
+    ...v2, action: 'apply', entityId: 'worker-a', solution: 'App', solutionVersion: '1.0.0', productVersion: v2.toVersion,
+    entities: [{ entityId: 'worker-a', product: 'Worker', kind: 'engine', desiredDigest: v2.archiveDigest, configOverrides: { threads: 2 } }],
+  };
+  return { v1, v2, prior, directive };
+}
+
+for (const source of ['live', 'cached']) {
+  for (const action of ['apply', 'rollback']) {
+    test(`${source} ${action} updates only the named sibling in the receipt and signed report`, async t => {
+      const s = await site(t);
+      const { prior, v2, directive } = workers(s);
+      if (source === 'live') s.live({ ...directive, action });
+      else s.cache({ ...directive, action });
+      const result = await s.tick();
+      const report = source === 'live' ? result.postReport : null;
+      if (report) assert.equal(verifyFleetReportSignature(report, createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' })), true);
+      const actual = source === 'live' ? report.actual : await s.reconnect();
+      for (const { entities } of [s.receipt(), actual]) {
+        assert.equal(entities['worker-a'].archiveDigest, v2.archiveDigest);
+        assert.equal(entities['worker-a'].version, '2.0.0');
+        assert.deepEqual(entities['worker-b'], prior);
+      }
+      assert.deepEqual(s.calls().map(c => c.entityId), ['worker-a']);
+    });
+  }
+}
+
+test('a product-wide step still updates both siblings', async t => {
+  const s = await site(t);
+  const { directive, v2 } = workers(s);
+  delete directive.entityId;
+  s.cache(directive);
+  assert.equal((await s.tick()).action, 'offline_applied');
+  for (const entity of Object.values(s.receipt().entities)) assert.equal(entity.archiveDigest, v2.archiveDigest);
+  assert.equal(s.calls()[0].entityId, 'Worker');
+});
+
+test('a config repair for a sibling does not wait for an unrelated failed step', async t => {
+  const s = await site(t);
+  const { directive, v1 } = workers(s);
+  s.cache(directive, { entities: {
+    'worker-b': { product: 'Worker', archiveDigest: v1.archiveDigest, configOverrides: { threads: 4 } },
+  } });
+  writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+  const failed = await s.tick();
+  assert.equal(failed.action, 'offline_failed');
+  assert.deepEqual(failed.healedEntities, ['worker-b']);
+  assert.equal(s.receipt().entities['worker-b'].status, 'converged');
+  assert.equal(s.receipt().entities['worker-b'].archiveDigest, v1.archiveDigest);
+});
+
+test('automatic rollback of a named plan step leaves its sibling untouched', async t => {
+  const s = await site(t);
+  const { v1, v2, prior } = workers(s);
+  const app = s.release('App', 'online', '2.0.0');
+  s.cache(plan({ ...v2, entityId: 'worker-a' }, app));
+  const failed = await s.tick({ rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) });
+  assert.equal(failed.action, 'offline_failed');
+  assert.equal(s.receipt().entities['worker-a'].archiveDigest, v1.archiveDigest);
+  assert.deepEqual(s.receipt().entities['worker-b'], prior);
+  assert.deepEqual(s.calls().filter(c => c.product === 'Worker').map(c => c.entityId), ['worker-a', 'worker-a']);
+});
