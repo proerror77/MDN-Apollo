@@ -3,6 +3,7 @@ import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease
   preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
   samePreparedUnlock, successorTarget, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
+import { logErrorCode } from './observability.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
 // multi-Hub active-standby deployments with atomic leader leases, batched read queries,
@@ -154,6 +155,8 @@ export class PgFleetRegistry {
       }
     }
     this.pool = new Pool({ connectionString: this.databaseUrl, max: this.poolMax, Client: FleetClient });
+    // pg-pool evicts a disconnected idle client before emitting this error.
+    this.pool.on('error', error => logErrorCode('Apollo idle PostgreSQL connection lost.', error));
     try {
       await this._initializeSchema();
       this._initialized = true;

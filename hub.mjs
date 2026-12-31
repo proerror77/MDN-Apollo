@@ -25,7 +25,7 @@ import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
 
 export { verifyCandidateDeliveryConvergence };
-import { assertSafeWebhookUrl, dispatchEventWebhooks, renderPrometheusMetrics } from './observability.mjs';
+import { assertSafeWebhookUrl, dispatchEventWebhooks, logErrorCode, renderPrometheusMetrics } from './observability.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
@@ -551,10 +551,9 @@ export function createApolloHubServer({
       event,
       allowLoopback: allowLoopbackWebhooks,
       counters,
-    }).catch(() => {
-      // Dispatch runs after commit. Database errors may carry credentials or payloads.
+    }).catch(error => {
       counters.webhookDispatchErrors++;
-      console.error('Apollo webhook dispatch failed after the fleet event was committed.');
+      logErrorCode('Apollo webhook dispatch failed after the fleet event was committed.', error);
     }).finally(() => pendingWebhooks.delete(p));
     pendingWebhooks.add(p);
   };
@@ -2388,6 +2387,9 @@ export function createApolloHubServer({
       );
     }
   });
+
+  // Keep handling errors after once(server, 'listening') removes its listener.
+  server.on('error', error => logErrorCode('Apollo Hub HTTP server error.', error));
 
   async function close() {
     try {

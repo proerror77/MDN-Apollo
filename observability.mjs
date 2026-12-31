@@ -10,6 +10,12 @@ import { canonicalJson } from './fleet-report.mjs';
 
 const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 
+// Error messages can contain connection details or webhook payloads.
+export function logErrorCode(context, error) {
+  const code = error?.code;
+  console.error(context, typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'UNKNOWN');
+}
+
 function escLabel(val) {
   return String(val ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }

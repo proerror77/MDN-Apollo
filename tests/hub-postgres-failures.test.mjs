@@ -116,6 +116,10 @@ test('a server error after listening logs only its code and keeps the Hub availa
   assert.equal(messages.length, 1);
   assert.match(messages[0], /EMFILE/);
   assert.doesNotMatch(messages[0], /sensitive details|\n/);
+  hub.server.emit('error', Object.assign(new Error('sensitive details'), { code: 'ERR\nprivate' }));
+  assert.equal(messages.length, 2);
+  assert.match(messages[1], /UNKNOWN/);
+  assert.doesNotMatch(messages[1], /sensitive details|private|\n/);
   assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
 });
 
