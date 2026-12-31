@@ -2124,6 +2124,19 @@ function spokeChildEnv() {
 // by probes, prepared recovery and rollback.
 const tickCommands = new AsyncLocalStorage();
 
+// A cancelled command never returns to its caller's finally block. The
+// drain must remove staged files (including unsealed archives) after exit.
+function stageDirectory(prefix) {
+  const workDir = mkdtempSync(join(tmpdir(), prefix));
+  const scope = tickCommands.getStore();
+  const cleanup = () => {
+    if (scope) scope.cleanup = null;
+    rmSync(workDir, { recursive: true, force: true });
+  };
+  if (scope) scope.cleanup = cleanup;
+  return { workDir, cleanup };
+}
+
 function drainableTick(run) {
   const scope = { cancelled: false, active: new Set() };
   const initialPromise = tickCommands.run(scope, run);
@@ -2140,6 +2153,7 @@ function drainableTick(run) {
       if (!drained) {
         scope.cancelled = true;
         await Promise.all([...scope.active].map(cancel => cancel()));
+        scope.cleanup?.();
       }
       return { drained };
     },
@@ -4508,7 +4522,9 @@ export async function reconcileOnce(config) {
   try {
     hbBody = await sendSpokeReport(config, initialReport);
   } catch (hubErr) {
-    if (!offlineAutonomyEnabled || recoveryHold || !hubUnavailable(hubErr)) throw hubErr;
+    // Finishing a rollback that already started needs only the receipt and cache.
+    if (recoveryHold || !hubUnavailable(hubErr) ||
+        (!offlineAutonomyEnabled && interrupted?.phase !== 'rollingBack')) throw hubErr;
     if (state.offlineFailurePending) {
       return { action: 'offline_blocked', offline: true, reason: 'circuit_breaker_failed_target_digest',
         archiveDigest: state.failedTargetDigest, hubError: hubErr.message };
@@ -5097,7 +5113,7 @@ export async function reconcileOnce(config) {
     return { action: withdrawn.action, reason: withdrawn.reason, directive: withdrawn, postReport: report };
   }
 
-  const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-spoke-'));
+  const { workDir, cleanup } = stageDirectory('mdn-apollo-spoke-');
   try {
     // Stage and verify ALL step archives (or signed OCI digests) BEFORE mutating anything on the host.
     const stagedSteps = [];
@@ -6203,7 +6219,7 @@ export async function reconcileOnce(config) {
       };
 
       let fullRollback = Boolean(canRollBack && revertedStepsCount > 0 && unrevertedStepsCount === 0);
-      const partialRollback = Boolean(canRollBack && revertedStepsCount > 0 && unrevertedStepsCount > 0);
+      const partialRollback = Boolean(canRollBack && (resumingRollback || revertedStepsCount > 0) && unrevertedStepsCount > 0);
       let rollbackProbe = null;
       let rollbackProbeFailed = false;
       if (fullRollback) {
@@ -6401,7 +6417,7 @@ export async function reconcileOnce(config) {
     };
   } finally {
     await stopKeepalive();
-    rmSync(workDir, { recursive: true, force: true });
+    cleanup();
   }
 }
 
@@ -6642,7 +6658,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       ...(firstOnboarding && { firstOnboarding: true }),
       ...(forward && { heldReceiptBase64: heldBytes.toString('base64') }) };
     if (!prior) writeJsonAtomic0600(audit, { ...started, status: 'authorized' });
-    const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-recovery-'));
+    const { workDir, cleanup } = stageDirectory('mdn-prepared-recovery-');
     let checkpointWritten = false;
     const readbackOnly = Boolean(prior && prior.status !== 'authorized');
     let applyStarted = readbackOnly;
@@ -6764,7 +6780,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         ...(Object.keys(diagnostics).length > 0 && { diagnostics }), hubRejectionRecorded,
       });
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      cleanup();
     }
 
     function finish(result, marker) {
@@ -6856,7 +6872,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         signature.kind !== 'solution' || signature.archiveDigest !== request.digest) {
       throw new Error('Original signed release is unavailable for prepared unlock');
     }
-    const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-unlock-'));
+    const { workDir, cleanup } = stageDirectory('mdn-prepared-unlock-');
     try {
       if (request.successor) {
         const previous = releases.find(item => item.archiveDigest === request.successor.previousDigest);
@@ -6917,7 +6933,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
       });
       return { action: 'prepared_unlock_verified', hubResumeRequired: true };
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      cleanup();
     }
   } finally {
     ledger.close();
