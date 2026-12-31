@@ -1324,6 +1324,7 @@ test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_cand
     const norm = sql.replace(/\s+/g, ' ').trim();
     if (/^(BEGIN|COMMIT|ROLLBACK|SELECT pg_advisory_xact_lock)/i.test(norm)) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_publisher_keys"')) return { rows: [], rowCount: 0 };
+    if (norm.includes('FROM unnest($1::text[]) AS seen(archive_digest)')) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_recalls"')) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_freezes"')) return { rows: [], rowCount: 0 };
     if (norm.includes('SELECT event_hash FROM "apollo"."fleet_events"')) {
