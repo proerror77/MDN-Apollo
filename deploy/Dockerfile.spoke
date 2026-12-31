@@ -40,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /opt/mdn-apollo
 
-COPY spoke.mjs auth.mjs bundle-crypto.mjs evolve-provenance.mjs fleet-report.mjs prepared-recovery.mjs semver.mjs signing.mjs ./
+COPY spoke.mjs auth.mjs bundle-crypto.mjs evolve-provenance.mjs fleet-report.mjs fleet-store.mjs governance.mjs prepared-recovery.mjs semver.mjs signing.mjs solver.mjs ./
 COPY --chmod=0755 deploy/apollo-spoke ./deploy/apollo-spoke
 RUN ln -s /opt/mdn-apollo/deploy/apollo-spoke /usr/local/bin/apollo-spoke
 COPY adapters ./adapters

@@ -215,6 +215,9 @@ target blocked until the Hub authorizes a retry.
    An empty keyring now stops startup. With revocations, change
    `{"<id>":"<pem>","revokedKeyIds":[...]}` to
    `{"keys":{"<id>":"<pem>"},"revokedKeyIds":[...]}` before starting.
+   Check the file for `"daemon": false`. It overrides the image default
+   `APOLLO_DAEMON=true`, so the container exits after one poll. Remove the
+   setting or change it to `true` for continuous operation.
 4. For a proxy, use Node 22.21.0 or later in the 22.x line, or Node 24.5.0
    or newer. The launcher sets `NODE_USE_ENV_PROXY=1` unless already set.
    For direct `node spoke.mjs` runs, set it before starting Node. Include
@@ -223,8 +226,20 @@ target blocked until the Hub authorizes a retry.
 5. Run Node once with the same configuration. Check the signed report, actual
    digest and health in the Hub. Respect any existing hold. Start the daemon
    only after verifying the result.
-6. To roll back, stop Node at a safe point and start the saved binary or image
-   with the same configuration and state.
+6. To roll back, finish the rollout or recovery and stop Node. Check that the
+   receipt has no pending `rolloutProgress`. Before starting the old image,
+   make each new sealed archive available under its old name. Set
+   `APOLLO_ARCHIVE_CACHE` to the cache directory and `digest` to the archive
+   SHA-256. Run this for each sealed digest while both Spokes are stopped.
+
+   ```sh
+   ln "$APOLLO_ARCHIVE_CACHE/$digest.mdn-sealed" "$APOLLO_ARCHIVE_CACHE/$digest.tar.gz"
+   ```
+
+   The hard link keeps the encrypted bytes and permissions. If the old name
+   exists, compare both files with `cmp` and stop if they differ. Never
+   replace a different archive. Start the saved binary or image with the same
+   configuration and state. Confirm the signed report and health again.
 
 The launcher accepts `--decryption-kek`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`,
 `APOLLO_PUBLISHER_PUBLIC_KEYS` and `APOLLO_SPOKE_KEY_ID`. Prefer protected

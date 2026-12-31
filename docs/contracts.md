@@ -110,7 +110,7 @@ value in each row wins.
 | Decryption KEK | `--decryption-kek`, `decryptionKek`, `APOLLO_DECRYPTION_KEK` |
 
 Configuring publisher keys enables signature verification by default. Keep
-revoked key IDs in the keyring. A blank or malformed JSON keyring stops
+revoked key IDs in the keyring. Blank text, an empty key map and malformed JSON all stop
 startup. Configuration parse errors omit the input.
 
 ### Spoke switches, timers and proxies
@@ -126,7 +126,8 @@ offline recovery uses current state.
 
 The loader trims environment values and treats blanks as unset, except for
 the inline publisher keyring. Invalid numeric settings log only the setting
-name and use the default. Polling defaults to 30 seconds. With offline mode
+name and use the default. Polling defaults to 30 seconds. The shutdown grace
+defaults to 10 seconds. With offline mode
 enabled, set `desiredStateCacheFile` to reuse an existing cache whose name
 differs from `<receipt>.desired-cache.json`.
 
