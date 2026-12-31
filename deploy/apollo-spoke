@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# Resolve the installed symlink before locating the entry point.
+launcher=$(realpath "$0")
+exec node "$(dirname "$launcher")/../spoke.mjs" "$@"

@@ -7006,6 +7006,18 @@ function parseFlags(argv) {
   return out;
 }
 
+function parsePublisherKeys(raw) {
+  if (raw == null) return null;
+  if (!raw.trim()) throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
+  if (!raw.trimStart().startsWith('{')) return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // JSON.parse errors can contain part of the key material.
+    throw new Error('Invalid publisher keyring JSON. Check publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEYS.');
+  }
+}
+
 export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG ?? null;
   const cfg = configPath ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
@@ -7023,11 +7035,10 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY ?? null;
   const privateKeyPem = cfg.privateKeyPem ?? (privateKeyFile ? readFileSync(privateKeyFile, 'utf8') : null);
   const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY ?? null;
-  const rawPubFromFile = publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : null;
-  const publisherPublicKeys = cfg.publisherPublicKeys
-    ?? (rawPubFromFile
-      ? (rawPubFromFile.trim().startsWith('{') ? JSON.parse(rawPubFromFile) : rawPubFromFile)
-      : null);
+  const keyId = cfg.keyId ?? (env.APOLLO_SPOKE_KEY_ID?.trim() || 'spoke-default');
+  const publisherPublicKeys = cfg.publisherPublicKeys ?? parsePublisherKeys(
+    publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : env.APOLLO_PUBLISHER_PUBLIC_KEYS,
+  );
   const requirePublisherSignature = cfg.requirePublisherSignature !== undefined
     ? Boolean(cfg.requirePublisherSignature)
     : (env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE !== undefined
@@ -7043,8 +7054,13 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
       : (env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === 'true' || env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === '1'));
   const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE ?? null;
   const decryptionPrivateKeyPem = cfg.decryptionPrivateKeyPem
+    ?? env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM
     ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : (env.APOLLO_DECRYPTION_PRIVATE_KEY ?? null));
-  const decryptionKek = cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK ?? null;
+  const cliKek = flags['decryption-kek'];
+  if (cliKek !== undefined && (typeof cliKek !== 'string' || !cliKek.trim())) {
+    throw new Error('--decryption-kek requires a value. You can also set APOLLO_DECRYPTION_KEK.');
+  }
+  const decryptionKek = cliKek ?? cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK ?? null;
   const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID ?? null;
   const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE ?? undefined;
   const offlineReconcile = flags['offline-reconcile'] !== undefined
@@ -7110,6 +7126,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     archiveCacheDir,
     maxCachedArchives,
     privateKeyPem,
+    keyId,
     publisherPublicKeys,
     requirePublisherSignature,
     rollbackOnFailure,
