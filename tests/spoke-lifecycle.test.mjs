@@ -1130,6 +1130,36 @@ test('failure of a replacement order restores the last settled set including omi
   assert.equal(s.receipt().failedTargetDigest, next.archiveDigest);
 });
 
+test('withdrawal uses the same local archive that passed the restore check', async t => {
+  const { s, app, old, cut } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('before App');
+  const filename = old.archiveDigest + '.tar.gz';
+  const prior = join(s.config.archiveCacheDir, filename);
+  copyFileSync(prior, join(s.config.localAirgapDir, filename));
+  rmSync(prior);
+  s.live(block(app));
+  const next = await onceInNewProcess({ ...s.config, ...auto });
+  assert.equal(next.action, 'rolled_back');
+  assert.deepEqual(s.calls().map(c => c.digest), [old.archiveDigest]);
+  assert.equal(s.receipt().failedTargetDigest, undefined);
+});
+
+test('settings alone do not certify an unfinished binary when automatic rollback is off', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('before App');
+  s.live({ ...apply(app), action: 'apply_config', entityId: 'web', configOverrides: { replicas: 2 } });
+  const configDir = join(s.config.archiveCacheDir, 'cfg');
+  const next = await onceInNewProcess({ ...s.config, configDir, rollbackOnFailure: false });
+  assert.equal(next.action, 'applied_config');
+  assert.deepEqual(read(join(configDir, 'web', 'config.json')), { replicas: 2 });
+  assert.equal(s.receipt().rolloutProgress.phase, 'applying');
+  assert.equal(s.reports.at(-1).health.status, 'unknown');
+  assert.equal(s.reports.at(-1).health.checks._rolloutInProgress.action, 'apply');
+  assert.deepEqual(s.calls(), []);
+});
+
 test('a block interrupted during withdrawal finishes offline without a new failure', async t => {
   const { s, old, app, cut, live } = await interruptedPlan(t);
   const original = read(live);
