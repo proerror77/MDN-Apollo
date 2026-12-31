@@ -136,11 +136,14 @@ test('restore verified A before recreating the pending plan for B', t => {
 
   // Recreating B too early records the old verified row as its predecessor.
   const premature = plan('B');
-  cli('apply', plan('A'));
+  const restored = plan('A');
+  cli('apply', restored);
   assert.equal(cli('status', 'dev').digest, sha('A'));
   assert.throws(() => cli('apply', premature), /Stale plan/);
   assert.equal(readFileSync(path('writes'), 'utf8'), 'customer-dev\n');
-  cli('apply', plan('B'));
+  const fresh = plan('B');
+  assert.equal(cli('history').find(row => row.id === fresh).previous, restored);
+  cli('apply', fresh);
   assert.equal(cli('status', 'dev').digest, sha('B'));
   assert.equal(cli('history').find(row => row.id === original).state, 'planned');
 });

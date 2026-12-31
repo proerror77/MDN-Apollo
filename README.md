@@ -109,9 +109,13 @@ Even a formatting change prevents verification and recovery of an old plan.
    `node deploy.mjs verify CONFIG PLAN_ID` to verify the attempted deployment or
    `node deploy.mjs recover CONFIG PLAN_ID` to reconcile the prior state. Recovery
    may reapply an archive. Keep the old fleet authoritative until this is done.
-3. Run `history` again. Stop if any of those rows remain open. Stop all writers
-   and take the final backup of the fleet, controller journal and configuration.
-   Preserve the verified archives and their digests.
+3. Run `history` again. Stop if any of those rows remain open. **Before editing
+   the configuration**, compare the latest verified digest of each stage with
+   its predecessor. If you need `status` immediately for every stage, use the
+   old controller to promote all stages to the same archive first. Recheck
+   `history` and settle any interrupted work before proceeding.
+4. Stop all writers and take the final backup of the fleet, controller journal
+   and configuration. Preserve the verified archives and their digests.
 
 For a Hub without controllers, stop all fleet writers and take a final backup
 before migration.
@@ -123,13 +127,22 @@ with its matching migration script. Verify counts, desired states and the audit
 chain in a fresh PostgreSQL schema before switching writers. Remove the old
 fleet settings only after verification. Keep the source backup for rollback.
 
-After changing the file, create new plans for any rows still in `planned`.
-Old verified rows remain in `history`. To restore `status CONFIG STAGE` under
-the new configuration, run `node deploy.mjs plan CONFIG STAGE ARCHIVE SHA256`
-with the last verified archive and its exact digest. Then run
-`node deploy.mjs apply CONFIG NEW_PLAN_ID`. For an unchanged digest the adapter
-verifies the target without redeploying. Confirm with
-`node deploy.mjs status CONFIG STAGE` before promoting further.
+After changing the file, **restore status before recreating pending plans**.
+The old verified rows remain in `history`.
+
+1. Start with dev. For staging and production, this procedure works only if
+   the previous stage's latest verified archive has the same digest. All normal
+   rollout gates still apply. Run `node deploy.mjs plan CONFIG STAGE ARCHIVE SHA256`
+   for the stage's last verified archive, then `node deploy.mjs apply CONFIG NEW_PLAN_ID`.
+   With the digest unchanged, the adapter verifies without a deployment write.
+   Confirm with `node deploy.mjs status CONFIG STAGE`.
+2. If a stage is behind, defer its status check. For example, if dev has B
+   and staging still has A, the controller rejects a new staging plan for A.
+   Use `node deploy.mjs history CONFIG` to see staging's last verified digest
+   until the next successful promotion of B restores staging's `status`.
+3. Now recreate the pending plans you still need, in promotion order. Each
+   status restoration records a new verified row, so plans made before that
+   restoration become stale.
 
 A target needs no database server. Leave its local SQLite files in place.
 The top-level `config.database` holds deployment history, locks, infrastructure
