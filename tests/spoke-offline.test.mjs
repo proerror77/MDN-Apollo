@@ -2053,7 +2053,9 @@ const sha =`));
     req.on('end', () => {
       const report = s.reports.at(-1);
       if (!report.health.checks?._rolloutInProgress) {
-        if (answer.reason === 'withdrawn_by_hub') return res.end(JSON.stringify({ directive: followUp ?? answer }));
+        if (answer.action === 'blocked' || answer.reason === 'withdrawn_by_hub') {
+          return res.end(JSON.stringify({ directive: followUp ?? answer }));
+        }
         return res.writeHead(503).end();
       }
       if (!answered && !(held || existsSync(ready))) return res.end(JSON.stringify({ directive: target }));
