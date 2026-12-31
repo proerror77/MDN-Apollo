@@ -55,12 +55,12 @@ wait_for_log "$fixture" ready
 common=(--network "container:$fixture" -v "$mount" -e APOLLO_SPOKE_KEY_ID=image-key)
 config=--config=/var/lib/mdn-apollo/spoke.json
 oneshot=$(docker run -d "${common[@]}" "$image" "$config" --once)
-wait_for_log "$oneshot" '"action": "noop"'
 for i in {1..100}; do
   [[ $(docker inspect --format '{{.State.Running}}' "$oneshot") == false ]] && break
   sleep 0.1
 done
 [[ $(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$oneshot") == exited:0 ]]
+docker logs "$oneshot" 2>&1 | grep -F '"action": "noop"' >/dev/null
 daemon=$(docker run -d "${common[@]}" "$image" "$config" --daemon)
 wait_for_log "$daemon" '"action":"noop"'
 docker stop --signal TERM --timeout 10 "$daemon" >/dev/null
