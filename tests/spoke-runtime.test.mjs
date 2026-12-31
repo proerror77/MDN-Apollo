@@ -340,7 +340,9 @@ test('malformed lists cannot silently discard a publisher revocation, suppressio
     const invalid = fixture(t, settings);
     assert.throws(() => loadSpokeRuntimeConfig({ config: invalid.config }, {}), expected);
   }
-  assert.throws(() => loadSpokeRuntimeConfig({ config }, { APOLLO_SUPPRESSION_WINDOWS: '{}' }), /APOLLO_SUPPRESSION_WINDOWS/);
+  for (const raw of ['{}', 'null']) {
+    assert.throws(() => loadSpokeRuntimeConfig({ config }, { APOLLO_SUPPRESSION_WINDOWS: raw }), /APOLLO_SUPPRESSION_WINDOWS/);
+  }
   assert.throws(() => loadSpokeRuntimeConfig({ config }, { APOLLO_HEALTH_PROBES: '{"commands":{}}' }), /APOLLO_HEALTH_PROBES/);
 });
 
