@@ -1076,6 +1076,39 @@ function isBinaryDecision(directive, rollout) {
     stepTargetsEntity(step, directive.entityId, directive.product));
 }
 
+// The root digest can be shared by siblings or by plans with different dependencies.
+function rolloutGrant(directive) {
+  const steps = rolloutSteps(directive);
+  const specs = scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null), steps);
+  return canonicalJson({
+    rollback: directive.action === 'rollback',
+    steps: steps.map(step => [
+      step.product ?? step.solution, step.kind ?? 'solution', nonEmptyString(step.entityId), step.archiveDigest,
+    ]),
+    settings: Object.fromEntries(specs
+      .filter(spec => spec.configDigest || spec.effectiveConfigDigest)
+      .map(spec => [spec.entityId, [spec.configDigest, spec.effectiveConfigDigest]])),
+  });
+}
+
+// Older caches may retain one rollout alongside the last answer for another
+// entity. Only that last answer can authorize settings without a separate grant.
+function cachedConfigAction(cache, id, entity) {
+  if (['blocked', 'apply_config', 'noop'].includes(entity.configAction)) return entity.configAction;
+  const { directive, lastDirectiveAction } = cache;
+  if (!directive || directive.action !== lastDirectiveAction) return 'blocked';
+  if (isRolloutDirective(directive)) {
+    // Newer writers already scoped the settings supplied by this answer.
+    if (entity.configAction === directive.action) return directive.action;
+    if (rolloutSteps(directive).some(step => stepTargetsEntity(step, id, entity.product))) return directive.action;
+  }
+  if (directive.action === 'apply_config') {
+    const specs = scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null));
+    if (specs.some(spec => spec.entityId === id)) return 'apply_config';
+  }
+  return 'blocked';
+}
+
 // Older caches kept the signed rollout beside the last Hub answer.
 // A block naming one of its versions also withdraws repair permission.
 function cachedDelivery(cache) {
@@ -1108,7 +1141,9 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
     // for repairs and keep an unrelated block's digest out of that decision.
     let delivery = { action, archiveDigest };
     if (isRolloutDirective(directive) || action === 'recalled') delivery = directive;
-    else if (isRolloutDirective(prior) || (prior?.action === 'recalled' && action !== 'noop')) delivery = prior;
+    else if (isRolloutDirective(prior)) delivery = prior;
+    // The Hub can report no site target before checking secondary recalls.
+    else if (prior?.action === 'recalled' && !(action === 'noop' && archiveDigest)) delivery = prior;
     let lastArchiveDigest = archiveDigest ?? existing.lastArchiveDigest ?? null;
     if (action === 'blocked' && isRolloutDirective(prior)) {
       lastArchiveDigest = isBinaryDecision(directive, prior) ? archiveDigest ?? null : null;
@@ -1116,15 +1151,13 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
 
     // Cache authorized settings and digests only. Never persist secret plaintext.
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
-    // An unapplied rollout cannot leave its settings authorized once the
-    // Hub withdraws or replaces it. Independent settings have their own grant.
-    const withdrawn = !isRolloutDirective(directive) || archiveDigest !== prior?.archiveDigest;
+    // Each answer replaces all rollout settings. The incoming specs below
+    // grant them again only for the entities and settings still requested.
     for (const [id, entity] of Object.entries(cachedEntities)) {
       if (!isPlainObject(entity)) continue;
-      entity.configAction ??= existing.lastDirectiveAction;
+      const grant = cachedConfigAction(existing, id, entity);
       const blocked = action === 'blocked' && directive.entityId === id;
-      const fromRollout = entity.configAction !== 'apply_config' && entity.configAction !== 'noop';
-      if (blocked || (fromRollout && withdrawn)) entity.configAction = 'blocked';
+      entity.configAction = !blocked && (grant === 'apply_config' || grant === 'noop') ? grant : 'blocked';
     }
     const incomingSpecs = isAuthorizedForEntityCache(directive)
       ? scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null))
@@ -3601,11 +3634,10 @@ function rememberHubReply(config, report, body) {
   if (!decisions) return;
   // A different rollout may be cached for the next tick, but only a fresh
   // grant for this target lifts a block before the first adapter call.
-  const reauthorized = isRolloutDirective(directive) && directive.archiveDigest === decisions.rollout?.archiveDigest;
-  if (isBinaryDecision(directive, decisions.rollout) &&
-      (decisions.latest?.action !== 'blocked' || reauthorized)) {
-    decisions.latest = directive;
-  }
+  const canReplace = decisions.latest?.action !== 'blocked' ||
+    (isRolloutDirective(directive) && isRolloutDirective(decisions.rollout) &&
+      rolloutGrant(directive) === rolloutGrant(decisions.rollout));
+  if (canReplace && isBinaryDecision(directive, decisions.rollout)) decisions.latest = directive;
   const recalled = directive.action === 'recalled';
   const changed = new Set();
   if (recalled) {
@@ -3731,7 +3763,8 @@ function startRolloutKeepalive({
   };
 }
 
-function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, entities, lastAction }) {
+function inspectOfflineEntityDrift(cache, { configDir, secretsDir, entities }) {
+  const cachedEntities = cache?.entities;
   const driftedConfigs = [];
   const secretDrift = [];
   if (!isPlainObject(cachedEntities)) return { driftedConfigs, secretDrift };
@@ -3739,9 +3772,8 @@ function inspectOfflineEntityDrift(cachedEntities, { configDir, secretsDir, enti
   for (const [eid, ent] of Object.entries(cachedEntities)) {
     if (!SAFE_ENTITY_ID_REGEX.test(eid) || !isPlainObject(ent)) continue;
 
-    // A previously applied digest can always be repaired. Older caches
-    // have only the last Hub action, with no per-entity grants.
-    const blocked = (ent.configAction ?? lastAction) === 'blocked';
+    // A previously applied digest can always be repaired.
+    const blocked = cachedConfigAction(cache, eid, ent) === 'blocked';
     const installed = validSha256(entities?.[eid]?.configDigest);
     if (ent.configOverrides != null && configDir && (!blocked || (installed && installed === ent.configDigest))) {
       const expectedDigest = validSha256(ent.configDigest) ?? computeConfigDigest(ent.configOverrides);
@@ -3955,8 +3987,8 @@ async function selectOfflineRollout(config, {
   ];
   const configDir = resolveConfigDir(config);
   const secretsDir = resolveSecretsDir(config);
-  const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cachedEntities, {
-    configDir, secretsDir, entities: state.entities, lastAction,
+  const { driftedConfigs, secretDrift } = inspectOfflineEntityDrift(cached, {
+    configDir, secretsDir, entities: state.entities,
   });
 
   const source = airgapCandidate ? 'local_airgap_bundle' : 'desired_cache';

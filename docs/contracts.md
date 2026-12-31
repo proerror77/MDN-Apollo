@@ -218,13 +218,17 @@ tick reports the communication error and keeps the published receipt.
 
 Keepalive replies apply even without a cache file. Before the first
 adapter starts, a `blocked` or `recalled` reply for a step stops the rollout.
-After it starts, a block allows the plan to finish. A recall of any step,
+A new grant can lift a block during a download only for the same operation
+(rollback or install), ordered steps, entities and settings.
+After the first adapter starts, a block allows the plan to finish. A recall of any step,
 including a completed one, sends the touched steps through the ordinary
 reverse rollback. A different target waits for the next poll.
 
-A later decision about another release does not clear a recall. The Spoke
-waits for all required secrets and checks for withdrawal again before it
-publishes the rollout's config or secrets.
+A `noop` without an archive digest leaves a cached recall in force. A `noop`
+with a digest releases that cache hold. An installed release keeps its own
+quarantine until the Hub permits that digest or the release is replaced.
+The Spoke waits for all required secrets and checks for withdrawal again
+before it publishes the rollout's config or secrets.
 
 A stop before the first step or a complete recovery after recall records
 the action, reason and digest in `health.checks.withdrawn`. Neither sets a
