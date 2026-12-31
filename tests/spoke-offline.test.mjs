@@ -859,7 +859,7 @@ for (const policy of ['product freeze', 'maintenance window']) {
     write(otherFile, { keep: true });
     s.cache(apply(s.release()), { entities: {
       App: { product: 'App', configOverrides: { replicas: 2 } },
-      Other: { product: 'Other', configOverrides: { replicas: 3 },
+      Other: { product: 'Other', configOverrides: { replicas: 3 }, configAction: 'apply_config',
         migrationMode: policy === 'maintenance window' ? 'maintenance' : 'online' },
     } });
     const result = await s.tick({
@@ -1504,7 +1504,7 @@ test('a config repair for a sibling does not wait for an unrelated failed step',
   const s = await site(t);
   const { directive, v1 } = workers(s);
   s.cache(directive, { entities: {
-    'worker-b': { product: 'Worker', archiveDigest: v1.archiveDigest, configOverrides: { threads: 4 } },
+    'worker-b': { product: 'Worker', archiveDigest: v1.archiveDigest, configOverrides: { threads: 4 }, configAction: 'apply_config' },
   } });
   writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
   const failed = await s.tick();
@@ -2265,6 +2265,127 @@ for (const [reply, allowed] of [
     assert.deepEqual(s.calls().map(c => c.digest), allowed ? [app.archiveDigest] : []);
     assert.equal(s.receipt().digest, allowed ? app.archiveDigest : oldDigest);
     if (reply === 'apply C') assert.equal(read(s.config.desiredStateCacheFile).directive.archiveDigest, followUp.archiveDigest);
+  });
+}
+
+// A release can belong to two siblings or to two different dependency plans.
+for (const change of ['sibling', 'settings', 'rollback', 'dependency', 'order', 'same plan']) {
+  test(`a held rollout needs a matching grant after a freeze: ${change}`, async t => {
+    const s = await site(t);
+    const { directive, v2 } = workers(s);
+    const app = s.release('App', 'online', '2.0.0');
+    const pending = plan(v2, app);
+    const single = ['sibling', 'settings', 'rollback'].includes(change);
+    const target = single ? directive : pending;
+    const block = { action: 'blocked', reason: 'freeze', archiveDigest: target.archiveDigest };
+    const followUp = {
+      sibling: { ...directive, entityId: 'worker-b', entities: [{ ...directive.entities[0], entityId: 'worker-b' }] },
+      settings: { ...directive, entities: [{ ...directive.entities[0], configOverrides: { threads: 3 } }] },
+      rollback: { ...directive, action: 'rollback' },
+      dependency: plan(s.release('Worker', 'online', '3.0.0'), app),
+      order: { ...pending, steps: [{ ...app, order: 1 }, { ...v2, order: 2 }] },
+      'same plan': pending,
+    }[change];
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const result = await s.tick({ ...duringRollout(s, target, block, { followUp }), configDir });
+    const allowed = change === 'same plan';
+    assert.equal(result.action, allowed ? 'applied_plan' : 'blocked');
+    assert.deepEqual(s.calls().map(c => c.digest), allowed ? [v2.archiveDigest, app.archiveDigest] : []);
+    assert.equal(existsSync(join(configDir, 'worker-a', 'config.json')), false);
+    assert.deepEqual(read(s.config.desiredStateCacheFile).directive, followUp);
+    if (change === 'sibling') {
+      s.disconnect();
+      assert.equal((await s.tick({ configDir })).action, 'offline_applied');
+      assert.deepEqual(s.calls().map(c => c.entityId), ['worker-b']);
+      assert.equal(existsSync(join(configDir, 'worker-a', 'config.json')), false);
+    }
+  });
+}
+
+for (const change of ['sibling', 'removed settings', 'same grant']) {
+  test(`a new grant for the same archive replaces pending rollout settings: ${change}`, async t => {
+    const s = await site(t);
+    const { directive, v2 } = workers(s);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const file = id => join(configDir, id, 'config.json');
+    s.live({ action: 'apply_config', product: 'App', entityId: 'app', configOverrides: { level: 1 } }, directive);
+    assert.equal((await s.tick({ configDir })).action, 'applied_config');
+    const next = structuredClone(directive);
+    if (change === 'sibling') {
+      next.entityId = 'worker-b';
+      next.entities[0].entityId = 'worker-b';
+      next.entities[0].configOverrides = { threads: 3 };
+    }
+    if (change === 'removed settings') delete next.entities[0].configOverrides;
+    rmSync(join(s.config.archiveCacheDir, `${v2.archiveDigest}.tar.gz`));
+    s.live(next, next);
+    await assert.rejects(s.tick({ configDir }), /404/);
+    s.release('Worker', 'online', '2.0.0');
+    s.disconnect();
+    assert.equal((await s.tick({ configDir })).action, 'offline_applied');
+    assert.deepEqual(s.calls().map(c => c.entityId), [next.entityId]);
+    assert.equal(existsSync(file('worker-a')), change === 'same grant');
+    if (change === 'same grant') assert.deepEqual(read(file('worker-a')), { threads: 2 });
+    if (change === 'sibling') assert.deepEqual(read(file('worker-b')), { threads: 3 });
+  });
+}
+
+for (const latest of ['other settings', 'rewrite', 'unhealthy noop', 'older blocked grant', 'original grant', 'applied']) {
+  test(`a legacy cache grants only the last answer's own settings: ${latest}`, async t => {
+    const s = await site(t);
+    const { directive, v2, prior } = workers(s);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const file = join(configDir, 'worker-a', 'config.json');
+    const configOverrides = { threads: 2 };
+    const configDigest = createHash('sha256').update(canonicalJson(configOverrides)).digest('hex');
+    const worker = { ...directive.entities[0], archiveDigest: v2.archiveDigest, configDigest };
+    const cache = {
+      lastDirectiveAction: 'apply_config', lastArchiveDigest: oldDigest,
+      entities: { 'worker-a': worker },
+    };
+    if (latest === 'original grant') cache.lastDirectiveAction = 'apply';
+    if (latest === 'unhealthy noop') cache.lastDirectiveAction = 'noop';
+    if (latest === 'older blocked grant') {
+      cache.lastDirectiveAction = 'blocked';
+      cache.lastBinaryAction = 'apply';
+      worker.configAction = 'apply';
+    }
+    s.cache(directive, cache);
+    if (latest === 'applied') s.installed(oldDigest, { entities: { 'worker-a': { ...prior, configDigest } } });
+    else {
+      mkdirSync(join(configDir, 'worker-a'), { recursive: true });
+      write(file, { threads: 1 });
+    }
+    if (latest === 'rewrite') {
+      s.live({ action: 'blocked', archiveDigest: oldDigest, reason: 'license' });
+      assert.equal((await s.tick({ configDir })).action, 'blocked');
+      s.disconnect();
+    }
+    await s.tick({ configDir });
+    assert.deepEqual(s.calls().map(c => c.entityId), latest === 'original grant' ? ['worker-a'] : []);
+    assert.deepEqual(read(file), ['original grant', 'applied'].includes(latest) ? configOverrides : { threads: 1 });
+  });
+}
+
+for (const confirmed of [false, true]) {
+  test(`a noop lifts a cached secondary recall only with a digest: confirmed=${confirmed}`, async t => {
+    const s = await site(t);
+    const { v1 } = workers(s);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const file = join(configDir, 'worker-a', 'config.json');
+    const worker = { entityId: 'worker-a', product: 'Worker', archiveDigest: v1.archiveDigest };
+    s.live({ ...worker, action: 'apply_config', configOverrides: { threads: 1 } }, { ...worker, ...recall(v1.archiveDigest) });
+    assert.equal((await s.tick({ configDir })).action, 'applied_config');
+    s.live(confirmed ? { action: 'noop', reason: 'in_sync', archiveDigest: oldDigest }
+      : { action: 'noop', reason: 'no_desired_archive_digest' });
+    await s.tick({ configDir });
+    rmSync(file);
+    s.disconnect();
+    const result = await s.tick({ configDir });
+    assert.equal(result.action, confirmed ? 'offline_config_applied' : 'offline_deferred');
+    if (!confirmed) assert.equal(result.reason, 'recalled');
+    assert.equal(existsSync(file), confirmed);
+    assert.deepEqual(s.calls(), []);
   });
 }
 
