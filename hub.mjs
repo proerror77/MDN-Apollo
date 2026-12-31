@@ -19,7 +19,10 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
-import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
+import {
+  ADDON_PRODUCT_KINDS, installedReleaseDigest, installedReleaseRecord, reportedReleases,
+  optionalIsoTimestamp, rejectLegacyFleetSettings,
+} from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
@@ -612,6 +615,13 @@ export function createApolloHubServer({
     };
   }
 
+  function solveDesiredPlan(entry, release) {
+    return registry.solvePlan(entry.installationId, {
+      targetProduct: ADDON_PRODUCT_KINDS.has(release?.kind) ? release.solution : entry.desired.solution,
+      targetDigest: entry.desired.archiveDigest,
+    });
+  }
+
   async function isInstallationAuthorizedForDigest(installationId, digest) {
     let entry;
     try {
@@ -627,10 +637,8 @@ export function createApolloHubServer({
     // Check active desired multi-step plan steps (base solution + any entity desiredDigest).
     if (entry.desired?.archiveDigest) {
       try {
-        const solved = await registry.solvePlan(installationId, {
-          targetProduct: entry.desired.solution,
-          targetDigest: entry.desired.archiveDigest,
-        });
+        const release = await registry.getRelease(entry.desired.archiveDigest);
+        const solved = await solveDesiredPlan(entry, release);
         if (solved.steps.some(s => s.archiveDigest === digest)) return true;
       } catch {
         // Ignore unsolvable plan errors when authorizing digest.
@@ -817,18 +825,13 @@ export function createApolloHubServer({
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return or license block so compromised spokes always receive remediation.
+    const installed = reportedReleases(entry.actual);
+    const alerts = await registry.releaseAlerts(installed);
+    const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
+    const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
     if (actualDigest) {
-      const recalls = await registry.listRecalls();
-      const actualRecall = recalls.find(r => r.archiveDigest === actualDigest) ?? null;
-      const actualRel = await registry.getRelease(actualDigest);
-      const actualKeyId = actualRel?.signature?.signature?.keyId ?? null;
-      const actualRevokedReason = actualKeyId
-        ? await registry._isPublisherKeyRevoked(actualKeyId)
-        : false;
-      if (actualRecall || actualRevokedReason) {
-        const compromisedReason = actualRecall
-          ? `running_release_recalled: ${actualRecall.reason}`
-          : `running_release_revoked_key: ${actualKeyId} (${actualRevokedReason})`;
+      const compromisedReason = alerts.get(actualDigest)?.reason;
+      if (compromisedReason) {
         const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
           excludeDigest: actualDigest,
         });
@@ -901,7 +904,8 @@ export function createApolloHubServer({
     if (!desiredDigest) {
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
-    if (actualDigest === desiredDigest) {
+    const release = actualDigest === desiredDigest ? actualRel : await registry.getRelease(desiredDigest);
+    if (installedReleaseDigest(entry.actual, release) === desiredDigest) {
       const isOfflineSecretDriftHeal =
         entry.healthStatus !== 'unhealthy' &&
         entry.blockedReason === 'offline_secret_drift_requires_hub';
@@ -1127,6 +1131,14 @@ export function createApolloHubServer({
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
+      // A permitted update can replace an affected package. Only report
+      // the recall once other work is settled. Never quarantine the main
+      // solution for a secondary component.
+      if (affected.length) {
+        const item = affected[0];
+        const alert = alerts.get(item.archiveDigest);
+        return { ...item, action: 'recalled', product: item.product ?? alert.product, reason: alert.reason };
+      }
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     if (entry.failedTargetDigest && entry.failedTargetDigest === desiredDigest) {
@@ -1137,7 +1149,6 @@ export function createApolloHubServer({
       };
     }
     try {
-      const release = await registry.getRelease(desiredDigest);
       if (entry.businessGate) {
         await registry.verifyInstallationBusinessGate(installationId, release, { now });
       }
@@ -1147,10 +1158,7 @@ export function createApolloHubServer({
         if (!ADDON_PRODUCT_KINDS.has(rootKind) && release.solution && release.solution !== entry.desired.solution) {
           throw new Error(`Promotion blocked: Release solution ${release.solution} does not match installation solution ${entry.desired.solution}`);
         }
-        const solved = await registry.solvePlan(installationId, {
-          targetProduct: release.solution ?? entry.desired.solution,
-          targetDigest: desiredDigest,
-        });
+        const solved = await solveDesiredPlan(entry, release);
         singleStepPlanDigest = solved.steps.length > 0 ? (solved.planDigest ?? null) : null;
         if (solved.steps.length > 1 || (solved.steps.length === 1 && solved.steps[0].archiveDigest !== desiredDigest)) {
           const planGate = await registry.checkPlanGate(installationId, solved, { now });
@@ -1233,9 +1241,13 @@ export function createApolloHubServer({
         };
       }
       const isRecalled = /recalled/i.test(error.message);
+      const details = error.code === 'SOLVER_CONFLICT' ? affected.map(item => {
+        const alert = alerts.get(item.archiveDigest);
+        return `${item.product ?? alert.product}@${alert.version ?? 'unknown'} (${item.archiveDigest}) ${alert.reason}`;
+      }) : [];
       return {
         action: isRecalled ? 'recalled' : 'blocked',
-        reason: error.message,
+        reason: [error.message, ...details].join(' | '),
         archiveDigest: desiredDigest,
       };
     }
@@ -1255,7 +1267,7 @@ export function createApolloHubServer({
       outdated: installations.filter(i => i.drift === 'outdated' || i.drift === 'overlay_outdated').length,
       paused: installations.filter(i => i.paused).length,
       stale: installations.filter(i => Boolean(i.staleNotifiedAt)).length,
-      unhealthyOrBlocked: installations.filter(i => i.drift === 'unhealthy' || i.drift === 'blocked' || i.drift === 'recalled').length,
+      unhealthyOrBlocked: installations.filter(i => ['unhealthy', 'blocked', 'recalled', 'component_recalled'].includes(i.drift)).length,
       activeRecalls: recalls.length,
       activeFreezes: freezes.length,
       pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
@@ -1304,7 +1316,7 @@ export function createApolloHubServer({
       outdated: installations.filter(i => i.drift === 'outdated' || i.drift === 'overlay_outdated').length,
       paused: installations.filter(i => i.paused).length,
       stale: installations.filter(i => Boolean(i.staleNotifiedAt)).length,
-      unhealthyOrBlocked: installations.filter(i => i.drift === 'unhealthy' || i.drift === 'blocked' || i.drift === 'recalled').length,
+      unhealthyOrBlocked: installations.filter(i => ['unhealthy', 'blocked', 'recalled', 'component_recalled'].includes(i.drift)).length,
       activeRecalls: recalls.length,
       activeFreezes: freezes.length,
       pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
@@ -1897,10 +1909,17 @@ export function createApolloHubServer({
         if (method === 'POST' && instVerifyConv) {
           if (!requirePerm(principal, 'read', res)) return;
           const body = await readJsonBody(req);
-          const installationStatus = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
+          const status = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
+          const expected = body.expectedArchiveDigest ?? body.expected_archive_digest;
+          const digest = typeof expected === 'string' && sha256Regex.test(expected) ? expected : status.desired.archiveDigest;
+          const release = digest ? await registry.getRelease(digest) : null;
+          const mainDigest = status.actual?.archiveDigest;
+          const mainCatalog = !ADDON_PRODUCT_KINDS.has(release?.kind) && mainDigest && mainDigest !== digest
+            ? await registry.getRelease(mainDigest) : null;
+          const { actual: _record, ...active } = installedReleaseRecord(status.actual, release, mainCatalog);
           return sendJson(res, 200, verifyCandidateDeliveryConvergence({
             ...body,
-            installationStatus,
+            installationStatus: { ...status, ...active },
           }));
         }
 

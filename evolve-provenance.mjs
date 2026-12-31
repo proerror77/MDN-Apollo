@@ -610,6 +610,15 @@ export function resolveActiveEvolveReadback(actual, actualReleaseMeta = null) {
   };
 }
 
+// Older component records used digest and solutionVersion. A missing component
+// is not evidence that the main solution is running the requested add-on.
+export function reportedComponent(actual, product) {
+  const component = actual?.components?.[product];
+  const digest = component?.archiveDigest ?? component?.digest;
+  if (typeof digest !== 'string' || !SHA256_REGEX.test(digest)) return null;
+  return { ...component, archiveDigest: digest, solutionVersion: component.version ?? component.solutionVersion ?? null };
+}
+
 /**
  * Verifies that live runtime readback (from a Hub installation status, Spoke signed fleet report,
  * or local/Foundry rollout receipt) proves the actually running, healthy, converged release
@@ -662,24 +671,27 @@ export function verifyCandidateDeliveryConvergence(params = {}) {
   } else if (Object.prototype.hasOwnProperty.call(source, 'drift') || Object.prototype.hasOwnProperty.call(source, 'desired')) {
     // Hub installation status object (`statusOne()` / `GET /api/v1/installations`)
     isHubStatus = true;
-    actual = isPlainObject(source.actual) ? source.actual : null;
+    const component = source.active_product && source.active_product !== source.actual?.solution;
+    actual = component ? reportedComponent(source.actual, source.active_product)
+      : (isPlainObject(source.actual) ? source.actual : null);
+    const active = component ? resolveActiveEvolveReadback(actual) : source;
     drift = source.drift ?? null;
     paused = Boolean(source.paused);
     healthStatus = source.healthStatus ?? 'unknown';
     lastVerifiedAt = source.lastVerifiedAt ?? source.lastSuccessfulProbeAt ?? null;
     blockedReason = source.blockedReason ?? null;
     observedCandidateDigest =
-      source.active_candidate_digest ??
+      active.active_candidate_digest ??
       actual?.active_candidate_digest ??
       actual?.evolve_provenance?.candidate_digest ??
       null;
     observedProposalId =
-      source.active_proposal_id ??
+      active.active_proposal_id ??
       actual?.active_proposal_id ??
       actual?.evolve_provenance?.proposal_id ??
       null;
     observedEvalRunId =
-      source.active_eval_run_id ??
+      active.active_eval_run_id ??
       actual?.active_eval_run_id ??
       actual?.evolve_provenance?.eval_run_id ??
       null;

@@ -11,6 +11,7 @@ import {
   extractEvolveProvenance,
   extractExpectedCandidateDigest,
   inspectReleaseArchiveProvenance,
+  reportedComponent,
   resolveActiveEvolveReadback,
   validateEvolveProvenance,
   verifyCandidateDeliveryConvergence,
@@ -254,17 +255,61 @@ export function validateMigration(migration) {
   return out;
 }
 
-export function computeDrift(installation, latestReport, activeRecalls) {
+// Select the product before resolving any of its identity fields. Only the
+// main report may use catalog provenance, keyed by the archive it reports.
+export function installedReleaseRecord(actual, release, mainCatalog = null) {
+  const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
+  const record = addon ? reportedComponent(actual, release.solution) : actual ?? null;
+  if (addon) {
+    mainCatalog = null;
+  } else if (actual?.archiveDigest && actual.archiveDigest === release?.archiveDigest) {
+    mainCatalog = release;
+  }
+  return {
+    actual: record,
+    active_product: addon ? release.solution : actual?.solution ?? null,
+    ...resolveActiveEvolveReadback(record, mainCatalog),
+  };
+}
+
+export function installedReleaseDigest(actual, release) {
+  return installedReleaseRecord(actual, release).actual?.archiveDigest ?? null;
+}
+
+// Use only this signed report. The registry's accumulated component map may
+// still name products that are no longer installed. Prefer a specific entity
+// when its digest is repeated in the product and overlay summaries.
+export function reportedReleases(actual) {
+  const installed = new Map();
+  function add(archiveDigest, product, entityId) {
+    if (typeof archiveDigest !== 'string' || !sha256Regex.test(archiveDigest) || installed.has(archiveDigest)) return;
+    installed.set(archiveDigest, { archiveDigest, product, ...(entityId && { entityId }) });
+  }
+  add(actual?.archiveDigest, actual?.solution);
+  for (const [id, entity] of Object.entries(actual?.entities ?? {})) {
+    add(entity?.archiveDigest, entity?.product, id);
+  }
+  for (const [product, component] of Object.entries(actual?.components ?? {})) {
+    add(component?.archiveDigest ?? component?.digest, product);
+  }
+  add(actual?.overlayDigest);
+  return [...installed.values()];
+}
+
+export function computeDrift(installation, latestReport, activeRecalls, release = null) {
   if (installation.paused) return 'paused';
   if (!latestReport) return 'unreported';
   if (latestReport.blocked_reason) return 'blocked';
   const actual = parseMaybeJson(latestReport.actual_json, {});
-  if (actual.archiveDigest && activeRecalls.has(actual.archiveDigest)) return 'recalled';
+  const installed = installedReleaseDigest(actual, release);
+  const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
+  if (activeRecalls.get(actual.archiveDigest)?.recalled) return 'recalled';
   if (actual.solution !== installation.desired_solution) return 'solution_mismatch';
-  if (installation.desired_archive_digest && actual.archiveDigest !== installation.desired_archive_digest) {
+  if (installation.desired_archive_digest && installed !== installation.desired_archive_digest) {
     return 'outdated';
   }
-  if (actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
+  // A wave may carry the add-on version here. The signed digest identifies it.
+  if (!addon && actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
   if (installation.desired_overlay_digest && actual.overlayDigest !== installation.desired_overlay_digest) {
     return 'overlay_outdated';
   }
@@ -275,6 +320,10 @@ export function computeDrift(installation, latestReport, activeRecalls) {
   if (latestReport.health_status === 'degraded') return 'degraded';
   if (latestReport.health_status !== 'healthy') return 'unhealthy';
   if (!latestReport.last_verified_at) return 'unknown';
+  // Only a recall of the primary archive can stop main-release planning.
+  if (reportedReleases(actual).some(r => r.archiveDigest !== actual.archiveDigest && activeRecalls.has(r.archiveDigest))) {
+    return 'component_recalled';
+  }
   return 'in_sync';
 }
 
