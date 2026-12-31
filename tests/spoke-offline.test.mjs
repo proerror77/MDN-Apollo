@@ -718,6 +718,7 @@ for (const source of ['live', 'cached']) {
       const actual = source === 'live' ? report.actual : await s.reconnect();
       for (const { entities } of [s.receipt(), actual]) {
         assert.equal(entities['worker-a'].archiveDigest, v2.archiveDigest);
+        assert.equal(entities['worker-b'].archiveDigest, prior.archiveDigest);
         assert.equal(entities['worker-a'].version, '2.0.0');
         assert.deepEqual(entities['worker-b'], prior);
       }
@@ -760,4 +761,18 @@ test('automatic rollback of a named plan step leaves its sibling untouched', asy
   assert.equal(s.receipt().entities['worker-a'].archiveDigest, v1.archiveDigest);
   assert.deepEqual(s.receipt().entities['worker-b'], prior);
   assert.deepEqual(s.calls().filter(c => c.product === 'Worker').map(c => c.entityId), ['worker-a', 'worker-a']);
+});
+
+test('a named plan step only materializes config for the targeted sibling', async t => {
+  const s = await site(t);
+  const { v2, prior } = workers(s);
+  const configDir = join(s.config.archiveCacheDir, 'configs');
+  const entities = ['worker-a', 'worker-b'].map(entityId => ({
+    entityId, product: 'Worker', desiredDigest: v2.archiveDigest, configOverrides: { entityId },
+  }));
+  s.live({ ...plan({ ...v2, entityId: 'worker-a' }, s.release()), entities });
+  const r = await s.tick({ configDir });
+  assert.equal(existsSync(join(configDir, 'worker-a', 'config.json')), true);
+  assert.equal(existsSync(join(configDir, 'worker-b', 'config.json')), false);
+  assert.deepEqual(r.postReport.actual.entities['worker-b'], prior);
 });
