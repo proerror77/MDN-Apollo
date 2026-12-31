@@ -254,23 +254,57 @@ export function validateMigration(migration) {
   return out;
 }
 
-export function computeDrift(installation, latestReport, activeRecalls) {
+// A hot package can be the installation target while the main solution
+// stays in place. The named component wins even when overlayDigest
+// disagrees, since the latter may describe a different hot package.
+export function installedReleaseDigest(actual, release) {
+  if (!ADDON_PRODUCT_KINDS.has(release?.kind)) return actual?.archiveDigest ?? null;
+  const component = actual?.components?.[release.solution];
+  const digest = component?.archiveDigest ?? component?.digest;
+  return typeof digest === 'string' && sha256Regex.test(digest) ? digest : null;
+}
+
+// Use only this signed report. The registry's accumulated component map may
+// still name products that are no longer installed. Prefer a specific entity
+// when its digest is repeated in the product and overlay summaries.
+export function reportedReleases(actual) {
+  const installed = new Map();
+  function add(archiveDigest, product, entityId) {
+    if (typeof archiveDigest !== 'string' || !sha256Regex.test(archiveDigest) || installed.has(archiveDigest)) return;
+    installed.set(archiveDigest, { archiveDigest, product, ...(entityId && { entityId }) });
+  }
+  add(actual?.archiveDigest, actual?.solution);
+  for (const [id, entity] of Object.entries(actual?.entities ?? {})) {
+    add(entity?.archiveDigest, entity?.product, id);
+  }
+  for (const [product, component] of Object.entries(actual?.components ?? {})) {
+    add(component?.archiveDigest ?? component?.digest, product);
+  }
+  add(actual?.overlayDigest);
+  return [...installed.values()];
+}
+
+export function computeDrift(installation, latestReport, activeRecalls, release = null) {
   if (installation.paused) return 'paused';
   if (!latestReport) return 'unreported';
   if (latestReport.blocked_reason) return 'blocked';
   const actual = parseMaybeJson(latestReport.actual_json, {});
-  if (actual.archiveDigest && activeRecalls.has(actual.archiveDigest)) return 'recalled';
+  const installed = installedReleaseDigest(actual, release);
+  const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
+  if (activeRecalls.has(actual.archiveDigest)) return 'recalled';
   if (actual.solution !== installation.desired_solution) return 'solution_mismatch';
-  if (installation.desired_archive_digest && actual.archiveDigest !== installation.desired_archive_digest) {
+  if (installation.desired_archive_digest && installed !== installation.desired_archive_digest) {
     return 'outdated';
   }
-  if (actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
+  // A wave may carry the add-on version here. The signed digest identifies it.
+  if (!addon && actual.solutionVersion !== installation.desired_solution_version) return 'outdated';
   if (installation.desired_overlay_digest && actual.overlayDigest !== installation.desired_overlay_digest) {
     return 'overlay_outdated';
   }
   if (installation.desired_overlay_config_digest && actual.overlayConfigDigest !== installation.desired_overlay_config_digest) {
     return 'overlay_outdated';
   }
+  if (reportedReleases(actual).some(r => activeRecalls.has(r.archiveDigest))) return 'recalled';
   if (latestReport.health_status === 'unknown') return 'unknown';
   if (latestReport.health_status === 'degraded') return 'degraded';
   if (latestReport.health_status !== 'healthy') return 'unhealthy';
