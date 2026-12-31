@@ -125,8 +125,10 @@ each lock acquisition has a five-second limit. This setting expires with the
 initialization transaction. A timeout fails startup and the CLI exits nonzero.
 Check database availability or wait for the transaction holding the lock to
 finish before retrying. If PostgreSQL drops an idle connection, the pool
-discards it and the next request can open a new one. The Hub logs only the
-error code for idle disconnects, HTTP server errors and webhook dispatch errors.
+discards it and the next request can open a new one. A disconnect during a
+transaction rejects that call. A failed rollback preserves the first error and
+discards the connection. The Hub logs only the error code for disconnects,
+HTTP server errors and webhook dispatch errors.
 
 Webhook dispatch runs after the fleet event commits. If looking up hooks or
 recording a delivery fails, the Hub keeps the event and logs a diagnostic

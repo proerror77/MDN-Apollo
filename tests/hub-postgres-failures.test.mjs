@@ -76,6 +76,18 @@ for (const duringClose of [false, true]) {
   });
 }
 
+async function assertHubReconnected(port, messages) {
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /57P01/);
+  assert.doesNotMatch(messages[0], /administrator command|terminating connection|\n/i);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+  const response = await fetch(`http://127.0.0.1:${port}/api/v1/freezes`, {
+    headers: { authorization: 'Bearer ' + operatorToken },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), []);
+}
+
 test('the Hub replaces a terminated idle PostgreSQL connection', { timeout: 10_000 }, async t => {
   const db = testDatabase(t);
   const hub = testHub(t, db);
@@ -96,15 +108,7 @@ test('the Hub replaces a terminated idle PostgreSQL connection', { timeout: 10_0
   } finally {
     await control.end();
   }
-  assert.equal(messages.length, 1);
-  assert.match(messages[0], /57P01/);
-  assert.doesNotMatch(messages[0], /administrator command|terminating connection|\n/i);
-  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
-  const response = await fetch(`http://127.0.0.1:${port}/api/v1/freezes`, {
-    headers: { authorization: 'Bearer ' + operatorToken },
-  });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), []);
+  await assertHubReconnected(port, messages);
 });
 
 for (const runningQuery of [false, true]) {
@@ -142,6 +146,7 @@ for (const runningQuery of [false, true]) {
       await assert.rejects(registry._withTx(async client => {
         pid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
         if (runningQuery) {
+          await client.query("SET LOCAL lock_timeout = '5s'");
           await Promise.all([client.query(`SELECT * FROM ${table}`), terminate()]);
         } else {
           // Observe the disconnect without handling the client's error on its behalf.
@@ -154,11 +159,7 @@ for (const runningQuery of [false, true]) {
     } finally {
       await control.end();
     }
-    assert.equal(messages.length, 1);
-    assert.match(messages[0], /57P01/);
-    assert.doesNotMatch(messages[0], /administrator command|terminating connection|\n/i);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
-    assert.deepEqual(await registry.listFreezes(), []);
+    await assertHubReconnected(port, messages);
     assert.notEqual((await registry.pool.query('SELECT pg_backend_pid() AS pid')).rows[0].pid, pid);
   });
 }

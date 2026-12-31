@@ -532,6 +532,11 @@ export class PgFleetRegistry {
 
   async _withTx(fn, lease) {
     const client = await this.pool.connect();
+    // pg-pool removes its idle error listener for the duration of a checkout.
+    // A backend termination can emit both a server error and a socket error.
+    let connectionError;
+    const rememberError = error => { connectionError ??= error; };
+    client.on('error', rememberError);
     const emittedEvents = [];
     try {
       await client.query('BEGIN');
@@ -553,10 +558,21 @@ export class PgFleetRegistry {
       }
       return result;
     } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
+      const original = connectionError ?? error;
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        connectionError ??= rollbackError;
+      }
+      if (connectionError) {
+        // A running query gets the FATAL SQLSTATE before the socket closes.
+        logErrorCode('Apollo PostgreSQL transaction connection failed.',
+          original?.severity === 'FATAL' ? original : connectionError);
+      }
+      throw original;
     } finally {
-      client.release();
+      client.off('error', rememberError);
+      client.release(connectionError);
     }
   }
 
