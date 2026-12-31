@@ -182,6 +182,22 @@ For example, this window allows maintenance every Sunday from 01:00 to 02:00 UTC
 }
 ```
 
+### Stopping and restarting the Node Spoke
+
+Send SIGTERM or SIGINT to stop polling and let the current tick finish. The
+default grace period is 10 seconds. Keep `shutdownGraceMs` below the service
+manager's kill deadline, including the 20-second default for launchd. Leave
+time for the Spoke to stop the adapter's process group and wait for its exit.
+An adapter must keep its children in that group.
+
+Keep the receipt and archive cache together across restarts. The Spoke
+checks the signed plan again and skips completed steps of that plan. If a
+stop interrupted an adapter call, the Spoke asks the adapter to `verify`
+the installed digest before it decides whether to resume. Inconclusive
+readback holds the rollout for inspection. After the last step the Spoke
+finishes verification. An interrupted automatic rollback keeps the failed
+target blocked until the Hub authorizes a retry.
+
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
 The Node Spoke keeps the main archive separate from installed components.
