@@ -1433,10 +1433,15 @@ function foundryPins(state) {
   };
 }
 
-function readFoundryPins(config, prior, step, inst, candidate) {
+function readFoundryPins(config, prior, step, inst, candidate, components = inst?.components) {
   const engine = step.product === 'mdn-foundry';
   if (!step.mutatesMain && !engine) return prior;
-  const version = nonEmptyString(inst?.foundryVersion ?? inst?.foundry?.version ?? inst?.components?.['mdn-foundry']?.version);
+  // A bare rollback receipt confirms the prior archive. Its forward
+  // readback can no longer supply version, release or projection.
+  if (step.reverted && !isPlainObject(inst)) return step.priorPins ?? prior;
+  // A solution bundle can name an older engine in foundry.version
+  // even when the installed engine could not be rolled back.
+  const version = nonEmptyString(inst?.foundryVersion ?? components?.['mdn-foundry']?.version ?? inst?.foundry?.version);
   const core = engine
     ? nonEmptyString(inst?.engineCoreDigest ?? inst?.foundry?.engineCoreDigest) ?? extractReceiptEngineCoreDigest(inst)
     : extractReceiptEngineCoreDigest(inst);
@@ -5065,6 +5070,7 @@ export async function reconcileOnce(config) {
           priorActiveCandidateDigest,
           priorActiveProposalId,
           priorActiveEvalRunId,
+          ...((mutatesMain || step.product === 'mdn-foundry') && { priorPins: pins }),
           applied: false,
           reverted: false,
           receipt: null,
@@ -5155,7 +5161,7 @@ export async function reconcileOnce(config) {
           ...(resolvedStepProv ? { evolve_provenance: resolvedStepProv } : {}),
         };
         mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord);
-        pins = readFoundryPins(config, pins, stepRecord, receipt.installation, resolvedStepCandidateDigest);
+        pins = readFoundryPins(config, pins, stepRecord, receipt.installation, resolvedStepCandidateDigest, updatedComponents);
         if (mutatesMain) {
           liveMain = {
             solution: directive.solution ?? state.solution,
@@ -5544,7 +5550,7 @@ export async function reconcileOnce(config) {
               delete postFailureComponents[step.product];
             }
             mergeComponentsFromReceipt(postFailureComponents, rbReceipt, step);
-            pins = readFoundryPins(config, pins, step, rbReceipt.installation, rbCandidateDigest);
+            pins = readFoundryPins(config, pins, step, rbReceipt.installation, rbCandidateDigest, postFailureComponents);
             // Guarantee component archiveDigest matches verified rollback digest if component exists.
             if (isPlainObject(postFailureComponents[step.product])) {
               postFailureComponents[step.product].archiveDigest = priorDigest;
