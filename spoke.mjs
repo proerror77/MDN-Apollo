@@ -3800,16 +3800,19 @@ async function selectOfflineRollout(config, {
   const steps = isRolloutDirective(directive) ? rolloutSteps(directive) : [];
   const targetDigest = steps.length ? validSha256(directive.archiveDigest) : null;
   if (steps.length && !targetDigest) throw new Error('Invalid cached rollout archiveDigest');
-  const currentDigest = isHotSmallPackageKind(directive?.kind) ? state.overlayDigest : state.archiveDigest;
+  const currentDigest = state.entities?.[directive?.entityId]?.archiveDigest
+    ?? (isHotSmallPackageKind(directive?.kind) ? state.overlayDigest : state.archiveDigest);
   // A bridge plan may update the same product twice. Only its final version
   // should remain installed, though every intermediate step must be verified.
   const targets = new Map();
   if (directive?.action === 'apply_plan') {
-    for (const step of steps) targets.set(step.product, step.archiveDigest);
+    for (const step of steps) {
+      targets.set(step.entityId ? `entity:${step.entityId}` : `product:${step.product}`, step);
+    }
   }
-  const componentDrift = [...targets].some(([product, digest]) => {
-    const installed = state.components?.[product];
-    return (installed?.archiveDigest ?? installed?.digest) !== digest;
+  const componentDrift = [...targets.values()].some(step => {
+    const installed = step.entityId ? state.entities?.[step.entityId] : state.components?.[step.product];
+    return (installed?.archiveDigest ?? installed?.digest) !== step.archiveDigest;
   });
   const hasDigestDrift = Boolean(targetDigest && (currentDigest !== targetDigest || componentDrift));
   const needsSelfHeal = Boolean(
@@ -4973,7 +4976,13 @@ export async function reconcileOnce(config) {
         const mutatesMain = stepMutatesMainSolution(step, directive, state, isHotSmallPackage);
         const mutatesOverlay = isHotSmallPackageKind(stepKind);
         const hadPriorComponent = Object.prototype.hasOwnProperty.call(updatedComponents, step.product);
-        const priorComponent = hadPriorComponent ? cloneJson(updatedComponents[step.product]) : null;
+        const productCheckpoint = hadPriorComponent ? cloneJson(updatedComponents[step.product]) : null;
+        // A sibling may have written the product checkpoint. Never use its
+        // archive, OCI reference or provenance to roll this entity back.
+        const priorEntity = step.entityId && materializedEntitiesMap[step.entityId];
+        const priorComponent = validSha256(priorEntity?.archiveDigest) &&
+          priorEntity.archiveDigest !== (productCheckpoint?.archiveDigest ?? productCheckpoint?.digest)
+          ? priorEntity : productCheckpoint;
         const priorCompDigest = isPlainObject(priorComponent)
           ? validSha256(priorComponent.archiveDigest ?? priorComponent.digest)
           : null;
@@ -5039,7 +5048,7 @@ export async function reconcileOnce(config) {
           mutatesMain,
           mutatesOverlay,
           hadPriorComponent,
-          priorComponent,
+          priorComponent: productCheckpoint,
           priorArchiveDigest,
           priorOciImage,
           priorVersion,
