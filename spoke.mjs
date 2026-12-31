@@ -17,7 +17,9 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   chmodSync,
   closeSync,
@@ -66,6 +68,8 @@ export { verifyCandidateDeliveryConvergence };
 const sha256Regex = /^[a-f0-9]{64}$/;
 const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
 const DEFAULT_ADAPTER_TIMEOUT_MS = 300_000;
+// Leave time for process-group cancellation before launchd's default 20s cutoff.
+const DEFAULT_SHUTDOWN_GRACE_MS = 10_000;
 const SECRET_ENVELOPE_FORMAT = 'mdn-apollo-secret-envelope-v1';
 const SECRET_PLAINTEXT_FORMAT = 'mdn-apollo-secrets-plaintext-v1';
 const SECRET_DEK_WRAP_PURPOSE = 'mdn-apollo-secret-dek-wrap-v1';
@@ -76,7 +80,7 @@ const SAFE_ENTITY_ID_REGEX = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
 const SAFE_SECRET_NAME_REGEX = /^[a-z0-9][a-z0-9_.-]{0,127}$/i;
 let atomicTmpSeq = 0;
 
-function writeBytesAtomic0600(filePath, data, flush = false) {
+function writeBytesAtomic0600(filePath, data) {
   const parent = dirname(filePath);
   if (parent) {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -88,17 +92,27 @@ function writeBytesAtomic0600(filePath, data, flush = false) {
     parent,
     `.tmp.${basename(filePath)}.${process.pid}.${Date.now()}.${++atomicTmpSeq}`,
   );
-  writeFileSync(tmpPath, data, { mode: 0o600, flush });
-  chmodSync(tmpPath, 0o600);
-  renameSync(tmpPath, filePath);
-  if (flush) {
-    const fd = openSync(parent, 'r');
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+  // Open outside the cleanup region. A failed exclusive create does not
+  // confer ownership of the colliding name.
+  const fd = openSync(tmpPath, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
   }
+  const dirFd = openSync(parent, 'r');
+  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
 }
 
-function writeJsonAtomic0600(filePath, data, flush = false) {
-  writeBytesAtomic0600(filePath, JSON.stringify(data, null, 2) + '\n', flush);
+function writeJsonAtomic0600(filePath, data) {
+  writeBytesAtomic0600(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
 function resolveAdapterTimeoutMs(config, env = process.env) {
@@ -733,7 +747,10 @@ function materializeEntityConfig(configDir, entityId, configOverrides, expectedC
     );
   }
   const configPath = resolveSafeChildPath(configDir, entityId, 'config.json');
-  writeBytesAtomic0600(configPath, bytes, false);
+  writeBytesAtomic0600(configPath, bytes);
+  if (!safeHexEqual(sha256HexBuffer(readFileSync(configPath)), computedDigest)) {
+    throw new Error(`Config readback failed for entity "${entityId}"`);
+  }
   const metaPath = resolveSafeChildPath(configDir, entityId, '.config-meta.json');
   writeJsonAtomic0600(metaPath, {
     entityId,
@@ -754,7 +771,7 @@ function materializeEntitySecrets(secretsDir, entityId, secrets) {
     const targetPath = resolveSecretMountPath(root, entityId, secret);
     const valBuf = Buffer.from(secret.value, 'utf8');
     try {
-      writeBytesAtomic0600(targetPath, valBuf, false);
+      writeBytesAtomic0600(targetPath, valBuf);
     } finally {
       valBuf.fill(0);
     }
@@ -2079,9 +2096,37 @@ function spokeChildEnv() {
   return env;
 }
 
+// Each tick owns only the commands it spawned, including commands started
+// by probes, prepared recovery and rollback.
+const tickCommands = new AsyncLocalStorage();
+
+function drainableTick(run) {
+  const scope = { cancelled: false, active: new Set() };
+  const initialPromise = tickCommands.run(scope, run);
+  return {
+    initialPromise,
+    async drain(graceMs = DEFAULT_SHUTDOWN_GRACE_MS) {
+      const grace = Math.max(50, Number(graceMs) || DEFAULT_SHUTDOWN_GRACE_MS);
+      let timer;
+      const drained = await Promise.race([
+        initialPromise.then(() => true, () => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), grace); }),
+      ]);
+      clearTimeout(timer);
+      if (!drained) {
+        scope.cancelled = true;
+        await Promise.all([...scope.active].map(cancel => cancel()));
+      }
+      return { drained };
+    },
+  };
+}
+
 function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
-    let settled = false;
+    const scope = tickCommands.getStore();
+    if (scope?.cancelled) return rejectPromise(new Error('Spoke is stopping'));
+    let stopped = null;
     let timer = null;
     const useProcessGroup = timeoutMs > 0 && process.platform !== 'win32';
     const child = spawn(command, args, {
@@ -2091,43 +2136,39 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     });
     const stdoutChunks = [];
     const stderrChunks = [];
-    const finish = (err, out) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (err) rejectPromise(err);
-      else resolvePromise(out);
+    const closed = Promise.withResolvers();
+    const killGroup = () => {
+      if (!useProcessGroup || !child.pid) return false;
+      try { return process.kill(-child.pid, 'SIGKILL'); } catch { return false; }
     };
+    const cancel = (reason = 'Spoke shutdown deadline reached') => {
+      stopped ??= new Error(reason);
+      if (!killGroup()) child.kill('SIGKILL');
+      child.stdout.destroy();
+      child.stderr.destroy();
+      return closed.promise;
+    };
+    scope?.active.add(cancel);
     if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (useProcessGroup && child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            // Fall back to direct child kill below.
-          }
-        }
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Ignore kill errors if child already exited.
-        }
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finish(new Error(`Command timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      timer = setTimeout(() => cancel(`Command timed out after ${timeoutMs}ms`), timeoutMs);
     }
     child.stdout.on('data', chunk => stdoutChunks.push(chunk));
     child.stderr.on('data', chunk => stderrChunks.push(chunk));
-    child.on('error', err => finish(err));
-    child.on('close', (code, signal) => {
+    child.on('error', err => { stopped ??= err; });
+    // An adapter can finish before a child that inherited its process group.
+    child.once('exit', killGroup);
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      scope?.active.delete(cancel);
+      closed.resolve();
+      if (stopped) return rejectPromise(stopped);
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (code === 0) {
-        finish(null, { stdout, stderr });
+        resolvePromise({ stdout, stderr });
       } else {
         const detail = stderr.trim() || stdout.trim() || (signal ? `signal ${signal}` : `exit code ${code}`);
-        finish(new Error(`Command failed (${command}): ${detail}`));
+        rejectPromise(new Error(`Command failed (${command}): ${detail}`));
       }
     });
   });
@@ -4008,10 +4049,6 @@ async function selectOfflineRollout(config, {
     for (const item of driftedConfigs) {
       if (deferredConfigs.has(item.entityId)) continue;
       const mat = materializeEntityConfig(configDir, item.entityId, item.configOverrides, item.expectedDigest);
-      const verifiedSha = sha256HexBuffer(readFileSync(mat.configPath));
-      if (verifiedSha !== item.expectedDigest) {
-        throw new Error(`Offline config self-heal verification mismatch for entity "${item.entityId}"`);
-      }
       const prevEnt = isPlainObject(nextEntities[item.entityId]) ? nextEntities[item.entityId] : {};
       const entSecretDigests = sanitizeSecretDigestsMap(item.entity.secretDigests)
         ?? sanitizeSecretDigestsMap(prevEnt.secretDigests);
@@ -6063,7 +6100,7 @@ export function startSpokeDaemon(runtimeCfg, {
   let inFlight = false;
   let stopped = false;
   let skippedTicks = 0;
-  let activeTickPromise = null;
+  let activeTick = null;
   let lastNoopSignature = null;
 
   const verbose = Boolean(runtimeCfg?.verbose);
@@ -6084,10 +6121,10 @@ export function startSpokeDaemon(runtimeCfg, {
   const tick = () => {
     if (stopped || inFlight) {
       if (inFlight) skippedTicks += 1;
-      return activeTickPromise ?? Promise.resolve();
+      return activeTick?.initialPromise ?? Promise.resolve();
     }
     inFlight = true;
-    const run = (async () => {
+    activeTick = drainableTick(async () => {
       try {
         const res = await reconcileFn(runtimeCfg);
         if (!stopped || res?.action !== 'noop') handleResult(res);
@@ -6095,11 +6132,9 @@ export function startSpokeDaemon(runtimeCfg, {
         if (!stopped) onError(err);
       } finally {
         inFlight = false;
-        if (activeTickPromise === run) activeTickPromise = null;
       }
-    })();
-    activeTickPromise = run;
-    return run;
+    });
+    return activeTick.initialPromise;
   };
 
   const initialPromise = tick();
@@ -6113,21 +6148,10 @@ export function startSpokeDaemon(runtimeCfg, {
       stopped = true;
       clearInterval(timer);
     },
-    async drain(graceMs = runtimeCfg?.shutdownGraceMs ?? 30_000) {
+    async drain(graceMs = runtimeCfg?.shutdownGraceMs) {
       stopped = true;
       clearInterval(timer);
-      if (!activeTickPromise) return { drained: true };
-      const boundedGrace = Math.max(50, Number(graceMs) || 30_000);
-      let timeoutHandle = null;
-      const outcome = await Promise.race([
-        activeTickPromise.then(() => ({ drained: true })),
-        new Promise((resolvePromise) => {
-          timeoutHandle = setTimeout(() => resolvePromise({ drained: false }), boundedGrace);
-          if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
-        }),
-      ]);
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      return outcome;
+      return inFlight ? activeTick.drain(graceMs) : { drained: true };
     },
   };
 }
@@ -6258,7 +6282,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
           old.ontologyRelease !== request.prepared.release || old.archiveDigest !== request.digest) {
         throw new Error('Committed prepared recovery audit does not match');
       }
-      writeJsonAtomic0600(audit, { ...prior, action: 'recovered_prepared', finishedAt: prior.finishedAt ?? new Date().toISOString() }, true);
+      writeJsonAtomic0600(audit, { ...prior, action: 'recovered_prepared', finishedAt: prior.finishedAt ?? new Date().toISOString() });
       return { action: 'already_recovered_prepared', reason: preparedVerifiedHold };
     }
     validate(request);
@@ -6304,7 +6328,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       originalDiagnostics: rolloutDiagnostics({ diagnostics: heldReceipt.health?.checks?.foundryDiagnostics }),
       ...(firstOnboarding && { firstOnboarding: true }),
       ...(forward && { heldReceiptBase64: heldBytes.toString('base64') }) };
-    if (!prior) writeJsonAtomic0600(audit, { ...started, status: 'authorized' }, true);
+    if (!prior) writeJsonAtomic0600(audit, { ...started, status: 'authorized' });
     const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-recovery-'));
     let checkpointWritten = false;
     const readbackOnly = Boolean(prior && prior.status !== 'authorized');
@@ -6337,7 +6361,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
             await authorize();
             if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed after successor preflight');
           }
-          writeJsonAtomic0600(audit, { ...started, status: 'apply_started' }, true);
+          writeJsonAtomic0600(audit, { ...started, status: 'apply_started' });
           applyStarted = true;
           env.MDN_PREPARED_FORWARD = JSON.stringify(request);
         } else {
@@ -6402,11 +6426,11 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         ...(firstOnboarding && { firstOnboarding: true }),
         installationSha256: recoveryFingerprint(result.installation) };
       const checks = { ...heldReceipt.health?.checks, preparedRecovery: marker };
-      writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker }, true);
+      writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker });
       checkpointWritten = true;
       writeJsonAtomic0600(receiptFile, buildPersistedReceipt(heldReceipt, result.installation, active, {
         lastVerifiedAt: null, healthStatus: 'unhealthy', checks, blockedReason, failedTargetDigest: null,
-      }), true);
+      }));
       const report = buildFleetReport({ installationId, customer, stage, ...active,
         healthStatus: 'unhealthy', checks, blockedReason, lastVerifiedAt: null, reportedAt: new Date().toISOString(),
         privateKeyPem, keyId: config.keyId ?? 'spoke-default' });
@@ -6434,7 +6458,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       if (result.action === 'blocked' && prior?.action === 'verified_pending_receipt') return result;
       const retry = forward && result.action === 'blocked' && !applyStarted;
       writeJsonAtomic0600(audit, { ...started, ...result, ...(marker && { marker }),
-        ...(retry && { status: 'authorized' }), finishedAt: new Date().toISOString() }, true);
+        ...(retry && { status: 'authorized' }), finishedAt: new Date().toISOString() });
       return result;
     }
   } finally {
@@ -6565,7 +6589,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
       const localApproval = { request, actor: actor.id, hubUrl: baseUrl, verifiedAt: health.lastVerifiedAt,
         heldReceiptBase64: heldBytes.toString('base64') };
       if (!existsSync(audit)) {
-        writeJsonAtomic0600(audit, localApproval, true);
+        writeJsonAtomic0600(audit, localApproval);
       } else {
         const prior = readPreparedRequest(audit);
         if (prior.actor !== localApproval.actor || prior.hubUrl !== baseUrl ||
@@ -6577,7 +6601,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         ...held, blockedReason: preparedUnlockFence, health: { status: 'unhealthy', lastVerifiedAt: health.lastVerifiedAt, checks: {
           ...held.health.checks, preparedUnlock: pending,
         } }, preparedUnlockPending: pending,
-      }, true);
+      });
       return { action: 'prepared_unlock_verified', hubResumeRequired: true };
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -6671,14 +6695,14 @@ async function pollPreparedUnlock(config, state, pending) {
     if (!receipt.preparedUnlockReady) {
       if (!permitted('prepared_resume_permitted')) return { ...blocked(result.directive?.reason ?? 'prepared resume not authorized'), ...result };
       receipt.preparedUnlockReady = true;
-      writeJsonAtomic0600(receiptFile, receipt, true);
+      writeJsonAtomic0600(receiptFile, receipt);
       result = await heartbeat(false);
     }
     if (!permitted('in_sync')) return { ...blocked(result.directive?.reason ?? 'prepared resume not committed'), ...result };
     delete receipt.preparedUnlockPending;
     delete receipt.preparedUnlockReady;
     writeJsonAtomic0600(receiptFile, { ...receipt, blockedReason: null, lastVerifiedAt: probe.lastVerifiedAt,
-      health: { status: 'healthy', checks: result.report.health.checks, lastVerifiedAt: probe.lastVerifiedAt } }, true);
+      health: { status: 'healthy', checks: result.report.health.checks, lastVerifiedAt: probe.lastVerifiedAt } });
     return { action: 'noop', reason: 'in_sync', ...result };
   } finally {
     ledger.close();
@@ -6773,7 +6797,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const rawGrace = flags['shutdown-grace-ms'] ?? cfg.shutdownGraceMs ?? env.APOLLO_SHUTDOWN_GRACE_MS;
   const shutdownGraceMs = rawGrace !== undefined && rawGrace !== null && rawGrace !== '' && Number.isFinite(Number(rawGrace)) && Number(rawGrace) > 0
     ? Math.max(100, Math.floor(Number(rawGrace)))
-    : 30_000;
+    : DEFAULT_SHUTDOWN_GRACE_MS;
   const verbose = Boolean(flags.verbose || cfg.verbose || env.APOLLO_VERBOSE === 'true');
   const daemon = flags.once
     ? false
@@ -6828,10 +6852,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  process.umask(0o077);
-  const flags = parseFlags(process.argv.slice(2));
-  const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
+async function runSingleCommand(flags, runtimeCfg) {
   if (flags['unlock-prepared']) {
     if (flags.once !== true || flags.daemon || flags['recover-prepared'] || flags['forward-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
     console.log(JSON.stringify(await unlockPreparedOnce(runtimeCfg, {
@@ -6843,21 +6864,29 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       requestFile: flags['forward-prepared'] ?? flags['recover-prepared'], approvalTokenFile: flags['approval-token-file'],
       forward: Boolean(flags['forward-prepared']),
     }), null, 2));
-  } else if (runtimeCfg.daemon) {
-    const runner = startSpokeDaemon(runtimeCfg);
-    let shuttingDown = false;
-    const shutdown = async () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      const { drained } = await runner.drain(runtimeCfg.shutdownGraceMs);
-      process.exit(drained ? 0 : 1);
-    };
-    process.on('SIGTERM', () => { void shutdown(); });
-    process.on('SIGINT', () => { void shutdown(); });
-    await runner.initialPromise;
   } else {
     const result = await reconcileOnce(runtimeCfg);
     console.log(JSON.stringify(result, null, 2));
     if (result.action === 'offline_failed') process.exitCode = 1;
   }
+}
+
+if (process.argv[1] && existsSync(process.argv[1]) && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  process.umask(0o077);
+  const flags = parseFlags(process.argv.slice(2));
+  const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
+  const prepared = flags['unlock-prepared'] || flags['recover-prepared'] || flags['forward-prepared'];
+  const runner = runtimeCfg.daemon && !prepared
+    ? startSpokeDaemon(runtimeCfg)
+    : drainableTick(() => runSingleCommand(flags, runtimeCfg));
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const { drained } = await runner.drain(runtimeCfg.shutdownGraceMs);
+    process.exit(drained ? process.exitCode ?? 0 : 1);
+  };
+  process.on('SIGTERM', () => { void shutdown(); });
+  process.on('SIGINT', () => { void shutdown(); });
+  await runner.initialPromise;
 }
