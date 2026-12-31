@@ -304,3 +304,45 @@ test('the launcher proxies a signed poll, respects NO_PROXY for health, and pres
   assert.equal(probes, 3);
   assert.equal(reports.length, 3);
 });
+
+test('an empty suppression list retains environment windows and populated file settings win', t => {
+  const env = {
+    APOLLO_SUPPRESSION_WINDOWS: '[{"active":true}]', APOLLO_CONFIG_DIR: '/environment',
+    APOLLO_SECRETS_DIR: '/environment', APOLLO_METRICS_URL: 'http://environment.invalid',
+    APOLLO_POLL_INTERVAL_MS: '4000', APOLLO_ADAPTER_TIMEOUT_MS: '6000', MDN_ADAPTER_TIMEOUT_MS: '5000',
+  };
+  const empty = fixture(t, { suppressionWindows: [], metricsUrl: ' ', configDir: ' ', secretsDir: ' ' });
+  const fallback = loadSpokeRuntimeConfig({ config: empty.config }, env);
+  assert.deepEqual(fallback.suppressionWindows, [{ active: true }]);
+  assert.equal(fallback.configDir, '/environment');
+  assert.equal(fallback.secretsDir, '/environment');
+  assert.equal(fallback.metricsUrl, 'http://environment.invalid');
+  assert.equal(fallback.adapterTimeoutMs, 5000);
+  const { config } = fixture(t, { suppressionWindows: [{ active: false }], intervalMs: 3200, adapterTimeoutMs: 3100 });
+  const file = loadSpokeRuntimeConfig({ config }, env);
+  assert.deepEqual(file.suppressionWindows, [{ active: false }]);
+  assert.equal(file.intervalMs, 3200);
+  assert.equal(file.heartbeatKeepaliveMs, 1600);
+  assert.equal(file.adapterTimeoutMs, 3100);
+  const flags = loadSpokeRuntimeConfig({ config, 'interval-ms': '2300', 'adapter-timeout-ms': '2400' }, env);
+  assert.equal(flags.intervalMs, 2300);
+  assert.equal(flags.adapterTimeoutMs, 2400);
+});
+
+test('the launcher rejects empty switch arguments and missing paths before a regular poll', t => {
+  const { config } = fixture(t);
+  const run = args => spawnSync(launcher, ['--config', config, ...args], {
+    env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: 3500,
+  });
+  for (const args of [['--once', ''], ['--once', '--forward-prepared='], ['--once', '--desired-state-cache']]) {
+    const result = run(args);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.includes(args.at(-1) === '' ? '--once' : args.at(-1).replace(/=$/, '')));
+    assert.doesNotMatch(result.stderr, /fetch failed/);
+  }
+  const result = run(['--once=true', '--daemon=0', '--unlock-prepared', config + '.missing', '--approval-token-file', config]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ENOENT/);
+  assert.doesNotMatch(result.stderr, /requires its own --once/);
+});
