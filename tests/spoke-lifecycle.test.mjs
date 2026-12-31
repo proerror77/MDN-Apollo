@@ -182,12 +182,16 @@ fs.copyFileSync = (from, to, ...rest) => {
 const { spawn } = cp;
 cp.spawn = (cmd, args, opts) => {
   if (cmd === ${JSON.stringify(s.config.adapter)} && args[0] === 'apply') {
-    if (point === 'before rollback' && opts.env.MDN_ROLLBACK === 'true') stop();
+    if (opts.env.MDN_ROLLBACK === 'true' && (point === 'before rollback' || point === 'undo ' + opts.env.MDN_PRODUCT_NAME)) stop();
     if (point === 'before ' + opts.env.MDN_PRODUCT_NAME) stop();
   }
   return spawn(cmd, args, opts);
 };
 fs.renameSync = (from, to) => {
+  if (point === 'cache' && to === ${JSON.stringify(s.config.desiredStateCacheFile)}) {
+    renameSync(from, to);
+    stop();
+  }
   if (point === 'config' && to.endsWith('/config.json')) {
     renameSync(from, to);
     stop();
@@ -204,7 +208,8 @@ fs.renameSync = (from, to) => {
   }
   if (point === 'returned ' + stage) stop();
   renameSync(from, to);
-  if (point === 'saved ' + stage || (point === 'first App receipt' && receipt.digest === digest)) stop();
+  if (point === 'saved ' + stage || (point === 'first App receipt' && receipt.digest === digest)
+      || (point === 'verifying' && receipt.rolloutProgress?.phase === 'verifying')) stop();
 };`);
     await assert.rejects(runOnce(s, { preload, extra }), err => err.signal === 'SIGKILL');
   };
@@ -216,7 +221,7 @@ for (const connected of [false, true]) {
     'copied Engine', 'copied App', 'before Engine', 'returned Engine', 'saved Engine',
     'before App', 'returned App', 'saved App', 'saved applied', 'saved verified',
   ]) {
-    test(`${connected ? 'online' : 'offline'} restart after ${point} applies each step exactly once`, async t => {
+    test(`${connected ? 'online' : 'offline'} restart after ${point} runs the current order from its first step`, async t => {
       const { s, engine, app, directive, cut, live } = await interruptedPlan(t);
       await cut(point);
       const saved = s.receipt();
@@ -224,8 +229,11 @@ for (const connected of [false, true]) {
         s.live(saved.digest === app.archiveDigest ? { action: 'noop', archiveDigest: saved.digest }
           : saved.components.Engine.archiveDigest === engine.archiveDigest ? apply(app) : directive);
       }
+      const before = s.calls().length;
       await onceInNewProcess(s.config);
-      assert.deepEqual(s.calls().map(c => c.product), ['Engine', 'App']);
+      const complete = saved.digest === app.archiveDigest;
+      const appOnly = connected && saved.components.Engine.archiveDigest === engine.archiveDigest;
+      assert.deepEqual(s.calls().slice(before).map(c => c.product), complete ? [] : appOnly ? ['App'] : ['Engine', 'App']);
       assert.equal(read(live).App.archiveDigest, app.archiveDigest);
       assert.equal(s.receipt().digest, app.archiveDigest);
       assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
@@ -459,13 +467,13 @@ current[product] =`));
   s.live(directive);
   const result = await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
   assert.equal(result.action, 'rolled_back');
-  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, original.App.archiveDigest, original.Engine.archiveDigest]);
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, engine.archiveDigest, original.App.archiveDigest, original.Engine.archiveDigest]);
   assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
   assert.match(s.reports.at(-1).blockedReason, /^auto_rolled_back:/);
 });
 
 for (const point of ['returned Engine', 'saved Engine', 'before App']) {
-  for (const action of ['blocked', 'recalled']) {
+  for (const action of ['blocked', 'noop', 'recalled']) {
     test(`a restart after ${point} handles a ${action} target without leaving a mixed plan`, async t => {
       const { s, old, engine, app, cut, live } = await interruptedPlan(t);
       const originalEngine = read(live).Engine.archiveDigest;
@@ -473,18 +481,17 @@ for (const point of ['returned Engine', 'saved Engine', 'before App']) {
       const decision = { action, archiveDigest: app.archiveDigest, reason: action === 'blocked' ? 'window closed' : 'withdrawn' };
       s.live(decision);
       await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
-      const finish = action === 'blocked';
       const actual = read(live);
-      assert.equal(actual.App.archiveDigest, finish ? app.archiveDigest : old.archiveDigest);
-      assert.equal(actual.Engine.archiveDigest, finish ? engine.archiveDigest : originalEngine);
+      assert.equal(actual.App.archiveDigest, old.archiveDigest);
+      assert.equal(actual.Engine.archiveDigest, originalEngine);
       const reversed = point === 'before App' ? [old.archiveDigest, originalEngine] : [originalEngine];
-      assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, ...(finish ? [app.archiveDigest] : reversed)]);
-      if (!finish) assert.equal(s.calls().at(-1).rollback, 'true');
+      assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, ...reversed]);
+      assert.equal(s.calls().at(-1).rollback, 'true');
       const report = s.reports.at(-1);
       assert.equal(report.blockedReason, null);
       assert.equal(report.actual.archiveDigest, actual.App.archiveDigest);
       assert.equal(report.actual.components.Engine.archiveDigest, actual.Engine.archiveDigest);
-      if (!finish) assert.deepEqual(report.health.checks.withdrawn, decision);
+      assert.deepEqual(report.health.checks.withdrawn, decision);
       assert.equal(s.receipt().rolloutProgress, undefined);
       assert.equal(s.receipt().failedTargetDigest, undefined);
     });
@@ -493,32 +500,30 @@ for (const point of ['returned Engine', 'saved Engine', 'before App']) {
 
 for (const action of ['blocked', 'noop', 'recalled']) {
   test(`an applying marker on the first step counts as started on ${action}`, async t => {
-    const { s, app, cut, old, live, engine } = await interruptedPlan(t);
+    const { s, app, cut, old, live } = await interruptedPlan(t);
     const prior = read(live).Engine.archiveDigest;
     await cut('before Engine');
     const decision = { action, archiveDigest: app.archiveDigest, reason: 'Hub decision' };
     s.live(decision);
     await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
-    const recalled = action === 'recalled';
-    assert.deepEqual(s.calls().map(c => c.digest), recalled ? [prior] : [engine.archiveDigest, app.archiveDigest]);
-    assert.equal(s.receipt().digest, recalled ? old.archiveDigest : app.archiveDigest);
+    assert.deepEqual(s.calls().map(c => c.digest), [prior]);
+    assert.equal(s.receipt().digest, old.archiveDigest);
     assert.equal(s.receipt().rolloutProgress, undefined);
     assert.equal(s.receipt().blockedReason, null);
-    if (recalled) {
-      assert.equal(s.calls()[0].rollback, 'true');
-      assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, decision);
-    }
+    assert.equal(s.calls()[0].rollback, 'true');
+    assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, decision);
   });
 }
 
-test('a cut after Engine can finish offline when the last answer closed the window', async t => {
+test('a cut after Engine waits offline when the last answer closed the window', async t => {
   const { s, app, engine, cut } = await interruptedPlan(t);
   await cut('saved Engine');
   s.cache({ action: 'blocked', archiveDigest: app.archiveDigest, reason: 'window closed' });
   const next = await onceInNewProcess(s.config);
-  assert.equal(next.action, 'offline_applied');
-  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
-  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.equal(next.action, 'offline_deferred');
+  assert.equal(next.reason, 'interrupted_rollout');
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest]);
+  assert.equal(s.receipt().rolloutProgress.phase, 'applying');
 });
 
 test('a restart can undo Engine when the recalled App archive is no longer available', async t => {
@@ -545,7 +550,7 @@ for (const point of ['before App', 'returned App']) {
       writeFileSync(s.config.adapter, adapter.replace("if (op === 'verify') {", "if (op === 'verify') { " + reply));
       const result = await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
       assert.equal(result.action, 'offline_applied');
-      assert.deepEqual(s.calls().map(c => c.product), point === 'before App' ? ['Engine', 'App'] : ['Engine', 'App', 'App']);
+      assert.deepEqual(s.calls().map(c => c.product), point === 'before App' ? ['Engine', 'Engine', 'App'] : ['Engine', 'App', 'Engine', 'App']);
       assert.equal(read(live).App.archiveDigest, app.archiveDigest);
       assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
       assert.equal(s.receipt().health.status, 'healthy');
@@ -573,7 +578,7 @@ let readOnly = false;
 fs.renameSync = (from, to) => {
   if (to !== ${JSON.stringify(s.config.receiptFile)}) return renameSync(from, to);
   const progress = JSON.parse(fs.readFileSync(from)).rolloutProgress;
-  if (progress?.phase === 'applying' && (stage === 'retry marker' || stage === (progress.completed ? 'second marker' : 'first marker')) ||
+  if (progress?.phase === 'applying' && (stage === 'retry marker' || stage === (progress.undo.at(-1)?.product === 'App' ? 'second marker' : 'first marker')) ||
       stage === 'completed step' && progress?.phase === 'verifying' ||
       stage === 'rollback' && progress?.phase === 'rollingBack') readOnly = true;
   if (readOnly) {
@@ -659,7 +664,7 @@ test('a failed download of the replacement cannot revive the retired plan during
   s.disconnect();
   await onceInNewProcess(s.config);
   assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest]);
-  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.equal(s.receipt().rolloutProgress.phase, 'applying');
 });
 
 for (const outcome of ['success', 'failure', 'timeout']) {
@@ -716,7 +721,7 @@ console.log(JSON.stringify({ target, digest, installation:`));
 });
 
 for (const online of [true, false]) {
-  test(`a recall rollback stops a saved App-first plan before Engine, online=${online}`, async t => {
+  test(`a new recall rollback replaces an interrupted App-first plan before Engine, online=${online}`, async t => {
     const { s, old, engine, app, directive, cut, live } = await interruptedPlan(t);
     const original = read(live);
     s.cache({ ...directive, steps: [{ ...app, order: 1 }, { ...engine, order: 2 }] });
@@ -732,9 +737,7 @@ for (const online of [true, false]) {
     assert.deepEqual(read(live).Engine, original.Engine);
     assert.equal(s.receipt().rolloutProgress, undefined);
     assert.equal(s.receipt().blockedReason, null);
-    if (online) assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, {
-      action: 'recalled', archiveDigest: app.archiveDigest, reason: rollback.reason,
-    });
+    if (online) assert.equal(s.reports.at(-1).health.checks.withdrawn, undefined);
   });
 }
 
@@ -757,7 +760,7 @@ for (const appFirst of [false, true]) {
     if (appFirst) assert.equal(s.receipt().active_candidate_digest, 'a'.repeat(64));
     else assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
     await onceInNewProcess(s.config);
-    assert.deepEqual(s.calls().map(c => c.digest), steps.map(step => step.archiveDigest));
+    assert.deepEqual(s.calls().map(c => c.digest), [steps[0], ...steps].map(step => step.archiveDigest));
     assert.equal(s.receipt().digest, app.archiveDigest);
     assert.equal(s.receipt().overlayDigest, pack.archiveDigest);
     assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
@@ -783,12 +786,11 @@ for (const [name, answer] of [
     assert.equal(s.receipt().rolloutProgress.phase, 'applying');
     s.live({ ...answer, archiveDigest: app.archiveDigest, reason: 'Hub decision' });
     await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
-    const recalled = answer.action === 'recalled';
-    const expected = recalled ? old.archiveDigest : app.archiveDigest;
-    assert.deepEqual(s.calls().map(c => [c.entityId, c.digest, c.rollback]), [['app-a', expected, recalled ? 'true' : undefined]]);
-    assert.equal(read(live).App.archiveDigest, expected);
-    assert.equal(s.receipt().digest, expected);
-    assert.equal(s.reports.at(-1).actual.archiveDigest, expected);
+    assert.deepEqual(s.calls().map(c => [c.entityId, c.digest, c.rollback]), [['app-a', old.archiveDigest, 'true']]);
+    assert.equal(read(live).App.archiveDigest, old.archiveDigest);
+    assert.equal(s.receipt().digest, old.archiveDigest);
+    assert.equal(s.reports.at(-1).actual.archiveDigest, old.archiveDigest);
+    assert.equal(s.reports.at(-1).health.checks.withdrawn.action, answer.action);
     assert.equal(s.receipt().rolloutProgress, undefined);
   });
 }
@@ -822,8 +824,388 @@ test('a single interrupted rollback keeps its adapter mode when the window close
   s.cache({ ...apply(old), action: 'rollback', reversible: true, recalledDigest: app.archiveDigest });
   await cut('before App');
   s.live({ action: 'blocked', archiveDigest: old.archiveDigest, reason: 'window closed' });
+  assert.equal((await onceInNewProcess(s.config)).action, 'blocked');
+  assert.deepEqual(s.calls(), []);
+  assert.equal(s.receipt().rolloutProgress.action, 'rollback');
+  assert.equal(s.reports.at(-1).health.checks._rolloutInProgress.action, 'rollback');
+  s.live({ ...apply(old), action: 'rollback', reversible: true, recalledDigest: app.archiveDigest });
   await onceInNewProcess(s.config);
   assert.deepEqual(s.calls().map(c => [c.digest, c.rollback]), [[old.archiveDigest, 'true']]);
   assert.equal(read(live).App.archiveDigest, old.archiveDigest);
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
+
+const auto = { rollbackOnFailure: true };
+const block = step => ({ action: 'blocked', archiveDigest: step.archiveDigest, reason: 'window closed' });
+const back = (step, recalled, reversible = true) => ({
+  ...apply(step), action: 'rollback', reversible, recalledDigest: recalled.archiveDigest, reason: 'release_recalled',
+});
+
+for (const reversible of [false, true]) {
+  test(`the same digest now requires rollback, reversible=${reversible}`, async t => {
+    const { s, app, old, cut } = await interruptedPlan(t);
+    s.live(apply(app));
+    await cut('before App');
+    const marker = s.receipt().rolloutProgress;
+    s.live(back(app, old, reversible));
+    const next = await onceInNewProcess(s.config);
+    assert.deepEqual(s.calls().map(c => c.rollback), reversible ? ['true'] : []);
+    if (!reversible) assert.equal(next.reason, 'irreversible_migration_blocked');
+    assert.equal(s.reports[1].health.checks._rolloutInProgress.action, 'apply');
+    assert.equal(marker.undo.at(-1).applied, false);
+    assert.equal(marker.undo.at(-1).priorArchiveDigest, old.archiveDigest);
+    for (const key of ['directive', 'planId', 'stepId', 'completed']) assert.equal(key in marker, false);
+  });
+}
+
+test('a new dependency wins even when the App digest is unchanged', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  await cut('before Engine');
+  const replacement = s.release('Engine', 'online', '3.0.0');
+  s.live(plan(replacement, app));
+  await onceInNewProcess(s.config);
+  assert.deepEqual(s.calls().map(c => c.digest), [replacement.archiveDigest, app.archiveDigest]);
+});
+
+for (const rollbackOnFailure of [false, true]) {
+  test(`an order for a sibling at the same digest uses its own settings, undo=${rollbackOnFailure}`, async t => {
+    const { s, engine, cut, live } = await interruptedPlan(t);
+    const prior = read(live).Engine.archiveDigest;
+    const order = entityId => ({
+      ...apply(engine), solution: 'App', solutionVersion: '1.0.0', productVersion: engine.toVersion,
+      entityId, configOverrides: { name: entityId },
+    });
+    const configDir = join(s.config.archiveCacheDir, 'settings');
+    const opts = { configDir, rollbackOnFailure };
+    s.live(order('worker-a'));
+    await cut('before Engine', opts);
+    s.live(order('worker-b'));
+    await onceInNewProcess({ ...s.config, ...opts });
+    if (rollbackOnFailure) {
+      assert.deepEqual(s.calls().map(c => [c.entityId, c.digest]), [['worker-a', prior]]);
+      s.live(order('worker-b'));
+      await onceInNewProcess({ ...s.config, ...opts });
+    }
+    assert.equal(s.calls().at(-1).entityId, 'worker-b');
+    assert.deepEqual(read(join(configDir, 'worker-b', 'config.json')), { name: 'worker-b' });
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
+}
+
+for (const resume of [false, true]) {
+  test(`a live ${resume ? 'operator resume' : 'safe rollback'} can replace an interrupted undo`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
+    s.live(apply(app));
+    await cut('before rollback', { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) });
+    const next = resume ? app : s.release('App', 'online', '3.0.0');
+    s.live(resume ? { ...apply(app), resumeGeneration: 1 } : back(next, app));
+    await onceInNewProcess({ ...s.config, ...auto });
+    assert.deepEqual(s.calls().slice(1).map(c => [c.digest, c.rollback]), [[next.archiveDigest, resume ? undefined : 'true']]);
+    assert.equal(s.receipt().failedTargetDigest, undefined);
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
+}
+
+for (const recall of [false, true]) {
+  test(`a cut after the cache rename honors the new ${recall ? 'recall and block' : 'offline order'}`, async t => {
+    const { s, old, app, cut } = await interruptedPlan(t);
+    s.live(apply(app));
+    await cut('before App');
+    const next = s.release('App', 'online', '3.0.0');
+    s.live(recall ? { action: 'recalled', archiveDigest: app.archiveDigest, reason: 'withdrawn' } : apply(next));
+    await cut('cache');
+    if (recall) s.live(block(app));
+    else s.disconnect();
+    await onceInNewProcess({ ...s.config, ...auto });
+    assert.deepEqual(s.calls().map(c => c.digest), [recall ? old.archiveDigest : next.archiveDigest]);
+    if (recall) assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, block(app));
+  });
+}
+
+function refuseReceipt(s, when = 'true') {
+  return instrument(`
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(s.config.receiptFile)} && (${when})) throw new Error('read-only receipt');
+  return renameSync(from, to);
+};`);
+}
+
+test('a stale applying marker after a reported undo cannot revive the blocked target', async t => {
+  const { s, app, old, live } = await interruptedPlan(t);
+  s.live(apply(app));
+  const probe = { commands: [{ command: process.execPath, args: ['-e',
+    `if (require(${JSON.stringify(live)}).App.version === '2.0.0') process.exit(1)`] }] };
+  const preload = refuseReceipt(s, `fs.existsSync(${JSON.stringify(join(dirname(live), '..', 'calls'))})`);
+  await runOnce(s, { extra: { ...auto, healthProbes: probe }, preload });
+  assert.equal(s.receipt().rolloutProgress.phase, 'applying');
+  assert.match(s.reports.at(-1).blockedReason, /^auto_rolled_back:/);
+  const count = s.calls().length;
+  s.live(block(app));
+  await onceInNewProcess({ ...s.config, ...auto });
+  assert.deepEqual(s.calls().slice(count).map(c => c.digest), [old.archiveDigest]);
+  assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, block(app));
+});
+
+for (const phase of ['applying', 'verifying', 'rollingBack']) {
+  test(`a restart with a read-only receipt in ${phase} sends a heartbeat and starts no adapter`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
+    s.live(apply(app));
+    const undo = phase === 'rollingBack';
+    await cut(undo ? 'before rollback' : phase === 'verifying' ? 'verifying' : 'before App',
+      undo ? { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) } : auto);
+    const count = s.calls().length;
+    const reports = s.reports.length;
+    s.live(phase === 'verifying' ? { action: 'noop' } : block(app));
+    const run = runOnce(s, { extra: auto, preload: refuseReceipt(s) });
+    if (phase === 'verifying') await run;
+    else await assert.rejects(run, /Cannot checkpoint rollout progress/);
+    assert.equal(s.reports.length, reports + 1);
+    assert.equal(s.calls().length, count);
+    assert.equal(s.receipt().rolloutProgress.phase, phase);
+  });
+}
+
+test('positive verify for a staged engine does not skip activation', async t => {
+  const { s, engine, cut, live } = await interruptedPlan(t);
+  s.live(apply(engine));
+  await cut('before Engine');
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('const actual = current[product];',
+    'const actual = { archiveDigest: digest, version };'));
+  s.live(apply(engine));
+  await onceInNewProcess(s.config);
+  assert.equal(read(live).Engine.archiveDigest, engine.archiveDigest);
+  assert.deepEqual(s.calls().map(c => c.product), ['Engine']);
+});
+
+test('a restarted offline apply reports missing secrets', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  const opts = { configDir: join(s.config.archiveCacheDir, 'cfg'), secretsDir: join(s.config.archiveCacheDir, 'secrets') };
+  s.cache(apply(app), { entities: { App: { product: 'App', archiveDigest: app.archiveDigest,
+    configOverrides: { replicas: 2 }, secretRefs: [{ name: 'KEY' }], secretDigests: { KEY: 'c'.repeat(64) } } } });
+  await cut('before App', opts);
+  await onceInNewProcess({ ...s.config, ...opts });
+  assert.equal(s.receipt().health.status, 'degraded');
+  assert.equal(s.receipt().blockedReason, 'offline_secret_drift_requires_hub');
+});
+
+test('a live restart republishes missing settings before activation', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  const configDir = join(s.config.archiveCacheDir, 'cfg');
+  const file = join(configDir, 'web', 'config.json');
+  const order = { ...apply(app), entityId: 'web', configOverrides: { replicas: 2 } };
+  s.live(order);
+  await cut('before App', { configDir });
+  rmSync(file);
+  s.live(order);
+  await onceInNewProcess({ ...s.config, configDir });
+  assert.deepEqual(read(file), order.configOverrides);
+  assert.equal(s.receipt().entities.web.status, 'converged');
+});
+
+
+test('cut and uncut package undo keep the main candidate and configuration', async t => {
+  const identity = { active_candidate_digest: 'c'.repeat(64), active_proposal_id: 'proposal-c', active_eval_run_id: 'eval-c' };
+  for (const interrupted of [false, true]) {
+    const { s, old, cut } = await interruptedPlan(t);
+    const pack = s.release('Pack');
+    const update = s.release('Pack', 'online', '2.0.0');
+    const components = s.receipt().components;
+    Object.assign(components.App, identity);
+    components.Pack = { archiveDigest: pack.archiveDigest, version: '1.0.0', kind: pack.kind };
+    s.installed(old.archiveDigest, { ...identity, components, overlayDigest: pack.archiveDigest, overlayConfigDigest: '1'.repeat(64) });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product,', `installation: {
+      ...(rollback !== 'true' && { active_candidate_digest: 'd'.repeat(64), overlayConfigDigest: '2'.repeat(64) }),
+      solution: product,`));
+    const opts = { ...auto, healthProbes: { commands: [{ command: process.execPath, args: ['-e',
+      `if (require(${JSON.stringify(s.config.receiptFile)}).overlayDigest === '${update.archiveDigest}') process.exit(1)`] }] } };
+    s.live(apply(update));
+    if (interrupted) {
+      await cut('before rollback', opts);
+      s.live(block(update));
+    }
+    const next = await onceInNewProcess({ ...s.config, ...opts });
+    assert.equal(next.action, 'rolled_back');
+    for (const doc of [s.receipt(), s.reports.at(-1).actual]) {
+      assert.equal(doc.overlayDigest, pack.archiveDigest);
+      assert.equal(doc.overlayConfigDigest, '1'.repeat(64));
+      for (const [field, value] of Object.entries(identity)) assert.equal(doc[field], value);
+    }
+  }
+});
+
+test('a verifying rollback without probes retains the last verified time', async t => {
+  const { s, app, old, cut } = await interruptedPlan(t);
+  const at = '2026-01-01T01:00:00.000Z';
+  s.installed(app.archiveDigest, { solutionVersion: app.toVersion, lastVerifiedAt: at });
+  s.live(back(old, app));
+  await cut('verifying');
+  s.live({ action: 'noop' });
+  await onceInNewProcess(s.config);
+  assert.equal(s.receipt().lastVerifiedAt, at);
+  assert.equal(s.reports.at(-1).health.lastVerifiedAt, at);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
+for (const field of ['installationId', 'target']) {
+  test(`verifying rejects a different ${field} before probing or reporting`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
+    s.live(apply(app));
+    await cut('verifying');
+    const sent = s.reports.length;
+    s.live({ action: 'noop' });
+    await assert.rejects(onceInNewProcess({ ...s.config, [field]: 'another-site' }), /does not match this installation or target/);
+    assert.equal(s.reports.length, sent);
+    assert.equal(s.receipt().rolloutProgress.phase, 'verifying');
+  });
+}
+
+test('a restart reopens the signed local bundle with its original archive name', async t => {
+  const { s, old, cut } = await interruptedPlan(t);
+  rmSync(s.config.desiredStateCacheFile);
+  const digest = s.bundle(old.archiveDigest);
+  await cut('before App');
+  assert.equal((await onceInNewProcess(s.config)).action, 'offline_applied');
+  assert.equal((await onceInNewProcess(s.config)).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.digest), [digest]);
+});
+
+for (const why of ['automatic rollback off', 'irreversible dependency', 'first install', 'missing prior archive']) {
+  test(`a block waits for a fresh order with ${why}`, async t => {
+    const { s, app, engine, old, cut } = await interruptedPlan(t);
+    const opts = { rollbackOnFailure: why !== 'automatic rollback off' };
+    if (why === 'first install') write(s.config.receiptFile, {});
+    if (why === 'missing prior archive') rmSync(join(s.config.archiveCacheDir, old.archiveDigest + '.tar.gz'));
+    const initial = why === 'irreversible dependency' ? plan({ ...engine, reversible: false }, app) : apply(app);
+    s.live(initial);
+    await cut('before App', opts);
+    const count = s.calls().length;
+    s.live(block(app), block(app));
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await onceInNewProcess({ ...s.config, ...opts })).action, 'blocked');
+      assert.equal(s.reports.at(-1).health.status, 'unknown');
+      assert.equal(s.receipt().rolloutProgress.phase, 'applying');
+      assert.equal(s.calls().length, count);
+    }
+    s.live(apply(app));
+    await onceInNewProcess({ ...s.config, ...opts });
+    assert.equal(s.receipt().digest, app.archiveDigest);
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
+}
+
+test('failure of a replacement order restores the last settled set including omitted dependencies', async t => {
+  const { s, old, cut, live } = await interruptedPlan(t);
+  const original = read(live);
+  await cut('returned App');
+  const next = s.release('App', 'online', '3.0.0');
+  s.live(apply(next));
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('console.log(JSON.stringify({ target, digest, installation:',
+    "if (version === '3.0.0') process.exit(2);\nconsole.log(JSON.stringify({ target, digest, installation:"));
+  const result = await onceInNewProcess({ ...s.config, ...auto });
+  assert.equal(result.action, 'rolled_back');
+  assert.deepEqual(s.calls().slice(-3).map(c => c.digest), [next.archiveDigest, old.archiveDigest, original.Engine.archiveDigest]);
+  assert.equal(s.receipt().components.Engine.archiveDigest, original.Engine.archiveDigest);
+  assert.equal(s.receipt().failedTargetDigest, next.archiveDigest);
+});
+
+test('a block interrupted during withdrawal finishes offline without a new failure', async t => {
+  const { s, old, app, cut, live } = await interruptedPlan(t);
+  const original = read(live);
+  await cut('before App');
+  s.live(block(app));
+  await cut('undo Engine', auto);
+  assert.deepEqual(s.receipt().rolloutProgress.withdrawn, block(app));
+  assert.equal(s.receipt().failedTargetDigest, undefined);
+  s.disconnect();
+  await onceInNewProcess({ ...s.config, offlineReconcile: false, localAirgapDir: null, desiredStateCacheFile: null });
+  assert.deepEqual(s.calls().slice(-2).map(c => c.digest), [old.archiveDigest, original.Engine.archiveDigest]);
+  assert.equal(s.receipt().failedTargetDigest, undefined);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
+test('an unfinished repair counts as drift even at the installed digest', async t => {
+  const { s, old, cut } = await interruptedPlan(t);
+  s.installed(old.archiveDigest, { health: { status: 'unhealthy' }, blockedReason: 'health_probe_failed: test' });
+  s.cache(apply(old));
+  await cut('before App');
+  assert.equal((await onceInNewProcess(s.config)).action, 'offline_applied');
+  assert.equal((await onceInNewProcess(s.config)).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.digest), [old.archiveDigest]);
+});
+
+
+async function stopOnce(t, s, ready, env) {
+  const child = spawn(process.execPath, [cli, '--once', '--config', configFile(s, { shutdownGraceMs: 100 })],
+    { stdio: 'ignore', env });
+  t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); });
+  const exited = once(child, 'exit');
+  const until = Date.now() + 8000;
+  while (!existsSync(ready) && Date.now() < until) await delay(20);
+  assert.ok(existsSync(ready), 'adapter did not reach the stop point');
+  child.kill('SIGINT');
+  assert.equal((await exited)[0], 1);
+}
+
+test('shutdown leaves a service holding the pipes alone after a successful adapter exit', async t => {
+  const s = await site(t);
+  const flag = join(s.config.archiveCacheDir, 'service');
+  const script = `const fs = require('node:fs'), file = process.argv[1], end = Date.now() + 10000;
+    const timer = setInterval(() => {
+      if (process.ppid !== Number(process.argv[2])) fs.writeFileSync(file + '.orphan', 'ready');
+      if (Date.now() > end) clearInterval(timer);
+      if (fs.existsSync(file + '.check')) { fs.writeFileSync(file, 'alive'); clearInterval(timer); }
+    }, 20)`;
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('const sha =', `
+require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(script)},
+  ${JSON.stringify(flag)}, String(process.pid)], { stdio: 'inherit' }).unref();
+const sha =`));
+  s.cache(apply(s.release()));
+  await stopOnce(t, s, flag + '.orphan');
+  writeFileSync(flag + '.check', 'check');
+  const until = Date.now() + 2000;
+  while (!existsSync(flag) && Date.now() < until) await delay(20);
+  assert.ok(existsSync(flag));
+});
+
+for (const how of ['shutdown', 'adapter timeout']) {
+  test(`the VM wrapper releases its directory lock without flock on ${how}`, async t => {
+    const s = await site(t);
+    const dir = s.config.archiveCacheDir;
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    for (const tool of ['bash', 'basename', 'dirname', 'cat', 'install', 'mkdir', 'rmdir', 'uname', 'sleep']) {
+      const path = ['/bin', '/usr/bin'].map(root => join(root, tool)).find(existsSync);
+      symlinkSync(path, join(bin, tool));
+    }
+    writeFileSync(join(dir, 'deployment-target'), s.config.installationId);
+    const stub = join(bin, 'stub');
+    writeFileSync(stub, `#!/bin/bash
+if [[ ! -e "$MDN_BASE_DIR/ready" ]]; then
+  echo ready > "$MDN_BASE_DIR/ready"
+  sleep 12
+fi
+echo "{\\"target\\":\\"$3\\",\\"digest\\":\\"$4\\",\\"installation\\":{\\"digest\\":\\"$4\\"}}"
+`, { mode: 0o755 });
+    const env = { PATH: bin, MDN_ETC_DIR: dir, MDN_BASE_DIR: join(dir, 'base'), MDN_STATE_DIR: join(dir, 'state'),
+      MDN_NODE_BIN: stub, MDN_FOUNDRY_ROLLOUT: '1' };
+    s.config.adapter = join(dirname(cli), 'adapters/vm/mdn-rollout');
+    const app = s.release();
+    s.live(apply(app));
+    const flag = join(env.MDN_BASE_DIR, 'ready');
+    if (how === 'shutdown') await stopOnce(t, s, flag, env);
+    else {
+      const args = [cli, '--once', '--config', configFile(s, { adapterTimeoutMs: 1500 })];
+      await assert.rejects(promisify(execFile)(process.execPath, args, { env, timeout: 8000 }), /Command timed out/);
+    }
+    assert.ok(existsSync(flag));
+    assert.equal(existsSync(join(env.MDN_BASE_DIR, '.rollout-lock.d')), false);
+    s.live({ ...apply(app), resumeGeneration: 1 });
+    const { stdout } = await promisify(execFile)(process.execPath,
+      [cli, '--once', '--config', configFile(s, { adapterTimeoutMs: 3000 })], { env, timeout: 8000 });
+    assert.equal(JSON.parse(stdout).action, 'applied');
+  });
+}
