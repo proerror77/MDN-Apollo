@@ -1631,3 +1631,16 @@ for (const protocol of ['non-HTTP', 'malformed JSON']) {
     assert.deepEqual(s.calls(), []);
   });
 }
+
+test('a revoked download and matching recall before apply report the withdrawal', async t => {
+  const s = await site(t);
+  const app = s.release('App', 'online', '2.0.0');
+  const decision = { action: 'recalled', archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
+  const cfg = duringRollout(s, apply(app), decision, { failPull: true });
+  const result = await s.tick(cfg);
+  assert.equal(result.action, 'recalled');
+  assert.deepEqual(s.calls(), []);
+  const report = signedReport(s, s.reports.length - 1);
+  assert.equal(report.blockedReason, null);
+  assert.deepEqual(report.health.checks.withdrawn, decision);
+});
