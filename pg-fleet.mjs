@@ -45,6 +45,7 @@ import {
   evaluateCanarySlo,
   formatRollingDigestMetricsRow,
   mergeRollingDigestMetrics,
+  missingPrometheusMetrics,
   validateHealthMetrics,
   validateSloPolicy,
 } from './canary-slo.mjs';
@@ -3994,7 +3995,8 @@ export class PgFleetRegistry {
       const activeBatch = w.current_batch;
       let batchTargets = targets.filter(t => t.batch_index === activeBatch);
 
-      if (w.state === 'pending' || batchTargets.some(t => t.state === 'pending')) {
+      const missingPrometheus = missingPrometheusMetrics(parseMaybeJson(w.slo_policy_json), prometheusMetrics);
+      if (!missingPrometheus && (w.state === 'pending' || batchTargets.some(t => t.state === 'pending'))) {
         let launchedAny = false;
         let deferredAny = false;
         const skippedReasons = [];
@@ -4034,7 +4036,7 @@ export class PgFleetRegistry {
         batchTargets = targets.filter(t => t.batch_index === activeBatch);
       }
 
-      let allSoaked = true;
+      let allSoaked = !missingPrometheus;
       let anySoaking = false;
       const readyToComplete = [];
       for (const t of batchTargets) {

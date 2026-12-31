@@ -61,6 +61,19 @@ export function renderPrometheusMetrics(overview, counters = {}) {
   lines.push('# TYPE apollo_heartbeats_total counter');
   lines.push(`apollo_heartbeats_total ${counters.heartbeats ?? 0}`);
 
+  const reconciler = overview.reconciler;
+  lines.push('# HELP apollo_reconciler_ticks_total Reconciler ticks by outcome on this Hub process.');
+  lines.push('# TYPE apollo_reconciler_ticks_total counter');
+  for (const outcome of ['ok', 'skipped', 'error']) {
+    lines.push(`apollo_reconciler_ticks_total{outcome="${outcome}"} ${reconciler?.ticks?.[outcome] ?? 0}`);
+  }
+  lines.push('# HELP apollo_reconciler_consecutive_failures Failed ticks since the last success, ignoring skipped ticks.');
+  lines.push('# TYPE apollo_reconciler_consecutive_failures gauge');
+  lines.push(`apollo_reconciler_consecutive_failures ${reconciler?.consecutiveFailures ?? 0}`);
+  lines.push('# HELP apollo_reconciler_last_success_timestamp_seconds Unix time of the last successful tick, or zero before the first success.');
+  lines.push('# TYPE apollo_reconciler_last_success_timestamp_seconds gauge');
+  lines.push(`apollo_reconciler_last_success_timestamp_seconds ${reconciler?.lastSuccessTimestampSeconds ?? 0}`);
+
   lines.push('# HELP apollo_webhook_deliveries_total Total webhook deliveries attempted by outcome.');
   lines.push('# TYPE apollo_webhook_deliveries_total counter');
   lines.push(`apollo_webhook_deliveries_total{outcome="ok"} ${counters.webhooksOk ?? 0}`);

@@ -1277,6 +1277,7 @@ export function createApolloHubServer({
       installations,
       waves,
       changeRequests,
+      reconciler: reconciler.metrics,
       auditChain: getCachedAuditChain(),
     };
   }
@@ -2215,6 +2216,7 @@ export function createApolloHubServer({
                 allowLoopback: allowLoopbackWebhooks,
               });
             } catch (err) {
+              prometheusMetrics = err.partialMetrics ?? null;
               prometheusError = err.message;
             }
           }
@@ -2239,8 +2241,8 @@ export function createApolloHubServer({
                 prometheusMetrics = await queryPrometheusMetrics(wave.sloPolicy.prometheusUrl, wave.sloPolicy.promqlQueries, {
                   allowLoopback: allowLoopbackWebhooks,
                 });
-              } catch {
-                prometheusMetrics = null;
+              } catch (err) {
+                prometheusMetrics = err.partialMetrics ?? null;
               }
             }
           }

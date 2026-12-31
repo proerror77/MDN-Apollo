@@ -18,6 +18,7 @@ export const PRODUCT_KIND_ORDER = [
 ];
 export const PRODUCT_KINDS = new Set(PRODUCT_KIND_ORDER);
 export const DEFAULT_MAX_SOLVER_STEPS = 10000;
+export class TargetUnavailable extends Error {}
 const KIND_RANK = Object.fromEntries(PRODUCT_KIND_ORDER.map((kind, idx) => [kind, idx]));
 const CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
 
@@ -222,12 +223,12 @@ export function solveUpgradePlan({
   let rootCandidates = [];
   if (targetDigest) {
     const exact = catalog.find(r => r.archiveDigest === targetDigest && r.solution === targetProduct) ?? null;
-    if (!exact) throw new Error(`Target release ${targetProduct}@${targetDigest} not found in catalog`);
+    if (!exact) throw new TargetUnavailable(`Target release ${targetProduct}@${targetDigest} not found in catalog`);
     if (exact.recalled || recalls.has(exact.archiveDigest)) {
-      throw new Error(`Target release ${targetProduct}@${exact.solutionVersion} is recalled`);
+      throw new TargetUnavailable(`Target release ${targetProduct}@${exact.solutionVersion} is recalled`);
     }
     if ((CHANNEL_RANK[exact.channel] ?? 0) < minRank) {
-      throw new Error(`Target release channel ${exact.channel} cannot promote to ${channel} channel`);
+      throw new TargetUnavailable(`Target release channel ${exact.channel} cannot promote to ${channel} channel`);
     }
     if (parseSemver(exact.solutionVersion) === null) {
       throw new Error(`Target release ${targetProduct}@${targetDigest} has invalid semantic version`);
