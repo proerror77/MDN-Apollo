@@ -167,10 +167,19 @@ node spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon
 2. Preserve the installation ID, keys, receipt, `<receipt>.prepared-recovery.sqlite`,
    recovery audits, cached desired state and archives. Keep the same paths,
    ownership, permissions and volume mounts.
-3. Run Node once with the same configuration. Check the signed report, actual
+3. If offline mode used the default cache, set `desiredStateCacheFile` to the
+   existing `<receipt>.desired-state-cache.json` before switching. Node defaults
+   to `<receipt>.desired-cache.json` and never searches for the old name.
+   Unset a blank `APOLLO_PUBLISHER_PUBLIC_KEYS` or supply the intended keys.
+   An empty keyring now stops startup.
+4. For a proxy, use Node 22.21.0 or later in the 22.x line, or Node 24.5.0
+   or newer. The launcher sets `NODE_USE_ENV_PROXY=1` unless already set.
+   For direct `node spoke.mjs` runs, set it before starting Node. Include
+   local probe destinations in `NO_PROXY`.
+5. Run Node once with the same configuration. Check the signed report, actual
    digest and health in the Hub. Respect any existing hold. Start the daemon
    only after verifying the result.
-4. To roll back, stop Node at a safe point and start the saved binary or image
+6. To roll back, stop Node at a safe point and start the saved binary or image
    with the same configuration and state.
 
 The launcher accepts `--decryption-kek`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`,

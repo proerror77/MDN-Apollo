@@ -109,7 +109,30 @@ value in each row wins.
 | Decryption KEK | `--decryption-kek`, `decryptionKek`, `APOLLO_DECRYPTION_KEK` |
 
 Configuring publisher keys enables signature verification by default. Keep
-revoked key IDs in the keyring. A malformed JSON keyring stops startup.
+revoked key IDs in the keyring. A blank or malformed JSON keyring stops
+startup. Configuration parse errors omit the input.
+
+### Spoke switches, timers and proxies
+
+The switches `--once`, `--daemon`, `--verbose`, `--offline-reconcile` and
+`--allow-irreversible-rollback` accept a bare flag, `true` or `1` for on and
+`false` or `0` for off. Other values stop startup. An explicit flag wins over
+the file, then the environment. An enabled `--once` takes priority over daemon
+mode. Setting offline reconciliation to false disables both cache updates and
+offline recovery even with a cache path or local air-gap directory.
+
+The loader trims environment values and treats blanks as unset, except for
+the inline publisher keyring. Invalid numeric settings log only the setting
+name and use the default. Polling defaults to 30 seconds. With offline mode
+enabled, set `desiredStateCacheFile` to reuse an existing cache whose name
+differs from `<receipt>.desired-cache.json`.
+
+The image launcher enables `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` by setting
+`NODE_USE_ENV_PROXY=1` when unset. Set it to `0` to opt out. Direct invocations
+need `NODE_USE_ENV_PROXY=1` in the environment before Node starts.
+[Node proxy support](https://nodejs.org/en/learn/http/enterprise-network-configuration)
+starts in 22.21.0 for the 22.x line. In the 24.x line, Hub polls using `fetch`
+need 24.0.0 and HTTP health probes need 24.5.0. Use 24.5.0 or newer for both.
 
 ## 4. Declarative Governance, Compatibility & Autonomous Waves
 
