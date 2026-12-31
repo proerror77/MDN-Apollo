@@ -189,6 +189,9 @@ Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
 During automatic offline reconciliation, the Node Spoke gives the cached Hub
 target priority, even when it is already installed. A local bundle is a fallback
 only when there is no cached target. A recall keeps the installation quarantined.
+If the target offers both an archive and an immutable OCI image, the Spoke
+checks the local archive first. It uses the image only when the archive is
+absent. A corrupt archive stops the rollout.
 
 At a site with a Spoke, stop it before applying the bundle. Pass the path of
 its existing receipt in `--receipt-file` so the installer can check the previous

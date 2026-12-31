@@ -3144,20 +3144,21 @@ async function pullAndVerifyArtifact({
     }
   }
 
-  if (!artifactPath && (!offline || (ociImage && !offline.localArchivePath))) {
-    if (ociImage) {
-      const effectiveProv = extractEvolveProvenance(step) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
-      if (effectiveProv) {
-        assertEvolveProvenanceDigestIntegrity({
-          evolveProvenance: effectiveProv,
-          archiveDigest,
-          ociImage,
-        });
-      }
-      return returnMeta
-        ? { archivePath: '', adapterDigest: archiveDigest, plaintextSha256: null, sealed: false }
-        : '';
+  const cached = offline || step?.preferVerifiedCache
+    ? offline?.localArchivePath ?? findCachedArchiveFile(archiveCacheDir, archiveDigest)
+      ?? findCachedArchiveFile(offline?.localAirgapDir, archiveDigest)
+    : null;
+  // A Hub path says nothing about whether this site still has the archive.
+  if (ociImage && (offline ? !cached : !artifactPath)) {
+    const effectiveProv = extractEvolveProvenance(step) ?? validateEvolveProvenance(releaseSignature?.evolve_provenance ?? null);
+    if (effectiveProv) {
+      assertEvolveProvenanceDigestIntegrity({ evolveProvenance: effectiveProv, archiveDigest, ociImage });
     }
+    return returnMeta
+      ? { archivePath: '', adapterDigest: archiveDigest, plaintextSha256: null, sealed: false }
+      : '';
+  }
+  if (!offline && !artifactPath) {
     throw new Error('Refusing rollout: Hub directive missing artifactPath and ociImage');
   }
 
@@ -3209,21 +3210,17 @@ async function pullAndVerifyArtifact({
   };
 
   const destPath = join(workDir, `${archiveDigest}.tar.gz`);
-  if (offline || step?.preferVerifiedCache) {
-    const cached = offline?.localArchivePath ?? findCachedArchiveFile(archiveCacheDir, archiveDigest)
-      ?? findCachedArchiveFile(offline?.localAirgapDir, archiveDigest);
-    if (cached) {
-      copyFileSync(cached, destPath);
-      chmodSync(destPath, 0o600);
-      const cachedSha = await fileSha256(destPath);
-      if (cachedSha === archiveDigest) {
-        return await finalizeStagedFile(destPath, { sealedHint: cached.endsWith('.mdn-sealed') });
-      }
-      if (offline) throw new Error(`Offline cached archive SHA-256 mismatch: expected ${archiveDigest}, got ${cachedSha}`);
+  if (cached) {
+    copyFileSync(cached, destPath);
+    chmodSync(destPath, 0o600);
+    const cachedSha = await fileSha256(destPath);
+    if (cachedSha === archiveDigest) {
+      return await finalizeStagedFile(destPath, { sealedHint: cached.endsWith('.mdn-sealed') });
     }
-    if (offline) {
-      throw Object.assign(new Error('Cached archive unavailable'), { code: 'cached_archive_unavailable' });
-    }
+    if (offline) throw new Error(`Offline cached archive SHA-256 mismatch: expected ${archiveDigest}, got ${cachedSha}`);
+  }
+  if (offline) {
+    throw Object.assign(new Error('Cached archive unavailable'), { code: 'cached_archive_unavailable' });
   }
   const headers = signArtifactHeaders(installationId, archiveDigest, privateKeyPem, now());
   const MAX_REDIRECT_HOPS = 5;
