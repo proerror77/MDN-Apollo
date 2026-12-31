@@ -1102,7 +1102,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       ?? config.suppressionWindows
       ?? existing.suppressionWindows
       ?? [];
-    const prior = cachedDelivery(existing);
+    const prior = existing.directive;
     const { action, archiveDigest } = directive;
     // Only the last answer can grant a new install. Retain delivery details
     // for repairs and keep an unrelated block's digest out of that decision.
@@ -3599,7 +3599,13 @@ function rememberHubReply(config, report, body) {
   // A standalone prepared recovery refreshes the cache outside a rollout.
   // Its verified receipt stays under the prepared hold until unlock.
   if (!decisions) return;
-  if (isBinaryDecision(directive, decisions.rollout)) decisions.latest = directive;
+  // A different rollout may be cached for the next tick, but only a fresh
+  // grant for this target lifts a block before the first adapter call.
+  const reauthorized = isRolloutDirective(directive) && directive.archiveDigest === decisions.rollout?.archiveDigest;
+  if (isBinaryDecision(directive, decisions.rollout) &&
+      (decisions.latest?.action !== 'blocked' || reauthorized)) {
+    decisions.latest = directive;
+  }
   const recalled = directive.action === 'recalled';
   const changed = new Set();
   if (recalled) {
@@ -3649,7 +3655,8 @@ function hubUnavailable(error) {
   if (error.statusCode) return error.statusCode >= 500 && error.statusCode < 600;
   // No response (including a TLS or transport failure) permits cached
   // work. A different protocol on the port is an invalid response.
-  return !/^HPE_/.test(error.cause?.code ?? error.code);
+  const cause = error.cause ?? error;
+  return cause.name !== 'HTTPParserError' && !/^HPE_/.test(cause.code ?? error.code);
 }
 
 async function sendSpokeReport(config, report, { label = 'Hub', signal, bestEffort = false } = {}) {
