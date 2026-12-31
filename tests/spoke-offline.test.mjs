@@ -876,6 +876,31 @@ test('a product-wide step still updates both siblings', async t => {
   assert.equal(s.calls().length, 1);
 });
 
+for (const planStep of [false, true]) {
+  test(`a cached ${planStep ? 'plan' : 'apply'} cannot count a sibling as an unconfigured entity`, async t => {
+    const s = await site(t);
+    const { v2, directive } = workers(s);
+    const installed = s.receipt();
+    delete installed.entities['worker-a'];
+    const sibling = { product: 'Worker', kind: 'engine', archiveDigest: v2.archiveDigest, version: v2.toVersion, status: 'converged' };
+    installed.entities['worker-b'] = sibling;
+    installed.components.Worker = sibling;
+    write(s.config.receiptFile, installed);
+    delete directive.entities;
+    s.cache(planStep ? { ...directive, action: 'apply_plan', steps: [{ ...v2, order: 1, entityId: 'worker-a' }] } : directive);
+    assert.equal((await s.tick()).action, 'offline_applied');
+    assert.equal((await s.tick()).action, 'offline_noop');
+    assert.deepEqual(s.calls().map(c => c.entityId), ['worker-a']);
+    for (const doc of [s.receipt(), await s.reconnect()]) {
+      assert.deepEqual(doc.entities['worker-b'], sibling);
+      assert.equal(doc.entities['worker-a'].product, 'Worker');
+      assert.equal(doc.entities['worker-a'].archiveDigest, v2.archiveDigest);
+      assert.equal(doc.entities['worker-a'].version, v2.toVersion);
+      assert.equal(doc.entities['worker-a'].status, 'converged');
+    }
+  });
+}
+
 test('an offline secondary step with no entity receipt converges on its component', async t => {
   const s = await site(t);
   const { directive, v2 } = workers(s);
