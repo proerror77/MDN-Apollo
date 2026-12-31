@@ -26,7 +26,7 @@ import {
   SEALED_BUNDLE_MAGIC,
 } from '../bundle-crypto.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
-import { createApolloHubServer } from '../hub.mjs';
+import { createApolloHubServer, verifyCandidateDeliveryConvergence } from '../hub.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
 
@@ -1473,10 +1473,10 @@ function targetRelease(s, target) {
   });
 }
 
-async function reportProducts(s, app, pack, reportedAt = new Date().toISOString()) {
+async function reportProducts(s, app, pack, reportedAt = new Date().toISOString(), healthStatus = 'healthy') {
   const report = buildFleetReport({
     installationId: s.installationId, customer: 'acme', stage: 'production', privateKeyPem: s.node.priv,
-    solution: 'App', solutionVersion: app.version, archiveDigest: app.archiveDigest, healthStatus: 'healthy',
+    solution: 'App', solutionVersion: app.version, archiveDigest: app.archiveDigest, healthStatus,
     active_candidate_digest: app.active_candidate_digest, active_proposal_id: app.active_proposal_id,
     active_eval_run_id: app.active_eval_run_id, ontologyRelease: 'app-ontology', reportedAt,
     components: { App: app, Worker: s.prior, ...(pack && { Pack: pack }) },
@@ -1697,3 +1697,48 @@ for (const refusal of ['recalled', 'unsigned', 'channel changed', 'storage failu
     assert.deepEqual(summary.autoPromotedReleases, []);
   });
 }
+
+for (const interruption of ['unhealthy', 'prior Pack', 'none']) {
+  test(`Pack soak after retargeting to App with interruption: ${interruption}`, async t => {
+    const s = await addonSite(t);
+    const start = Date.now() - 20_000;
+    const at = offset => new Date(start + offset * 1000);
+    const send = (sec, pack, status) => reportProducts(s, s.main, pack, at(sec).toISOString(), status);
+    await send(-2, s.old);
+    const wave = await s.registry.createWave({
+      solution: 'App', archiveDigest: s.pack.archiveDigest, batchSizes: [1], soakSeconds: 10,
+    });
+    const tick = async sec => (await s.registry.tickWave(wave.id, { now: at(sec) })).state;
+    assert.equal(await tick(-1), 'rolling');
+    await send(0, s.pack);
+    assert.equal(await tick(1), 'rolling');
+    await targetRelease(s, s.main);
+    await send(4, interruption === 'prior Pack' ? s.old : s.pack, interruption === 'unhealthy' ? 'unhealthy' : 'healthy');
+    await send(8, s.pack);
+    assert.equal(await tick(11), interruption === 'none' ? 'completed' : 'rolling');
+    assert.equal(await tick(22), 'completed');
+  });
+}
+
+test('the exported convergence check keeps identity and version on the same product as the HTTP check', async t => {
+  const s = await addonSite(t);
+  await targetRelease(s, s.pack);
+  await reportProducts(s, { ...s.main, ...s.oldIdentity }, { ...s.pack, ...s.identity, ontologyRelease: 'pack-ontology' });
+  const status = await opApi(s.hubUrl, s.operatorToken, `/api/v1/installations/${s.installationId}`);
+  assert.equal(status.status, 200);
+  for (const [product, identity, digest, expected] of [
+    [s.main, s.identity, s.main.archiveDigest, false],
+    [s.pack, s.identity, s.pack.archiveDigest, true],
+    [s.pack, s.identity, undefined, true],
+    [s.main, s.oldIdentity, s.main.archiveDigest, true],
+  ]) {
+    const http = await checkConvergence(s, identity, product.version, digest);
+    assert.equal(http.matched, expected);
+    const direct = verifyCandidateDeliveryConvergence({
+      installationStatus: status.body, expectedArchiveDigest: digest, expectedReleaseVersion: product.version,
+      expectedCandidateDigest: identity.active_candidate_digest, expectedProposalId: identity.active_proposal_id,
+      expectedEvalRunId: identity.active_eval_run_id,
+    });
+    assert.deepEqual(direct, http);
+  }
+});
