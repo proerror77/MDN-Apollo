@@ -97,7 +97,7 @@ function formatContinuousHealthy(inst) {
 function badgeClass(value) {
   if (['in_sync', 'healthy', 'completed', 'approved', 'release', 'active', 'full'].includes(value)) return 'badge ok';
   if (['outdated', 'overlay_outdated', 'soaking', 'rolling', 'pending', 'degraded', 'rc', 'paused', 'verify_only', 'partial', 'tracked', 'incremental'].includes(value)) return 'badge warn';
-  if (['unhealthy', 'blocked', 'recalled', 'halted', 'rejected', 'failed', 'revoked', 'expired', 'probe_failed', 'broken'].includes(value)) return 'badge danger';
+  if (['unhealthy', 'blocked', 'recalled', 'component_recalled', 'halted', 'rejected', 'failed', 'revoked', 'expired', 'probe_failed', 'broken'].includes(value)) return 'badge danger';
   return 'badge';
 }
 
