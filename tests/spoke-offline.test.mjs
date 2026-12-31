@@ -27,9 +27,15 @@ const outside = { daysOfWeek: [1], startHour: 1, durationMinutes: 60 };
 async function site(t) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-offline-'));
   const requests = [];
+  const reports = [];
   const reply = { status: 503, body: 'offline' };
   const server = createServer((req, res) => {
     requests.push(req.url);
+    if (req.url === '/spoke/v1/heartbeat') {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => reports.push(JSON.parse(body)));
+    }
     req.resume();
     if (reply.handle) return reply.handle(req, res);
     res.writeHead(reply.status).end(reply.body);
@@ -124,7 +130,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
     assert.equal(verifyFleetReportSignature(report, key), true);
     return report.actual;
   }
-  return { config, installed, release, bundle, reply, cache, tick, calls, live, disconnect, reconnect, receipt: () => read(config.receiptFile) };
+  return { config, installed, release, bundle, reply, cache, tick, calls, live, disconnect, reconnect, reports, receipt: () => read(config.receiptFile) };
 }
 
 const apply = step => ({ action: 'apply', solution: step.product, solutionVersion: step.toVersion, ...step });
@@ -560,7 +566,8 @@ test('a failed offline step cannot publish the desired entity digest or converge
   const prior = { archiveDigest: oldDigest, version: '1.0.0', kind: 'solution' };
   s.installed(oldDigest, { components: { App: prior }, entities: { app: { ...prior, product: 'App', status: 'converged' } } });
   const entity = { entityId: 'app', product: 'App', desiredDigest: step.archiveDigest, configOverrides: { replicas: 3 } };
-  s.live({ ...apply(step), entityId: 'app', entities: [entity] });
+  const directive = { ...apply(step), entityId: 'app', entities: [entity] };
+  s.live(directive, directive);
   rmSync(join(s.config.archiveCacheDir, `${step.archiveDigest}.tar.gz`));
   await assert.rejects(s.tick(), /404/);
   s.release('App', 'online', '2.0.0');
@@ -579,7 +586,8 @@ test('the signed entity in a completed offline bridge identifies the last instal
   const bridge = s.release('App', 'online', '1.5.0');
   const final = s.release('App', 'online', '2.0.0');
   const entity = { entityId: 'app', product: 'App', desiredDigest: final.archiveDigest, configOverrides: { replicas: 3 } };
-  s.live({ ...plan(bridge, final), entities: [entity] });
+  const directive = { ...plan(bridge, final), entities: [entity] };
+  s.live(directive, directive);
   rmSync(join(s.config.archiveCacheDir, `${bridge.archiveDigest}.tar.gz`));
   await assert.rejects(s.tick(), /404/);
   s.release('App', 'online', '1.5.0');
@@ -1057,3 +1065,202 @@ for (const owner of [
     }
   });
 }
+
+const probe = ok => ({ commands: [{ command: process.execPath, args: ['-e', `process.exit(${ok ? 0 : 1})`] }] });
+function signedReport(s, index) {
+  const report = s.reports[index];
+  const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+  assert.equal(verifyFleetReportSignature(report, key), true);
+  return report;
+}
+
+for (const ok of [true, false]) {
+  test(`quarantine survives a ${ok ? 'passing' : 'failing'} probe, outage and process restart`, async t => {
+    const s = await site(t);
+    const d = recall(oldDigest);
+    s.live(d, d);
+    await s.tick();
+    s.disconnect();
+    const config = { ...s.config, healthProbes: probe(ok) };
+    assert.equal((await onceInNewProcess(config)).action, 'offline_deferred');
+    assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
+    assert.equal(s.receipt().health.checks.recalled.quarantined, true);
+    const index = s.reports.length;
+    s.live({ action: 'noop', archiveDigest: oldDigest });
+    await onceInNewProcess(config);
+    const first = signedReport(s, index);
+    assert.match(first.blockedReason, /^recalled_quarantined:/);
+    assert.equal(first.health.status, 'unhealthy');
+    assert.equal(first.health.checks.recalled.quarantined, true);
+    assert.equal(s.receipt().blockedReason, null);
+    assert.deepEqual(s.calls(), []);
+  });
+}
+
+for (const rollback of [false, true]) {
+  for (const withProbe of [true, false]) {
+    test(`an offline ${rollback ? 'rollback' : 'failure'} survives until one accepted report, probes=${withProbe}`, async t => {
+      const s = await site(t);
+      const prior = s.release();
+      const next = s.release('App', 'online', '2.0.0');
+      s.installed(prior.archiveDigest);
+      s.cache(apply(next));
+      if (!rollback) writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+      const failed = await s.tick({ rollbackOnFailure: rollback, healthProbes: failOnDigest(s, next.archiveDigest) });
+      assert.equal(failed.action, 'offline_failed');
+      const receipt = s.receipt();
+      assert.match(receipt.blockedReason, rollback ? /^auto_rolled_back:/ : /^spoke_apply_failed:/);
+      const config = { ...s.config, ...(withProbe && { healthProbes: probe(true) }) };
+      await onceInNewProcess(config);
+      assert.equal(s.receipt().blockedReason, receipt.blockedReason);
+      const index = s.reports.length;
+      const blocked = { action: 'blocked', reason: 'failed_target', archiveDigest: next.archiveDigest };
+      s.live(blocked, blocked);
+      await onceInNewProcess(config);
+      await onceInNewProcess(config);
+      const first = signedReport(s, index);
+      assert.equal(first.blockedReason, receipt.blockedReason);
+      assert.equal(first.health.status, receipt.health.status);
+      assert.deepEqual(first.health.checks.rollback, receipt.health.checks.rollback);
+      assert.equal(first.actual.archiveDigest, prior.archiveDigest);
+      const second = signedReport(s, index + 1);
+      assert.equal(second.blockedReason, null);
+      assert.equal(second.health.checks.rollback, undefined);
+      assert.equal(s.receipt().failedTargetDigest, next.archiveDigest);
+    });
+  }
+}
+
+test('an online failure already accepted by the Hub can clear on the next passing probe', async t => {
+  const s = await site(t);
+  const step = s.release();
+  writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+  s.live(apply(step), { action: 'blocked', archiveDigest: step.archiveDigest });
+  await assert.rejects(s.tick());
+  assert.match(signedReport(s, 1).blockedReason, /^spoke_apply_failed:/);
+  s.live({ action: 'noop', archiveDigest: oldDigest });
+  await s.tick({ healthProbes: probe(true) });
+  assert.equal(signedReport(s, 2).blockedReason, null);
+});
+
+test('a heartbeat redirect loop stops the tick with no offline work', async t => {
+  const s = await site(t);
+  s.cache(apply(s.release()));
+  s.reply.status = 200;
+  s.reply.handle = (req, res) => res.writeHead(307, { location: req.url }).end();
+  await assert.rejects(s.tick(), /307|redirect/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test('a refused connection still permits the signed cached target', async t => {
+  const s = await site(t);
+  s.cache(apply(s.release()));
+  const closed = createServer().listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const hubUrl = `http://127.0.0.1:${closed.address().port}`;
+  await new Promise(resolve => closed.close(resolve));
+  assert.equal((await reconcileOnce({ ...s.config, hubUrl })).action, 'offline_applied');
+});
+
+test('an invalid Hub URL stops startup and cannot authorize an offline rollout', async t => {
+  const s = await site(t);
+  s.cache(apply(s.release()));
+  const file = join(s.config.archiveCacheDir, 'spoke.json');
+  for (const hubUrl of ['not a URL', 'file:///tmp/hub', 'http://', 'http://bad:port', 'https://example.invalid/?query']) {
+    const config = { ...s.config, hubUrl };
+    write(file, config);
+    assert.throws(() => loadSpokeRuntimeConfig({ config: file }, {}), /hubUrl/);
+    await assert.rejects(reconcileOnce(config), /hubUrl/);
+  }
+  assert.deepEqual(s.calls(), []);
+});
+
+for (const mode of ['online', 'maintenance']) {
+  for (const multi of [false, true]) {
+    test(`a maintenance-only suppression respects ${mode} mode for a ${multi ? 'plan' : 'single release'}`, async t => {
+      const s = await site(t);
+      const directive = multi ? plan(s.release('Engine'), s.release('App', mode)) : apply(s.release('App', mode));
+      s.cache(directive);
+      const suppressionWindows = [{ daysOfWeek: [0], startHour: 1, durationMinutes: 60, enforceForAll: false }];
+      const result = await s.tick({ suppressionWindows });
+      assert.equal(result.action, mode === 'online' ? 'offline_applied' : 'offline_deferred');
+      assert.equal(s.calls().length, mode === 'maintenance' ? 0 : multi ? 2 : 1);
+    });
+  }
+}
+
+for (const [action, reason] of [
+  ['blocked', 'paused'], ['blocked', 'freeze_active'], ['blocked', 'outside_maintenance_window'],
+  ['noop', 'paused'], ['noop', 'no_desired_archive_digest'],
+]) {
+  test(`a ${reason} ${action} after a failed pull withdraws permission and keeps the bundle out`, async t => {
+    const s = await site(t);
+    const step = s.release('App', 'online', '2.0.0');
+    const file = join(s.config.archiveCacheDir, `${step.archiveDigest}.tar.gz`);
+    const bytes = readFileSync(file);
+    rmSync(file);
+    const permitted = apply(step);
+    s.live(permitted, permitted);
+    await assert.rejects(s.tick(), /404/);
+    s.live({ action, reason, ...(reason !== 'no_desired_archive_digest' && { archiveDigest: step.archiveDigest }) });
+    await s.tick();
+    writeFileSync(file, bytes);
+    s.bundle(oldDigest);
+    s.disconnect();
+    await onceInNewProcess(s.config);
+    assert.deepEqual(s.calls(), []);
+    assert.equal(s.receipt().digest, oldDigest);
+    s.live(permitted);
+    assert.equal((await s.tick()).action, 'applied');
+    assert.equal(s.receipt().digest, step.archiveDigest);
+  });
+}
+
+for (const action of ['apply_config', 'blocked']) {
+  test(`an unrelated entity ${action} preserves the main binary permission`, async t => {
+    const s = await site(t);
+    const step = s.release('App', 'online', '2.0.0');
+    const other = { action, entityId: 'worker-a', product: 'Worker', archiveDigest: 'd'.repeat(64), configOverrides: { threads: 2 } };
+    s.cache(apply(step));
+    s.live(other, other);
+    await s.tick();
+    s.disconnect();
+    assert.equal((await s.tick()).action, 'offline_applied');
+    assert.equal(s.receipt().digest, step.archiveDigest);
+  });
+}
+
+for (const action of ['noop', 'blocked']) {
+  test(`a ${action} for the installed digest ${action === 'noop' ? 'preserves' : 'withdraws'} repair permission`, async t => {
+    const s = await site(t);
+    const target = s.release();
+    s.installed(target.archiveDigest);
+    s.cache(apply(target));
+    s.live({ action, archiveDigest: target.archiveDigest });
+    await s.tick();
+    s.disconnect();
+    await s.tick({ healthProbes: probe(false) });
+    assert.equal(s.calls().length, action === 'noop' ? 1 : 0);
+  });
+}
+
+test('a noop for the installed digest cannot authorize installing it again after a local change', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.installed(step.archiveDigest);
+  s.cache(apply(step));
+  s.live({ action: 'noop', archiveDigest: step.archiveDigest });
+  await s.tick();
+  s.installed(oldDigest);
+  s.disconnect();
+  await s.tick({ healthProbes: probe(false) });
+  assert.deepEqual(s.calls(), []);
+});
+
+test('an older cache with a blocked last answer cannot revive the preceding apply', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.cache(apply(step), { lastDirectiveAction: 'blocked', lastArchiveDigest: step.archiveDigest });
+  await s.tick();
+  assert.deepEqual(s.calls(), []);
+});
