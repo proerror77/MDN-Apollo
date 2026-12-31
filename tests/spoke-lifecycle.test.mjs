@@ -1008,21 +1008,27 @@ test('cut and uncut package undo keep the main candidate and configuration', asy
   const identity = { active_candidate_digest: 'c'.repeat(64), active_proposal_id: 'proposal-c', active_eval_run_id: 'eval-c' };
   for (const interrupted of [false, true]) {
     const { s, old, cut } = await interruptedPlan(t);
-    const pack = s.release('Pack');
-    const update = s.release('Pack', 'online', '2.0.0');
+    const pack = { ...s.release('Pack'), kind: 'agent-pack' };
+    const update = { ...s.release('Pack', 'online', '2.0.0'), kind: pack.kind };
+    update.releaseSignature = signReleaseAttestation({
+      solution: update.product, solutionVersion: update.toVersion, kind: update.kind, archiveDigest: update.archiveDigest,
+      channel: 'release', migration: { mode: update.migrationMode, reversible: true },
+    }, publisher.privateKey, 'ci');
     const components = s.receipt().components;
     Object.assign(components.App, identity);
     components.Pack = { archiveDigest: pack.archiveDigest, version: '1.0.0', kind: pack.kind };
-    s.installed(old.archiveDigest, { ...identity, components, overlayDigest: pack.archiveDigest, overlayConfigDigest: '1'.repeat(64) });
+    s.installed(old.archiveDigest, { ...identity, components, agentPackDigest: pack.archiveDigest,
+      overlayDigest: pack.archiveDigest, overlayConfigDigest: '1'.repeat(64) });
     const adapter = readFileSync(s.config.adapter, 'utf8');
-    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product,', `installation: {
-      ...(rollback !== 'true' && { active_candidate_digest: 'd'.repeat(64), overlayConfigDigest: '2'.repeat(64) }),
-      solution: product,`));
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,', `installation: {
+      agentPackDigest: digest, ...(rollback !== 'true' && { active_candidate_digest: 'd'.repeat(64), overlayConfigDigest: '2'.repeat(64) }),
+      solution: product, solutionVersion: version,`));
     const opts = { ...auto, healthProbes: { commands: [{ command: process.execPath, args: ['-e',
       `if (require(${JSON.stringify(s.config.receiptFile)}).overlayDigest === '${update.archiveDigest}') process.exit(1)`] }] } };
     s.live(apply(update));
     if (interrupted) {
       await cut('before rollback', opts);
+      assert.equal(s.receipt().active_candidate_digest, 'd'.repeat(64));
       s.live(block(update));
     }
     const next = await onceInNewProcess({ ...s.config, ...opts });
