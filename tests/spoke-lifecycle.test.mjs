@@ -385,11 +385,13 @@ for (const point of ['before App', 'returned App']) {
       assert.match(held.blockedReason, /readback.*App/);
       assert.equal(held.health.status, 'unhealthy');
       assert.equal(held.health.checks.rollback.fullRollback, false);
+      assert.equal(held.health.checks.rollback.uncertainProduct, 'App');
+      assert.deepEqual(held.health.checks.rollback.unrevertedProducts, ['Engine']);
       assert.deepEqual(held.health.checks.rollback.revertedProducts, []);
       s.live({ action: 'noop' });
       await onceInNewProcess({ ...s.config, ...extra });
       assert.deepEqual(s.calls(), calls);
-      assert.match(s.reports[0].blockedReason, /readback.*App/);
+      assert.match(s.reports.at(-1).blockedReason, /readback.*App/);
     });
   }
 }
@@ -411,7 +413,7 @@ console.log(JSON.stringify({ target, digest, installation:`));
   s.live({ action: 'noop' });
   const next = await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
   assert.equal(next.action, 'blocked');
-  for (const record of [before, s.receipt(), s.reports[0]]) {
+  for (const record of [before, s.receipt(), s.reports.at(-1)]) {
     assert.match(record.blockedReason, /^foundry_recovery_hold: FOUNDRY_ROLLBACK_CONFLICT/);
     assert.equal(record.health.status, 'unhealthy');
     assert.deepEqual(record.health.checks.foundryDiagnostics.apply, diagnostic);

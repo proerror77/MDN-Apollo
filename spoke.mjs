@@ -3606,15 +3606,24 @@ function buildSpokeReport(config, options) {
   });
 }
 
+// Preserve the signed fallback for delivery. For work already in flight,
+// the release that the Hub is rolling back from is a recall.
+function rolloutDecision(directive) {
+  return directive?.action === 'rollback' && validSha256(directive.recalledDigest)
+    ? { action: 'recalled', archiveDigest: directive.recalledDigest, reason: directive.reason }
+    : directive;
+}
+
 function rememberHubReply(config, report, body) {
-  const directive = body?.directive ?? { action: 'noop' };
+  const reply = body?.directive ?? { action: 'noop' };
   const { decisions, receiptFile } = config;
   persistDesiredStateCache(config, {
-    installationId: config.installationId, directive, hbBody: body, cachedAt: report.reportedAt,
+    installationId: config.installationId, directive: reply, hbBody: body, cachedAt: report.reportedAt,
   });
   // A standalone prepared recovery refreshes the cache outside a rollout.
   // Its verified receipt stays under the prepared hold until unlock.
   if (!decisions) return;
+  const directive = rolloutDecision(reply);
   decisions.latest = directive;
   const recalled = directive.action === 'recalled';
   const digest = recalled ? directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest
@@ -3966,7 +3975,7 @@ async function selectOfflineRollout(config, {
   }
 
   if (interrupted) {
-    config.decisions.latest = cached?.directive;
+    config.decisions.latest = rolloutDecision(cached?.directive);
     return { directive: interrupted.directive, localAirgapDir, source: 'receipt', hubError: hubError.message,
       reason: 'interrupted_plan', secretDrift: [] };
   }
@@ -5184,6 +5193,7 @@ export async function reconcileOnce(config) {
     let liveOverlay = null;
     let pins = foundryPins(state);
     let foundryRecovery = null;
+    let uncertainProduct = null;
     let interruptedPreparedSignature;
     let appliedState = null;
     let postReport;
@@ -5434,12 +5444,18 @@ export async function reconcileOnce(config) {
         if (mustVerify) {
           // The process could have stopped on either side of the adapter's
           // commit. Only a readback of the prior digest permits a retry.
-          const observed = await runStep('verify');
-          const installed = observed.digest === stepAdapterDigest || observed.digest === step.archiveDigest;
-          if (observed.target !== target || (!installed && (!priorArchiveDigest || observed.digest !== priorArchiveDigest))) {
-            throw new Error(`Interrupted adapter readback is inconclusive for ${step.product}`);
+          try {
+            const observed = await runStep('verify');
+            const installed = observed.digest === stepAdapterDigest || observed.digest === step.archiveDigest;
+            if (observed.target !== target || (!installed && (!priorArchiveDigest || observed.digest !== priorArchiveDigest))) {
+              throw new Error('Adapter did not confirm either installed version');
+            }
+            if (installed) receipt = observed;
+          } catch (cause) {
+            // The new binary may already depend on every completed step.
+            uncertainProduct = step.product;
+            throw new Error(`Interrupted adapter readback is inconclusive for ${step.product}`, { cause });
           }
-          if (installed) receipt = observed;
         }
         if (!receipt) {
           const stoppedBeforeApply = withdrawal(touchedSteps.length > 0);
@@ -5534,15 +5550,17 @@ export async function reconcileOnce(config) {
             receipt,
           };
         }
-        if (!foundryRecovery) recordEntityStep(step);
-        appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
+        // The first durable result of a recovery is the hold with its
+        // diagnostics. A verifying checkpoint could pass probes on restart.
         finalReceipt = receipt;
+        if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
+        recordEntityStep(step);
+        appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
 
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
         checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
           marker(index + 1 === stagedSteps.length ? 'verifying' : 'ready', index + 1));
-        if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
         withdrawal(true);
       }
 
@@ -5707,7 +5725,8 @@ export async function reconcileOnce(config) {
       let liveMainAfter = liveMain ? { ...liveMain } : null;
       let liveOverlayAfter = liveOverlay ? { ...liveOverlay } : null;
 
-      if (!foundryRecovery && !isRollbackDirective && rollbackOnFailure && touchedSteps.length > 0) {
+      const canRollBack = !uncertainProduct && !foundryRecovery && !isRollbackDirective && rollbackOnFailure;
+      if (canRollBack && touchedSteps.length > 0) {
         checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter, 'rollback_in_progress', marker('rollingBack', 0));
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
@@ -5948,7 +5967,7 @@ export async function reconcileOnce(config) {
             });
           }
         }
-      } else if (foundryRecovery || !rollbackOnFailure) {
+      } else if (uncertainProduct || foundryRecovery || !rollbackOnFailure) {
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           addUnique(unrevertedProducts, touchedSteps[i].product);
         }
@@ -6062,7 +6081,8 @@ export async function reconcileOnce(config) {
       const rollbackSummary = {
         // A plan may stop before its root appears among the touched steps.
         ...(directive.action === 'apply_plan' && { targetArchiveDigest: directive.archiveDigest }),
-        enabled: Boolean(!foundryRecovery && rollbackOnFailure && !isRollbackDirective),
+        enabled: Boolean(canRollBack),
+        ...(uncertainProduct && { uncertainProduct }),
         status: rollbackStatus,
         fullRollback,
         partialRollback,
@@ -6189,7 +6209,7 @@ export async function reconcileOnce(config) {
         keyId,
       });
       await sendBestEffortReport(config, postReport);
-      if (foundryRecovery) {
+      if (foundryRecovery || uncertainProduct) {
         return { action: 'blocked', reason: failBlockedReason, rollback: rollbackSummary, postReport };
       }
       if (rollbackProbeFailed || isRollbackDirective) {
