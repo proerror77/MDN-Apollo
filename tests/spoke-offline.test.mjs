@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
-import { loadSpokeRuntimeConfig, reconcileOnce } from '../spoke.mjs';
+import { loadSpokeRuntimeConfig, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
 
 const keyPair = () => generateKeyPairSync('ed25519', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -685,6 +685,125 @@ console.log(JSON.stringify({ target, digest, installation: {} }));
     assert.equal(s.receipt().digest, archiveDigest);
     assert.equal(s.receipt().ociImage, ociImage);
   });
+}
+
+for (const stall of ['rejected body', 'accepted body', 'headers']) {
+  test(`a stalled best-effort quarantine report cannot stop daemon polling: ${stall}`, async t => {
+    const s = await site(t);
+    let calls = 0;
+    let stalled;
+    s.reply.status = 200;
+    const polledAgain = Promise.withResolvers();
+    s.reply.handle = (_req, res) => {
+      if (++calls === 2) {
+        stalled = res;
+        if (stall !== 'headers') res.writeHead(stall === 'accepted body' ? 200 : 503).write('{');
+        return;
+      }
+      res.end(JSON.stringify({ directive: recall(oldDigest) }));
+      if (calls === 3) polledAgain.resolve();
+    };
+    const runner = startSpokeDaemon({ ...s.config, intervalMs: 40, heartbeatKeepaliveMs: 50 }, { onResult() {} });
+    const deadline = setTimeout(() => polledAgain.reject(new Error('daemon stopped polling')), stall === 'rejected body' ? 450 : 1800);
+    try {
+      await polledAgain.promise;
+      assert.ok(calls >= 3);
+    } finally {
+      clearTimeout(deadline);
+      stalled?.destroy();
+      await runner.drain(500);
+    }
+  });
+}
+
+for (const outcome of ['complete', 'interrupted', 'reverted']) {
+  test(`entity version survives a ${outcome} bridge and the first signed poll after restart`, async t => {
+    const s = await site(t);
+    const first = s.release();
+    const middle = s.release('App', 'online', '1.5.0');
+    const last = s.release('App', 'online', '2.0.0');
+    const engine = s.release('Engine');
+    const installed = { kind: 'solution', version: '1.0.0', archiveDigest: first.archiveDigest };
+    s.installed(first.archiveDigest, { components: { App: installed }, entities: {
+      app: { ...installed, product: 'App', status: 'converged' },
+    } });
+    const directive = plan(middle, last);
+    directive.steps = [middle, engine, last].map((step, i) => ({ ...step, order: i + 1 }));
+    s.cache(directive);
+    if (outcome !== 'complete') {
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.replace('const sha =', "if (product === 'Engine') process.exit(3);\\nconst sha ="));
+    }
+    const result = await s.tick({ rollbackOnFailure: outcome === 'reverted' });
+    assert.equal(result.action, outcome === 'complete' ? 'offline_applied' : 'offline_failed');
+    const expected = outcome === 'complete' ? last : outcome === 'reverted' ? first : middle;
+    const saved = s.receipt().entities.app;
+    s.live({ action: 'noop' });
+    const { report } = await onceInNewProcess(s.config);
+    assert.equal(verifyFleetReportSignature(report, createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' })), true);
+    for (const entity of [saved, report.actual.entities.app]) {
+      assert.equal(entity.archiveDigest, expected.archiveDigest);
+      assert.equal(entity.version, expected.toVersion);
+      assert.equal(entity.status, outcome === 'complete' ? 'converged' : 'pending');
+    }
+  });
+}
+
+for (const config of ['matching', 'absent', 'deferred']) {
+  test(`a targeted entity is pending after a ${config} config and incomplete rollout`, async t => {
+    const s = await site(t);
+    const step = s.release('App', 'online', '2.0.0');
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const configOverrides = { threads: 2 };
+    s.installed(oldDigest, { entities: { app: { product: 'App', archiveDigest: oldDigest, version: '1.0.0', status: 'converged' } } });
+    const entity = { product: 'App', configOverrides, archiveDigest: step.archiveDigest, migrationMode: 'maintenance' };
+    s.cache({ ...apply(step), entityId: 'app' }, config === 'absent' ? {} : { entities: { app: entity } });
+    if (config === 'matching') {
+      mkdirSync(join(configDir, 'app'), { recursive: true });
+      writeFileSync(join(configDir, 'app', 'config.json'), canonicalJson(configOverrides));
+    }
+    if (config !== 'deferred') writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+    const result = await s.tick({ configDir, maintenanceWindow: outside });
+    assert.equal(result.action, config === 'deferred' ? 'offline_applied' : 'offline_failed');
+    if (config === 'deferred') assert.deepEqual(result.deferredEntities, ['app']);
+    for (const state of [s.receipt(), await s.reconnect()]) {
+      assert.equal(state.entities.app.archiveDigest, config === 'deferred' ? step.archiveDigest : oldDigest);
+      assert.equal(state.entities.app.status, 'pending');
+    }
+  });
+}
+
+for (const owner of ['replaced', 'same digest', 'main solution']) {
+  for (const probeFails of [false, true]) {
+    test(`offline hot identity owned by ${owner} after ${probeFails ? 'failed probe' : 'successful rollout'}`, async t => {
+      const s = await site(t);
+      const archiveDigest = 'b'.repeat(64);
+      const prior = owner === 'same digest' ? archiveDigest : 'c'.repeat(64);
+      const candidate = owner === 'main solution' ? oldDigest : prior;
+      const identity = {
+        active_candidate_digest: candidate, active_proposal_id: 'prior', active_eval_run_id: 'run',
+        evolve_provenance: { candidate_digest: candidate, proposal_id: 'prior', eval_run_id: 'run', delivery_mode: 'artifact_backed' },
+      };
+      s.installed(oldDigest, { ...identity, overlayDigest: prior, health: { status: 'unhealthy' }, components: {
+        App: { kind: 'solution', archiveDigest: oldDigest, ...(owner === 'main solution' && identity) },
+        Pack: { kind: 'overlay', archiveDigest: prior, ...(owner !== 'main solution' && identity) },
+      } });
+      const ociImage = `demo/pack@sha256:${archiveDigest}`;
+      const releaseSignature = signReleaseAttestation({
+        solution: 'Pack', solutionVersion: '2.0.0', kind: 'overlay', archiveDigest, ociImage,
+        migration: { mode: 'online', reversible: true },
+      }, publisher.privateKey, 'ci');
+      s.cache({ action: 'apply', solution: 'App', solutionVersion: '1.0.0', product: 'Pack', productVersion: '2.0.0',
+        kind: 'overlay', archiveDigest, ociImage, releaseSignature, migrationMode: 'online' });
+      writeFileSync(s.config.adapter, '#!/usr/bin/env node\nconst [, , , target, digest] = process.argv;\nconsole.log(JSON.stringify({ target, digest, installation: {} }));\n');
+      const healthProbes = probeFails ? { commands: [{ command: process.execPath, args: ['-e', 'process.exit(1)'] }] } : undefined;
+      assert.equal((await s.tick({ healthProbes })).action, probeFails ? 'offline_failed' : 'offline_applied');
+      for (const state of [s.receipt(), await s.reconnect()]) {
+        assert.equal(state.overlayDigest, archiveDigest);
+        for (const [key, value] of Object.entries(identity)) assert.deepEqual(state[key], owner === 'replaced' ? undefined : value, key);
+      }
+    });
+  }
 }
 
 function workers(s) {
