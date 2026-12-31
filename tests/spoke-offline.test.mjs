@@ -189,6 +189,91 @@ function plan(engine, app) {
     steps: [{ order: 1, ...engine }, { order: 2, ...app }] };
 }
 
+test('two cached hot products converge using their own component digests', async t => {
+  const s = await site(t);
+  const steps = ['Pack', 'Pack2', 'App'].map((p, i) => ({ ...s.release(p), order: i + 1 }));
+  const directive = { ...plan(steps[0], steps[2]), steps };
+  s.cache(directive);
+  assert.equal((await s.tick()).action, 'offline_applied');
+  for (const step of steps) assert.equal(s.receipt().components[step.product].archiveDigest, step.archiveDigest);
+  for (let i = 0; i < 2; i++) assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.product), ['Pack', 'Pack2', 'App']);
+  const changed = s.receipt();
+  changed.components.Pack2.archiveDigest = oldDigest;
+  changed.overlayDigest = steps[1].archiveDigest;
+  write(s.config.receiptFile, changed);
+  s.cache({ ...apply(steps[1]), solution: 'App' });
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.product), ['Pack', 'Pack2', 'App', 'Pack2']);
+});
+
+for (const outcome of ['success', 'managed domain', 'rollback', 'unreverted']) {
+  test(`a secondary Foundry update preserves App and checks the live engine pin on ${outcome}`, async t => {
+    const s = await site(t);
+    const prior = s.release('mdn-foundry');
+    const step = s.release('mdn-foundry', 'online', '2.0.0');
+    const oldPin = '1'.repeat(64);
+    const nextPin = '2'.repeat(64);
+    const appRuntime = '3'.repeat(64);
+    const managed = outcome === 'managed domain';
+    const priorDomain = { engineCoreDigest: oldPin, foundryVersion: '1.0.0', implementationDigest: appRuntime };
+    s.installed(oldDigest, {
+      foundry: { version: '1.0.0', engineDigest: oldPin },
+      engineCoreDigest: oldPin, foundryVersion: '1.0.0', runtimeId: appRuntime,
+      ...(managed && { domains: { App: priorDomain, Other: priorDomain } }),
+      components: { 'mdn-foundry': { version: '1.0.0', archiveDigest: prior.archiveDigest, kind: 'engine' } },
+    });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product', `installation: {
+      engineCoreDigest: digest === '${step.archiveDigest}' ? '${nextPin}' : '${oldPin}',
+      implementationDigest: digest, solution: product`));
+    const health = createServer((_req, res) => {
+      const installed = s.calls().at(-1)?.digest === step.archiveDigest;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        status: 'ok', foundryVersion: installed ? '2.0.0' : '1.0.0',
+        engineCoreDigest: installed ? nextPin : oldPin, implementationDigest: appRuntime,
+      }));
+    });
+    health.listen(0, '127.0.0.1');
+    await once(health, 'listening');
+    t.after(() => health.close());
+    const healthProbes = { foundry: [{
+      name: 'App', url: `http://127.0.0.1:${health.address().port}`,
+      preferReceiptBindings: true, expectEngineCoreDigest: oldPin, expectFoundryVersion: '1.0.0',
+    }] };
+    if (outcome === 'rollback' || outcome === 'unreverted') {
+      const check = `if (require(${JSON.stringify(s.config.receiptFile)}).components['mdn-foundry'].version === '2.0.0') process.exit(1)`;
+      healthProbes.commands = [{ command: process.execPath, args: ['-e', check] }];
+    }
+    s.live({ ...apply(step), solution: 'App', productVersion: step.toVersion, solutionVersion: '1.0.0' });
+    const result = s.tick({ healthProbes, rollbackOnFailure: outcome !== 'unreverted' });
+    if (outcome === 'unreverted') await assert.rejects(result, /health_probe_failed/);
+    else assert.equal((await result).action, outcome === 'rollback' ? 'rolled_back' : 'applied');
+    const pin = outcome === 'rollback' ? oldPin : nextPin;
+    const receipt = s.receipt();
+    assert.equal(receipt.digest, oldDigest);
+    assert.equal(receipt.solutionVersion, '1.0.0');
+    assert.equal(receipt.runtimeId, appRuntime);
+    assert.equal(receipt.foundry.engineDigest, pin);
+    assert.equal(receipt.engineCoreDigest, pin);
+    if (managed) {
+      assert.equal(receipt.domains.App.engineCoreDigest, pin);
+      assert.equal(receipt.domains.App.implementationDigest, appRuntime);
+      assert.deepEqual(receipt.domains.Other, priorDomain);
+    }
+    if (outcome !== 'unreverted') {
+      delete healthProbes.commands;
+      s.live({ action: 'noop', archiveDigest: oldDigest });
+      const report = (await s.tick({ healthProbes })).report;
+      assert.equal(report.health.status, 'healthy');
+      assert.equal(report.actual.archiveDigest, oldDigest);
+      assert.equal(report.actual.foundryVersion, outcome === 'rollback' ? '1.0.0' : '2.0.0');
+    }
+  });
+}
+
 test('a secondary-only cached plan converges without replacing the main archive', async t => {
   const s = await site(t);
   const engine = s.release('Engine');
