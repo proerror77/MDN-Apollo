@@ -1722,17 +1722,19 @@ for (const interruption of ['unhealthy', 'prior Pack', 'none']) {
     const tick = async sec => (await s.registry.tickWave(wave.id, { now: at(sec) })).state;
     assert.equal(await tick(-1), 'rolling');
     await send(0, s.pack);
-    assert.equal(await tick(1), 'rolling');
+    assert.equal(await tick(1), 'soaking');
     await targetRelease(s, s.main);
     await send(4, interruption === 'prior Pack' ? s.old : s.pack, interruption === 'unhealthy' ? 'unhealthy' : 'healthy');
     await send(8, s.pack);
-    assert.equal(await tick(11), interruption === 'none' ? 'completed' : 'rolling');
+    assert.equal(await tick(11), interruption === 'none' ? 'completed' : 'soaking');
+    const since = await s.registry.getContinuousHealthySinceMs(s.installationId, s.pack.archiveDigest);
+    assert.equal(since, interruption === 'prior Pack' ? null : at(interruption === 'none' ? 0 : 8).getTime());
     if (interruption === 'prior Pack') {
       // A missing clock cannot prove continuity. Retarget to track Pack again.
       await targetRelease(s, s.pack);
       await send(12, s.pack);
     }
-    assert.equal(await tick(22), 'completed');
+    assert.equal(await tick(interruption === 'prior Pack' ? 22 : 18), 'completed');
   });
 }
 
