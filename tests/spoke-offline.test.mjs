@@ -901,3 +901,28 @@ test('a named plan step only materializes config for the targeted sibling', asyn
   assert.equal(existsSync(join(configDir, 'worker-b', 'config.json')), false);
   assert.deepEqual(r.postReport.actual.entities['worker-b'], prior);
 });
+
+for (const rollback of [false, true]) {
+  test(`a named plan uses the installed sibling digest for ${rollback ? 'automatic rollback' : 'drift'}`, async t => {
+    const s = await site(t);
+    const { v1, v2, prior } = workers(s);
+    const app = s.release();
+    const installed = s.receipt();
+    // The product checkpoint reflects the last updated sibling.
+    installed.components.Worker = { version: v2.toVersion, archiveDigest: v2.archiveDigest, kind: 'engine' };
+    installed.entities['worker-a'] = { ...prior, version: v2.toVersion, archiveDigest: v2.archiveDigest };
+    if (!rollback) {
+      installed.digest = app.archiveDigest;
+      installed.components.App.archiveDigest = app.archiveDigest;
+    }
+    write(s.config.receiptFile, installed);
+    s.cache(plan({ ...v2, entityId: 'worker-b' }, app));
+    await s.tick(rollback ? { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) } : {});
+    const updated = s.receipt().entities;
+    assert.deepEqual(updated['worker-a'], installed.entities['worker-a']);
+    assert.equal(updated['worker-b'].archiveDigest, (rollback ? v1 : v2).archiveDigest);
+    assert.equal(updated['worker-b'].version, (rollback ? v1 : v2).toVersion);
+    assert.deepEqual(s.calls().filter(c => c.product === 'Worker').map(c => [c.entityId, c.digest]),
+      (rollback ? [v2, v1] : [v2]).map(step => ['worker-b', step.archiveDigest]));
+  });
+}
