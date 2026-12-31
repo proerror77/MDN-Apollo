@@ -4928,26 +4928,34 @@ export async function reconcileOnce(config) {
     const appliedProduct = item => item?.product ?? item?.componentId ?? item?.solution ?? item?.name ?? item?.id;
     const appliedEntries = inst => Array.isArray(inst?.appliedComponents) ? inst.appliedComponents : [];
     let previousPackageConfig = state.overlayConfigDigest ?? null;
+    let appRevision = 0;
+    let currentApp;
     function recordStepReadback(step, installation) {
-      const entries = appliedEntries(installation);
-      const ownedEntries = product => entries.filter(item => appliedProduct(item) === product);
-      if (step.mutatesOverlay) {
-        const kind = step.reverted ? step.priorKind : step.kind;
-        previousPackageConfig = nonEmptyString(installation?.overlayConfigDigest) ?? previousPackageConfig;
-        packageFields.overlayConfigDigest = previousPackageConfig;
-        if (kind === 'agent-pack') {
-          for (const key of ['agentPackDigest', 'packsDir', 'packsConfigMap']) packageFields[key] = installation?.[key];
-        }
-        if (kind === 'function') packageFields.functionDigest = installation?.functionDigest;
-        appliedByProduct.set(step.product, ownedEntries(step.product));
-      } else if (step.mutatesMain) {
-        for (const key of Object.keys(packageFields)) {
-          packageFields[key] ??= key === 'overlayConfigDigest' ? nonEmptyString(installation?.[key]) : installation?.[key];
-        }
-        for (const [product, owned] of appliedByProduct) {
-          if (!owned.length) appliedByProduct.set(product, ownedEntries(product));
-        }
+      if (step.mutatesMain) {
+        currentApp = installation;
+        appRevision++;
       }
+      if (!step.mutatesOverlay) return;
+      const kind = step.reverted ? step.priorKind : step.kind;
+      const owner = { installation, appRevision, previousPackageConfig };
+      previousPackageConfig = nonEmptyString(installation?.overlayConfigDigest) ?? previousPackageConfig;
+      packageFields.overlayConfigDigest = owner;
+      if (kind === 'agent-pack') {
+        for (const key of ['agentPackDigest', 'packsDir', 'packsConfigMap']) packageFields[key] = owner;
+      }
+      if (kind === 'function') packageFields.functionDigest = owner;
+      appliedByProduct.set(step.product, owner);
+    }
+    // Resolve gaps at write time. A rollback can replace the App while
+    // leaving an irreversible package in place.
+    const laterApp = owner => owner?.appRevision < appRevision ? currentApp : null;
+    function packageValue(key) {
+      const owner = packageFields[key];
+      if (key === 'overlayConfigDigest') {
+        return nonEmptyString(owner?.installation?.[key]) ?? nonEmptyString(laterApp(owner)?.[key])
+          ?? owner?.previousPackageConfig ?? state.overlayConfigDigest ?? null;
+      }
+      return owner.installation?.[key] ?? laterApp(owner)?.[key];
     }
     function installationReadback(main, overlay, recovery = null) {
       const source = recovery ?? (main ? main.receipt?.installation : initialReceipt ?? overlay?.receipt?.installation);
@@ -4964,11 +4972,16 @@ export async function reconcileOnce(config) {
       for (const prior of appliedEntries(initialReceipt)) {
         if (!seen.has(appliedProduct(prior))) applied.push(prior);
       }
-      for (const owned of appliedByProduct.values()) applied.push(...owned);
+      for (const [product, owner] of appliedByProduct) {
+        const matches = item => appliedProduct(item) === product;
+        const owned = appliedEntries(owner.installation).filter(matches);
+        applied.push(...(owned.length ? owned : appliedEntries(laterApp(owner)).filter(matches)));
+      }
       for (const target of [doc, doc.installation]) {
         if (!isPlainObject(target)) continue;
         target.overlayDigest = doc.overlayDigest;
-        for (const [key, value] of Object.entries(packageFields)) {
+        for (const key of Object.keys(packageFields)) {
+          const value = packageValue(key);
           if (value != null) target[key] = value;
           else delete target[key];
         }
@@ -5002,7 +5015,7 @@ export async function reconcileOnce(config) {
           ociImage: activeOci,
           ...pins,
           overlayDigest: currentLiveOverlay?.digest ?? state.overlayDigest ?? null,
-          overlayConfigDigest: packageFields.overlayConfigDigest ?? state.overlayConfigDigest ?? null,
+          overlayConfigDigest: packageValue('overlayConfigDigest'),
           configDigest: materializedConfigDigest,
           secretDigests: materializedSecretDigests,
           entities: Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null,
@@ -5274,7 +5287,7 @@ export async function reconcileOnce(config) {
         ?? resolvePreservedHotPackageDigest(finalInst, state.overlayDigest)
         ?? (isHotSmallPackage ? directive.archiveDigest : state.overlayDigest ?? null);
       const reportedOverlayConfigDigest = liveOverlay
-        ? packageFields.overlayConfigDigest ?? null
+        ? packageValue('overlayConfigDigest')
         : nonEmptyString(finalInst.overlayConfigDigest) ?? state.overlayConfigDigest ?? null;
       const mergedComponents = cloneJson(updatedComponents);
       const identity = rolloutIdentity(state, liveMain, liveOverlay);
@@ -5711,7 +5724,7 @@ export async function reconcileOnce(config) {
           : (overlayStepReverted
             ? (extractHotPackageDigest(overlayRollbackReceipt?.installation) ?? state.overlayDigest ?? null)
             : (state.overlayDigest ?? null)));
-      const activeOverlayConfigDigest = packageFields.overlayConfigDigest ?? state.overlayConfigDigest ?? null;
+      const activeOverlayConfigDigest = packageValue('overlayConfigDigest');
 
       const activeInstallation = installationReadback(liveMainAfter, liveOverlayAfter, recoveryInstallation);
       const identity = rolloutIdentity(state, liveMainAfter, liveOverlayAfter);
