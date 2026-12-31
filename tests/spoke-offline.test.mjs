@@ -189,6 +189,53 @@ function plan(engine, app) {
     steps: [{ order: 1, ...engine }, { order: 2, ...app }] };
 }
 
+for (const online of [false, true]) {
+  for (const rollback of [false, true]) {
+    test(`mixed plan keeps Pack and Function readback beside App, online=${online} rollback=${rollback}`, async t => {
+      const s = await site(t);
+      function hot(product, kind, version) {
+        const step = s.release(product, 'online', version);
+        const releaseSignature = signReleaseAttestation({
+          solution: product, solutionVersion: version, kind, archiveDigest: step.archiveDigest,
+          channel: 'release', migration: { mode: 'online', reversible: true },
+        }, publisher.privateKey, 'ci');
+        return { ...step, kind, releaseSignature };
+      }
+      const old = [s.release(), hot('Pack', 'agent-pack', '1.0.0'), hot('Fn', 'function', '1.0.0')];
+      const steps = [s.release('App', 'online', '2.0.0'), hot('Pack', 'agent-pack', '2.0.0'), hot('Fn', 'function', '2.0.0')];
+      const [app, pack] = steps;
+      s.installed(old[0].archiveDigest, {
+        agentPackDigest: old[1].archiveDigest, functionDigest: old[2].archiveDigest, overlayDigest: old[1].archiveDigest,
+        components: Object.fromEntries(old.map(step => [step.product, {
+          version: step.toVersion, archiveDigest: step.archiveDigest, kind: step.kind,
+        }])),
+      });
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.replace('installation: { solution:', `installation: {
+  ...(product === 'App' && { active_candidate_digest: 'a'.repeat(64) }),
+  ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64) }),
+  ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64) }),
+  solution:`));
+      const directive = { ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) };
+      if (online) s.live(directive);
+      else s.cache(directive);
+      const result = await s.tick({ rollbackOnFailure: true, ...(rollback && { healthProbes: failOnDigest(s, app.archiveDigest) }) });
+      assert.equal(result.action, online ? (rollback ? 'rolled_back' : 'applied_plan') : (rollback ? 'offline_failed' : 'offline_applied'));
+      if (rollback) assert.equal(result.rollback.fullRollback, true);
+      const expected = rollback ? old : steps;
+      const receipt = s.receipt();
+      assert.equal(receipt.digest, expected[0].archiveDigest);
+      assert.equal(receipt.active_candidate_digest, 'a'.repeat(64));
+      assert.equal(receipt.agentPackDigest, expected[1].archiveDigest);
+      assert.equal(receipt.functionDigest, expected[2].archiveDigest);
+      const report = await s.reconnect();
+      assert.equal(report.archiveDigest, receipt.digest);
+      assert.equal(report.components.Pack.archiveDigest, receipt.agentPackDigest);
+      assert.equal(report.components.Fn.archiveDigest, receipt.functionDigest);
+    });
+  }
+}
+
 test('two cached hot products converge using their own component digests', async t => {
   const s = await site(t);
   const steps = ['Pack', 'Pack2', 'App'].map((p, i) => ({ ...s.release(p), order: i + 1 }));
