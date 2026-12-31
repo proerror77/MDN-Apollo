@@ -1076,18 +1076,15 @@ function isBinaryDecision(directive, rollout) {
     stepTargetsEntity(step, directive.entityId, directive.product));
 }
 
-// The last answer alone authorizes a new install. Keep signed delivery
-// details separately so the installed version can still be repaired.
-function cachedDelivery(prior, directive) {
-  const { action, archiveDigest } = directive;
-  if (isRolloutDirective(directive) || action === 'recalled') return directive;
-  if (isRolloutDirective(prior)) {
-    const blocked = action === 'blocked' && isBinaryDecision(directive, prior)
-      && rolloutSteps(prior).some(step => step.archiveDigest === archiveDigest);
-    if (!blocked) return prior;
+// Older caches kept the signed rollout beside the last Hub answer.
+// A block naming one of its versions also withdraws repair permission.
+function cachedDelivery(cache) {
+  const prior = cache?.directive;
+  if (cache?.lastDirectiveAction === 'blocked' && isRolloutDirective(prior)
+      && rolloutSteps(prior).some(step => step.archiveDigest === cache.lastArchiveDigest)) {
+    return { action: 'blocked', archiveDigest: cache.lastArchiveDigest };
   }
-  if (prior?.action === 'recalled' && action !== 'noop') return prior;
-  return { action, archiveDigest };
+  return prior;
 }
 
 function persistDesiredStateCache(config, { installationId, directive, hbBody = null, cachedAt }) {
@@ -1105,16 +1102,27 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       ?? config.suppressionWindows
       ?? existing.suppressionWindows
       ?? [];
-    // Preserve and merge per-entity desired state ONLY on authorized directives (NEVER on blocked/recalled
-    // or unhealthy_on_desired_digest, and NEVER persist secret plaintext; only configOverrides + digests).
+    const prior = cachedDelivery(existing);
+    const { action, archiveDigest } = directive;
+    // Only the last answer can grant a new install. Retain delivery details
+    // for repairs and keep an unrelated block's digest out of that decision.
+    let delivery = { action, archiveDigest };
+    if (isRolloutDirective(directive) || action === 'recalled') delivery = directive;
+    else if (isRolloutDirective(prior) || (prior?.action === 'recalled' && action !== 'noop')) delivery = prior;
+    let lastArchiveDigest = archiveDigest ?? existing.lastArchiveDigest ?? null;
+    if (action === 'blocked' && isRolloutDirective(prior)) {
+      lastArchiveDigest = isBinaryDecision(directive, prior) ? archiveDigest ?? null : null;
+    }
+
+    // Cache authorized settings and digests only. Never persist secret plaintext.
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
     // An unapplied rollout cannot leave its settings authorized once the
     // Hub withdraws or replaces it. Independent settings have their own grant.
-    const withdrawn = !isRolloutDirective(directive) || directive.archiveDigest !== existing.directive?.archiveDigest;
+    const withdrawn = !isRolloutDirective(directive) || archiveDigest !== prior?.archiveDigest;
     for (const [id, entity] of Object.entries(cachedEntities)) {
       if (!isPlainObject(entity)) continue;
       entity.configAction ??= existing.lastDirectiveAction;
-      const blocked = directive.action === 'blocked' && directive.entityId === id;
+      const blocked = action === 'blocked' && directive.entityId === id;
       const fromRollout = entity.configAction !== 'apply_config' && entity.configAction !== 'noop';
       if (blocked || (fromRollout && withdrawn)) entity.configAction = 'blocked';
     }
@@ -1165,10 +1173,10 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       format: 'mdn-apollo-spoke-desired-cache-v1',
       installationId,
       cachedAt,
-      directive: cachedDelivery(existing.directive, directive),
+      directive: delivery,
       ...(Object.keys(cachedEntities).length > 0 ? { entities: cachedEntities } : {}),
-      lastDirectiveAction: directive?.action ?? null,
-      lastArchiveDigest: directive?.archiveDigest ?? existing.lastArchiveDigest ?? null,
+      lastDirectiveAction: action,
+      lastArchiveDigest,
       maintenanceWindow,
       suppressionWindows,
     });
@@ -3918,7 +3926,7 @@ async function selectOfflineRollout(config, {
 
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
   const hasCachedEntities = Boolean(cachedEntities && Object.keys(cachedEntities).length > 0);
-  let directive = cached?.directive;
+  let directive = cachedDelivery(cached);
   const lastAction = cached?.lastDirectiveAction ?? directive?.action;
   if (directive?.action === 'recalled' || lastAction === 'recalled' ||
       (config.decisions.quarantines.has(state.archiveDigest) &&
