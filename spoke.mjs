@@ -965,12 +965,13 @@ function validateLocalWindows(cfg, env) {
       throw new Error(`Invalid ${field}: ${error.message}`, { cause: error });
     }
   }
+  const fromEnv = value => value?.trim() ? JSON.parse(value) : undefined;
   const maintenanceWindow = checked('maintenanceWindow', () => {
-    const raw = cfg.maintenanceWindow ?? (env.APOLLO_MAINTENANCE_WINDOW && JSON.parse(env.APOLLO_MAINTENANCE_WINDOW));
+    const raw = cfg.maintenanceWindow ?? fromEnv(env.APOLLO_MAINTENANCE_WINDOW);
     return raw === undefined ? undefined : validateMaintenanceWindow(raw);
   });
   const windows = checked('suppressionWindows', () => {
-    const raw = cfg.suppressionWindows ?? (env.APOLLO_SUPPRESSION_WINDOWS && JSON.parse(env.APOLLO_SUPPRESSION_WINDOWS));
+    const raw = cfg.suppressionWindows ?? fromEnv(env.APOLLO_SUPPRESSION_WINDOWS);
     if (raw !== undefined && !Array.isArray(raw)) throw new Error('expected an array');
     return raw;
   });
@@ -997,6 +998,9 @@ export function evaluateLocalRolloutPolicy({
   try {
     for (const sw of suppressionWindows) {
       const freeze = localSuppression(sw);
+      // Freezes follow the installation channel, which is absent from cached
+      // directives. Until known, honor every active channel freeze.
+      if (!scope.channel && freeze.scope.startsWith('channel:')) freeze.scope = 'global';
       if (isFreezeActiveFor(freeze, scope, now) && (!freeze.daysOfWeek || isWithinMaintenanceWindow(freeze, now))) {
         return {
           allowed: false,
@@ -3616,8 +3620,10 @@ async function selectOfflineRollout(config, {
        (!isRolloutDirective(directive) || directive.archiveDigest === state.archiveDigest))) {
     return { action: 'offline_deferred', offline: true, reason: 'recalled', hubError: hubError.message };
   }
-  const airgapCandidate = isRolloutDirective(directive) ? null : findLocalAirgapBundle(localAirgapDir, installationId);
-  if (!cached?.directive && !hasCachedEntities && !airgapCandidate) {
+  // A noop or blocked response can pin the Hub target without permitting an install.
+  const hasHubTarget = isRolloutDirective(directive) || validSha256(directive?.archiveDigest) || validSha256(cached?.lastArchiveDigest);
+  const airgapCandidate = hasHubTarget ? null : findLocalAirgapBundle(localAirgapDir, installationId);
+  if (!directive && !hasHubTarget && !hasCachedEntities && !airgapCandidate) {
     return null;
   }
 
@@ -3714,10 +3720,20 @@ async function selectOfflineRollout(config, {
   );
   const needsArchiveAction = hasDigestDrift || needsSelfHeal;
 
+  // A binary step can be permitted while another product's config is frozen.
+  const deferredConfigs = new Map();
+  for (const item of driftedConfigs) {
+    const policy = evaluateLocalRolloutPolicy({
+      maintenanceWindow, suppressionWindows, installationId, customer, now: nowDate,
+      product: item.entity.product ?? item.entityId, migrationMode: item.migrationMode,
+    });
+    if (!policy.allowed) deferredConfigs.set(item.entityId, policy.reason);
+  }
   const healDriftedConfigs = () => {
     const healed = [];
     const nextEntities = isPlainObject(state.entities) ? cloneJson(state.entities) : {};
     for (const item of driftedConfigs) {
+      if (deferredConfigs.has(item.entityId)) continue;
       const mat = materializeEntityConfig(configDir, item.entityId, item.configOverrides, item.expectedDigest);
       const verifiedSha = sha256HexBuffer(readFileSync(mat.configPath));
       if (verifiedSha !== item.expectedDigest) {
@@ -3741,22 +3757,18 @@ async function selectOfflineRollout(config, {
       };
       healed.push({ entityId: item.entityId, configDigest: mat.configDigest, reason: item.reason });
     }
-    return { healed, nextEntities };
+    return { healed, nextEntities, deferredEntities: [...deferredConfigs.keys()] };
   };
 
   // Config-only offline reconciliation (no binary drift/self-heal required)
   if (!needsArchiveAction) {
     if (driftedConfigs.length > 0) {
-      const cfgPolicy = driftedConfigs.map(item => evaluateLocalRolloutPolicy({
-        maintenanceWindow, suppressionWindows, installationId, customer, now: nowDate,
-        product: item.entity.product ?? item.entityId, migrationMode: item.migrationMode,
-      })).find(policy => !policy.allowed);
-      if (cfgPolicy) {
+      if (deferredConfigs.size) {
         return {
           action: 'offline_deferred',
           offline: true,
           source,
-          reason: cfgPolicy.reason,
+          reason: deferredConfigs.values().next().value,
           driftedEntities: driftedConfigs.map(d => d.entityId),
           ...(secretDrift.length > 0 ? { secretDrift } : {}),
           archiveDigest: targetDigest,
@@ -4626,7 +4638,7 @@ export async function reconcileOnce(config) {
           const policy = evaluateLocalRolloutPolicy({
             maintenanceWindow: offline.maintenanceWindow, suppressionWindows: offline.suppressionWindows,
             now: offline.now, installationId, customer, product: normalizedStep.product,
-            channel: normalizedStep.releaseSignature?.channel, migrationMode: normalizedStep.migrationMode,
+            migrationMode: normalizedStep.migrationMode,
           });
           if (!policy.allowed) return offlineResult('offline_deferred', policy.reason);
         }
@@ -4755,6 +4767,12 @@ export async function reconcileOnce(config) {
     );
     const healed = offline?.healDriftedConfigs();
     const healedEntities = healed?.healed.map(item => item.entityId) ?? [];
+    const deferredEntities = healed?.deferredEntities ?? [];
+    const configChanges = {
+      ...(healedEntities.length && { healedEntities }),
+      ...(deferredEntities.length && { deferredEntities }),
+    };
+    const configChecks = healedEntities.length || deferredEntities.length ? { offlineConfigReconcile: configChanges } : {};
     const secretDrift = offline?.secretDrift ?? [];
     const materializedEntitiesMap = markEntitiesSecretDrift(healed?.nextEntities ?? state.entities, secretDrift) ?? {};
     const materializedEntityIds = [...healedEntities];
@@ -5139,42 +5157,45 @@ export async function reconcileOnce(config) {
         ?? finalReceipt?.installation?.foundry?.version
         ?? state.foundryVersion
         ?? null;
+      // Keep the cached attestation on each step for verification and adapter
+      // input. Only live readback can establish a new offline candidate.
+      const fallbackProvenance = offline ? null : directive.evolve_provenance;
       const reportedActiveCandidateDigest = isHotSmallPackage
         ? (liveOverlay?.active_candidate_digest
           ?? finalReceipt?.installation?.active_candidate_digest
-          ?? directive.evolve_provenance?.candidate_digest
+          ?? fallbackProvenance?.candidate_digest
           ?? state.active_candidate_digest
           ?? null)
         : (liveMain
           ? (liveMain.active_candidate_digest ?? null)
-          : (finalReceipt?.installation?.active_candidate_digest ?? directive.evolve_provenance?.candidate_digest ?? null));
+          : (finalReceipt?.installation?.active_candidate_digest ?? fallbackProvenance?.candidate_digest ?? null));
       const reportedActiveProposalId = isHotSmallPackage
         ? (liveOverlay?.active_proposal_id
           ?? finalReceipt?.installation?.active_proposal_id
-          ?? directive.evolve_provenance?.proposal_id
+          ?? fallbackProvenance?.proposal_id
           ?? state.active_proposal_id
           ?? null)
         : (liveMain
           ? (liveMain.active_proposal_id ?? null)
-          : (finalReceipt?.installation?.active_proposal_id ?? directive.evolve_provenance?.proposal_id ?? null));
+          : (finalReceipt?.installation?.active_proposal_id ?? fallbackProvenance?.proposal_id ?? null));
       const reportedActiveEvalRunId = isHotSmallPackage
         ? (liveOverlay?.active_eval_run_id
           ?? finalReceipt?.installation?.active_eval_run_id
-          ?? directive.evolve_provenance?.eval_run_id
+          ?? fallbackProvenance?.eval_run_id
           ?? state.active_eval_run_id
           ?? null)
         : (liveMain
           ? (liveMain.active_eval_run_id ?? null)
-          : (finalReceipt?.installation?.active_eval_run_id ?? directive.evolve_provenance?.eval_run_id ?? null));
+          : (finalReceipt?.installation?.active_eval_run_id ?? fallbackProvenance?.eval_run_id ?? null));
       const reportedEvolveProvenance = isHotSmallPackage
         ? (liveOverlay?.evolve_provenance
           ?? finalReceipt?.installation?.evolve_provenance
-          ?? directive.evolve_provenance
+          ?? fallbackProvenance
           ?? state.evolve_provenance
           ?? null)
         : (liveMain
           ? (liveMain.evolve_provenance ?? null)
-          : (finalReceipt?.installation?.evolve_provenance ?? directive.evolve_provenance ?? null));
+          : (finalReceipt?.installation?.evolve_provenance ?? fallbackProvenance ?? null));
 
       // Update materialized entities' archiveDigest ONLY after their corresponding binary step succeeded.
       for (const eid of materializedEntityIds) {
@@ -5301,7 +5322,7 @@ export async function reconcileOnce(config) {
       const verifiedChecks = {
         ...(postProbe?.checks ?? { adapterApplyVerified: true }),
         ...(offline && { offlineReconcile: { source: offline.source, reason: offline.reason, at: postTime.toISOString() } }),
-        ...(healedEntities.length && { offlineConfigReconcile: { healedEntities } }),
+        ...configChecks,
         ...(secretDrift.length && { secretDrift }),
       };
 
@@ -5322,7 +5343,7 @@ export async function reconcileOnce(config) {
       if (offline) {
         return {
           ...offlineResult('offline_applied', offline.reason), receipt: finalReceipt, probe: postProbe,
-          ...(healedEntities.length && { healedEntities }), ...(secretDrift.length && { secretDrift }),
+          ...configChanges, ...(secretDrift.length && { secretDrift }),
         };
       }
 
@@ -5932,6 +5953,7 @@ export async function reconcileOnce(config) {
         ? rollbackProbe.lastVerifiedAt
         : (effectiveLastVerifiedAt ?? null));
       const failChecks = {
+        ...configChecks,
         ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
         rollback: rollbackSummary,
@@ -5966,7 +5988,7 @@ export async function reconcileOnce(config) {
       if (offline) {
         return {
           ...offlineResult('offline_failed', failBlockedReason), error: rolloutError.message,
-          rollback: rollbackSummary, receipt: finalReceipt,
+          rollback: rollbackSummary, receipt: finalReceipt, ...configChanges,
         };
       }
       postReport = buildFleetReport({

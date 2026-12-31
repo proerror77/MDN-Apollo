@@ -176,10 +176,20 @@ reversible migration or an explicit override and sets `MDN_ROLLBACK=true`.
 For a plan, the Spoke compares each installed component and checks every
 step's local window, release signature and archive before the first adapter
 call. It sends no rollout reports or secret requests while disconnected.
+The next report uses live candidate data from the adapter. A cached release
+signature alone cannot establish which candidate is running.
+
+A blank `APOLLO_MAINTENANCE_WINDOW` or `APOLLO_SUPPRESSION_WINDOWS` leaves
+that setting unset. An active channel freeze holds offline work whenever
+the installation channel is unknown. The release signature identifies only
+the release channel. During a binary rollout each configuration is subject
+to its own product and migration policy. The result lists configurations
+left untouched by policy in `deferredEntities`.
 
 The Spoke looks for `<digest>.tar.gz` or `<digest>.mdn-sealed` in
 `archiveCacheDir` and then in `localAirgapDir`. A signed bundle in
 `localAirgapDir` can supply a target only when there is no cached Hub target.
+Even a cached `noop` or `blocked` answer with a digest takes priority.
 Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
 
 A successful offline apply exits with status 0 even if a health probe fails.
