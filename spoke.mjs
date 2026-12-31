@@ -1463,9 +1463,14 @@ function foundryPins(state) {
 function readFoundryPins(config, prior, step, inst, candidate, components = inst?.components) {
   const engine = step.product === 'mdn-foundry';
   if (!step.mutatesMain && !engine) return prior;
-  // A bare rollback receipt confirms the prior archive. Its forward
-  // readback can no longer supply version, release or projection.
-  if (step.reverted && !isPlainObject(inst)) return step.priorPins ?? prior;
+  // Undo only the values still owned by this step. A later engine step
+  // may be irreversible and its readback must survive the App rollback.
+  if (step.reverted && step.pinsAfter) {
+    prior = { ...prior };
+    for (const key of Object.keys(step.pinsAfter)) {
+      if (key !== 'domains' && prior[key] === step.pinsAfter[key]) prior[key] = step.priorPins[key];
+    }
+  }
   // A solution bundle can name an older engine in foundry.version
   // even when the installed engine could not be rolled back.
   const version = nonEmptyString(inst?.foundryVersion ?? components?.['mdn-foundry']?.version ?? inst?.foundry?.version);
@@ -1485,20 +1490,20 @@ function readFoundryPins(config, prior, step, inst, candidate, components = inst
     ontologyRelease: ontology ?? prior.ontologyRelease,
     projectionFingerprint: nonEmptyString(inst?.projection ?? inst?.projectionFingerprint) ?? prior.projectionFingerprint,
     // A replacement solution must not inherit the old deployment's bindings.
-    definitionDigest: definition ?? (engine ? prior.definitionDigest : null),
-    implementationDigest: implementation ?? (engine ? prior.implementationDigest : null),
+    definitionDigest: definition ?? (engine || step.reverted ? prior.definitionDigest : null),
+    implementationDigest: implementation ?? (engine || step.reverted ? prior.implementationDigest : null),
     foundryCandidateDigest: step.mutatesMain
-      ? extractReceiptCandidateBundleDigest(inst) ?? candidate ?? null
+      ? extractReceiptCandidateBundleDigest(inst) ?? (step.reverted ? prior.foundryCandidateDigest : candidate) ?? null
       : prior.foundryCandidateDigest,
   };
   next.domains = mergeReceiptDomains({
     config, priorDomains: prior.domains, inst, primaryOntology,
     resolvedPrimaryPins: {
-      ...(version && { foundryVersion: version.split('+')[0] }),
-      ...(core && { engineCoreDigest: core }),
-      ...(ontology && { ontologyRelease: ontology }),
-      ...((definition || !engine) && { definitionDigest: definition }),
-      ...((implementation || !engine) && { implementationDigest: implementation }),
+      ...((version || step.reverted) && { foundryVersion: next.foundryVersion?.split('+')[0] ?? null }),
+      ...((core || step.reverted) && { engineCoreDigest: next.foundryEngineDigest }),
+      ...((ontology || step.reverted) && { ontologyRelease: next.ontologyRelease }),
+      ...((definition || !engine || step.reverted) && { definitionDigest: next.definitionDigest }),
+      ...((implementation || !engine || step.reverted) && { implementationDigest: next.implementationDigest }),
       ...(step.mutatesMain && { activeCandidateDigest: next.foundryCandidateDigest }),
     },
   });
@@ -1712,9 +1717,9 @@ export function readLocalState(config) {
     preparedUnlockPending: receipt.preparedUnlockPending ?? null,
     preparedUnlockReady: receipt.preparedUnlockReady === true,
     ociImage: receipt.ociImage ?? receipt.installation?.ociImage ?? null,
-    foundryVersion: receipt.foundryVersion
+    foundryVersion: receipt.components?.['mdn-foundry']?.version
+      ?? receipt.foundryVersion
       ?? receipt.foundry?.version
-      ?? receipt.components?.['mdn-foundry']?.version
       ?? release.foundry?.version
       ?? null,
     foundryEngineDigest: extractReceiptEngineCoreDigest(receipt)
@@ -5325,6 +5330,7 @@ export async function reconcileOnce(config) {
         };
         mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord);
         pins = readFoundryPins(config, pins, stepRecord, receipt.installation, resolvedStepCandidateDigest, updatedComponents);
+        if (stepRecord.priorPins) stepRecord.pinsAfter = pins;
         if (mutatesMain) {
           liveMain = {
             solution: directive.solution ?? state.solution,

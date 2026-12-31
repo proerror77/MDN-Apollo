@@ -26,7 +26,7 @@ import {
   SEALED_BUNDLE_MAGIC,
 } from '../bundle-crypto.mjs';
 import { buildFleetReport } from '../fleet-report.mjs';
-import { createApolloHubServer } from '../hub.mjs';
+import { createApolloHubServer, verifyCandidateDeliveryConvergence } from '../hub.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
 
@@ -1449,6 +1449,340 @@ test('a Pack wave checks its own candidate, independent of the App identity', as
     }
     assert.equal((await registry.tickWave(wave.id)).state, match ? 'completed' : 'rolling');
   }
+});
+
+function catalogIdentity(identity) {
+  return {
+    candidate_digest: identity.active_candidate_digest, proposal_id: identity.active_proposal_id,
+    eval_run_id: identity.active_eval_run_id, delivery_mode: 'behavior_config_only',
+  };
+}
+
+function targetRelease(s, target) {
+  return s.registry.setDesired({
+    installationId: s.installationId, desiredArchiveDigest: target.archiveDigest,
+    desiredSolutionVersion: target.product === 'App' ? target.version : s.main.version,
+  });
+}
+
+async function reportProducts(s, app, pack, reportedAt = new Date().toISOString(), healthStatus = 'healthy') {
+  const report = buildFleetReport({
+    installationId: s.installationId, customer: 'acme', stage: 'production', privateKeyPem: s.node.priv,
+    solution: 'App', solutionVersion: app.version, archiveDigest: app.archiveDigest, healthStatus,
+    active_candidate_digest: app.active_candidate_digest, active_proposal_id: app.active_proposal_id,
+    active_eval_run_id: app.active_eval_run_id, ontologyRelease: 'app-ontology', reportedAt,
+    components: { App: app, Worker: s.prior, ...(pack && { Pack: pack }) },
+  });
+  await s.registry.ingestReport(report, { requireSignature: true });
+  return report;
+}
+
+async function checkConvergence(s, identity, version, digest) {
+  const result = await opApi(s.hubUrl, s.operatorToken, `/api/v1/installations/${s.installationId}/verify-convergence`, {
+    method: 'POST', body: {
+      expected_archive_digest: digest, expected_release_version: version,
+      expected_candidate_digest: identity.active_candidate_digest, expected_proposal_id: identity.active_proposal_id,
+      expected_eval_run_id: identity.active_eval_run_id,
+    },
+  });
+  assert.equal(result.status, 200);
+  return result.body;
+}
+
+for (const product of ['App', 'Pack']) {
+  test(`the ${product} wave keeps its own candidate after retargeting`, async t => {
+    const s = await addonSite(t);
+    const appWave = product === 'App';
+    const release = await s.release(product, '3.0.0', appWave ? 'solution' : 'agent-pack', null, catalogIdentity(s.identity));
+    await reportProducts(s, s.main, s.old);
+    const wave = await s.registry.createWave({
+      solution: 'App', archiveDigest: release.archiveDigest, batchSizes: [1], soakSeconds: 0,
+      expected_candidate_digest: s.identity.active_candidate_digest,
+    });
+    const tick = async () => (await s.registry.tickWave(wave.id)).state;
+    assert.equal(await tick(), 'rolling');
+    const other = appWave ? s.pack : s.main;
+    const report = active => reportProducts(s,
+      appWave ? { ...release, ...active } : { ...other, ...s.identity },
+      appWave ? { ...other, ...s.identity } : { ...release, ...active });
+    await report(s.oldIdentity);
+    assert.equal(await tick(), 'rolling');
+    await targetRelease(s, other);
+    assert.equal(await tick(), 'rolling');
+    // Main-only legacy reports may rely on their own catalog identity.
+    if (!appWave) {
+      await report({});
+      assert.equal(await tick(), 'rolling');
+    }
+    await report(appWave ? {} : s.identity);
+    assert.equal(await tick(), 'completed');
+  });
+}
+
+for (const reported of ['legacy digest', 'no component', 'installed archive']) {
+  test(`a Pack wave plan uses the product version with ${reported}`, async t => {
+    const s = await addonSite(t);
+    const release = await s.release('Pack', '3.0.0', 'agent-pack', null, catalogIdentity(s.identity));
+    const legacy = reported === 'legacy digest';
+    const installed = reported === 'installed archive';
+    const pack = installed ? { ...release, ...s.oldIdentity } :
+      legacy ? { version: s.pack.version, digest: s.pack.archiveDigest } : null;
+    await reportProducts(s, s.main, pack);
+    const plan = await s.registry.planWave({
+      solution: 'App', archiveDigest: release.archiveDigest, expected_candidate_digest: s.identity.active_candidate_digest,
+    });
+    if (installed) {
+      assert.equal(plan.skipped[0].reason, 'already_in_sync');
+      return;
+    }
+    assert.equal(plan.canary[0].currentDigest, legacy ? s.pack.archiveDigest : null);
+    assert.equal(plan.canary[0].currentVersion, legacy ? s.pack.version : null);
+  });
+}
+
+test('Pack convergence defaults to the desired product without an expected archive', async t => {
+  const s = await addonSite(t);
+  await targetRelease(s, s.pack);
+  const app = { ...s.main, ...s.oldIdentity };
+  await reportProducts(s, app, { ...s.pack, ...s.identity, ontologyRelease: 'pack-ontology' });
+  const implicit = await checkConvergence(s, s.identity, s.pack.version);
+  assert.equal(implicit.matched, true, implicit.reasons.join(', '));
+  assert.equal(implicit.observed.archive_digest, s.pack.archiveDigest);
+  assert.equal(implicit.observed.ontology_release, 'pack-ontology');
+  for (const version of [s.main.version, 'app-ontology']) {
+    assert.deepEqual((await checkConvergence(s, s.identity, version)).reasons, ['release_version_mismatch']);
+  }
+  assert.equal((await checkConvergence(s, s.oldIdentity, s.main.version, s.main.archiveDigest)).matched, true);
+});
+
+test('Pack convergence cannot borrow an App identity or invent a missing component', async t => {
+  const s = await addonSite(t);
+  const pack = await s.release('Pack', '3.0.0', 'agent-pack', null, catalogIdentity(s.identity));
+  await targetRelease(s, pack);
+  for (const component of [pack, null]) {
+    await reportProducts(s, { ...s.main, ...s.oldIdentity }, component);
+    for (const status of [await s.registry.statusOne(s.installationId), (await s.registry.status())[0]]) {
+      for (const key of Object.keys(s.identity)) assert.equal(status[key], null);
+    }
+    for (const digest of [undefined, pack.archiveDigest]) {
+      const check = await checkConvergence(s, s.oldIdentity, s.main.version, digest);
+      assert.equal(check.matched, false);
+      for (const key of Object.keys(s.identity)) assert.equal(check.observed[key], null, key);
+      assert.equal(check.observed.archive_digest, component?.archiveDigest ?? null);
+      assert.equal(check.observed.release_version, component?.version ?? null);
+      assert.equal(check.observed.ontology_release, null);
+    }
+  }
+});
+
+test('solution convergence preserves the complete live response on a match and mismatch', async t => {
+  const s = await addonSite(t);
+  const app = await s.release('App', '3.0.0', 'solution', null, catalogIdentity(s.identity));
+  await targetRelease(s, app);
+  const report = await reportProducts(s, app, s.old);
+  const status = await s.registry.statusOne(s.installationId);
+  const legacy = { ...status };
+  delete legacy.active_product;
+  // These are the full responses from the main-only Hub, including the
+  // catalog identity of the reported App on an archive mismatch.
+  for (const digest of [app.archiveDigest, s.main.archiveDigest, 'd'.repeat(64)]) {
+    const match = digest === app.archiveDigest;
+    const http = await checkConvergence(s, s.identity, app.version, digest);
+    for (const installationStatus of [status, legacy]) {
+      assert.deepEqual(verifyCandidateDeliveryConvergence({
+        installationStatus, expectedCandidateDigest: s.identity.active_candidate_digest, expectedReleaseVersion: app.version,
+        expectedProposalId: s.identity.active_proposal_id, expectedEvalRunId: s.identity.active_eval_run_id, expectedArchiveDigest: digest,
+      }), http);
+    }
+    assert.deepEqual(http, {
+      matched: match, reasons: match ? [] : ['archive_digest_mismatch'],
+      expected: {
+        candidate_digest: s.identity.active_candidate_digest, release_version: app.version,
+        proposal_id: s.identity.active_proposal_id, eval_run_id: s.identity.active_eval_run_id, archive_digest: digest,
+      },
+      observed: {
+        ...s.identity, release_version: app.version, ontology_release: 'app-ontology', archive_digest: app.archiveDigest,
+        health_status: 'healthy', drift: 'in_sync', blocked_reason: null, last_verified_at: report.reportedAt,
+      },
+    });
+  }
+  assert.equal(status.active_product, 'App');
+});
+
+for (const phase of ['read after upgrade', 'next report', 'same timestamp', 'same timestamp twice']) {
+  test(`an old Hub report breaks only the Pack soak on ${phase}`, async t => {
+    const s = await addonSite(t, { channel: 'dev' });
+    const { registry, installationId, main, old, pack } = s;
+    const now = Date.now();
+    const send = (component, ago) => reportProducts(s, main, component, new Date(now - ago * 1000).toISOString());
+    const since = product => registry.getContinuousHealthySinceMs(installationId, product.archiveDigest);
+    await send(old, 150);
+    await targetRelease(s, pack);
+    await send(pack, 120);
+    if (phase.startsWith('same timestamp')) await send(pack, 20);
+    assert.equal(await since(pack), now - 120_000);
+    // The previous Hub writes the signed report and heartbeat while leaving
+    // the add-on columns untouched. Restore just those columns after ingest.
+    const table = registry._t('fleet_installations');
+    const { rows: [before] } = await registry.pool.query(`SELECT * FROM ${table} WHERE installation_id=$1`, [installationId]);
+    await targetRelease(s, main);
+    await send(old, 20);
+    if (phase === 'same timestamp twice') await send(pack, 20);
+    const columns = Object.keys(before).filter(key => key.startsWith('addon_healthy_'));
+    await registry.pool.query(
+      `UPDATE ${table} SET ${columns.map((key, i) => key + '=$' + (i + 2)).join(', ')} WHERE installation_id=$1`,
+      [installationId, ...columns.map(key => before[key])],
+    );
+    assert.equal(await since(main), now - 150_000);
+    const firstRead = await since(pack);
+    if (phase === 'read after upgrade') {
+      assert.equal(firstRead, null);
+      return;
+    }
+    await targetRelease(s, pack);
+    if (phase !== 'same timestamp twice') await send(pack, 0);
+    await registry.setChannelRule({ solution: 'Pack', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 90 });
+    const tick = await s.hub.reconciler.reconcileTick({ now: new Date(now + 1000) });
+    assert.deepEqual(tick.autoPromotedReleases, []);
+    assert.equal(firstRead, null);
+    assert.equal(await since(pack), phase === 'same timestamp twice' ? null : now);
+    assert.equal(await since(main), now - 150_000);
+  });
+}
+
+test('the Pack clock survives a duplicate but not a missing latest report', async t => {
+  const s = await addonSite(t);
+  const { registry, installationId, main, pack } = s;
+  const now = Date.now();
+  await targetRelease(s, pack);
+  const report = await reportProducts(s, main, pack, new Date(now - 30_000).toISOString());
+  const since = () => registry.getContinuousHealthySinceMs(installationId, pack.archiveDigest);
+  assert.equal((await registry.ingestReport(report, { requireSignature: true })).duplicate, true);
+  assert.equal(await since(), now - 30_000);
+  await registry.pool.query(`DELETE FROM ${registry._t('fleet_reports')} WHERE installation_id=$1`, [installationId]);
+  assert.equal(await since(), null);
+  await reportProducts(s, main, pack, new Date(now).toISOString());
+  assert.equal(await since(), now);
+});
+
+test('a revoked Pack promotion leaves Worker planning in the same tick', async t => {
+  const s = await addonSite(t, { channel: 'dev' });
+  const { registry, installationId, pack, prior, next } = s;
+  await targetRelease(s, pack);
+  await registry.upsertEntity(installationId, {
+    entityId: 'worker-a', product: 'Worker', kind: 'engine', channel: 'dev',
+    desiredVersion: prior.version, desiredDigest: prior.archiveDigest, autoTrackChannel: true,
+  });
+  await reportProducts(s, s.main, pack);
+  await registry.setChannelRule({ solution: 'Pack', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 0 });
+  await registry.revokePublisherKey('addon', { reason: 'retired' });
+  const refusal = `Cannot promote release ${pack.archiveDigest}: signed by revoked publisher key addon (retired)`;
+  const result = await opApi(s.hubUrl, s.operatorToken, `/api/v1/releases/${pack.archiveDigest}/promote`,
+    { method: 'POST', body: { toChannel: 'rc' } });
+  assert.equal(result.status, 400);
+  assert.equal(result.body.error, refusal);
+  const tick = await s.hub.reconciler.reconcileTick({ now: new Date() });
+  assert.deepEqual(tick.blockedPromotions.map(p => [p.archiveDigest, p.reason]), [[pack.archiveDigest, refusal]]);
+  assert.ok(tick.autoPlannedUpgrades.some(u => u.product === 'Worker' && u.toVersion === next.version));
+  assert.equal((await registry.getRelease(pack.archiveDigest)).channel, 'dev');
+});
+
+for (const refusal of ['recalled', 'unsigned', 'channel changed', 'storage failure', 'lease lost']) {
+  test(`automatic promotion of App when the release changes during a tick: ${refusal}`, async t => {
+    const s = await addonSite(t, { channel: 'dev' });
+    const { registry, main } = s;
+    await reportProducts(s, main, s.old);
+    await registry.setChannelRule({ solution: 'App', fromChannel: 'dev', toChannel: 'rc', soakSeconds: 0 });
+    const promote = registry.promoteReleaseChannel.bind(registry);
+    registry.promoteReleaseChannel = async (digest, ...args) => {
+      assert.equal(digest, main.archiveDigest);
+      if (refusal === 'recalled') await registry.recallRelease({ archiveDigest: digest, reason: 'withdrawn' });
+      else if (refusal === 'unsigned') {
+        await registry.pool.query(`UPDATE ${registry._t('fleet_releases')} SET signature_json=NULL WHERE archive_digest=$1`, [digest]);
+      } else if (refusal === 'channel changed') await promote(digest, 'rc');
+      else if (refusal === 'lease lost') await s.hub.reconciler.releaseLease();
+      else registry._isPublisherKeyRevoked = () => registry.pool.query('SELECT 1 / 0');
+      return promote(digest, ...args);
+    };
+    const tick = s.hub.reconciler.reconcileTick({ now: new Date() });
+    if (refusal === 'storage failure') {
+      await assert.rejects(tick, { code: '22012' });
+      return;
+    }
+    const summary = await tick;
+    if (refusal === 'lease lost') {
+      assert.equal(summary.reason, 'lease_lost');
+      assert.equal((await registry.getRelease(main.archiveDigest)).channel, 'dev');
+      return;
+    }
+    assert.deepEqual(summary.blockedPromotions.map(p => p.archiveDigest), [main.archiveDigest]);
+    assert.deepEqual(summary.autoPromotedReleases, []);
+  });
+}
+
+for (const interruption of ['unhealthy', 'prior Pack', 'none']) {
+  test(`Pack soak after retargeting to App with interruption: ${interruption}`, async t => {
+    const s = await addonSite(t);
+    const start = Date.now() - 20_000;
+    const at = offset => new Date(start + offset * 1000);
+    const send = (sec, pack, status) => reportProducts(s, s.main, pack, at(sec).toISOString(), status);
+    await send(-2, s.old);
+    const wave = await s.registry.createWave({
+      solution: 'App', archiveDigest: s.pack.archiveDigest, batchSizes: [1], soakSeconds: 10,
+    });
+    const tick = async sec => (await s.registry.tickWave(wave.id, { now: at(sec) })).state;
+    assert.equal(await tick(-1), 'rolling');
+    await send(0, s.pack);
+    assert.equal(await tick(1), 'soaking');
+    await targetRelease(s, s.main);
+    await send(4, interruption === 'prior Pack' ? s.old : s.pack, interruption === 'unhealthy' ? 'unhealthy' : 'healthy');
+    await send(8, s.pack);
+    assert.equal(await tick(11), interruption === 'none' ? 'completed' : 'soaking');
+    const since = await s.registry.getContinuousHealthySinceMs(s.installationId, s.pack.archiveDigest);
+    assert.equal(since, interruption === 'prior Pack' ? null : at(interruption === 'none' ? 0 : 8).getTime());
+    if (interruption === 'prior Pack') {
+      // A missing clock cannot prove continuity. Retarget to track Pack again.
+      await targetRelease(s, s.pack);
+      await send(12, s.pack);
+    }
+    assert.equal(await tick(interruption === 'prior Pack' ? 22 : 18), 'completed');
+  });
+}
+
+test('the exported convergence check keeps identity and version on the same product as the HTTP check', async t => {
+  const s = await addonSite(t);
+  await targetRelease(s, s.pack);
+  await reportProducts(s, { ...s.main, ...s.oldIdentity }, { ...s.pack, ...s.identity, ontologyRelease: 'pack-ontology' });
+  const status = await opApi(s.hubUrl, s.operatorToken, `/api/v1/installations/${s.installationId}`);
+  assert.equal(status.status, 200);
+  const verify = (record, version, digest) => verifyCandidateDeliveryConvergence({
+    installationStatus: record, expectedArchiveDigest: digest, expectedReleaseVersion: version,
+    expectedCandidateDigest: s.identity.active_candidate_digest, expectedProposalId: s.identity.active_proposal_id,
+    expectedEvalRunId: s.identity.active_eval_run_id,
+  });
+  const direct = verify(status.body, s.pack.version, s.pack.archiveDigest);
+  assert.equal(direct.matched, true);
+  assert.equal(status.body.active_product, 'Pack');
+  assert.equal(status.body.actual.archiveDigest, s.main.archiveDigest);
+  assert.equal((await s.registry.status())[0].active_product, 'Pack');
+  assert.deepEqual(verify(status.body, s.main.version, s.pack.archiveDigest).reasons, ['release_version_mismatch']);
+  assert.deepEqual(verify(status.body, s.pack.version, s.main.archiveDigest).reasons, ['archive_digest_mismatch']);
+  for (const digest of [undefined, s.pack.archiveDigest]) {
+    const http = await checkConvergence(s, s.identity, s.pack.version, digest);
+    const direct = verify(status.body, s.pack.version, digest);
+    assert.deepEqual(direct, http);
+  }
+  const component = status.body.actual.components.Pack;
+  component.digest = component.archiveDigest;
+  component.solutionVersion = component.version;
+  delete component.archiveDigest;
+  delete component.version;
+  assert.deepEqual(verify(status.body, s.pack.version, s.pack.archiveDigest), direct);
+  delete status.body.actual.components.Pack;
+  const missing = verify(status.body, s.pack.version, s.pack.archiveDigest);
+  assert.equal(missing.matched, false);
+  assert.equal(missing.observed.archive_digest, null);
+  assert.equal(missing.observed.active_candidate_digest, null);
 });
 
 async function entitySite(t, withDependency = false) {

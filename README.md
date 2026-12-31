@@ -101,9 +101,10 @@ PostgreSQL fleets can upgrade in place. Back up the fleet schema first.
 Upgrade the Hub before the Spokes. When an add-on is the installation target,
 the Hub checks that product in the signed component report. Older Hubs compare
 the target with the main archive and can repeatedly send the same update.
-At startup the Hub adds two nullable columns for the add-on's healthy interval.
-The main release keeps its own interval and metrics. An older Hub ignores the
-new columns if you roll back.
+At startup the Hub adds three nullable columns for the add-on's healthy interval
+and the ID of the last report it processed. The main release keeps its own interval and
+metrics. An older Hub ignores the new columns. If it accepts a report during
+a rollback, the add-on starts a fresh interval on the next upgrade.
 
 Apollo 0.11.0 rejects old SQLite fleet settings, including mixed configurations.
 If you use `deploy.mjs`, **settle interrupted deployments before editing any
