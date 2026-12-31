@@ -1452,3 +1452,49 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
     for (const row of await plan()) assert.equal(row.digestDrifted, false);
   });
 }
+
+for (const promote of [false, true]) {
+  test(`a late offline rollback is attributed to its failed digest, promoted=${promote}`, async t => {
+    const { hub, hubUrl, installationId, main, release, config, node, receipt } = await addonSite(t);
+    const { registry } = hub;
+    const failed = await release('App', '2.0.0', 'solution');
+    const next = await release('App', '3.0.0', 'solution');
+    await registry.registerInstallation({
+      installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+      desiredSolution: 'App', desiredSolutionVersion: failed.version, desiredArchiveDigest: failed.archiveDigest,
+      autoPauseOnUnhealthy: true,
+    });
+    const initial = buildFleetReport({
+      installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv,
+      solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
+      components: receipt().components, healthStatus: 'healthy',
+    });
+    const response = await fetch(hubUrl + '/spoke/v1/heartbeat', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(initial),
+    });
+    const { directive } = await response.json();
+    assert.equal(directive.action, 'apply', directive.reason);
+    writeFileSync(config.desiredStateCacheFile, JSON.stringify({ installationId, directive }));
+    writeFileSync(join(config.archiveCacheDir, failed.archiveDigest + '.tar.gz'), 'App 2.0.0');
+    const probe = `if (require(${JSON.stringify(config.receiptFile)}).digest === '${failed.archiveDigest}') process.exit(1)`;
+    const offline = t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('Hub unavailable'); });
+    const result = await reconcileOnce({
+      ...config, healthProbes: { commands: [{ command: process.execPath, args: ['-e', probe] }] },
+    });
+    offline.mock.restore();
+    assert.equal(result.action, 'offline_failed');
+    assert.equal(receipt().digest, main.archiveDigest);
+    assert.equal(receipt().health.checks.rollback.steps[0].targetArchiveDigest, failed.archiveDigest);
+    assert.match(receipt().blockedReason, /^auto_rolled_back:/);
+    if (promote) await registry.setDesired({
+      installationId, desiredSolutionVersion: next.version, desiredArchiveDigest: next.archiveDigest,
+    });
+    await reconcileOnce(config);
+    const status = await registry.statusOne(installationId);
+    const events = await registry.listEvents({ installationId });
+    assert.ok(events.some(e => e.kind === 'report_ingested' && e.detail.blockedReason?.startsWith('auto_rolled_back:')));
+    assert.equal(status.failedTargetDigest, promote ? null : failed.archiveDigest);
+    assert.equal(status.paused, !promote);
+    assert.equal(events.some(e => e.kind === 'auto_paused'), !promote);
+  });
+}
