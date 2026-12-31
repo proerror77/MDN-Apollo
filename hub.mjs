@@ -19,7 +19,10 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
-import { ADDON_PRODUCT_KINDS, installedReleaseDigest, reportedReleases, reportedEntityLookup, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
+import {
+  ADDON_PRODUCT_KINDS, installedReleaseDigest, installedReleaseRecord, reportedReleases,
+  reportedEntityLookup, optionalIsoTimestamp, rejectLegacyFleetSettings, resolveActiveEvolveReadback,
+} from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
@@ -1254,7 +1257,7 @@ export function createApolloHubServer({
       outdated: installations.filter(i => i.drift === 'outdated' || i.drift === 'overlay_outdated').length,
       paused: installations.filter(i => i.paused).length,
       stale: installations.filter(i => Boolean(i.staleNotifiedAt)).length,
-      unhealthyOrBlocked: installations.filter(i => i.drift === 'unhealthy' || i.drift === 'blocked' || i.drift === 'recalled').length,
+      unhealthyOrBlocked: installations.filter(i => ['unhealthy', 'blocked', 'recalled', 'component_recalled'].includes(i.drift)).length,
       activeRecalls: recalls.length,
       activeFreezes: freezes.length,
       pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
@@ -1303,7 +1306,7 @@ export function createApolloHubServer({
       outdated: installations.filter(i => i.drift === 'outdated' || i.drift === 'overlay_outdated').length,
       paused: installations.filter(i => i.paused).length,
       stale: installations.filter(i => Boolean(i.staleNotifiedAt)).length,
-      unhealthyOrBlocked: installations.filter(i => i.drift === 'unhealthy' || i.drift === 'blocked' || i.drift === 'recalled').length,
+      unhealthyOrBlocked: installations.filter(i => ['unhealthy', 'blocked', 'recalled', 'component_recalled'].includes(i.drift)).length,
       activeRecalls: recalls.length,
       activeFreezes: freezes.length,
       pendingChangeRequests: changeRequests.filter(cr => cr.state === 'pending').length,
@@ -1896,7 +1899,16 @@ export function createApolloHubServer({
         if (method === 'POST' && instVerifyConv) {
           if (!requirePerm(principal, 'read', res)) return;
           const body = await readJsonBody(req);
-          const installationStatus = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
+          let installationStatus = await registry.statusOne(decodeURIComponent(instVerifyConv[1]));
+          const expected = body.expectedArchiveDigest ?? body.expected_archive_digest;
+          if (typeof expected === 'string' && sha256Regex.test(expected)) {
+            // An overlay can be delivered independently of the main target.
+            // Pin archive, version and candidate to one signed readback.
+            const release = await registry.getRelease(expected);
+            const actual = installedReleaseRecord(installationStatus.actual, release);
+            const catalog = !ADDON_PRODUCT_KINDS.has(release?.kind) && actual?.archiveDigest === expected ? release : null;
+            installationStatus = { ...installationStatus, actual, ...resolveActiveEvolveReadback(actual, catalog) };
+          }
           return sendJson(res, 200, verifyCandidateDeliveryConvergence({
             ...body,
             installationStatus,

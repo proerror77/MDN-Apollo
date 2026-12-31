@@ -277,11 +277,16 @@ export function reportedEntityLookup(entry, mainProduct) {
 // A hot package can be the installation target while the main solution
 // stays in place. The named component wins even when overlayDigest
 // disagrees, since the latter may describe a different hot package.
-export function installedReleaseDigest(actual, release) {
-  if (!ADDON_PRODUCT_KINDS.has(release?.kind)) return actual?.archiveDigest ?? null;
+export function installedReleaseRecord(actual, release) {
+  if (!ADDON_PRODUCT_KINDS.has(release?.kind)) return actual ?? null;
   const component = actual?.components?.[release.solution];
   const digest = component?.archiveDigest ?? component?.digest;
-  return typeof digest === 'string' && sha256Regex.test(digest) ? digest : null;
+  if (typeof digest !== 'string' || !sha256Regex.test(digest)) return null;
+  return { ...component, archiveDigest: digest, solutionVersion: component.version ?? component.solutionVersion };
+}
+
+export function installedReleaseDigest(actual, release) {
+  return installedReleaseRecord(actual, release)?.archiveDigest ?? null;
 }
 
 // Use only this signed report. The registry's accumulated component map may
@@ -311,7 +316,7 @@ export function computeDrift(installation, latestReport, activeRecalls, release 
   const actual = parseMaybeJson(latestReport.actual_json, {});
   const installed = installedReleaseDigest(actual, release);
   const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
-  if (activeRecalls.has(actual.archiveDigest)) return 'recalled';
+  if (activeRecalls.get(actual.archiveDigest)?.recalled) return 'recalled';
   if (actual.solution !== installation.desired_solution) return 'solution_mismatch';
   if (installation.desired_archive_digest && installed !== installation.desired_archive_digest) {
     return 'outdated';
@@ -324,11 +329,14 @@ export function computeDrift(installation, latestReport, activeRecalls, release 
   if (installation.desired_overlay_config_digest && actual.overlayConfigDigest !== installation.desired_overlay_config_digest) {
     return 'overlay_outdated';
   }
-  if (reportedReleases(actual).some(r => activeRecalls.has(r.archiveDigest))) return 'recalled';
   if (latestReport.health_status === 'unknown') return 'unknown';
   if (latestReport.health_status === 'degraded') return 'degraded';
   if (latestReport.health_status !== 'healthy') return 'unhealthy';
   if (!latestReport.last_verified_at) return 'unknown';
+  // Only a recall of the primary archive can stop main-release planning.
+  if (reportedReleases(actual).some(r => r.archiveDigest !== actual.archiveDigest && activeRecalls.has(r.archiveDigest))) {
+    return 'component_recalled';
+  }
   return 'in_sync';
 }
 

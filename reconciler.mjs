@@ -256,8 +256,7 @@ export class ApolloReconciler {
             : inst.desired.solution === rule.solution;
           if (!targeted || inst.channel !== rule.fromChannel) continue;
           if (inst.paused || staleSet.has(inst.installationId)) continue;
-          if (installedReleaseDigest(inst.actual, rel) !== rel.archiveDigest || inst.healthStatus !== 'healthy' ||
-              inst.drift === 'recalled') continue;
+          if (installedReleaseDigest(inst.actual, rel) !== rel.archiveDigest || inst.healthStatus !== 'healthy') continue;
           if (!inst.lastVerifiedAt) continue;
           const healthySinceMs = await this.registry.getContinuousHealthySinceMs(inst.installationId, rel.archiveDigest);
           if (!healthySinceMs) continue;
