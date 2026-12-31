@@ -32,6 +32,7 @@ import {
   validatePackTargetDir,
   validateVerifyEndpoint,
 } from '../adapters/agents-descriptor.mjs';
+import { preparedRecoveryHold, preparedRecoveryProduct, recoveryFingerprint } from '../prepared-recovery.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { verifyFleetReportSignature } from '../fleet-report.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
@@ -958,7 +959,14 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
       releaseSignature: signTestRelease({ solution: 'eigos', solutionVersion: '2.0.0', kind: 'solution', archiveDigest: dHang, priv: pubKey.priv }),
     };
     const hangAdapter = join(dir, 'hang-adapter.sh');
-    writeFileSync(hangAdapter, '#!/bin/sh\nsleep 30\n', { mode: 0o755 });
+    // Give a cold shell time to spawn its child before the timeout.
+    const adapterTimeoutMs = 1000;
+    const survived = join(dir, 'orphaned-adapter-child');
+    writeFileSync(hangAdapter, `#!/bin/sh
+set -eu
+( : > ${JSON.stringify(dir)}/"$2.started"; sleep 2; : > ${JSON.stringify(survived)} ) &
+wait
+`, { mode: 0o755 });
 
     for (const rt of runtimes) {
       const hub = await startMockHub(directive, artifacts);
@@ -975,7 +983,7 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
             privateKeyPem: spokeKey.priv,
             publisherPublicKeys: pubKey.pub,
             requirePublisherSignature: true,
-            adapterTimeoutMs: 250,
+            adapterTimeoutMs,
           }),
           /timed out/i,
         );
@@ -991,7 +999,7 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
           privateKeyPem: spokeKey.priv,
           publisherPublicKeys: pubKey.pub,
           requirePublisherSignature: true,
-          adapterTimeoutMs: 250,
+          adapterTimeoutMs,
         }));
         await assert.rejects(
           () => execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' }),
@@ -999,7 +1007,10 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
         );
       }
       assert.equal(hub.heartbeats[hub.heartbeats.length - 1].health.status, 'unhealthy');
+      assert.ok(existsSync(join(dir, `to-${rt}.started`)), 'adapter child started');
     }
+    await new Promise(resolve => setTimeout(resolve, 2100));
+    assert.equal(existsSync(survived), false, 'adapter timeout must also stop its child');
   }
 });
 
@@ -2312,5 +2323,45 @@ test('the launcher reports each unavailable Foundry domain in a signed unhealthy
   for (const name of domains) {
     assert.equal(report.health.checks[name].ok, false);
     assert.ok(report.blockedReason.includes(name));
+  }
+});
+
+test('interrupted Foundry recovery records the approved signature fingerprint in the receipt and signed heartbeat', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-interrupted-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const publisher = makeEd25519();
+  const key = makeEd25519();
+  const archive = Buffer.from('workshop');
+  const archiveDigest = sha256(archive);
+  const release = {
+    solution: preparedRecoveryProduct, solutionVersion: '1.0.0', kind: 'solution',
+    archiveDigest, migrationMode: 'maintenance',
+  };
+  const releaseSignature = signTestRelease({ ...release, priv: publisher.priv });
+  const hub = await startMockHub({
+    ...release, action: 'apply', releaseSignature, artifactPath: `/spoke/v1/artifacts/${archiveDigest}`,
+  }, new Map([[archiveDigest, archive]]));
+  t.after(() => hub.close());
+  const adapter = join(dir, 'hold.sh');
+  writeFileSync(adapter, `#!/bin/sh
+printf '{"protocol":"mdn-company-rollout-v1","target":"%s","digest":"%s","status":"recovery_required","reason":"FOUNDRY_RECOVERY_NOT_VERIFIED","installation":{}}\\n' "$2" "$3"
+`, { mode: 0o755 });
+  const receiptFile = join(dir, 'receipt.json');
+  writeFileSync(receiptFile, JSON.stringify({ solution: preparedRecoveryProduct, solutionVersion: '0.0.0', digest: null }));
+  const config = join(dir, 'spoke.json');
+  writeFileSync(config, JSON.stringify({
+    hubUrl: hub.url, installationId: 'interrupted', customer: 'test', target: 'interrupted',
+    solution: preparedRecoveryProduct, adapter, receiptFile, privateKeyPem: key.priv,
+    publisherPublicKeys: publisher.pub, requirePublisherSignature: true,
+  }), { mode: 0o600 });
+  const { stdout } = await execFileAsync(spokeLauncher, ['--once', '--config', config]);
+  const result = JSON.parse(stdout);
+  assert.equal(result.action, 'blocked');
+  assert.equal(result.reason, preparedRecoveryHold);
+  const report = hub.heartbeats.at(-1);
+  assert.equal(verifyFleetReportSignature(report, key.pub), true);
+  for (const record of [report, JSON.parse(readFileSync(receiptFile, 'utf8'))]) {
+    assert.equal(record.blockedReason, preparedRecoveryHold);
+    assert.equal(record.health.checks.interruptedPreparedSignature, recoveryFingerprint(releaseSignature));
   }
 });

@@ -89,3 +89,10 @@ test('the image retains the Spoke entry point, account and state paths', () => {
   assert.ok(image.includes('deploy/apollo-spoke'), 'install the Node launcher');
   assert.ok(image.includes('spoke.mjs'), 'include the Spoke entry module');
 });
+
+test('one-shot mode overrides the daemon environment and keeps the requested poll interval', t => {
+  const { config } = fixture(t);
+  const runtime = loadSpokeRuntimeConfig({ config, once: true, 'interval-ms': '250' }, { APOLLO_DAEMON: 'true' });
+  assert.equal(runtime.daemon, false);
+  assert.equal(runtime.intervalMs, 250);
+});

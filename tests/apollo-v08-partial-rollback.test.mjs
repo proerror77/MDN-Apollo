@@ -980,3 +980,55 @@ console.log(JSON.stringify({
     assert.equal(reloaded.components, null);
   }
 });
+
+test('a failed apply with neither prior archive preserves the running Engine and old App on disk and at the Hub', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-no-prior-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const publisher = makeEd25519();
+  const spokeKey = makeEd25519();
+  const id = 'empty-cache';
+  const dEngine1 = sha256('engine-1.0.0');
+  const dEngine2 = sha256('engine-2.0.0');
+  const dApp1 = sha256('app-1.0.0');
+  const dApp2 = sha256('app-2.0.0');
+  const { hub, hubUrl } = await setupMultiStepHub(t, dir, {
+    publisher, dEngine1, dEngine2, dApp1, dApp2, installations: [{ id, pub: spokeKey.pub }],
+  });
+  t.after(() => hub.close());
+  const receiptFile = join(dir, 'receipt.json');
+  writeFileSync(receiptFile, JSON.stringify({
+    solution: 'eigos', solutionVersion: '1.0.0', digest: dApp1, foundry: { version: '1.0.0' },
+    components: {
+      'mdn-foundry': { version: '1.0.0', archiveDigest: dEngine1, kind: 'engine' },
+      eigos: { version: '1.0.0', archiveDigest: dApp1, kind: 'solution' },
+    },
+  }));
+  const adapter = join(dir, 'apply.sh');
+  writeFileSync(adapter, `#!/bin/sh
+set -eu
+if [ "$3" = "${dApp2}" ]; then echo simulated_app_v2_apply_crash >&2; exit 1; fi
+[ "$3" = "${dEngine2}" ]
+printf '{"target":"%s","digest":"%s","installation":{"foundry":{"version":"2.0.0"}}}\\n' "$2" "$3"
+`, { mode: 0o755 });
+  await assert.rejects(runSpoke({
+    useLauncher: true, dir, hubUrl, installationId: id, adapter, receiptFile,
+    cacheDir: join(dir, 'cache'), spokeKey, publisherPub: publisher.pub,
+  }), /simulated_app_v2_apply_crash/);
+
+  const status = await hub.registry.statusOne(id);
+  const disk = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  assert.equal(status.healthStatus, 'unhealthy');
+  assert.equal(status.healthChecks.rollback.status, 'failed');
+  assert.equal(disk.health.status, 'unhealthy');
+  assert.equal(disk.health.checks.rollback.status, 'failed');
+  assert.match(status.blockedReason, /^spoke_apply_failed:/);
+  assert.match(disk.blockedReason, /^spoke_apply_failed:/);
+  assert.equal(status.actual.foundryVersion, '2.0.0');
+  assert.equal(disk.foundryVersion, '2.0.0');
+  for (const { components } of [status, disk]) {
+    assert.equal(components['mdn-foundry'].version, '2.0.0');
+    assert.equal(components['mdn-foundry'].archiveDigest, dEngine2);
+    assert.equal(components.eigos.version, '1.0.0');
+    assert.equal(components.eigos.archiveDigest, dApp1);
+  }
+});
