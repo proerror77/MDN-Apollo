@@ -1453,7 +1453,7 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
   });
 }
 
-for (const promote of [false, true]) {
+for (const promote of [false, true, 'wave']) {
   test(`a late offline rollback is attributed to its failed digest, promoted=${promote}`, async t => {
     const { hub, hubUrl, installationId, main, release, config, node, receipt } = await addonSite(t);
     const { registry } = hub;
@@ -1486,10 +1486,24 @@ for (const promote of [false, true]) {
     assert.equal(receipt().digest, main.archiveDigest);
     assert.equal(receipt().health.checks.rollback.steps[0].targetArchiveDigest, failed.archiveDigest);
     assert.match(receipt().blockedReason, /^auto_rolled_back:/);
-    if (promote) await registry.setDesired({
-      installationId, desiredSolutionVersion: next.version, desiredArchiveDigest: next.archiveDigest,
-    });
+    let onReceipt;
+    if (promote === 'wave') {
+      const wave = await registry.createWave({ solution: 'App', archiveDigest: next.archiveDigest, batchSizes: [1], soakSeconds: 0 });
+      assert.equal((await registry.tickWave(wave.id)).state, 'rolling');
+      const send = globalThis.fetch;
+      t.mock.method(globalThis, 'fetch', async (...args) => {
+        const response = await send(...args);
+        if (!onReceipt && args[0] === hubUrl + '/spoke/v1/heartbeat') onReceipt = await registry.tickWave(wave.id);
+        return response;
+      });
+    } else if (promote) {
+      await registry.setDesired({ installationId, desiredSolutionVersion: next.version, desiredArchiveDigest: next.archiveDigest });
+    }
     await reconcileOnce(config);
+    if (promote === 'wave') {
+      assert.equal(onReceipt.state, 'rolling');
+      assert.equal((await registry.getRelease(next.archiveDigest)).recalled, false);
+    }
     const status = await registry.statusOne(installationId);
     const events = await registry.listEvents({ installationId });
     assert.ok(events.some(e => e.kind === 'report_ingested' && e.detail.blockedReason?.startsWith('auto_rolled_back:')));
