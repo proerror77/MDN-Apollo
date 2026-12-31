@@ -190,18 +190,19 @@ adapter group to stop, including two seconds between SIGTERM and SIGKILL.
 Keep the total below the service manager's deadline (20 seconds for launchd
 by default).
 
-Keep the receipt and archive cache across restarts. The receipt records
-what changed and how to undo it. The current Hub order decides what runs.
-If it covers every open step by product and entity, the Spoke runs that
-order from the beginning. Offline it needs an eligible cached order or local
-bundle. After the final apply, only the health check remains.
+Keep the receipt and archive cache across restarts. The receipt names each
+product whose version is uncertain. A completed step stays installed. The
+Spoke reports `unknown` while a step is open. It finishes an undo already
+under way first, even offline.
 
-If the Hub withdraws an order, the Spoke goes back to the last settled
-versions when automatic rollback is enabled and safe. A recall triggers
-best-effort undo. With rollback disabled or unsafe, the unfinished rollout
-stays `unknown` until the Hub orders that product again. An undo already
-under way continues even offline, unless a new Hub order covers every open
-step and passes the circuit breaker.
+A new Hub order runs from the beginning. Each successful step closes the
+matching open entries. A block waits. A `noop` or a recall of an open
+release or its plan restores only open products, newest first. This needs
+automatic rollback and a safe way back for all of them. Otherwise the
+Spoke waits. Offline it can run an eligible cached order or local bundle.
+
+Without a writable receipt, the Spoke changes no further product. It can
+still undo a step already marked open during the current order.
 
 Before returning to an older Spoke, finish recovery and confirm that the
 receipt has no `rolloutProgress` field.

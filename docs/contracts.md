@@ -278,11 +278,14 @@ skip an activation. A staged release can pass that check. Adapters must
 allow repeated `apply` calls in either direction and serialize work on
 the same target.
 
-With a receipt file configured, the Spoke records the step before calling
-`apply`. After restart it must save a marker before starting either forward
-work or undo. Once work has started, a later write error does not prevent
-undo or an attempt to report the result. A `verifying` marker needs only
-the health check.
+With a receipt file configured, the Spoke saves an open entry before each
+`apply`. A refused write stops that call. After a restart the Spoke must
+also save `rollingBack` before starting or continuing undo. In a running
+order, if that save fails, it may reverse only steps already open on disk.
+It retries the save before reversing another product. A refused save leaves
+that product in place (`receipt_not_saved`). A failed or refused reversal
+stops earlier reversals for the same product and entity. The Spoke still
+tries to report the outcome. A `verifying` marker needs only the health check.
 
 Keep adapter children in the adapter's process group. On POSIX, the Spoke
 sends SIGTERM to the group at the shutdown deadline or command timeout.
