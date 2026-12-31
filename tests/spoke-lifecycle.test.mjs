@@ -446,22 +446,31 @@ for (const online of [true, false]) {
   });
 }
 
-test('a restart after Pack retains its verified readback when App finishes', async t => {
-  const { s, app, cut } = await interruptedPlan(t);
-  const pack = { ...s.release('Pack', 'online', '2.0.0'), kind: 'agent-pack' };
-  pack.releaseSignature = signReleaseAttestation({
-    solution: pack.product, solutionVersion: pack.toVersion, kind: pack.kind, archiveDigest: pack.archiveDigest,
-    channel: 'release', migration: { mode: pack.migrationMode, reversible: true },
-  }, publisher.privateKey, 'ci');
-  const adapter = readFileSync(s.config.adapter, 'utf8');
-  writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
-    "installation: { ...(product === 'Pack' && { agentPackDigest: digest }), solution: product, solutionVersion: version,"));
-  s.cache(plan(pack, app));
-  await cut('before App');
-  assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
-  await onceInNewProcess(s.config);
-  assert.deepEqual(s.calls().map(c => c.digest), [pack.archiveDigest, app.archiveDigest]);
-  assert.equal(s.receipt().digest, app.archiveDigest);
-  assert.equal(s.receipt().overlayDigest, pack.archiveDigest);
-  assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
-});
+for (const appFirst of [false, true]) {
+  test(`a restart between App and Pack preserves both readbacks, appFirst=${appFirst}`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
+    const pack = { ...s.release('Pack', 'online', '2.0.0'), kind: 'agent-pack' };
+    pack.releaseSignature = signReleaseAttestation({
+      solution: pack.product, solutionVersion: pack.toVersion, kind: pack.kind, archiveDigest: pack.archiveDigest,
+      channel: 'release', migration: { mode: pack.migrationMode, reversible: true },
+    }, publisher.privateKey, 'ci');
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
+      "installation: { active_candidate_digest: product === 'App' ? 'a'.repeat(64) : 'b'.repeat(64), ...(product === 'Pack' && { agentPackDigest: digest }), solution: product, solutionVersion: version,"));
+    const steps = appFirst ? [app, pack] : [pack, app];
+    s.cache({ ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) });
+    await cut(appFirst ? 'first App receipt' : 'before App');
+    if (appFirst) assert.equal(s.receipt().active_candidate_digest, 'a'.repeat(64));
+    else assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
+    await onceInNewProcess(s.config);
+    assert.deepEqual(s.calls().map(c => c.digest), steps.map(step => step.archiveDigest));
+    assert.equal(s.receipt().digest, app.archiveDigest);
+    assert.equal(s.receipt().overlayDigest, pack.archiveDigest);
+    assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
+
+    assert.equal(s.receipt().active_candidate_digest, 'a'.repeat(64));
+    const actual = await s.reconnect();
+    assert.equal(actual.active_candidate_digest, 'a'.repeat(64));
+    assert.equal(actual.components.Pack.active_candidate_digest, 'b'.repeat(64));
+  });
+}
