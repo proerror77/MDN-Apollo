@@ -6,8 +6,9 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { signReleaseAttestation } from '../signing.mjs';
 import { loadSpokeRuntimeConfig } from '../spoke.mjs';
-import { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, read, site, write } from './spoke-fixture.mjs';
+import { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write } from './spoke-fixture.mjs';
 
 function configFile(s, extra = {}) {
   const file = join(s.config.archiveCacheDir, 'site config.json');
@@ -442,5 +443,36 @@ for (const online of [true, false]) {
     if (online) assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, {
       action: 'recalled', archiveDigest: app.archiveDigest, reason: rollback.reason,
     });
+  });
+}
+
+for (const appFirst of [false, true]) {
+  test(`a restart between App and Pack preserves both readbacks, appFirst=${appFirst}`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
+    const pack = { ...s.release('Pack', 'online', '2.0.0'), kind: 'agent-pack' };
+    pack.releaseSignature = signReleaseAttestation({
+      solution: pack.product, solutionVersion: pack.toVersion, kind: pack.kind, archiveDigest: pack.archiveDigest,
+      channel: 'release', migration: { mode: pack.migrationMode, reversible: true },
+    }, publisher.privateKey, 'ci');
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
+      `installation: {
+        active_candidate_digest: product === 'App' ? 'a'.repeat(64) : 'b'.repeat(64),
+        ...(product === 'Pack' && { agentPackDigest: digest }), solution: product, solutionVersion: version,`));
+    const steps = appFirst ? [app, pack] : [pack, app];
+    s.cache({ ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) });
+    await cut(appFirst ? 'first App receipt' : 'before App');
+    if (appFirst) assert.equal(s.receipt().active_candidate_digest, 'a'.repeat(64));
+    else assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
+    await onceInNewProcess(s.config);
+    assert.deepEqual(s.calls().map(c => c.digest), steps.map(step => step.archiveDigest));
+    assert.equal(s.receipt().digest, app.archiveDigest);
+    assert.equal(s.receipt().overlayDigest, pack.archiveDigest);
+    assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
+
+    assert.equal(s.receipt().active_candidate_digest, 'a'.repeat(64));
+    const actual = await s.reconnect();
+    assert.equal(actual.active_candidate_digest, 'a'.repeat(64));
+    assert.equal(actual.components.Pack.active_candidate_digest, 'b'.repeat(64));
   });
 }

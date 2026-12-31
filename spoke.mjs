@@ -5194,7 +5194,11 @@ export async function reconcileOnce(config) {
     const updatedComponents = hadInitialComponentsMap ? cloneJson(state.components) : {};
     const appliedReceipts = [];
     let finalReceipt = null;
-    let liveMain = null;
+    // A completed main step still owns the installation identity after a
+    // restart, even when the remaining step is a hot package.
+    let liveMain = touchedSteps.some(step => step.mutatesMain)
+      ? { ...state, version: state.solutionVersion, receipt: { installation: initialReceipt } }
+      : null;
     let liveOverlay = null;
     let pins = foundryPins(state);
     let foundryRecovery = null;
@@ -5252,6 +5256,11 @@ export async function reconcileOnce(config) {
     function recordPackageDigest(kind, digest) {
       if (kind === 'agent-pack') packageDigests.agentPackDigest = digest;
       if (kind === 'function') packageDigests.functionDigest = digest;
+    }
+    for (const step of touchedSteps) {
+      if (step.mutatesOverlay) {
+        recordPackageDigest(step.kind, extractHotPackageDigest(initialReceipt, step.kind) ?? step.archiveDigest);
+      }
     }
     function installationReadback(main, overlay, recovery = null) {
       const source = recovery ?? (main ?? overlay)?.receipt?.installation;
