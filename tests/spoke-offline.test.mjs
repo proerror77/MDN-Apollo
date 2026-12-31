@@ -329,6 +329,7 @@ test('two cached hot products converge using their own component digests', async
 for (const [name, products, failure] of [
   ['engine alone', ['mdn-foundry']],
   ['engine then App', ['mdn-foundry', 'App']],
+  ['engine then App with a stale version alias', ['mdn-foundry', 'App']],
   ['App then engine', ['App', 'mdn-foundry']],
   ['engine fails', ['mdn-foundry'], 'mdn-foundry'],
   ['App fails after engine', ['mdn-foundry', 'App'], 'App'],
@@ -406,6 +407,8 @@ if (product === 'mdn-foundry') {
   fetch(${JSON.stringify(url)}).then(r => r.json()).then(live => {
     const { ontologyRelease: release, definitionDigest, implementationDigest } = live;
     console.log(JSON.stringify({ target, digest, installation: { solution: product, solutionVersion: version, digest,
+      // The ontology adapter can fall back to the previous installation's version.
+      ...${JSON.stringify(name === 'engine then App with a stale version alias' ? { foundryVersion: prior.foundryVersion } : {})},
       release, definitionDigest, implementationDigest, projection: definitionDigest } }));
   });
 }`);
@@ -435,7 +438,7 @@ if (product === 'mdn-foundry') {
         assert.deepEqual(receipt.domains.Other, prior);
       }
     }
-    if (name === 'engine then App') checkPins(read(checkpoint), pins('2.0.0', '1.0.0'));
+    if (name.startsWith('engine then App')) checkPins(read(checkpoint), pins('2.0.0', '1.0.0'));
     const receipt = s.receipt();
     checkPins(receipt, expected);
     const active = readLocalState(s.config);
