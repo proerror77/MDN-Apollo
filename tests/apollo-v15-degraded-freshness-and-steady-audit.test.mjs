@@ -1407,10 +1407,14 @@ test('[P1 Review Regressions] preferReceiptBindings handles live startup without
     201,
   );
 
+  const desiredCacheFile = join(workDir, 'desired-cache.json');
+  let v2Permission;
   const ctlServer = createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const { ver } = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    // Save the actual Hub permission while the adapter is installing V2.
+    if (ver === 'v2' && !v2Permission && existsSync(desiredCacheFile)) v2Permission = readFileSync(desiredCacheFile);
     const p = ver === 'v3' ? coV3 : (ver === 'v2' ? coV2 : coV1);
     companyState.healthStatusCode = ver === 'v3' ? 503 : 200;
     Object.assign(companyState.health, {
@@ -1473,7 +1477,6 @@ console.log(JSON.stringify({
   writeFileSync(join(cacheDir, `${pkgV1.digest}.tar.gz`), readFileSync(join(artifactDir, `${pkgV1.digest}.tar.gz`)));
 
   const receiptFile = join(workDir, 'promoted-spoke-receipt.json');
-  const desiredCacheFile = join(workDir, 'desired-cache.json');
   const seedPromotedV1Receipt = () => {
     writeFileSync(
       receiptFile,
@@ -1548,7 +1551,9 @@ console.log(JSON.stringify({
   // (i) Online upgrade V1 -> V2 via mdn-company-rollout.mjs shape:
   const onlineApplyV2 = await reconcileOnce(realSpokeCfg);
   assert.equal(onlineApplyV2.action, 'applied', JSON.stringify(onlineApplyV2));
-  const v2DesiredCacheBytes = readFileSync(desiredCacheFile);
+  const v2Confirmation = readFileSync(desiredCacheFile);
+  assert.equal(JSON.parse(v2Permission).lastDirectiveAction, 'apply');
+  assert.equal(JSON.parse(v2Confirmation).lastDirectiveAction, 'noop');
   assert.equal(onlineApplyV2.postReport.health.status, 'healthy');
   assert.equal(onlineApplyV2.postReport.actual.active_candidate_digest, undefined);
   const persistedAfterV2 = JSON.parse(readFileSync(receiptFile, 'utf8'));
@@ -1589,9 +1594,9 @@ console.log(JSON.stringify({
   // (iii) Offline reconcile V1 -> V2 when Hub is unreachable (using real cached signed V2 directive + cached V2 archive):
   await hub.close();
   hub = null;
-  writeFileSync(desiredCacheFile, v2DesiredCacheBytes, { mode: 0o600 });
+  writeFileSync(desiredCacheFile, v2Confirmation, { mode: 0o600 });
 
-  // Reset live MDNCompany gateway & receipt back to V1 while Hub is offline, then run reconcileOnce -> offline_applied to V2!
+  // A confirmation can repair V2 but cannot authorize a fresh V1 to V2 install.
   Object.assign(companyState.health, {
     ontologyRelease: coV1.rel,
     definitionDigest: coV1.def,
@@ -1600,6 +1605,12 @@ console.log(JSON.stringify({
   });
   seedPromotedV1Receipt();
 
+  const deferred = await reconcileOnce(realSpokeCfg);
+  assert.equal(deferred.action, 'offline_deferred');
+  assert.equal(deferred.reason, 'awaiting_hub_rollout');
+  assert.equal(JSON.parse(readFileSync(receiptFile)).digest, pkgV1.digest);
+  assert.equal(companyState.health.ontologyRelease, coV1.rel);
+  writeFileSync(desiredCacheFile, v2Permission, { mode: 0o600 });
   const offlineApplyV2 = await reconcileOnce(realSpokeCfg);
   assert.equal(offlineApplyV2.action, 'offline_applied', JSON.stringify(offlineApplyV2));
   const persistedOffline = JSON.parse(readFileSync(receiptFile, 'utf8'));

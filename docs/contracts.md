@@ -171,8 +171,11 @@ Keep these files on the target. They hold no fleet data.
 - **Offline Apply (`airgap.mjs apply`)**: verifies both Ed25519 signatures, archive SHA-256, and target `installationId`; invokes the local adapter with `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and (when present) `MDN_OCI_IMAGE`; executes configured live health probes (`--probes-file` / `--health-url` via `runConfiguredProbes`); and writes a signed `mdn-fleet-report-v1` receipt for sneakernet ingestion into Hub.
 
 The Node Spoke can reconcile from its desired-state cache after a connection
-failure or an HTTP 5xx response. A 4xx response stops the tick regardless of
-the body. A cached recall defers all work. A cached rollback still requires a
+failure or an HTTP 5xx response. A failed TLS handshake counts as a
+connection failure. A heartbeat redirect, a 4xx, invalid JSON on success or
+a non-HTTP response stops the tick. Set `hubUrl` to the direct HTTP or HTTPS base URL
+without credentials, query or fragment. Invalid URLs stop startup.
+A cached recall defers all work. A cached rollback still requires a
 reversible migration or an explicit override and sets `MDN_ROLLBACK=true`.
 For a plan, the Spoke compares each installed component and checks every
 step's local window, release signature and archive before the first adapter
@@ -186,12 +189,71 @@ the installation channel is unknown. The release signature identifies only
 the release channel. During a binary rollout each configuration is subject
 to its own product and migration policy. The result lists configurations
 left untouched by policy in `deferredEntities`.
+A suppression with `enforceForAll: false` applies only to maintenance
+migrations. A maintenance step can therefore hold an entire plan.
 
 The Spoke looks for `<digest>.tar.gz` or `<digest>.mdn-sealed` in
 `archiveCacheDir` and then in `localAirgapDir`. A signed bundle in
 `localAirgapDir` can supply a target only when there is no cached Hub target.
 Even a cached `noop` or `blocked` answer with a digest takes priority.
 Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
+
+To install a different version offline, the last Hub reply must be an
+`apply`, `apply_plan` or `rollback` for that target. Any other answer ends
+permission to install that version and its pending settings. The Spoke can
+keep signed delivery details for repair of the installed version. A recall
+or a block naming that version stops repair. A block for a different version
+leaves the installed release eligible for repair.
+
+A settings block has `effectiveConfigDigest` and no `artifactPath`. The Hub
+can repeat the site's archive digest in that reply. An unstaged artifact has
+`artifactPath: null` and blocks the version even when the entity has settings.
+During a live rollout a version block for an entity applies to a step for
+that entity or a product-wide step for its product.
+
+After a block the Spoke can repair a file whose configuration digest is
+already in the entity receipt. An `apply_config` for one entity grants
+permission only for that entity. If the post-config heartbeat fails, the
+tick reports the communication error and keeps the published receipt.
+
+Keepalive replies apply even without a cache file. Before the first
+adapter starts, a `blocked` or `recalled` reply for a step stops the rollout.
+A new grant can lift a block during a download only for the same operation
+(rollback or install), ordered steps, entities and settings.
+After the first adapter starts, a block allows the plan to finish. A recall of any step,
+including a completed one, sends the touched steps through the ordinary
+reverse rollback. A different target waits for the next poll.
+
+A `noop` without an archive digest leaves a cached recall in force. A `noop`
+with a digest releases that cache hold. An installed release keeps its own
+quarantine until the Hub permits that digest or the release is replaced.
+The Spoke waits for all required secrets and checks for withdrawal again
+before it publishes the rollout's config or secrets.
+
+A stop before the first step or a complete recovery after recall records
+the action, reason and digest in `health.checks.withdrawn`. Neither sets a
+failure reason. An installed quarantine, a failed recovery or disabled
+rollback still requires attention. A late failure remains in the audit
+trail. The Hub compares `health.checks.rollback.targetArchiveDigest` with
+the current target for the main solution, independent overlay or named
+`targetEntityId` before opening the breaker or pausing the site. Without
+`targetArchiveDigest` the failure belongs to the current target. Older Spokes list only
+attempted steps, so a dependency failure can leave the target out of the list.
+
+Local probes cannot lift quarantine. The first accepted heartbeat after an
+offline failure carries the failure reason and rollback checks, even across
+a process restart. A successful HTTP response without a directive object
+and a string action stops the tick and leaves the failure pending.
+Subsequent heartbeats after acceptance report current probe health.
+The failed target remains protected by the circuit breaker until resume.
+An installed digest keeps its quarantine through configuration changes,
+failed delivery and automatic rollback to that digest. The Spoke clears it
+when the Hub sends a `noop` or rollout naming that digest, including a
+step in a plan, or when a different digest replaces it.
+
+For a named entity with no archive digest, the Hub and Spoke can use the
+product checkpoint unless a sibling reports a digest for the same product.
+Settings alone do not identify which copy owns the installed binary.
 
 The Node Spoke exits with status 1 when `--once` returns `offline_failed`.
 A failed cached rollback stays blocked across restarts until the Hub gives

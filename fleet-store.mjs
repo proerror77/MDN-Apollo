@@ -255,6 +255,27 @@ export function validateMigration(migration) {
   return out;
 }
 
+// A settings-only record carries no evidence of an installed copy. A
+// sibling with an archive digest makes the product checkpoint ambiguous.
+export function reportedEntityLookup(entry, mainProduct) {
+  const actual = entry.actual ?? {};
+  const entities = actual.entities ?? {};
+  const installedProducts = new Set(Object.values(entities)
+    .filter(record => record?.archiveDigest).map(record => record.product));
+  return ({ entityId, product }) => {
+    const named = entities[entityId];
+    if (installedProducts.has(product)) return named ?? {};
+    const component = actual.components?.[product] ?? entry.components?.[product];
+    const main = product === mainProduct ? actual : null;
+    return {
+      ...named,
+      archiveDigest: named?.archiveDigest ?? component?.archiveDigest ?? main?.archiveDigest ?? null,
+      configDigest: named?.configDigest ?? component?.configDigest ?? main?.configDigest ?? null,
+      secretDigests: named?.secretDigests ?? main?.secretDigests ?? null,
+    };
+  };
+}
+
 // Select the product before resolving any of its identity fields. Only the
 // main report may use catalog provenance, keyed by the archive it reports.
 export function installedReleaseRecord(actual, release, mainCatalog = null) {

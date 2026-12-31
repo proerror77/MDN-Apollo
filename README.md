@@ -209,6 +209,26 @@ If the target offers both an archive and an immutable OCI image, the Spoke
 checks the local archive first. It uses the image only when the archive is
 absent. A corrupt archive stops the rollout.
 
+For a new offline installation, the last Hub reply must request that rollout.
+Any later reply cancels permission for both the version and its pending settings.
+If the Hub closes a maintenance window before the first adapter starts, the
+Spoke waits for fresh permission even after the local window reopens.
+It can still repair an installed release from its signed delivery details
+unless the Hub recalls it or blocks that version. A block for the next
+version leaves repair of the installed release available.
+After an upgrade, the Spoke needs one fresh Hub reply to restore full
+offline installation and repair because older caches may omit which product
+a block or setting belongs to.
+
+Once the first adapter starts, a closed window, a freeze or another
+`blocked` reply lets the full plan finish. A dependency can be incompatible
+with the old application until its next step runs. A `recalled` reply for
+any step stops further installs and requests rollback in reverse order.
+Entity settings stay at the values requested by the Hub.
+Check the reported remaining steps if rollback is disabled or incomplete.
+A revoked publisher key can produce `blocked` during a rollout. The plan
+then finishes and the next poll checks the installed release for recovery.
+
 At a site with a Spoke, stop it before applying the bundle. Pass the path of
 its existing receipt in `--receipt-file` so the installer can check the previous
 digest. The installer writes a separate signed report and leaves the Spoke's
