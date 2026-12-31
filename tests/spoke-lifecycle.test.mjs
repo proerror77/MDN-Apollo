@@ -287,3 +287,14 @@ process.exit(3);
   assert.equal(readFileSync(counter, 'utf8'), 'x');
   assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
 });
+
+test('an unknown adapter readback after a cut never starts a second apply or a rollback', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  await cut('returned Engine');
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('digest: actual.archiveDigest', "digest: 'f'.repeat(64)"));
+  await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
+  assert.deepEqual(s.calls().map(c => c.product), ['Engine']);
+  assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
+  assert.match(s.receipt().blockedReason, /readback/);
+});
