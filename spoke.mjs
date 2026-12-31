@@ -1061,6 +1061,11 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       ? scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null))
       : [];
     for (const spec of incomingSpecs) {
+      // The Hub supplies the entity channel on the entity, but its migration
+      // policy can be present only on the corresponding rollout step.
+      const step = directive.action === 'apply_plan' && Array.isArray(directive.steps)
+        ? directive.steps.findLast(s => s.entityId ? s.entityId === spec.entityId : s.product === spec.product)
+        : null;
       const prev = isPlainObject(cachedEntities[spec.entityId]) ? cachedEntities[spec.entityId] : {};
       const nextConfigOverrides = spec.configOverrides !== undefined && spec.configOverrides !== null
         ? cloneJson(spec.configOverrides)
@@ -1086,7 +1091,9 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
         ...(nextConfigDigest ? { configDigest: nextConfigDigest } : {}),
         ...(nextSecretDigests ? { secretDigests: nextSecretDigests } : {}),
         ...(nextEffectiveDigest ? { effectiveConfigDigest: nextEffectiveDigest } : {}),
-        migrationMode: spec.migrationMode ?? prev.migrationMode ?? 'online',
+        migrationMode: spec.migrationMode ?? (step
+          ? step.migrationMode ?? spokeDefaultMigrationMode(step.kind)
+          : prev.migrationMode ?? 'online'),
       };
     }
 
