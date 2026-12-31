@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { test } from 'node:test';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { createApolloHubServer } from '../hub.mjs';
+import { testDatabase, testRegistry } from './postgres.mjs';
+
+const operatorToken = 'synthetic-hub-failure-test-token';
+const run = promisify(execFile);
+
+function testHub(t, db = testDatabase(t)) {
+  const hub = createApolloHubServer({ ...db, operatorToken });
+  t.after(async () => {
+    if (hub.server.listening || hub.registry.pool) await hub.close();
+  });
+  return hub;
+}
+
+async function listen(t) {
+  const sockets = new Set();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.resume();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    for (const socket of sockets) socket.destroy();
+  });
+  return server.address().port;
+}
+
+for (const duringClose of [false, true]) {
+  test(`a rejected webhook lookup ${duringClose ? 'during' : 'before'} shutdown preserves the event`, async t => {
+    const db = testDatabase(t);
+    const hub = testHub(t, db);
+    const { port } = await hub.start(0);
+    const pool = hub.registry.pool;
+    const lookup = Promise.withResolvers();
+    const messages = [];
+    t.mock.method(console, 'error', (...args) => messages.push(args.join(' ')));
+    t.mock.method(hub.registry, 'listWebhooks', () => lookup.promise);
+    const freeze = await hub.registry.createFreeze({ reason: 'release review' });
+    const closing = duringClose ? hub.close() : null;
+    await setImmediate();
+    lookup.reject(new Error('sensitive database details'));
+    if (closing) {
+      await closing;
+    } else {
+      await setImmediate(); // A late flush must not be needed to handle a rejection.
+      await hub.flushWebhooks();
+      assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+      const metrics = await fetch(`http://127.0.0.1:${port}/metrics`, {
+        headers: { authorization: 'Bearer ' + operatorToken },
+      });
+      assert.match(await metrics.text(), /apollo_webhook_dispatch_errors_total 1\b/);
+      await hub.close();
+    }
+    assert.equal(hub.counters.webhookDispatchErrors, 1);
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /webhook dispatch failed/i);
+    assert.doesNotMatch(messages[0], /sensitive database details/);
+    assert.equal(hub.server.listening, false);
+    assert.equal(pool.ended, true);
+    const reader = await testRegistry(t, {}, db);
+    const events = await reader.listEvents();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].detail.id, freeze.id);
+    assert.equal((await reader.verifyAuditChain({ full: true })).valid, true);
+  });
+}
+
+test('shutdown releases listener and pool even if the reconciler fails to stop', async t => {
+  const hub = testHub(t);
+  await hub.start(0);
+  const pool = hub.registry.pool;
+  const stop = t.mock.method(hub.reconciler, 'stop', async () => { throw new Error('stop failed'); });
+  await assert.rejects(hub.close(), /stop failed/);
+  stop.mock.restore();
+  assert.equal(hub.server.listening, false);
+  assert.equal(pool.ended, true);
+});
+
+for (const bind of [false, true]) {
+  test(`Hub releases the pool after a failed ${bind ? 'bind' : 'initialization'}`, async t => {
+    const hub = testHub(t);
+    const port = bind ? await listen(t) : 0;
+    const initialize = hub.registry.initialize.bind(hub.registry);
+    let pool;
+    t.mock.method(hub.registry, 'initialize', async () => {
+      await initialize();
+      pool = hub.registry.pool;
+      if (!bind) throw new Error('initialization failed');
+    });
+    await assert.rejects(hub.start(port), bind ? { code: 'EADDRINUSE' } : /initialization failed/);
+    assert.equal(hub.server.listening, false);
+    assert.equal(pool.ended, true);
+    assert.equal(hub.registry.pool, null);
+  });
+}
+
+async function failsWithinDeadline(args, databaseUrl, expected) {
+  await assert.rejects(run(process.execPath, args, {
+    env: { APOLLO_DATABASE_URL: databaseUrl, APOLLO_OPERATOR_TOKEN: operatorToken },
+    timeout: 15_000,
+  }), error => {
+    assert.equal(error.killed, false, 'the CLI must time out without being killed');
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, expected);
+    assert.ok(!error.stderr.includes(databaseUrl));
+    return true;
+  });
+}
+
+test('the Hub exits when a PostgreSQL endpoint accepts TCP but never answers', async t => {
+  const port = await listen(t);
+  await failsWithinDeadline(['hub.mjs', '--port=0'], `postgres://postgres@127.0.0.1:${port}/test`,
+    /PostgreSQL connection timed out/i);
+});
+
+test('fleet CLI exits when another session prevents a schema change', async t => {
+  const db = testDatabase(t);
+  const registry = await testRegistry(t, {}, db);
+  const client = await registry.pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`LOCK TABLE ${registry._t('fleet_installations')} IN ACCESS SHARE MODE`);
+    await failsWithinDeadline(['fleet.mjs', 'status', '--pg-schema', db.pgSchema], db.databaseUrl,
+      /timed out waiting for a PostgreSQL schema lock/i);
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+  assert.equal(await registry.ping(), true);
+});
+
+test('pool waiters can outlast the connection deadline and schema lock limits stay local', async t => {
+  const registry = await testRegistry(t, { poolMax: 2 });
+  const first = await registry.pool.connect();
+  const second = await registry.pool.connect();
+  let result;
+  try {
+    assert.equal((await first.query('SHOW lock_timeout')).rows[0].lock_timeout,
+      (await second.query('SHOW lock_timeout')).rows[0].lock_timeout);
+    result = registry.ping().catch(error => error);
+    await delay(5_250);
+    assert.equal(registry.pool.waitingCount, 1);
+  } finally {
+    first.release();
+    second.release();
+  }
+  assert.equal(await result, true);
+});
