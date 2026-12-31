@@ -1826,17 +1826,100 @@ for (const [action, reason] of [
   });
 }
 
-for (const action of ['apply_config', 'blocked']) {
-  test(`an unrelated entity ${action} preserves the main binary permission`, async t => {
+for (const [name, other] of [
+  ['Worker permission', { action: 'apply_config', entityId: 'worker-a', product: 'Worker', configOverrides: { threads: 2 } }],
+  ['Worker block', { action: 'blocked', entityId: 'worker-a', product: 'Worker' }],
+  ['settings gate', { action: 'blocked', entityId: 'worker-a', product: 'Worker', effectiveConfigDigest: oldDigest }],
+  ['overlay freeze', { action: 'blocked', kind: 'overlay', product: 'Pack' }],
+  ['next App freeze', { action: 'blocked' }],
+]) {
+  for (const installed of [false, true]) {
+    test(`offline after ${name} permits repair only, installed=${installed}`, async t => {
+      const s = await site(t);
+      const configDir = join(s.config.archiveCacheDir, 'configs');
+      const step = s.release('App', 'online', '2.0.0');
+      if (installed) s.installed(step.archiveDigest);
+      s.cache(apply(step), {
+        lastDirectiveAction: 'apply',
+        entities: { app: { product: 'App', configOverrides: { level: 'two' }, configAction: 'apply' } },
+      });
+      const answer = { archiveDigest: other.effectiveConfigDigest ? step.archiveDigest : 'd'.repeat(64), ...other };
+      s.live(answer, answer);
+      await s.tick({ configDir });
+      s.disconnect();
+      await onceInNewProcess({ ...s.config, configDir, healthProbes: probe(false) });
+      assert.deepEqual(s.calls().map(c => c.digest), installed ? [step.archiveDigest] : []);
+      assert.equal(s.receipt().digest, installed ? step.archiveDigest : oldDigest);
+      assert.equal(existsSync(join(configDir, 'app', 'config.json')), false);
+    });
+  }
+}
+
+for (const version of ['2.0.0', '3.0.0']) {
+  test(`an unstaged Worker ${version} leaves both the old rollout and its settings unapplied`, async t => {
     const s = await site(t);
-    const step = s.release('App', 'online', '2.0.0');
-    const other = { action, entityId: 'worker-a', product: 'Worker', archiveDigest: 'd'.repeat(64), configOverrides: { threads: 2 } };
-    s.cache(apply(step));
-    s.live(other, other);
-    await s.tick();
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const worker = s.release('Worker', 'online', '2.0.0');
+    const target = { ...apply(worker), solution: 'App', entityId: 'worker', configOverrides: { level: 'two' } };
+    s.live({ action: 'apply_config', entityId: 'app', product: 'App', configOverrides: { level: 'old' } }, target);
+    await s.tick({ configDir });
+    s.live({
+      action: 'blocked', reason: 'entity_artifact_not_staged_on_hub', product: 'Worker', entityId: 'worker',
+      productVersion: version, archiveDigest: s.release('Worker', 'online', version).archiveDigest,
+      effectiveConfigDigest: oldDigest, artifactPath: null,
+    });
+    await s.tick({ configDir });
     s.disconnect();
-    assert.equal((await s.tick()).action, 'offline_applied');
-    assert.equal(s.receipt().digest, step.archiveDigest);
+    await onceInNewProcess({ ...s.config, configDir });
+    assert.deepEqual(s.calls(), []);
+    assert.equal(existsSync(join(configDir, 'worker', 'config.json')), false);
+    assert.deepEqual(read(join(configDir, 'app', 'config.json')), { level: 'old' });
+  });
+}
+
+test('an older independent settings grant survives a later site block', async t => {
+  const s = await site(t);
+  const configDir = join(s.config.archiveCacheDir, 'configs');
+  const worker = { product: 'Worker', entityId: 'worker', configOverrides: { level: 'pending' } };
+  s.cache({ action: 'apply_config', ...worker }, { lastDirectiveAction: 'apply_config', entities: { worker } });
+  s.live({ action: 'blocked', archiveDigest: oldDigest });
+  await s.tick({ configDir });
+  s.disconnect();
+  await onceInNewProcess({ ...s.config, configDir });
+  assert.deepEqual(read(join(configDir, 'worker', 'config.json')), worker.configOverrides);
+  assert.deepEqual(s.calls(), []);
+});
+
+for (const [name, respond, error] of [
+  ['no directive', res => res.end('{"status":"ok"}'), /Invalid Hub heartbeat/],
+  ['Hub unavailable', res => res.writeHead(503).end('offline'), /Post-config heartbeat failed \(503\)/],
+  ['connection closed', res => res.socket.destroy(), /socket hang up|ECONNRESET/],
+]) {
+  test(`a failed post-config reply preserves the published receipt on ${name}`, async t => {
+    const s = await site(t);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const change = level => ({ action: 'apply_config', entityId: 'app', product: 'App', configOverrides: { level } });
+    s.live(change('old'));
+    await s.tick({ configDir });
+    const start = s.reports.length;
+    let count = 0;
+    s.reply.handle = (_req, res) => {
+      if (++count === 1) return res.end(JSON.stringify({ directive: change('new') }));
+      if (count === 2) return respond(res);
+      res.writeHead(503).end();
+    };
+    await assert.rejects(s.tick({ configDir }), error);
+    const file = join(configDir, 'app', 'config.json');
+    assert.deepEqual(read(file), { level: 'new' });
+    const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+    const receipt = s.receipt();
+    assert.equal(receipt.entities.app.configDigest, digest);
+    assert.equal(receipt.health.status, 'healthy');
+    assert.equal(receipt.blockedReason, null);
+    assert.equal(s.reports.length - start, 2);
+    const post = signedReport(s, start + 1);
+    assert.equal(post.actual.entities.app.configDigest, digest);
+    assert.equal(post.health.status, 'healthy');
   });
 }
 
@@ -1929,7 +2012,7 @@ test('an older blocked cache with no per-entity permission cannot install new se
   const s = await site(t);
   const configDir = join(s.config.archiveCacheDir, 'configs');
   s.cache({ action: 'blocked', archiveDigest: oldDigest }, {
-    lastBinaryAction: 'blocked',
+    lastDirectiveAction: 'blocked',
     entities: { app: { product: 'App', configOverrides: { level: 'new' } } },
   });
   await onceInNewProcess({ ...s.config, configDir });
