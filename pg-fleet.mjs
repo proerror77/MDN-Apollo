@@ -17,6 +17,10 @@ import {
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
+  ADDON_PRODUCT_KINDS,
+  installedReleaseDigest,
+  installedReleaseRecord,
+  reportedReleases,
   isSameControlHealthChecks,
   isSameReportedActual,
   DEFAULT_APOLLO_VERSION,
@@ -28,11 +32,11 @@ import {
   optionalDigest,
   optionalIsoTimestamp,
   parseMaybeJson,
+  reportedEntityLookup,
   requireChannel,
   requireDigest,
   requireId,
   requireSpokeSignatureError,
-  resolveActiveEvolveReadback,
   resolveApolloVersion,
   resolveInstalledAgentsVersion,
   resolveInstalledFoundryVersion,
@@ -74,6 +78,7 @@ import {
   checkPlatformBaseline,
   evaluateAcceptanceSubmission,
   planPlatformHotUpgrade,
+  PromotionBlocked,
   promotionGateForRule,
   validateBusinessGate,
   validatePlatformBaseline,
@@ -81,6 +86,24 @@ import {
 } from './platform-baseline.mjs';
 
 const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
+
+// A disconnected site can report a failed rollout after a promotion.
+// Keep its signed report and audit event without failing the new target.
+// Reports without a usable target digest retain the old breaker behavior.
+function supersededRolloutFailure(reason, checks, desiredDigest) {
+  if (!/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return false;
+  const rollback = checks?.rollback;
+  const valid = digest => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
+  if (valid(rollback?.targetArchiveDigest)) return rollback.targetArchiveDigest !== desiredDigest;
+  if (!Array.isArray(rollback?.steps)) return false;
+  const targets = rollback.steps.map(step => step?.targetArchiveDigest).filter(valid);
+  return targets.length > 0 && !targets.includes(desiredDigest);
+}
+
+// An older Hub can accept a heartbeat without advancing the add-on clock.
+function addonClockCurrent(inst, latestReportId) {
+  return latestReportId != null && inst.addon_healthy_report_id === latestReportId;
+}
 
 function resolvedSecretRef(ref, version) {
   return {
@@ -202,6 +225,9 @@ export class PgFleetRegistry {
         encryption_public_key_pem TEXT,
         continuous_healthy_digest TEXT,
         continuous_healthy_since_ms BIGINT,
+        addon_healthy_digest TEXT,
+        addon_healthy_since_ms BIGINT,
+        addon_healthy_report_id TEXT,
         last_heartbeat_at TIMESTAMPTZ,
         last_heartbeat_at_ms BIGINT,
         last_audit_event_at_ms BIGINT,
@@ -502,6 +528,9 @@ export class PgFleetRegistry {
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS encryption_public_key_pem TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_digest TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS continuous_healthy_since_ms BIGINT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_digest TEXT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_since_ms BIGINT;
+      ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS addon_healthy_report_id TEXT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_heartbeat_at_ms BIGINT;
       ALTER TABLE "${s}".fleet_installations ADD COLUMN IF NOT EXISTS last_audit_event_at_ms BIGINT;
@@ -900,6 +929,30 @@ export class PgFleetRegistry {
   async _activeRecallsSet(client = this.pool) {
     const res = await client.query(`SELECT archive_digest FROM ${this._t('fleet_recalls')} WHERE cleared_at IS NULL`);
     return new Set(res.rows.map(r => r.archive_digest));
+  }
+
+  // Read recall and signing-key state in one batch, including recalls for
+  // uninstalled targets used by the desired.recalled status field.
+  async releaseAlerts(installed, client = this.pool, desired = []) {
+    const digests = [...new Set([...installed.map(r => r.archiveDigest), ...desired.filter(Boolean)])];
+    const { rows } = await client.query(
+      `SELECT seen.archive_digest, COALESCE(r.solution, c.solution) AS product,
+              COALESCE(r.solution_version, c.solution_version) AS version,
+              c.reason, pk.key_id, pk.revoke_reason
+       FROM unnest($1::text[]) AS seen(archive_digest)
+       LEFT JOIN ${this._t('fleet_recalls')} c ON c.archive_digest=seen.archive_digest AND c.cleared_at IS NULL
+       LEFT JOIN ${this._t('fleet_releases')} r ON r.archive_digest=seen.archive_digest
+       LEFT JOIN ${this._t('fleet_publisher_keys')} pk
+         ON pk.key_id = r.signature_json #>> '{signature,keyId}' AND pk.status='revoked'
+       WHERE c.archive_digest IS NOT NULL OR pk.key_id IS NOT NULL`,
+      [digests],
+    );
+    return new Map(rows.map(row => [row.archive_digest, {
+      product: row.product, version: row.version, recalled: Boolean(row.reason),
+      reason: row.reason
+        ? `running_release_recalled: ${row.reason}`
+        : `running_release_revoked_key: ${row.key_id} (${row.revoke_reason ?? 'revoked'})`,
+    }]));
   }
 
   _formatReleaseSync(row, recallReason = null) {
@@ -2483,7 +2536,10 @@ export class PgFleetRegistry {
     const report = validateFleetReport(rawReport);
     const txOut = await this._withTx(async (client, events) => {
       const instRes = await client.query(
-        `SELECT * FROM ${this._t('fleet_installations')} WHERE installation_id=$1 FOR UPDATE`,
+        `SELECT i.*, rel.kind AS desired_kind, rel.solution AS desired_product
+         FROM ${this._t('fleet_installations')} i
+         LEFT JOIN ${this._t('fleet_releases')} rel ON rel.archive_digest = i.desired_archive_digest
+         WHERE i.installation_id=$1 FOR UPDATE OF i`,
         [report.installationId],
       );
       const inst = instRes.rows[0];
@@ -2508,7 +2564,7 @@ export class PgFleetRegistry {
       }
 
       const prevRes = await client.query(
-        `SELECT reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json FROM ${this._t('fleet_reports')}
+        `SELECT id, reported_at, reported_at_ms, report_digest, actual_json, health_status, last_verified_at, blocked_reason, health_checks_json FROM ${this._t('fleet_reports')}
          WHERE installation_id=$1 ORDER BY reported_at_ms DESC, received_at DESC LIMIT 1`,
         [report.installationId],
       );
@@ -2534,7 +2590,6 @@ export class PgFleetRegistry {
         return { duplicate: true, digest };
       }
 
-      const activeRecalls = await this._activeRecallsSet(client);
       const normalizedLastVerifiedAt = report.health.lastVerifiedAt
         ? new Date(Date.parse(report.health.lastVerifiedAt)).toISOString()
         : null;
@@ -2547,8 +2602,20 @@ export class PgFleetRegistry {
       };
       const prevActual = prev ? parseMaybeJson(prev.actual_json, {}) : null;
       const prevChecks = prev ? parseMaybeJson(prev.health_checks_json, null) : null;
-      const prevDrift = prev ? computeDrift(inst, prev, activeRecalls) : null;
-      const nextDrift = computeDrift(inst, nextReportRow, activeRecalls);
+      const reported = reportedReleases(report.actual);
+      const activeRecalls = await this.releaseAlerts([
+        ...reportedReleases(prevActual), ...reported,
+      ], client);
+      const release = { kind: inst.desired_kind, solution: inst.desired_product };
+      const installed = installedReleaseDigest(report.actual, release);
+      const mainDigest = report.actual.archiveDigest;
+      // A wave can still be soaking after the operator retargets the site to App.
+      // Keep watching its last add-on while the signed report still names it.
+      const targetsAddon = ADDON_PRODUCT_KINDS.has(release.kind);
+      const addonDigest = targetsAddon ? installed
+        : reported.find(r => r.archiveDigest === inst.addon_healthy_digest)?.archiveDigest ?? null;
+      const prevDrift = prev ? computeDrift(inst, prev, activeRecalls, release) : null;
+      const nextDrift = computeDrift(inst, nextReportRow, activeRecalls, release);
       const isSteadyStateUnchanged = Boolean(
         prev &&
         !inst.stale_notified_at &&
@@ -2581,10 +2648,12 @@ export class PgFleetRegistry {
           report.blockedReason ?? null, digest, signatureValid, healthChecksJson, healthMetricsJson,
         ],
       );
-      if (healthMetrics && report.actual?.archiveDigest) {
+      // The site's metrics continue to feed the main baseline during add-on waves.
+      const metricDigests = healthMetrics ? new Set([mainDigest, targetsAddon && addonDigest].filter(Boolean)) : [];
+      for (const metricDigest of metricDigests) {
         const rollRes = await client.query(
           `SELECT * FROM ${this._t('fleet_digest_metrics')} WHERE installation_id=$1 AND archive_digest=$2 FOR UPDATE`,
-          [report.installationId, report.actual.archiveDigest],
+          [report.installationId, metricDigest],
         );
         const merged = mergeRollingDigestMetrics(rollRes.rows[0] ?? null, healthMetrics, normalizedReportedAt);
         await client.query(
@@ -2622,7 +2691,7 @@ export class PgFleetRegistry {
              updated_at = NOW()`,
           [
             report.installationId,
-            report.actual.archiveDigest,
+            metricDigest,
             merged.sample_count,
             merged.error_rate_sum,
             merged.error_rate_max,
@@ -2659,26 +2728,14 @@ export class PgFleetRegistry {
         auditRecorded = true;
       }
 
-      const isHealthyVerified =
-        report.health.status === 'healthy' &&
-        Boolean(normalizedLastVerifiedAt) &&
-        !report.blockedReason &&
-        Boolean(report.actual.archiveDigest);
-      let nextContinuousDigest = null;
-      let nextContinuousSinceMs = null;
-      if (isHealthyVerified) {
-        if (
-          inst.continuous_healthy_digest === report.actual.archiveDigest &&
-          inst.continuous_healthy_since_ms !== null &&
-          inst.continuous_healthy_since_ms !== undefined
-        ) {
-          nextContinuousDigest = inst.continuous_healthy_digest;
-          nextContinuousSinceMs = Number(inst.continuous_healthy_since_ms);
-        } else {
-          nextContinuousDigest = report.actual.archiveDigest;
-          nextContinuousSinceMs = reportedAtMs;
-        }
+      const healthyVerified = report.health.status === 'healthy' && normalizedLastVerifiedAt && !report.blockedReason;
+      function healthySince(digest, previousDigest, previousSince) {
+        if (!healthyVerified || !digest) return null;
+        return digest === previousDigest && previousSince != null ? Number(previousSince) : reportedAtMs;
       }
+      const mainSince = healthySince(mainDigest, inst.continuous_healthy_digest, inst.continuous_healthy_since_ms);
+      const addonSince = healthySince(addonDigest,
+        addonClockCurrent(inst, prev?.id) ? inst.addon_healthy_digest : null, inst.addon_healthy_since_ms);
 
       const blockedStr = report.blockedReason ?? '';
       const rawReportedGen = report.health?.checks?._resumeGeneration;
@@ -2692,17 +2749,19 @@ export class PgFleetRegistry {
         inst.cleared_failed_target_digest &&
         inst.cleared_failed_target_digest === inst.desired_archive_digest,
       );
-      const isRollbackCircuitBreak = !isStalePreResumeFailure &&
+      const ignoreFailure = isStalePreResumeFailure ||
+        supersededRolloutFailure(blockedStr, report.health?.checks, inst.desired_archive_digest);
+      const isRollbackCircuitBreak = !ignoreFailure &&
         /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
-        !isStalePreResumeFailure &&
+        !ignoreFailure &&
         inst.desired_archive_digest &&
-        report.actual.archiveDigest !== inst.desired_archive_digest &&
+        installed !== inst.desired_archive_digest &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
       );
       const nextFailedTargetDigest = isFailedDesiredTarget
         ? inst.desired_archive_digest
-        : (inst.desired_archive_digest && report.actual.archiveDigest === inst.desired_archive_digest && (report.health.status === 'healthy' || report.health.status === 'degraded') && !report.blockedReason
+        : (inst.desired_archive_digest && installed === inst.desired_archive_digest && (report.health.status === 'healthy' || report.health.status === 'degraded') && !report.blockedReason
           ? null
           : (inst.failed_target_digest ?? null));
 
@@ -2716,6 +2775,9 @@ export class PgFleetRegistry {
              components_json = COALESCE($1::jsonb, components_json),
              continuous_healthy_digest = $2,
              continuous_healthy_since_ms = $3,
+             addon_healthy_digest = $9,
+             addon_healthy_since_ms = $10,
+             addon_healthy_report_id = $11,
              last_heartbeat_at = $4,
              last_heartbeat_at_ms = $5,
              last_audit_event_at_ms = COALESCE($6, last_audit_event_at_ms),
@@ -2725,13 +2787,16 @@ export class PgFleetRegistry {
          WHERE installation_id = $8`,
         [
           componentsChanged ? JSON.stringify({ ...currentComponents, ...reportedComponents }) : null,
-          nextContinuousDigest,
-          nextContinuousSinceMs,
+          mainSince == null ? null : mainDigest,
+          mainSince,
           normalizedReportedAt,
           reportedAtMs,
           auditRecorded ? reportedAtMs : null,
           nextFailedTargetDigest,
           report.installationId,
+          addonDigest,
+          addonSince,
+          id,
         ],
       );
 
@@ -2739,7 +2804,7 @@ export class PgFleetRegistry {
 
       let autoPaused = false;
       if (
-        !isStalePreResumeFailure &&
+        !ignoreFailure &&
         !inst.paused &&
         (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))
       ) {
@@ -3401,13 +3466,10 @@ export class PgFleetRegistry {
       recalls,
     });
 
+    const readEntity = reportedEntityLookup(entry, entry.actual?.solution);
     const entitiesPlan = (entry.entities ?? []).map(ent => {
-      const actualEnt = entry.actual?.entities?.[ent.entityId] ?? null;
-      const actualComp = entry.actual?.components?.[ent.product] ?? entry.components?.[ent.product] ?? null;
-      const actualDigest = actualEnt?.archiveDigest
-        ?? actualComp?.archiveDigest
-        ?? (ent.product === entry.actual?.solution ? entry.actual?.archiveDigest : null)
-        ?? null;
+      const actualEnt = readEntity(ent);
+      const actualDigest = actualEnt.archiveDigest ?? null;
       const actualConfigDigest = actualEnt?.configDigest ?? null;
       const actualSecretDigests = actualEnt?.secretDigests ?? {};
       const actualEffectiveConfigDigest = actualEnt?.effectiveConfigDigest
@@ -3538,7 +3600,8 @@ export class PgFleetRegistry {
       const freeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry, { product: solution, channel: entry.channel }), now));
       if (freeze) { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `frozen: ${freeze.scope} (${freeze.reason})` }); continue; }
       if (entry.blockedReason) { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `blocked: ${entry.blockedReason}` }); continue; }
-      if (entry.actual?.archiveDigest === archiveDigest && entry.healthStatus === 'healthy') { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: 'already_in_sync' }); continue; }
+      const installed = installedReleaseRecord(entry.actual, releaseMeta).actual;
+      if (installed?.archiveDigest === archiveDigest && entry.healthStatus === 'healthy') { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: 'already_in_sync' }); continue; }
       const compatError = evaluateCompatibility(entry, releaseMeta, null, { apolloVersion: this.apolloVersion });
       if (compatError) { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: compatError }); continue; }
       if (Array.isArray(entry.suppressionWindows) && entry.suppressionWindows.length > 0) {
@@ -3556,8 +3619,8 @@ export class PgFleetRegistry {
         customer: entry.customer,
         stage: entry.stage,
         channel: entry.channel,
-        currentVersion: entry.actual?.solutionVersion ?? null,
-        currentDigest: entry.actual?.archiveDigest ?? null,
+        currentVersion: installed?.solutionVersion ?? null,
+        currentDigest: installed?.archiveDigest ?? null,
       });
     }
     return { solution, archiveDigest, release: releaseMeta, canary: eligible.slice(0, canaryLimit), remaining: eligible.slice(canaryLimit), skipped };
@@ -3858,9 +3921,10 @@ export class PgFleetRegistry {
     );
   }
 
-  async _collectWaveSloEvaluation(client, wave, batchTargets, { prometheusMetrics = null, nowDate = new Date() } = {}) {
+  async _collectWaveSloEvaluation(client, wave, batchTargets, { prometheusMetrics = null, nowDate = new Date(), releaseMeta } = {}) {
     const sloPolicy = parseMaybeJson(wave.slo_policy_json, null);
     if (!sloPolicy) return null;
+    if (releaseMeta === undefined) releaseMeta = await this.getRelease(wave.archive_digest, client);
 
     const canaryIds = batchTargets
       .filter(t => t.state !== 'skipped' && t.state !== 'pending')
@@ -3883,7 +3947,7 @@ export class PgFleetRegistry {
       let found = 0;
       for (const r of rRes.rows) {
         const actual = parseMaybeJson(r.actual_json, null);
-        if (actual?.archiveDigest !== wave.archive_digest) continue;
+        if (installedReleaseDigest(actual, releaseMeta) !== wave.archive_digest) continue;
         if (sinceMs !== null && Number(r.reported_at_ms) < sinceMs) continue;
         const m = parseMaybeJson(r.health_metrics_json, null);
         if (m) {
@@ -3923,7 +3987,7 @@ export class PgFleetRegistry {
       if (wave.stage && row.stage !== wave.stage) continue;
       if (row.health_status !== 'healthy' || row.blocked_reason) continue;
       const actual = parseMaybeJson(row.actual_json, null);
-      const actualDigest = actual?.archiveDigest;
+      const actualDigest = installedReleaseDigest(actual, releaseMeta);
       if (!actualDigest || actualDigest === wave.archive_digest || recalls.has(actualDigest)) continue;
       const rRes = await client.query(
         `SELECT actual_json, health_metrics_json
@@ -3935,7 +3999,7 @@ export class PgFleetRegistry {
       let found = 0;
       for (const r of rRes.rows) {
         const ra = parseMaybeJson(r.actual_json, null);
-        if (ra?.archiveDigest !== actualDigest) continue;
+        if (installedReleaseDigest(ra, releaseMeta) !== actualDigest) continue;
         const m = parseMaybeJson(r.health_metrics_json, null);
         if (m) {
           baselineSamples.push(m);
@@ -4092,7 +4156,10 @@ export class PgFleetRegistry {
           continue;
         }
         const status = await this.statusOne(t.installation_id, client);
-        const failed = status.healthStatus === 'unhealthy' || Boolean(status.blockedReason) || status.drift === 'recalled';
+        // A recall of this wave's release is handled above. A replacement
+        // can still be rolling while the previous release is under recall.
+        const earlierFailure = supersededRolloutFailure(status.blockedReason, status.healthChecks, w.archive_digest);
+        const failed = !earlierFailure && (status.healthStatus === 'unhealthy' || Boolean(status.blockedReason));
         if (failed) {
           const reason = `batch_${activeBatch}_failure:${t.installation_id}:${status.blockedReason ?? status.healthStatus}`;
           await client.query(
@@ -4126,11 +4193,13 @@ export class PgFleetRegistry {
           }
           return;
         }
+        // The site's desired product may have changed since the wave began.
+        const installed = installedReleaseRecord(status.actual, releaseMeta);
         const reached =
-          status.actual?.archiveDigest === w.archive_digest &&
+          installed.actual?.archiveDigest === w.archive_digest &&
           status.healthStatus === 'healthy' &&
           Boolean(status.lastVerifiedAt) &&
-          (!w.expected_candidate_digest || status.active_candidate_digest === w.expected_candidate_digest);
+          (!w.expected_candidate_digest || installed.active_candidate_digest === w.expected_candidate_digest);
         if (!reached) {
           if (t.healthy_since_ms) {
             await client.query(
@@ -4146,7 +4215,7 @@ export class PgFleetRegistry {
         const prevSinceMs = t.healthy_since_ms !== null && t.healthy_since_ms !== undefined ? Number(t.healthy_since_ms) : null;
         const healthySinceMs = continuousSinceMs !== null
           ? (prevSinceMs !== null ? Math.max(prevSinceMs, continuousSinceMs) : continuousSinceMs)
-          : (prevSinceMs ?? nowMs);
+          : (ADDON_PRODUCT_KINDS.has(releaseMeta?.kind) ? nowMs : prevSinceMs ?? nowMs);
         if (prevSinceMs === null || prevSinceMs !== healthySinceMs) {
           await client.query(
             `UPDATE ${this._t('fleet_wave_targets')} SET state='soaking', healthy_since_ms=$1, updated_at=NOW() WHERE wave_id=$2 AND installation_id=$3`,
@@ -4164,7 +4233,7 @@ export class PgFleetRegistry {
 
       let sloEval = null;
       if (w.slo_policy_json && (anySoaking || readyToComplete.length > 0)) {
-        sloEval = await this._collectWaveSloEvaluation(client, w, batchTargets, { prometheusMetrics, nowDate });
+        sloEval = await this._collectWaveSloEvaluation(client, w, batchTargets, { prometheusMetrics, nowDate, releaseMeta });
         const sloEvalJson = JSON.stringify(sloEval);
         await client.query(
           `UPDATE ${this._t('fleet_waves')} SET slo_evaluation_json=$1::jsonb, updated_at=NOW() WHERE id=$2`,
@@ -4351,21 +4420,25 @@ export class PgFleetRegistry {
     requireDigest(archiveDigest);
     const target = requireChannel(toChannel);
     const effectiveActor = actor ?? (autoRule ? 'reconciler' : 'operator');
+    // Only a refusal for this release is local to an automatic promotion.
+    // Keep the operator route's errors and let lease and storage errors escape.
+    const refusal = message => autoRule ? new PromotionBlocked(message) : new Error(message);
     await this._withTx(async (client, events) => {
       const ex = (await client.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1 FOR UPDATE`, [archiveDigest])).rows[0];
       if (!ex) throw new Error(`Unknown release: ${archiveDigest}`);
       const recall = await this._getActiveRecall(archiveDigest, client);
-      if (recall) throw new Error(`Cannot promote recalled release ${archiveDigest} (${recall.reason})`);
+      if (recall) throw refusal(`Cannot promote recalled release ${archiveDigest} (${recall.reason})`);
       const sig = parseMaybeJson(ex.signature_json, null);
       if (this.requireSignature && !sig?.signature?.value) {
-        throw new Error(`Cannot promote unsigned release ${archiveDigest} when signature verification is required`);
+        throw refusal(`Cannot promote unsigned release ${archiveDigest} when signature verification is required`);
       }
       if (sig?.signature?.keyId) {
         const rev = await this._isPublisherKeyRevoked(sig.signature.keyId, client);
         if (rev) {
-          throw new Error(`Cannot promote release ${archiveDigest}: signed by revoked publisher key ${sig.signature.keyId} (${rev})`);
+          throw refusal(`Cannot promote release ${archiveDigest}: signed by revoked publisher key ${sig.signature.keyId} (${rev})`);
         }
       }
+      if (autoRule && ex.channel !== autoRule.fromChannel) throw new PromotionBlocked('Release channel changed during reconciliation');
       if (CHANNEL_ORDER[target] <= CHANNEL_ORDER[ex.channel]) {
         throw new Error(`Target channel ${target} is not higher than current channel ${ex.channel}`);
       }
@@ -4406,17 +4479,20 @@ export class PgFleetRegistry {
 
   async getContinuousHealthySinceMs(installationId, archiveDigest, client = this.pool) {
     const res = await client.query(
-      `SELECT continuous_healthy_digest, continuous_healthy_since_ms FROM ${this._t('fleet_installations')} WHERE installation_id=$1`,
+      `SELECT continuous_healthy_digest, continuous_healthy_since_ms, addon_healthy_digest, addon_healthy_since_ms,
+              addon_healthy_report_id,
+              (SELECT id FROM ${this._t('fleet_reports')} WHERE installation_id=$1
+               ORDER BY reported_at_ms DESC, received_at DESC LIMIT 1) AS latest_report_id
+       FROM ${this._t('fleet_installations')} WHERE installation_id=$1`,
       [installationId],
     );
     const inst = res.rows[0];
     if (!inst) return null;
-    if (
-      inst.continuous_healthy_digest === archiveDigest &&
-      inst.continuous_healthy_since_ms !== null &&
-      inst.continuous_healthy_since_ms !== undefined
-    ) {
+    if (inst.continuous_healthy_digest === archiveDigest && inst.continuous_healthy_since_ms != null) {
       return Number(inst.continuous_healthy_since_ms);
+    }
+    if (addonClockCurrent(inst, inst.latest_report_id) && inst.addon_healthy_digest === archiveDigest && inst.addon_healthy_since_ms != null) {
+      return Number(inst.addon_healthy_since_ms);
     }
     return null;
   }
@@ -4469,7 +4545,9 @@ export class PgFleetRegistry {
         ? { evolve_provenance: parseMaybeJson(inst.actual_evolve_provenance_json, null) }
         : null
     );
-    const activeReadback = resolveActiveEvolveReadback(actual, resolvedActualMeta);
+    const mainCatalog = actual?.archiveDigest && actual.archiveDigest === inst.desired_archive_digest
+      ? desiredReleaseMeta : resolvedActualMeta;
+    const activeReadback = installedReleaseRecord(actual, desiredReleaseMeta, mainCatalog);
     return {
       installationId: inst.installation_id,
       customer: inst.customer,
@@ -4484,9 +4562,10 @@ export class PgFleetRegistry {
         overlayConfigDigest: inst.desired_overlay_config_digest ?? null,
         evolve_provenance: desiredEvolveProvenance,
         candidate_digest: desiredEvolveProvenance?.candidate_digest ?? null,
-        recalled: Boolean(inst.desired_archive_digest && recalls.has(inst.desired_archive_digest)),
+        recalled: Boolean(recalls.get(inst.desired_archive_digest)?.recalled),
       },
       actual,
+      active_product: activeReadback.active_product ?? inst.desired_solution,
       active_candidate_digest: activeReadback.active_candidate_digest,
       active_proposal_id: activeReadback.active_proposal_id,
       active_eval_run_id: activeReadback.active_eval_run_id,
@@ -4520,7 +4599,7 @@ export class PgFleetRegistry {
       clearedFailedTargetDigest: inst.cleared_failed_target_digest ?? null,
       spokeKeyRotationInProgress: Boolean(inst.secondary_public_key_pem),
       encryptionPublicKeyPem: inst.encryption_public_key_pem ?? null,
-      drift: computeDrift(inst, latest, recalls),
+      drift: computeDrift(inst, latest, recalls, desiredReleaseMeta),
     };
   }
 
@@ -4529,6 +4608,8 @@ export class PgFleetRegistry {
     const sig = parseMaybeJson(relRow.signature_json, null);
     const evolveProv = parseMaybeJson(relRow.evolve_provenance_json, null) ?? sig?.evolve_provenance ?? null;
     return {
+      kind: relRow.kind,
+      solution: relRow.solution,
       ociImage: relRow.oci_image ?? sig?.ociImage ?? null,
       evolve_provenance: evolveProv,
     };
@@ -4563,21 +4644,17 @@ export class PgFleetRegistry {
     }
     let actualRelMeta = null;
     const actualObj = latest ? parseMaybeJson(latest.actual_json, null) : null;
-    const actualDigest = actualObj?.archiveDigest ?? null;
-    if (actualDigest) {
-      if (actualDigest === inst.desired_archive_digest) {
-        actualRelMeta = desiredRelMeta;
-      } else {
-        const arelRes = await client.query(
-          `SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`,
-          [actualDigest],
-        );
-        actualRelMeta = this._extractCompactReleaseMeta(arelRes.rows[0] ?? null);
-      }
+    const actualDigest = actualObj?.archiveDigest;
+    if (actualDigest && actualDigest !== inst.desired_archive_digest && !ADDON_PRODUCT_KINDS.has(desiredRelMeta?.kind)) {
+      const arelRes = await client.query(
+        `SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1`,
+        [actualDigest],
+      );
+      actualRelMeta = this._extractCompactReleaseMeta(arelRes.rows[0] ?? null);
     }
     const rawEntities = parseMaybeJson(inst.entities_json, []);
     const entities = await this._formatEntityRows(Array.isArray(rawEntities) ? rawEntities : [], client);
-    const recalls = await this._activeRecallsSet(client);
+    const recalls = await this.releaseAlerts(reportedReleases(actualObj), client, [inst.desired_archive_digest]);
     return this._formatInstallationStatusRow(inst, latest, recalls, desiredRelMeta, actualRelMeta, entities);
   }
 
@@ -4636,11 +4713,10 @@ export class PgFleetRegistry {
     if (filter.customer) { params.push(filter.customer); clauses.push(`i.customer=$${params.length}`); }
     if (filter.channel) { params.push(filter.channel); clauses.push(`i.channel=$${params.length}`); }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const [recalls, res] = await Promise.all([
-      this._activeRecallsSet(),
-      this.pool.query(
+    const res = await this.pool.query(
         `SELECT
            i.*,
+           rel.kind AS desired_kind, rel.solution AS desired_product,
            rel.oci_image AS desired_oci_image,
            rel.evolve_provenance_json AS desired_evolve_provenance_json,
            rel.signature_json AS desired_signature_json,
@@ -4674,13 +4750,18 @@ export class PgFleetRegistry {
          ${where}
          ORDER BY i.customer, i.stage, i.installation_id`,
         params,
-      ),
-    ]);
+    );
     const groups = res.rows.map(row => {
       const raw = parseMaybeJson(row.entities_json, []);
       return Array.isArray(raw) ? raw : [];
     });
-    const details = await this._statusEntityDetails(groups);
+    const [details, recalls] = await Promise.all([
+      this._statusEntityDetails(groups),
+      this.releaseAlerts(
+        res.rows.flatMap(row => reportedReleases(parseMaybeJson(row.latest_actual_json, null))),
+        this.pool, res.rows.map(row => row.desired_archive_digest),
+      ),
+    ]);
     return res.rows.map((row, index) => {
       const latest = row.latest_report_id
         ? {
@@ -4694,8 +4775,10 @@ export class PgFleetRegistry {
           signature_valid: row.latest_signature_valid,
         }
         : null;
-      const desiredMeta = (row.desired_oci_image || row.desired_evolve_provenance_json || row.desired_signature_json)
+      const desiredMeta = row.desired_product
         ? this._extractCompactReleaseMeta({
+          kind: row.desired_kind,
+          solution: row.desired_product,
           oci_image: row.desired_oci_image,
           evolve_provenance_json: row.desired_evolve_provenance_json,
           signature_json: row.desired_signature_json,

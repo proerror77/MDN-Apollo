@@ -33,7 +33,8 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 
 ### 3. Recall, rollback and the Spoke pull agent (`spoke.mjs`)
 - **Node.js pull agent**. `spoke.mjs` makes outbound connections from customer networks. It authenticates with Ed25519 and supports dual-key rotation. Background heartbeats continue during rollout. The Spoke bounds the archive cache, suppresses repeated `noop` messages unless verbose, strips `x-apollo-*` headers on redirects and drains on `SIGTERM` or `SIGINT`.
-- **Pre-`in_sync` Recall & Revoked-Key Propagation**: Hub checks active recalls and revoked publisher keys on `actual.archiveDigest` *before* returning `in_sync`, emitting explicit `rollback` directives (with a verified safe fallback release) or `recalled` quarantine + pause directives when no safe fallback exists. The Spoke executes `rollback` (`MDN_ROLLBACK=true`) and `recalled` quarantine directives.
+- **Recalls and revoked publisher keys** apply to every installed digest in the latest signed report. For the main release, the Hub sends a rollback to a verified fallback or quarantines and pauses the installation. For a component, entity or independent overlay, the Hub sends any permitted update first. When the site would otherwise be in sync, the Hub reports `component_recalled` and each poll returns `recalled` with the affected product and digest. A health problem takes priority. MDN-Agents waits for `in_sync` to confirm an Evolve candidate. A secondary recall holds back this confirmation while delivery can continue. The Spoke leaves the main receipt in place. The Hub does not pause the site or automatically roll back a secondary product. Set a permitted replacement target and confirm the next signed report shows its digest.
+- If a recalled component appears in a plan, the solver must replace it. It can update the main solution and that component together. Without an eligible replacement, the main update can be blocked. Check the product, version and digest in the reason. An overlay reported only in `overlayDigest` is outside the component plan. The main update can proceed and the Hub reports the overlay recall on the next poll.
 - **Rollback Verification, Cache Integrity & Irreversible Migration Guard**:
   - Re-verifies cached rollback archive SHA-256 before passing to the adapter (refuses corrupted cache entries).
   - Refuses automatic binary rollback for steps marked `reversible: false` once `apply` has executed, reporting `irreversible_migration_blocked` for manual/forward remediation.
@@ -97,6 +98,14 @@ expects the environment variable.
 ### Upgrade a fleet
 
 PostgreSQL fleets can upgrade in place. Back up the fleet schema first.
+Upgrade the Hub before the Spokes. When an add-on is the installation target,
+the Hub checks that product in the signed component report. Older Hubs compare
+the target with the main archive and can repeatedly send the same update.
+At startup the Hub adds three nullable columns for the add-on's healthy interval
+and the ID of the last report it processed. The main release keeps its own interval and
+metrics. An older Hub ignores the new columns. If it accepts a report during
+a rollback, the add-on starts a fresh interval on the next upgrade.
+
 Apollo 0.11.0 rejects old SQLite fleet settings, including mixed configurations.
 If you use `deploy.mjs`, **settle interrupted deployments before editing any
 controller configuration**. The journal records a hash of the exact file bytes.
@@ -160,6 +169,38 @@ node spoke.mjs --config=/etc/mdn-apollo/spoke.json --once
 node spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon
 ```
 
+The Node Spoke now validates `maintenanceWindow` at startup with the Hub's
+recurring schedule rules. Replace absolute start and end dates before upgrading.
+For example, this window allows maintenance every Sunday from 01:00 to 02:00 UTC.
+
+```json
+{
+  "maintenanceWindow": {
+    "daysOfWeek": [0], "startHour": 1, "durationMinutes": 60, "timezone": "UTC"
+  }
+}
+```
+
+### Stopping and restarting the Node Spoke
+
+Send SIGTERM or SIGINT to stop polling and let the current tick finish. The
+default grace period is 10 seconds. Keep `shutdownGraceMs` below the service
+manager's kill deadline, including the 20-second default for launchd. Leave
+time for the Spoke to stop the adapter's process group and wait for its exit.
+An adapter must keep its children in that group.
+
+Keep the receipt and archive cache together across restarts. The Spoke
+keeps the plan and the information needed for rollback in the receipt.
+It checks the remaining signed steps and skips completed steps. A closed
+window stops a fresh rollout. A plan already under way finishes after a
+restart, even if the window has closed. A recall of any step sends the
+plan through the same reverse rollback as a failure. If a stop interrupted
+an adapter call, the Spoke asks the adapter to `verify`
+the installed digest before it decides whether to resume. Inconclusive
+readback holds the rollout for inspection. After the last step the Spoke
+finishes verification. An interrupted automatic rollback keeps the failed
+target blocked until the Hub authorizes a retry.
+
 ### Move from the Rust Spoke
 
 1. Save the old binary or image for rollback. Wait for the active rollout or
@@ -192,6 +233,13 @@ rules](docs/contracts.md#spoke-key-settings).
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
+The Node Spoke keeps the main archive separate from installed components.
+A step for the main solution or `mdn-foundry` can update the receipt pins used
+by Foundry probes. Each field follows the latest adapter readback, including
+during rollback. An engine step preserves omitted pins. A new solution clears
+an omitted definition or implementation digest. Other components keep their
+own versions and digests without changing the Foundry pins.
+
 ```sh
 # Engine rollout (kind: engine) against a declarative multi-instance host config:
 node adapters/foundry/mdn-foundry-rollout.mjs apply local-mac "$ARCHIVE_SHA256" /path/to/mdn-foundry-engine.tgz online --config /etc/mdn-foundry/topology.json
@@ -202,14 +250,44 @@ node adapters/foundry/mdn-ontology-rollout.mjs apply local-mac "$ARCHIVE_SHA256"
 
 ### Air-gapped transfer
 
+Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
+During automatic offline reconciliation, the Node Spoke gives the cached Hub
+target priority, even when it is already installed. A local bundle is a fallback
+only when there is no cached target. A recall keeps the installation quarantined.
+If the target offers both an archive and an immutable OCI image, the Spoke
+checks the local archive first. It uses the image only when the archive is
+absent. A corrupt archive stops the rollout.
+
+The last Hub decision for a release controls offline installation. If a
+maintenance window closes before the first adapter starts, the Spoke waits
+for fresh permission from the Hub, even after the local window reopens.
+A `noop` can retain the signed delivery details needed to repair the installed
+version. A block or recall for that version also stops automatic repair.
+
+Once the first adapter starts, a closed window, a freeze or another
+`blocked` reply lets the full plan finish. A dependency can be incompatible
+with the old application until its next step runs. A `recalled` reply for
+any step stops further installs and requests rollback in reverse order.
+Check the reported remaining steps if rollback is disabled or incomplete.
+A revoked publisher key can produce `blocked` during a rollout. The plan
+then finishes and the next poll checks the installed release for recovery.
+
+At a site with a Spoke, stop it before applying the bundle. Pass the path of
+its existing receipt in `--receipt-file` so the installer can check the previous
+digest. The installer writes a separate signed report and leaves the Spoke's
+receipt and cache unchanged. Restart the Spoke only when the Hub is reachable
+and its target is the bundled release. The Spoke applies that release once more
+and updates its receipt.
+
 ```sh
 # Export on the Hub side with APOLLO_DATABASE_URL set.
 node airgap.mjs export \
   --installation-id=cust-airgap --archive=/registry/eigos.tar.gz --digest="$SHA256" \
   --output=/mnt/transfer/bundle --sign-key=/etc/apollo/publisher.priv.pem
 
-# Apply at the disconnected site with no Hub or PostgreSQL connection.
+# Apply at the disconnected site with the Spoke stopped.
 node airgap.mjs apply --bundle=/mnt/transfer/bundle --installation-id=cust-airgap \
+  --receipt-file=/var/lib/mdn-apollo/receipt.json \
   --adapter=/usr/local/sbin/mdn-rollout --publisher-public-key=/etc/apollo/publisher.pub.pem \
   --spoke-sign-key=/etc/apollo/spoke.priv.pem --probes-file=/etc/mdn-apollo/probes.json \
   --receipt-out=/mnt/transfer/receipt.json

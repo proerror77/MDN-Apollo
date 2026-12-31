@@ -1313,6 +1313,7 @@ test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_cand
     const norm = sql.replace(/\s+/g, ' ').trim();
     if (/^(BEGIN|COMMIT|ROLLBACK|SELECT pg_advisory_xact_lock)/i.test(norm)) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_publisher_keys"')) return { rows: [], rowCount: 0 };
+    if (norm.includes('FROM unnest($1::text[]) AS seen(archive_digest)')) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_recalls"')) return { rows: [], rowCount: 0 };
     if (norm.includes('FROM "apollo"."fleet_freezes"')) return { rows: [], rowCount: 0 };
     if (norm.includes('SELECT event_hash FROM "apollo"."fleet_events"')) {
@@ -1591,4 +1592,48 @@ test('archive inspection rejects malformed, inconsistent and oversized release m
     const digest = createTarGz(src, archive);
     await assert.rejects(inspectReleaseArchiveProvenance(archive, digest), expected);
   }
+});
+
+test('Hub and Foundry convergence use the same product for every status field', async () => {
+  const app = {
+    solution: 'App', solutionVersion: '1.0.0', archiveDigest: sha('app'), ontologyRelease: 'app-1',
+    active_candidate_digest: sha('app-candidate'), active_proposal_id: 'app-p', active_eval_run_id: 'app-e',
+  };
+  const pack = {
+    version: '2.0.0', archiveDigest: sha('pack'), ontologyRelease: 'pack-2',
+    active_candidate_digest: sha('pack-candidate'), active_proposal_id: 'pack-p', active_eval_run_id: 'pack-e',
+  };
+  const legacy = {
+    digest: pack.archiveDigest, solutionVersion: pack.version, ontologyRelease: pack.ontologyRelease,
+    evolve_provenance: { candidate_digest: pack.active_candidate_digest, proposal_id: ' pack-p ', eval_run_id: ' pack-e ' },
+  };
+  const status = {
+    drift: 'in_sync', healthStatus: 'healthy', lastVerifiedAt: '2026-01-01T00:00:00Z',
+    active_product: 'Pack', active_candidate_digest: pack.active_candidate_digest,
+    active_proposal_id: pack.active_proposal_id, active_eval_run_id: pack.active_eval_run_id,
+    actual: { ...app, components: { Pack: pack } },
+  };
+  const appStatus = {
+    ...status, active_product: 'App', active_candidate_digest: app.active_candidate_digest,
+    active_proposal_id: app.active_proposal_id, active_eval_run_id: app.active_eval_run_id,
+  };
+  const { active_product, ...olderStatus } = appStatus;
+  const check = async (installationStatus, candidate, version, archive, matched) => {
+    const input = {
+      installationStatus, expectedCandidateDigest: candidate.active_candidate_digest,
+      expectedProposalId: candidate.active_proposal_id, expectedEvalRunId: candidate.active_eval_run_id,
+      expectedReleaseVersion: version, expectedArchiveDigest: archive,
+    };
+    const hub = verifyCandidateDeliveryConvergence(input);
+    assert.equal(hub.matched, matched);
+    assert.deepEqual(await verifyFoundryCandidateConvergence(input), hub);
+  };
+  await check(status, pack, pack.version, pack.archiveDigest, true);
+  await check(status, pack, app.solutionVersion, app.archiveDigest, false);
+  await check(appStatus, app, app.solutionVersion, app.archiveDigest, true);
+  await check(olderStatus, app, app.solutionVersion, app.archiveDigest, true);
+  await check({ ...status, actual: app }, pack, app.solutionVersion, app.archiveDigest, false);
+  // The selected component supplies the identity even if the top-level fields disagree.
+  const oldPack = { ...appStatus, active_product: 'Pack', actual: { ...app, components: { Pack: legacy } } };
+  await check(oldPack, pack, pack.ontologyRelease, pack.archiveDigest, true);
 });
