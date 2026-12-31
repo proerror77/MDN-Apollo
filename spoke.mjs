@@ -186,12 +186,16 @@ function extractHotPackageDigest(obj, kind = null) {
 function retainedHotIdentity(state, overlay) {
   if (!overlay) return state;
   if (overlay.active_candidate_digest || overlay.active_proposal_id || overlay.active_eval_run_id || overlay.evolve_provenance) return {};
+  const candidate = state.active_candidate_digest;
   const prior = state.components?.[overlay.product];
-  const priorDigest = prior?.archiveDigest ?? prior?.digest ?? state.overlayDigest;
-  if (!priorDigest || priorDigest === overlay.digest) return state;
-  if (!prior) return {};
-  const owner = prior.active_candidate_digest ?? prior.evolve_provenance?.candidate_digest;
-  return owner && owner === state.active_candidate_digest ? {} : state;
+  const priorDigest = prior?.archiveDigest ?? prior?.digest;
+  if (!candidate || !priorDigest || priorDigest === overlay.digest) return state;
+  const namesCandidate = component => component?.active_candidate_digest === candidate ||
+    component?.evolve_provenance?.candidate_digest === candidate;
+  if (!namesCandidate(prior)) return state;
+  const shared = Object.entries(state.components).some(([product, component]) =>
+    product !== overlay.product && namesCandidate(component));
+  return shared ? state : {};
 }
 
 function resolvePreservedHotPackageDigest(installation, priorOverlayDigest) {
