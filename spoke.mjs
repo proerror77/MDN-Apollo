@@ -3455,10 +3455,13 @@ function buildSpokeReport(config, options) {
 function rememberHubReply(config, report, body) {
   const directive = body?.directive ?? { action: 'noop' };
   const { decisions, receiptFile } = config;
-  decisions.latest = directive;
   persistDesiredStateCache(config, {
     installationId: config.installationId, directive, hbBody: body, cachedAt: report.reportedAt,
   });
+  // A standalone prepared recovery refreshes the cache outside a rollout.
+  // Its verified receipt stays under the prepared hold until unlock.
+  if (!decisions) return;
+  decisions.latest = directive;
   const recalled = directive.action === 'recalled';
   const digest = recalled ? directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest
     : directive.archiveDigest;
