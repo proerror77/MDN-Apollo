@@ -434,10 +434,11 @@ for (const point of ['before App', 'returned App']) {
   }
 }
 
-for (const stage of ['first marker', 'second marker', 'completed step', 'rollback']) {
+for (const stage of ['first marker', 'second marker', 'retry marker', 'completed step', 'rollback']) {
   test(`a receipt write error at ${stage} cannot suppress the outcome or start an unmarked step`, async t => {
-    const { s, old, engine, app, directive, live } = await interruptedPlan(t);
+    const { s, old, engine, app, directive, live, cut } = await interruptedPlan(t);
     const oldEngine = read(live).Engine.archiveDigest;
+    if (stage === 'retry marker') await cut('before App');
     s.live(directive);
     if (stage === 'rollback') {
       const adapter = readFileSync(s.config.adapter, 'utf8');
@@ -452,7 +453,7 @@ let readOnly = false;
 fs.renameSync = (from, to) => {
   if (to !== ${JSON.stringify(s.config.receiptFile)}) return renameSync(from, to);
   const progress = JSON.parse(fs.readFileSync(from)).rolloutProgress;
-  if (progress?.phase === 'applying' && stage === (progress.completed ? 'second marker' : 'first marker') ||
+  if (progress?.phase === 'applying' && (stage === 'retry marker' || stage === (progress.completed ? 'second marker' : 'first marker')) ||
       stage === 'completed step' && progress?.phase === 'verifying' ||
       stage === 'rollback' && progress?.phase === 'rollingBack') readOnly = true;
   if (readOnly) {
@@ -481,7 +482,7 @@ fs.renameSync = (from, to) => {
         assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
       } else {
         assert.match(report.blockedReason, /^auto_rolled_back:/);
-        assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, ...(stage === 'rollback' ? [old.archiveDigest] : []), oldEngine]);
+        assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, ...(stage === 'second marker' ? [] : [old.archiveDigest]), oldEngine]);
       }
     }
     assert.ok(existsSync(failed));
@@ -514,6 +515,19 @@ for (const cached of [false, true]) {
     assert.equal(s.receipt().rolloutProgress, undefined);
   });
 }
+
+test('a Hub rollback recalling the installed release replaces a plan that never targeted it', async t => {
+  const { s, engine, old, cut, live } = await interruptedPlan(t);
+  const fallback = s.release('App', 'online', '0.9.0');
+  await cut('before App');
+  s.live({ ...apply(fallback), action: 'rollback', reversible: true, recalledDigest: old.archiveDigest });
+  const result = await onceInNewProcess(s.config);
+  assert.equal(result.action, 'rolled_back');
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, fallback.archiveDigest]);
+  assert.equal(s.calls().at(-1).rollback, 'true');
+  assert.equal(read(live).App.archiveDigest, fallback.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
 
 test('a failed download of the replacement cannot revive the retired plan during an outage', async t => {
   const { s, engine, cut } = await interruptedPlan(t);
