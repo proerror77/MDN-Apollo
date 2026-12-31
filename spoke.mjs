@@ -861,6 +861,7 @@ function extractDirectiveEntitySpecs(directive, state) {
       entityId: eid,
       product: nonEmptyString(raw.product) ?? nonEmptyString(raw.solution) ?? prev.product ?? null,
       kind: nonEmptyString(raw.kind) ?? prev.kind ?? null,
+      channel: nonEmptyString(raw.channel) ?? prev.channel ?? null,
       archiveDigest: validSha256(raw.archiveDigest ?? raw.desiredDigest) ?? prev.archiveDigest ?? null,
       configOverrides: configOverrides !== undefined ? configOverrides : undefined,
       configDigest,
@@ -1049,7 +1050,8 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
     const cachedDirective = isRolloutDirective(directive) || directive?.action === 'recalled'
       ? cloneJson(directive)
       : (directive?.action === 'noop' && directive?.archiveDigest
-        ? (existing.directive?.archiveDigest === directive.archiveDigest ? existing.directive : cloneJson(directive))
+        ? (existing.directive?.archiveDigest === directive.archiveDigest && existing.directive.action !== 'recalled'
+          ? existing.directive : cloneJson(directive))
         : (existing.directive ?? cloneJson(directive)));
 
     // Preserve and merge per-entity desired state ONLY on authorized directives (NEVER on blocked/recalled
@@ -1078,6 +1080,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
         entityId: spec.entityId,
         ...(spec.product ?? prev.product ? { product: spec.product ?? prev.product } : {}),
         ...(spec.kind ?? prev.kind ? { kind: spec.kind ?? prev.kind } : {}),
+        ...(spec.channel ?? prev.channel ? { channel: spec.channel ?? prev.channel } : {}),
         ...(spec.archiveDigest ?? validSha256(prev.archiveDigest) ? { archiveDigest: spec.archiveDigest ?? validSha256(prev.archiveDigest) } : {}),
         ...(nextConfigOverrides !== undefined ? { configOverrides: nextConfigOverrides } : {}),
         ...(nextConfigDigest ? { configDigest: nextConfigDigest } : {}),
@@ -3382,8 +3385,74 @@ function buildAdapterEnv({
   return childEnv;
 }
 
+function recallBlock(directive, digest) {
+  if (directive.action !== 'recalled') return null;
+  if (!directive.quarantine && !(digest && (digest === directive.recalledDigest || digest === directive.archiveDigest))) return null;
+  return truncateChars(`recalled_quarantined: ${directive.reason ?? 'release_recalled'}`, 480);
+}
+
+function rememberHubReply(config, report, body) {
+  const directive = body?.directive;
+  if (!directive) return;
+  persistDesiredStateCache(config, {
+    installationId: config.installationId, directive, hbBody: body, cachedAt: report.reportedAt,
+  });
+  const { receiptFile } = config;
+  const digest = report.actual.archiveDigest;
+  const quarantine = recallBlock(directive, digest);
+  const lifted = directive.action === 'noop' && digest && directive.archiveDigest === digest;
+  if ((!quarantine && !lifted) || !receiptFile || !existsSync(receiptFile)) return;
+  const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  // Prepared recovery and unlock own their receipt until the Hub releases the hold.
+  if (receipt.blockedReason?.startsWith('foundry_recovery_hold:') || receipt.preparedUnlockPending) return;
+  if (quarantine) {
+    receipt.health = {
+      ...receipt.health,
+      status: 'unhealthy',
+      lastVerifiedAt: report.health.lastVerifiedAt ?? null,
+      checks: {
+        ...receipt.health?.checks,
+        recalled: {
+          quarantined: true,
+          recalledDigest: directive.recalledDigest ?? directive.archiveDigest ?? digest,
+          reason: directive.reason ?? 'release_recalled',
+        },
+      },
+    };
+    receipt.blockedReason = quarantine;
+  } else {
+    if (!receipt.blockedReason?.startsWith('recalled_quarantined:') || (receipt.digest ?? receipt.archiveDigest) !== digest) return;
+    receipt.blockedReason = null;
+    receipt.health = { ...receipt.health, status: 'unknown' };
+    delete receipt.health.checks?.recalled;
+  }
+  writeJsonAtomic0600(receiptFile, receipt);
+}
+
+async function sendSpokeReport(config, report, { label = 'Hub', signal } = {}) {
+  const response = await spokeFetch(`${config.hubUrl.replace(/\/$/, '')}/spoke/v1/heartbeat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(report),
+    signal,
+  });
+  try {
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      throw new Error(`${label} heartbeat failed (${response.status}): ${detail?.error ?? 'unknown'}`);
+    }
+    const body = await response.json();
+    rememberHubReply(config, report, body);
+    return body;
+  } catch (error) {
+    // Preserve the HTTP status even when the body is malformed.
+    error.statusCode = response.status;
+    throw error;
+  }
+}
+
 function startRolloutKeepalive({
-  baseUrl,
+  config,
   keepaliveMs,
   advanceClock,
   now,
@@ -3405,12 +3474,7 @@ function startRolloutKeepalive({
         reportedAt: kaDate.toISOString(),
       });
       const signal = AbortSignal.any([stopController.signal, AbortSignal.timeout(reqTimeoutMs)]);
-      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(kaReport),
-        signal,
-      }).catch(() => {});
+      await sendSpokeReport(config, kaReport, { signal }).catch(() => {});
     });
   }, interval);
   if (typeof timer.unref === 'function') timer.unref();
@@ -3725,7 +3789,7 @@ async function selectOfflineRollout(config, {
   for (const item of driftedConfigs) {
     const policy = evaluateLocalRolloutPolicy({
       maintenanceWindow, suppressionWindows, installationId, customer, now: nowDate,
-      product: item.entity.product ?? item.entityId, migrationMode: item.migrationMode,
+      product: item.entity.product ?? item.entityId, channel: item.entity.channel, migrationMode: item.migrationMode,
     });
     if (!policy.allowed) deferredConfigs.set(item.entityId, policy.reason);
   }
@@ -3745,15 +3809,21 @@ async function selectOfflineRollout(config, {
       const effDigest = computeEffectiveConfigDigest(item.configOverrides, entSecretDigests)
         ?? validSha256(item.entity.effectiveConfigDigest)
         ?? null;
+      const product = item.entity.product ?? item.entityId;
+      const installedDigest = validSha256(prevEnt.archiveDigest)
+        ?? validSha256(state.components?.[product]?.archiveDigest)
+        ?? (product === state.solution ? state.archiveDigest : null);
+      const awaitingStep = needsArchiveAction && steps.some(step => step.entityId === item.entityId || step.product === product);
       nextEntities[item.entityId] = {
         ...prevEnt,
         ...(item.entity.product ? { product: item.entity.product } : {}),
         ...(item.entity.kind ? { kind: item.entity.kind } : {}),
-        ...(validSha256(item.entity.archiveDigest) ? { archiveDigest: item.entity.archiveDigest } : {}),
+        ...(installedDigest ? { archiveDigest: installedDigest } : {}),
         configDigest: mat.configDigest,
         ...(entSecretDigests ? { secretDigests: entSecretDigests } : {}),
         ...(effDigest ? { effectiveConfigDigest: effDigest } : {}),
-        status: secretDrift.some(s => s.entityId === item.entityId) ? 'secret_drift' : 'converged',
+        status: secretDrift.some(s => s.entityId === item.entityId) ? 'secret_drift'
+          : (awaitingStep || (item.entity.archiveDigest && item.entity.archiveDigest !== installedDigest) ? 'pending' : 'converged'),
       };
       healed.push({ entityId: item.entityId, configDigest: mat.configDigest, reason: item.reason });
     }
@@ -4007,26 +4077,13 @@ export async function reconcileOnce(config) {
     config.desiredStateCacheFile ||
     config.localAirgapDir,
   );
-  let hbRes;
   let hbBody;
   let offline;
   try {
-    hbRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(initialReport),
-    });
-    if (!hbRes.ok) {
-      const detail = await hbRes.json().catch(() => null);
-      const error = new Error(`Hub heartbeat failed (${hbRes.status}): ${detail?.error ?? 'unknown'}`);
-      error.statusCode = hbRes.status;
-      throw error;
-    }
-    hbBody = await hbRes.json();
+    hbBody = await sendSpokeReport(config, initialReport);
   } catch (hubErr) {
-    // Only a missing response or a 5xx permits local work. A malformed body
-    // cannot turn a refusal (or a malformed successful response) into an outage.
-    if (!offlineAutonomyEnabled || recoveryHold || (hbRes && (hbRes.status < 500 || hbRes.status >= 600))) throw hubErr;
+    const status = hubErr.statusCode;
+    if (!offlineAutonomyEnabled || recoveryHold || (status && (status < 500 || status >= 600))) throw hubErr;
     offline = await selectOfflineRollout(config, {
       state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
     });
@@ -4038,11 +4095,6 @@ export async function reconcileOnce(config) {
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
-  }
-
-  // Persist last verified Hub directive & local window policy for autonomous offline reconciliation.
-  if (!offline && offlineAutonomyEnabled) {
-    persistDesiredStateCache(config, { installationId, directive, hbBody, cachedAt: heartbeatAt });
   }
 
   // Hub resume() circuit-breaker unlock protocol: clear local failedTargetDigest whenever Hub advances
@@ -4086,37 +4138,9 @@ export async function reconcileOnce(config) {
 
   // Handle Hub-issued `recalled` quarantine directives explicitly (never silently treat as noop).
   if (directive.action === 'recalled') {
-    const runningRecalled = Boolean(
-      directive.quarantine ||
-      (state.archiveDigest && (state.archiveDigest === directive.recalledDigest || state.archiveDigest === directive.archiveDigest)),
-    );
-    if (runningRecalled) {
-      const quarantineBlocked = truncateChars(`recalled_quarantined: ${directive.reason ?? 'release_recalled'}`, 480);
+    const quarantineBlocked = recallBlock(directive, state.archiveDigest);
+    if (quarantineBlocked) {
       let quarantineReport = initialReport;
-      if (config.receiptFile && existsSync(config.receiptFile)) {
-        try {
-          const prevRec = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-          writeJsonAtomic0600(config.receiptFile, {
-            ...prevRec,
-            health: {
-              ...(isPlainObject(prevRec.health) ? prevRec.health : {}),
-              status: 'unhealthy',
-              lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-              checks: {
-                ...(isPlainObject(prevRec.health?.checks) ? prevRec.health.checks : effectiveChecks),
-                recalled: {
-                  quarantined: true,
-                  recalledDigest: directive.recalledDigest ?? directive.archiveDigest ?? state.archiveDigest,
-                  reason: directive.reason ?? 'release_recalled',
-                },
-              },
-            },
-            blockedReason: quarantineBlocked,
-          });
-        } catch {
-          // Ignore receipt write failures during quarantine reporting
-        }
-      }
       if (effectiveBlockedReason !== quarantineBlocked || effectiveHealthStatus !== 'unhealthy') {
         const qTime = advanceClock(now().getTime());
         quarantineReport = buildFleetReport({
@@ -4156,11 +4180,7 @@ export async function reconcileOnce(config) {
           privateKeyPem,
           keyId,
         });
-        await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(quarantineReport),
-        }).catch(() => {});
+        await sendSpokeReport(config, quarantineReport).catch(() => {});
       }
       return {
         action: 'recalled',
@@ -4310,15 +4330,7 @@ export async function reconcileOnce(config) {
         privateKeyPem,
         keyId,
       });
-      const postRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(postReport),
-      });
-      const postBody = await postRes.json();
-      if (!postRes.ok) {
-        throw new Error(`Post-config heartbeat failed (${postRes.status}): ${postBody.error ?? 'unknown'}`);
-      }
+      const postBody = await sendSpokeReport(config, postReport, { label: 'Post-config' });
       return {
         action: 'applied_config',
         entityId: primaryEntityId,
@@ -4390,11 +4402,7 @@ export async function reconcileOnce(config) {
           privateKeyPem,
           keyId,
         });
-        await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(failReport),
-        }).catch(() => {});
+        await sendSpokeReport(config, failReport).catch(() => {});
       } catch {
         // Ignore report construction failure so original config error surfaces.
       }
@@ -4491,11 +4499,7 @@ export async function reconcileOnce(config) {
       privateKeyPem,
       keyId,
     });
-    await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(irrevReport),
-    }).catch(() => {});
+    await sendSpokeReport(config, irrevReport).catch(() => {});
     return {
       action: 'blocked',
       reason: 'irreversible_migration_blocked',
@@ -4506,7 +4510,9 @@ export async function reconcileOnce(config) {
   }
 
   // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
-  if (!isRollbackDirective && state.failedTargetDigest && directive.archiveDigest && state.failedTargetDigest === directive.archiveDigest) {
+  // Only a fresh live rollback order can retry a failed fallback.
+  const respectFailedTarget = !isRollbackDirective || Boolean(offline);
+  if (respectFailedTarget && state.failedTargetDigest && state.failedTargetDigest === directive.archiveDigest) {
     if (offline) return offlineResult('offline_blocked', 'circuit_breaker_failed_target_digest');
     const cbBlocked = truncateChars(
       `circuit_breaker: refusing to retry failed target digest ${directive.archiveDigest}`,
@@ -4548,11 +4554,7 @@ export async function reconcileOnce(config) {
         privateKeyPem,
         keyId,
       });
-      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(cbReport),
-      }).catch(() => {});
+      await sendSpokeReport(config, cbReport).catch(() => {});
     }
     return {
       action: 'blocked',
@@ -4577,7 +4579,7 @@ export async function reconcileOnce(config) {
     : defaultKeepaliveMs;
 
   const stopKeepalive = offline ? async () => {} : startRolloutKeepalive({
-    baseUrl,
+    config,
     keepaliveMs,
     advanceClock,
     now,
@@ -4722,11 +4724,7 @@ export async function reconcileOnce(config) {
           privateKeyPem,
           keyId,
         });
-        await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(pullFailReport),
-        }).catch(() => {});
+        await sendSpokeReport(config, pullFailReport).catch(() => {});
       } catch {
         // Ignore report construction failure so original pull error surfaces
       }
@@ -4775,7 +4773,6 @@ export async function reconcileOnce(config) {
     const configChecks = healedEntities.length || deferredEntities.length ? { offlineConfigReconcile: configChanges } : {};
     const secretDrift = offline?.secretDrift ?? [];
     const materializedEntitiesMap = markEntitiesSecretDrift(healed?.nextEntities ?? state.entities, secretDrift) ?? {};
-    const materializedEntityIds = [...healedEntities];
     let materializedConfigDigest = healed?.nextEntities[directive.solution]?.configDigest ?? state.configDigest ?? null;
     let materializedSecretDigests = state.secretDigests ? cloneJson(state.secretDigests) : null;
     const resolvePath = nonEmptyString(directive.secretsResolvePath) ?? '/spoke/v1/secrets/resolve';
@@ -4784,6 +4781,23 @@ export async function reconcileOnce(config) {
       ?? nonEmptyString(directive.solution)
       ?? state.solution
       ?? null;
+
+    // Advance an entity only on adapter readback. This also keeps partial plans,
+    // bridge versions and rollback checkpoints consistent with their components.
+    function recordEntityStep(step, rollback = false) {
+      for (const [eid, entity] of Object.entries(materializedEntitiesMap)) {
+        if (!isPlainObject(entity)) continue;
+        const matches = s => s.entityId === eid || s.product === eid || s.product === entity.product ||
+          (directive.action === 'apply' && eid === primaryDirectiveEntityId);
+        if (!matches(step)) continue;
+        entity.archiveDigest = rollback ? step.priorArchiveDigest : step.archiveDigest;
+        const version = rollback ? step.priorVersion : step.toVersion;
+        if (version) entity.version = version;
+        else delete entity.version;
+        if (entity.status === 'secret_drift' || deferredEntities.includes(eid)) continue;
+        entity.status = !rollback && stagedSteps.findLast(matches) === step ? 'converged' : 'pending';
+      }
+    }
 
     const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, lastReceipt, blockedReason) => {
       if (!config.receiptFile) return;
@@ -4913,13 +4927,12 @@ export async function reconcileOnce(config) {
           ...(resEnt.configDigest ? { configDigest: resEnt.configDigest } : {}),
           ...(resEnt.secretDigests ? { secretDigests: resEnt.secretDigests } : {}),
           ...(resEnt.effectiveConfigDigest ? { effectiveConfigDigest: resEnt.effectiveConfigDigest } : {}),
-          status: 'converged',
+          status: 'pending',
         };
         if (!validSha256(prevEnt.archiveDigest)) {
           delete preAdapterEnt.archiveDigest;
         }
         materializedEntitiesMap[resEnt.entityId] = preAdapterEnt;
-        materializedEntityIds.push(resEnt.entityId);
         if (resEnt.entityId === primaryDirectiveEntityId || materializedConfigDigest === null) {
           if (resEnt.configDigest) materializedConfigDigest = resEnt.configDigest;
           if (resEnt.secretDigests) materializedSecretDigests = resEnt.secretDigests;
@@ -4985,6 +4998,7 @@ export async function reconcileOnce(config) {
           ?? (mutatesMain ? (state.active_eval_run_id ?? null) : null);
 
         const stepRecord = {
+          entityId: step.entityId,
           order: step.order,
           product: step.product,
           kind: stepKind,
@@ -5122,6 +5136,7 @@ export async function reconcileOnce(config) {
             receipt,
           };
         }
+        if (!foundryRecovery) recordEntityStep(step);
         appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
         finalReceipt = receipt;
 
@@ -5196,22 +5211,6 @@ export async function reconcileOnce(config) {
         : (liveMain
           ? (liveMain.evolve_provenance ?? null)
           : (finalReceipt?.installation?.evolve_provenance ?? fallbackProvenance ?? null));
-
-      // Update materialized entities' archiveDigest ONLY after their corresponding binary step succeeded.
-      for (const eid of materializedEntityIds) {
-        const entObj = materializedEntitiesMap[eid];
-        if (!isPlainObject(entObj)) continue;
-        const matchedStep = stagedSteps.find(s =>
-          nonEmptyString(s.entityId) === eid ||
-          s.product === eid ||
-          (entObj.product && s.product === entObj.product) ||
-          (directive.action === 'apply' && eid === primaryDirectiveEntityId),
-        );
-        const appliedStepDigest = validSha256(matchedStep?.archiveDigest);
-        if (appliedStepDigest) {
-          entObj.archiveDigest = appliedStepDigest;
-        }
-      }
 
       const finalEntitiesMap = Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null;
       const finalInst = finalReceipt?.installation ?? {};
@@ -5432,9 +5431,8 @@ export async function reconcileOnce(config) {
             continue;
           }
 
-          const priorArchive = archiveCacheDir && priorDigest
-            ? findCachedArchiveFile(archiveCacheDir, priorDigest)
-            : null;
+          const priorArchive = findCachedArchiveFile(archiveCacheDir, priorDigest)
+            ?? findCachedArchiveFile(offline?.localAirgapDir, priorDigest);
           const priorArchiveExists = Boolean(priorArchive && existsSync(priorArchive));
           let hasPriorArchive = false;
           let corruptedArchive = false;
@@ -5551,6 +5549,7 @@ export async function reconcileOnce(config) {
               ? validateEvolveProvenance(rbReceipt.installation.evolve_provenance)
               : (step.priorEvolveProvenance ?? null);
             step.reverted = true;
+            recordEntityStep(step, true);
             revertedStepsCount += 1;
             addUnique(revertedProducts, step.product);
             lastRollbackReceipt = rbReceipt;
@@ -5960,7 +5959,7 @@ export async function reconcileOnce(config) {
         ...(foundryRecovery && { foundryDiagnostics: rolloutDiagnostics(foundryRecovery) }),
         ...(interruptedPreparedSignature && failBlockedReason === preparedRecoveryHold && { interruptedPreparedSignature }),
       };
-      const nextFailedTargetDigest = !isRollbackDirective && validSha256(directive.archiveDigest)
+      const nextFailedTargetDigest = respectFailedTarget && validSha256(directive.archiveDigest)
         ? directive.archiveDigest
         : undefined;
 
@@ -6021,11 +6020,7 @@ export async function reconcileOnce(config) {
         privateKeyPem,
         keyId,
       });
-      await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(postReport),
-      }).catch(() => {});
+      await sendSpokeReport(config, postReport).catch(() => {});
       if (foundryRecovery) {
         return { action: 'blocked', reason: failBlockedReason, rollback: rollbackSummary, postReport };
       }
@@ -6046,15 +6041,7 @@ export async function reconcileOnce(config) {
       throw rolloutError;
     }
 
-    const postRes = await spokeFetch(`${baseUrl}/spoke/v1/heartbeat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(postReport),
-    });
-    const postBody = await postRes.json();
-    if (!postRes.ok) {
-      throw new Error(`Post-rollout heartbeat failed (${postRes.status}): ${postBody.error ?? 'unknown'}`);
-    }
+    const postBody = await sendSpokeReport(config, postReport, { label: 'Post-rollout' });
     const pinnedDigests = collectPinnedArchiveDigests(directive.archiveDigest, state, appliedState);
     const prunedCacheFiles = archiveCacheDir
       ? pruneArchiveCache(archiveCacheDir, pinnedDigests, maxCachedArchives)
@@ -6476,6 +6463,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
         signal: AbortSignal.timeout(15_000),
       }).catch(() => null);
+      if (heartbeat?.ok) rememberHubReply(config, report, await heartbeat.json().catch(() => null));
       return finish({ action: 'recovered_prepared', reason: blockedReason, heartbeatAccepted: heartbeat?.ok === true }, marker);
     } catch (error) {
       if (checkpointWritten) throw error;
@@ -6710,9 +6698,10 @@ async function pollPreparedUnlock(config, state, pending) {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
         signal: AbortSignal.timeout(15_000),
       });
-      const { directive } = await response.json();
+      const body = await response.json();
       if (!response.ok) throw new Error(`Hub prepared unlock heartbeat failed (HTTP ${response.status})`);
-      return { report, directive };
+      rememberHubReply(config, report, body);
+      return { report, directive: body.directive };
     };
     let result = await heartbeat(!receipt.preparedUnlockReady || !probeHealthyVerified);
     const permitted = reason => {
@@ -6915,6 +6904,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.on('SIGINT', () => { void shutdown(); });
     await runner.initialPromise;
   } else {
-    console.log(JSON.stringify(await reconcileOnce(runtimeCfg), null, 2));
+    const result = await reconcileOnce(runtimeCfg);
+    console.log(JSON.stringify(result, null, 2));
+    if (result.action === 'offline_failed') process.exitCode = 1;
   }
 }

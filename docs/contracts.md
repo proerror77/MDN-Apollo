@@ -192,7 +192,12 @@ The Spoke looks for `<digest>.tar.gz` or `<digest>.mdn-sealed` in
 Even a cached `noop` or `blocked` answer with a digest takes priority.
 Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
 
-A successful offline apply exits with status 0 even if a health probe fails.
+The Node Spoke exits with status 1 when `--once` returns `offline_failed`.
+A failed cached rollback stays blocked across restarts until the Hub gives
+fresh authorization. Every accepted heartbeat can update the cached directive,
+including a recall in the response to a completed rollout.
+
+A successful `airgap.mjs apply` exits with status 0 even if a health probe fails.
 Callers must check `probeOk` and the signed receipt before advancing.
 
 ---
