@@ -19,7 +19,7 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
-import { ADDON_PRODUCT_KINDS, installedReleaseDigest, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
+import { ADDON_PRODUCT_KINDS, installedReleaseDigest, reportedReleases, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
@@ -822,19 +822,13 @@ export function createApolloHubServer({
 
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return or license block so compromised spokes always receive remediation.
-    let actualRel = null;
+    const installed = reportedReleases(entry.actual);
+    const alerts = await registry.releaseAlerts(installed);
+    const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
+    const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
     if (actualDigest) {
-      const recalls = await registry.listRecalls();
-      const actualRecall = recalls.find(r => r.archiveDigest === actualDigest) ?? null;
-      actualRel = await registry.getRelease(actualDigest);
-      const actualKeyId = actualRel?.signature?.signature?.keyId ?? null;
-      const actualRevokedReason = actualKeyId
-        ? await registry._isPublisherKeyRevoked(actualKeyId)
-        : false;
-      if (actualRecall || actualRevokedReason) {
-        const compromisedReason = actualRecall
-          ? `running_release_recalled: ${actualRecall.reason}`
-          : `running_release_revoked_key: ${actualKeyId} (${actualRevokedReason})`;
+      const compromisedReason = alerts.get(actualDigest)?.reason;
+      if (compromisedReason) {
         const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
           excludeDigest: actualDigest,
         });
@@ -909,13 +903,6 @@ export function createApolloHubServer({
     }
     const release = actualDigest === desiredDigest ? actualRel : await registry.getRelease(desiredDigest);
     if (installedReleaseDigest(entry.actual, release) === desiredDigest) {
-      if (release?.recalled) {
-        return { action: 'recalled', reason: release.recallReason, archiveDigest: desiredDigest };
-      }
-      const addonKey = ADDON_PRODUCT_KINDS.has(release?.kind) && release.signature?.signature?.keyId;
-      if (addonKey && await registry._isPublisherKeyRevoked(addonKey)) {
-        return { action: 'recalled', reason: 'publisher_key_revoked', archiveDigest: desiredDigest };
-      }
       const isOfflineSecretDriftHeal =
         entry.healthStatus !== 'unhealthy' &&
         entry.blockedReason === 'offline_secret_drift_requires_hub';
@@ -1141,6 +1128,14 @@ export function createApolloHubServer({
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
+      // A permitted update can replace an affected package. Only report
+      // the recall once other work is settled. Never quarantine the main
+      // solution for a secondary component.
+      if (affected.length) {
+        const item = affected[0];
+        const alert = alerts.get(item.archiveDigest);
+        return { ...item, action: 'recalled', product: item.product ?? alert.product, reason: alert.reason };
+      }
       return { action: 'noop', reason: 'in_sync', archiveDigest: desiredDigest };
     }
     if (entry.failedTargetDigest && entry.failedTargetDigest === desiredDigest) {
@@ -1243,9 +1238,13 @@ export function createApolloHubServer({
         };
       }
       const isRecalled = /recalled/i.test(error.message);
+      const details = error.code === 'SOLVER_CONFLICT' ? affected.map(item => {
+        const alert = alerts.get(item.archiveDigest);
+        return `${item.product ?? alert.product}@${alert.version ?? 'unknown'} (${item.archiveDigest}) ${alert.reason}`;
+      }) : [];
       return {
         action: isRecalled ? 'recalled' : 'blocked',
-        reason: error.message,
+        reason: [error.message, ...details].join(' | '),
         archiveDigest: desiredDigest,
       };
     }

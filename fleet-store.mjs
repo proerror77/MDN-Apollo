@@ -264,6 +264,26 @@ export function installedReleaseDigest(actual, release) {
   return typeof digest === 'string' && sha256Regex.test(digest) ? digest : null;
 }
 
+// Use only this signed report. The registry's accumulated component map may
+// still name products that are no longer installed. Prefer a specific entity
+// when its digest is repeated in the product and overlay summaries.
+export function reportedReleases(actual) {
+  const installed = new Map();
+  function add(archiveDigest, product, entityId) {
+    if (typeof archiveDigest !== 'string' || !sha256Regex.test(archiveDigest) || installed.has(archiveDigest)) return;
+    installed.set(archiveDigest, { archiveDigest, product, ...(entityId && { entityId }) });
+  }
+  add(actual?.archiveDigest, actual?.solution);
+  for (const [id, entity] of Object.entries(actual?.entities ?? {})) {
+    add(entity?.archiveDigest, entity?.product, id);
+  }
+  for (const [product, component] of Object.entries(actual?.components ?? {})) {
+    add(component?.archiveDigest ?? component?.digest, product);
+  }
+  add(actual?.overlayDigest);
+  return [...installed.values()];
+}
+
 export function computeDrift(installation, latestReport, activeRecalls, release = null) {
   if (installation.paused) return 'paused';
   if (!latestReport) return 'unreported';
@@ -271,8 +291,7 @@ export function computeDrift(installation, latestReport, activeRecalls, release 
   const actual = parseMaybeJson(latestReport.actual_json, {});
   const installed = installedReleaseDigest(actual, release);
   const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
-  if (activeRecalls.has(actual.archiveDigest) || activeRecalls.has(installed) ||
-      (addon && release.revoked && installed === installation.desired_archive_digest)) return 'recalled';
+  if (activeRecalls.has(actual.archiveDigest)) return 'recalled';
   if (actual.solution !== installation.desired_solution) return 'solution_mismatch';
   if (installation.desired_archive_digest && installed !== installation.desired_archive_digest) {
     return 'outdated';
@@ -285,6 +304,7 @@ export function computeDrift(installation, latestReport, activeRecalls, release 
   if (installation.desired_overlay_config_digest && actual.overlayConfigDigest !== installation.desired_overlay_config_digest) {
     return 'overlay_outdated';
   }
+  if (reportedReleases(actual).some(r => activeRecalls.has(r.archiveDigest))) return 'recalled';
   if (latestReport.health_status === 'unknown') return 'unknown';
   if (latestReport.health_status === 'degraded') return 'degraded';
   if (latestReport.health_status !== 'healthy') return 'unhealthy';

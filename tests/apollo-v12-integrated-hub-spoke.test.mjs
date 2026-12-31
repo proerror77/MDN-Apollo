@@ -25,6 +25,7 @@ import {
   SEALED_BUNDLE_FORMAT,
   SEALED_BUNDLE_MAGIC,
 } from '../bundle-crypto.mjs';
+import { buildFleetReport } from '../fleet-report.mjs';
 import { createApolloHubServer } from '../hub.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
@@ -1026,13 +1027,13 @@ async function productSite(t, { channel = 'release', mainVersion = '1.0.0' } = {
   return { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release };
 }
 
-async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release' } = {}) {
+async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release', replacement = true } = {}) {
   const site = await productSite(t, { channel });
   const { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release } = site;
   const prior = await release('Worker', '1.0.0', 'engine');
   const next = await release('Worker', '2.0.0', 'engine');
   const old = await release('Pack', '1.0.0', kind);
-  const pack = await release('Pack', '2.0.0', kind, plan && { Worker: '>=2.0.0' });
+  const pack = replacement ? await release('Pack', '2.0.0', kind, plan && { Worker: '>=2.0.0' }) : null;
   const receiptFile = join(dir, 'receipt.json');
   const logFile = join(dir, 'calls.log');
   const failFlagFile = join(dir, 'fail');
@@ -1043,15 +1044,15 @@ async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release
     overlayDigest: old.archiveDigest, components: { App: { ...main, ...oldIdentity }, Worker: prior, Pack: old },
   }));
   const adapter = makeAdapter(dir, 'adapter.mjs', {
-    logFile, failFlagFile, failDigest: pack.archiveDigest,
-    productReadbacks: { [pack.archiveDigest]: { overlayDigest: pack.archiveDigest, ...identity } },
+    logFile, failFlagFile, failDigest: pack?.archiveDigest,
+    productReadbacks: pack ? { [pack.archiveDigest]: { overlayDigest: pack.archiveDigest, ...identity } } : {},
   });
   const config = { hubUrl, installationId, customer: 'acme', solution: 'App', privateKeyPem: node.priv,
     publisherPublicKeys, requirePublisherSignature: true, archiveCacheDir, adapter, receiptFile,
     offlineReconcile: true, desiredStateCacheFile: join(dir, 'desired.json'), rollbackOnFailure: true,
     healthProbes: { http: [{ url: hubUrl + '/health' }] } };
   const calls = () => readFileSync(logFile, 'utf8').trim().split('\n').map(line => line.split('|').slice(4).join(' '));
-  const target = { solution: 'App', archiveDigest: pack.archiveDigest, batchSizes: [1], soakSeconds: 0,
+  const target = { solution: 'App', archiveDigest: pack?.archiveDigest, batchSizes: [1], soakSeconds: 0,
     sloPolicy: { minSampleCount: 1, maxErrorRate: 0.05 } };
   const receipt = () => JSON.parse(readFileSync(receiptFile));
   const registry = hub.registry;
@@ -1146,6 +1147,100 @@ test('an add-on channel rule counts a healthy installation of the add-on on anot
   const tick = await hub.reconciler.reconcileTick({ now: new Date() });
   assert.deepEqual(tick.autoPromotedReleases.map(r => r.archiveDigest), [pack.archiveDigest]);
 });
+
+for (const mode of ['component', 'entity', 'overlay', 'revoked key']) {
+  test(`a secondary recall reaches the Spoke on every poll for ${mode}`, async t => {
+    const s = await addonSite(t);
+    const { registry, installationId, config, main } = s;
+    const overlay = mode === 'overlay' || mode === 'revoked key';
+    const installed = overlay ? s.old : s.prior;
+    const next = overlay ? s.pack : s.next;
+    const entityId = 'worker-a';
+    const setTarget = release => overlay
+      ? registry.setDesiredOverlay({ installationId, overlayDigest: release.archiveDigest })
+      : registry.upsertEntity(installationId, {
+        entityId, product: release.product, kind: release.kind, channel: 'release',
+        desiredVersion: release.version, desiredDigest: release.archiveDigest,
+      });
+    const local = s.receipt();
+    if (mode === 'entity') local.entities = { [entityId]: { ...installed, status: 'converged' } };
+    if (mode === 'overlay') delete local.components.Pack;
+    writeFileSync(config.receiptFile, JSON.stringify(local));
+    if (mode !== 'component') await setTarget(installed);
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    if (mode === 'revoked key') await registry.revokePublisherKey('addon');
+    else await registry.recallRelease({ archiveDigest: installed.archiveDigest, reason: 'withdrawn' });
+    for (let i = 0; i < 2; i++) {
+      const result = await reconcileOnce(config);
+      assert.equal(result.action, 'recalled');
+      assert.equal(result.quarantined, false);
+      assert.equal(result.directive.product, installed.product);
+      assert.equal(result.directive.entityId, mode === 'entity' ? entityId : undefined);
+      assert.equal(result.directive.archiveDigest, installed.archiveDigest);
+      assert.match(result.directive.reason, mode === 'revoked key' ? /revoked/ : /withdrawn/);
+      assert.equal(result.directive.quarantine, undefined);
+      const status = await registry.statusOne(installationId);
+      assert.equal(status.paused, false);
+      assert.equal(status.drift, 'recalled');
+      assert.equal((await registry.status())[0].drift, 'recalled');
+      assert.equal(s.receipt().digest, main.archiveDigest);
+      assert.equal(s.receipt().blockedReason ?? null, null);
+    }
+    if (mode === 'revoked key') return;
+    await setTarget(next);
+    const updated = await reconcileOnce(config);
+    assert.equal(updated.action, 'applied', updated.directive.reason);
+    assert.equal(updated.directive.archiveDigest, next.archiveDigest);
+    assert.equal(s.receipt().components[next.product].archiveDigest, next.archiveDigest);
+    // The older Spoke can report Worker as its primary release. In that
+    // case the Hub must restore App before declaring the site in sync.
+    if (!overlay && s.receipt().digest === next.archiveDigest) {
+      const restore = await reconcileOnce(config);
+      assert.equal(restore.action, 'applied');
+      assert.equal(restore.directive.archiveDigest, main.archiveDigest);
+    }
+    assert.equal(s.receipt().digest, main.archiveDigest);
+    assert.equal(s.receipt().components[next.product].archiveDigest, next.archiveDigest);
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    assert.equal((await registry.statusOne(installationId)).drift, 'in_sync');
+  });
+}
+
+for (const mode of ['replacement', 'no replacement', 'overlay only']) {
+  test(`a pending App update respects the recalled Pack with ${mode}`, async t => {
+    const s = await addonSite(t, { replacement: mode === 'replacement' });
+    const { registry, release, installationId, old, config, calls } = s;
+    const app = await release('App', '2.0.0', 'solution');
+    if (mode === 'overlay only') {
+      const current = s.receipt();
+      delete current.components.Pack;
+      writeFileSync(config.receiptFile, JSON.stringify(current));
+    }
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await registry.recallRelease({ archiveDigest: old.archiveDigest, reason: 'withdrawn' });
+    await registry.setDesired({ installationId, desiredSolutionVersion: app.version, desiredArchiveDigest: app.archiveDigest });
+    assert.equal((await registry.statusOne(installationId)).drift, 'outdated');
+    const updated = await reconcileOnce(config);
+    if (mode === 'no replacement') {
+      assert.equal(updated.action, 'blocked');
+      assert.match(updated.directive.reason, /Pack@1\.0\.0/);
+      assert.ok(updated.directive.reason.includes(old.archiveDigest));
+      assert.equal(s.receipt().digest, s.main.archiveDigest);
+    } else if (mode === 'replacement') {
+      assert.equal(updated.action, 'applied_plan');
+      assert.deepEqual(calls().sort(), ['App 2.0.0', 'Pack 2.0.0']);
+      assert.equal(s.receipt().components.Pack.archiveDigest, s.pack.archiveDigest);
+      assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    } else {
+      assert.equal(updated.action, 'applied', updated.directive.reason);
+      assert.deepEqual(calls(), ['App 2.0.0']);
+      const next = await reconcileOnce(config);
+      assert.equal(next.action, 'recalled');
+      assert.equal(next.directive.archiveDigest, old.archiveDigest);
+      assert.equal(next.quarantined, false);
+    }
+  });
+}
 
 test('an add-on wave compares metrics only with sites running another version of that product', async t => {
   const { registry, node, main, pack, old, startWave } = await addonSite(t);
