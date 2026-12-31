@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,6 +7,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { loadSpokeRuntimeConfig, reconcileOnce } from '../spoke.mjs';
@@ -28,6 +31,7 @@ async function site(t) {
   const server = createServer((req, res) => {
     requests.push(req.url);
     req.resume();
+    if (reply.handle) return reply.handle(req, res);
     res.writeHead(reply.status).end(reply.body);
   });
   t.after(() => {
@@ -99,7 +103,28 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
       if (reply.status !== 200) assert.deepEqual(requests, ['/spoke/v1/heartbeat']);
     }
   }
-  return { config, installed, release, bundle, reply, cache, tick, calls, receipt: () => read(config.receiptFile) };
+  function live(...answers) {
+    reply.status = 200;
+    reply.handle = (req, res) => {
+      if (req.url.startsWith('/spoke/v1/artifacts/')) {
+        const file = join(config.archiveCacheDir, req.url.split('/').at(-1) + '.tar.gz');
+        return existsSync(file) ? res.end(readFileSync(file)) : res.writeHead(404).end();
+      }
+      res.end(JSON.stringify({ directive: answers.shift() ?? { action: 'noop' } }));
+    };
+  }
+  function disconnect() {
+    reply.status = 503;
+    delete reply.handle;
+  }
+  async function reconnect() {
+    live({ action: 'noop' });
+    const { report } = await tick();
+    const key = createPublicKey(config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+    assert.equal(verifyFleetReportSignature(report, key), true);
+    return report.actual;
+  }
+  return { config, installed, release, bundle, reply, cache, tick, calls, live, disconnect, reconnect, receipt: () => read(config.receiptFile) };
 }
 
 const apply = step => ({ action: 'apply', solution: step.product, solutionVersion: step.toVersion, ...step });
@@ -392,12 +417,8 @@ console.log(JSON.stringify({ target, digest, installation: {} }));
       assert.equal(receipt.overlayDigest, archiveDigest);
       assert.equal(receipt.components.Pack.archiveDigest, archiveDigest);
       assert.deepEqual(read(s.config.desiredStateCacheFile).directive.evolve_provenance, evolve_provenance);
-      s.reply.status = 200;
-      s.reply.body = JSON.stringify({ directive: { action: 'noop' } });
-      const { report } = await s.tick();
-      const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
-      assert.equal(verifyFleetReportSignature(report, key), true);
-      for (const actual of [receipt, receipt.components.Pack, report.actual, report.actual.components.Pack]) {
+      const reported = await s.reconnect();
+      for (const actual of [receipt, receipt.components.Pack, reported, reported.components.Pack]) {
         for (const field of ['active_candidate_digest', 'active_proposal_id', 'active_eval_run_id', 'evolve_provenance']) {
           assert.equal(actual[field], undefined, field);
         }
@@ -440,3 +461,166 @@ for (const action of ['noop', 'blocked']) {
     assert.equal(s.receipt().digest, oldDigest);
   });
 }
+
+const cli = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
+async function onceInNewProcess(config) {
+  const path = join(config.archiveCacheDir, 'spoke.json');
+  write(path, config);
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, [cli, '--once', '--config', path]);
+    return { code: 0, ...JSON.parse(stdout) };
+  } catch (error) {
+    if (!error.stdout) throw error;
+    return { code: error.code, ...JSON.parse(error.stdout) };
+  }
+}
+
+function failOnDigest(s, digest) {
+  return { commands: [{
+    command: process.execPath,
+    args: ['-e', `if (require(${JSON.stringify(s.config.receiptFile)}).digest === '${digest}') process.exit(1)`],
+  }] };
+}
+
+test('a failed cached rollback probe permits only one attempt across restarts until a fresh live rollback', async t => {
+  const s = await site(t);
+  const step = s.release();
+  const directive = { ...apply(step), action: 'rollback', reversible: true };
+  s.cache(directive);
+  const config = { ...s.config, healthProbes: failOnDigest(s, step.archiveDigest) };
+  assert.equal((await onceInNewProcess(config)).action, 'offline_failed');
+  const retry = await onceInNewProcess(config);
+  assert.equal(s.calls().length, 1);
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+  assert.equal(retry.reason, 'circuit_breaker_failed_target_digest');
+  s.live(directive);
+  assert.equal((await s.tick()).action, 'rolled_back');
+  assert.deepEqual(s.calls().map(c => c.rollback), ['true', 'true']);
+});
+
+test('an offline rollback respects a failed target already in the receipt', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.installed(oldDigest, { failedTargetDigest: step.archiveDigest });
+  s.cache({ ...apply(step), action: 'rollback', reversible: true });
+  assert.equal((await s.tick()).reason, 'circuit_breaker_failed_target_digest');
+  assert.deepEqual(s.calls(), []);
+});
+
+test('an offline adapter failure exits --once with status 1 and keeps the failed target', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.cache(apply(step));
+  writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+  const failed = await onceInNewProcess(s.config);
+  assert.equal(failed.action, 'offline_failed');
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+  assert.equal(failed.code, 1);
+});
+
+test('local automatic rollback can recover a verified archive from the airgap directory', async t => {
+  const s = await site(t);
+  const prior = s.release('App', 'online', '1.0.0', s.config.localAirgapDir);
+  const step = s.release('App', 'online', '2.0.0');
+  s.installed(prior.archiveDigest);
+  s.cache(apply(step));
+  const failed = await s.tick({ rollbackOnFailure: true, healthProbes: failOnDigest(s, step.archiveDigest) });
+  assert.equal(failed.action, 'offline_failed');
+  assert.deepEqual(s.calls(), [
+    { product: 'App', digest: step.archiveDigest },
+    { product: 'App', digest: prior.archiveDigest, rollback: 'true' },
+  ]);
+  assert.equal(s.receipt().digest, prior.archiveDigest);
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+});
+
+for (const channel of ['dev', 'release']) {
+  test(`a config-only repair uses the ${channel} channel of the entity in the Hub reply`, async t => {
+    const s = await site(t);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const entity = { entityId: 'worker', product: 'Worker', channel, desiredDigest: oldDigest, configOverrides: { threads: 2 } };
+    s.live({ action: 'noop', reason: 'in_sync', archiveDigest: oldDigest, entities: [entity] });
+    await s.tick();
+    s.disconnect();
+    const result = await s.tick({ configDir, suppressionWindows: [{ active: true, scope: 'channel:dev' }] });
+    assert.equal(result.action, channel === 'dev' ? 'offline_deferred' : 'offline_config_applied');
+    assert.equal(existsSync(join(configDir, 'worker', 'config.json')), channel !== 'dev');
+    assert.equal(read(s.config.desiredStateCacheFile).entities.worker.channel, channel);
+  });
+}
+
+test('a failed offline step cannot publish the desired entity digest or convergence on reconnect', async t => {
+  const s = await site(t);
+  const step = s.release('App', 'online', '2.0.0');
+  const prior = { archiveDigest: oldDigest, version: '1.0.0', kind: 'solution' };
+  s.installed(oldDigest, { components: { App: prior }, entities: { app: { ...prior, product: 'App', status: 'converged' } } });
+  const entity = { entityId: 'app', product: 'App', desiredDigest: step.archiveDigest, configOverrides: { replicas: 3 } };
+  s.live({ ...apply(step), entityId: 'app', entities: [entity] });
+  rmSync(join(s.config.archiveCacheDir, `${step.archiveDigest}.tar.gz`));
+  await assert.rejects(s.tick(), /404/);
+  s.release('App', 'online', '2.0.0');
+  writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+  s.disconnect();
+  assert.equal((await s.tick()).action, 'offline_failed');
+  const actual = await s.reconnect();
+  assert.equal(actual.archiveDigest, oldDigest);
+  assert.equal(actual.components.App.archiveDigest, oldDigest);
+  assert.equal(actual.entities.app.archiveDigest, oldDigest);
+  assert.notEqual(actual.entities.app.status, 'converged');
+});
+
+test('the signed entity in a completed offline bridge identifies the last installed version', async t => {
+  const s = await site(t);
+  const bridge = s.release('App', 'online', '1.5.0');
+  const final = s.release('App', 'online', '2.0.0');
+  const entity = { entityId: 'app', product: 'App', desiredDigest: final.archiveDigest, configOverrides: { replicas: 3 } };
+  s.live({ ...plan(bridge, final), entities: [entity] });
+  rmSync(join(s.config.archiveCacheDir, `${bridge.archiveDigest}.tar.gz`));
+  await assert.rejects(s.tick(), /404/);
+  s.release('App', 'online', '1.5.0');
+  s.disconnect();
+  assert.equal((await s.tick()).action, 'offline_applied');
+  const actual = await s.reconnect();
+  assert.equal(actual.entities.app.archiveDigest, final.archiveDigest);
+  assert.equal(actual.entities.app.archiveDigest, actual.components.App.archiveDigest);
+  assert.equal(actual.entities.app.status, 'converged');
+});
+
+test('a post-apply recall immediately quarantines the installed digest and replaces the cached apply', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.live(apply(step), recall(step.archiveDigest));
+  const result = await s.tick();
+  assert.equal(result.hubResponse.directive.action, 'recalled');
+  assert.equal(read(s.config.desiredStateCacheFile).directive.action, 'recalled');
+  assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
+  assert.equal(s.receipt().health.checks.recalled.quarantined, true);
+  s.disconnect();
+  assert.equal((await s.tick({ healthProbes: failOnDigest(s, step.archiveDigest) })).action, 'offline_deferred');
+  assert.equal(s.calls().length, 1);
+});
+
+test('a recall on the post-config report replaces the earlier cache', async t => {
+  const s = await site(t);
+  s.live({ action: 'apply_config', entityId: 'app', product: 'App', configOverrides: { retries: 2 } }, recall(oldDigest));
+  assert.equal((await s.tick()).action, 'applied_config');
+  assert.equal(read(s.config.desiredStateCacheFile).directive.action, 'recalled');
+  assert.match(s.receipt().blockedReason, /^recalled_quarantined:/);
+});
+
+test('a same-digest noop following a lifted recall removes stale quarantine without authorizing the old apply', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.installed(step.archiveDigest);
+  s.live(recall(step.archiveDigest), recall(step.archiveDigest));
+  assert.equal((await s.tick()).action, 'recalled');
+  s.live({ action: 'noop', reason: 'in_sync', archiveDigest: step.archiveDigest });
+  assert.equal((await s.tick()).action, 'noop');
+  s.disconnect();
+  const result = await s.tick();
+  assert.equal(read(s.config.desiredStateCacheFile).directive.action, 'noop');
+  assert.equal(result.action, 'offline_noop');
+  assert.equal(s.receipt().blockedReason, null);
+  assert.equal(s.receipt().health.checks.recalled, undefined);
+  assert.deepEqual(s.calls(), []);
+});
