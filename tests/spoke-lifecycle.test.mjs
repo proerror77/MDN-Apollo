@@ -6,8 +6,9 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { signReleaseAttestation } from '../signing.mjs';
 import { loadSpokeRuntimeConfig } from '../spoke.mjs';
-import { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, read, site, write } from './spoke-fixture.mjs';
+import { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write } from './spoke-fixture.mjs';
 
 function configFile(s, extra = {}) {
   const file = join(s.config.archiveCacheDir, 'site config.json');
@@ -444,3 +445,23 @@ for (const online of [true, false]) {
     });
   });
 }
+
+test('a restart after Pack retains its verified readback when App finishes', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  const pack = { ...s.release('Pack', 'online', '2.0.0'), kind: 'agent-pack' };
+  pack.releaseSignature = signReleaseAttestation({
+    solution: pack.product, solutionVersion: pack.toVersion, kind: pack.kind, archiveDigest: pack.archiveDigest,
+    channel: 'release', migration: { mode: pack.migrationMode, reversible: true },
+  }, publisher.privateKey, 'ci');
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
+    "installation: { ...(product === 'Pack' && { agentPackDigest: digest }), solution: product, solutionVersion: version,"));
+  s.cache(plan(pack, app));
+  await cut('before App');
+  assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
+  await onceInNewProcess(s.config);
+  assert.deepEqual(s.calls().map(c => c.digest), [pack.archiveDigest, app.archiveDigest]);
+  assert.equal(s.receipt().digest, app.archiveDigest);
+  assert.equal(s.receipt().overlayDigest, pack.archiveDigest);
+  assert.equal(s.receipt().agentPackDigest, pack.archiveDigest);
+});
