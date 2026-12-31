@@ -236,11 +236,13 @@ If the target offers both an archive and an immutable OCI image, the Spoke
 checks the local archive first. It uses the image only when the archive is
 absent. A corrupt archive stops the rollout.
 
-The last Hub decision for a release controls offline installation. If a
-maintenance window closes before the first adapter starts, the Spoke waits
-for fresh permission from the Hub, even after the local window reopens.
-A `noop` can retain the signed delivery details needed to repair the installed
-version. A block or recall for that version also stops automatic repair.
+For a new offline installation, the last Hub reply must request that rollout.
+Any later reply cancels permission for both the version and its pending settings.
+If the Hub closes a maintenance window before the first adapter starts, the
+Spoke waits for fresh permission even after the local window reopens.
+It can still repair an installed release from its signed delivery details
+unless the Hub recalls it or blocks that version. A block for the next
+version leaves repair of the installed release available.
 
 Once the first adapter starts, a closed window, a freeze or another
 `blocked` reply lets the full plan finish. A dependency can be incompatible

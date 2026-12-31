@@ -198,18 +198,23 @@ The Spoke looks for `<digest>.tar.gz` or `<digest>.mdn-sealed` in
 Even a cached `noop` or `blocked` answer with a digest takes priority.
 Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
 
-Installing a different version requires an outstanding `apply`, `apply_plan`
-or `rollback` for that target. A `noop` can retain delivery details for
-repair of the installed version. A block or recall revokes that permission.
-A block for settings (`effectiveConfigDigest`) or an `apply_config`
-reply leaves the binary decision in place. A version block for an entity
-applies to a step for that entity or a product-wide step for its product.
-The Hub can repeat the site's archive digest in an unrelated settings reply.
+To install a different version offline, the last Hub reply must be an
+`apply`, `apply_plan` or `rollback` for that target. Any other answer ends
+permission to install that version and its pending settings. The Spoke can
+keep signed delivery details for repair of the installed version. A recall
+or a block naming that version stops repair. A block for a different version
+leaves the installed release eligible for repair.
+
+A settings block has `effectiveConfigDigest` and no `artifactPath`. The Hub
+can repeat the site's archive digest in that reply. An unstaged artifact has
+`artifactPath: null` and blocks the version even when the entity has settings.
+During a live rollout a version block for an entity applies to a step for
+that entity or a product-wide step for its product.
 
 After a block the Spoke can repair a file whose configuration digest is
-already in the entity receipt. Unapplied settings from the blocked rollout
-wait for fresh permission. An `apply_config` for one entity grants permission
-only for that entity.
+already in the entity receipt. An `apply_config` for one entity grants
+permission only for that entity. If the post-config heartbeat fails, the
+tick reports the communication error and keeps the published receipt.
 
 Keepalive replies apply even without a cache file. Before the first
 adapter starts, a `blocked` or `recalled` reply for a step stops the rollout.

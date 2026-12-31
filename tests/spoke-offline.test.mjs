@@ -1679,17 +1679,101 @@ for (const [action, reason] of [
   });
 }
 
-for (const action of ['apply_config', 'blocked']) {
-  test(`an unrelated entity ${action} preserves the main binary permission`, async t => {
+for (const [name, other] of [
+  ['Worker permission', { action: 'apply_config', entityId: 'worker-a', product: 'Worker', configOverrides: { threads: 2 } }],
+  ['Worker block', { action: 'blocked', entityId: 'worker-a', product: 'Worker' }],
+  ['settings gate', { action: 'blocked', entityId: 'worker-a', product: 'Worker', effectiveConfigDigest: oldDigest }],
+  ['overlay freeze', { action: 'blocked', kind: 'overlay', product: 'Pack' }],
+  ['next App freeze', { action: 'blocked' }],
+]) {
+  for (const installed of [false, true]) {
+    test(`offline after ${name} permits repair only, installed=${installed}`, async t => {
+      const s = await site(t);
+      const configDir = join(s.config.archiveCacheDir, 'configs');
+      const step = s.release('App', 'online', '2.0.0');
+      if (installed) s.installed(step.archiveDigest);
+      s.cache(apply(step), {
+        lastDirectiveAction: 'apply',
+        entities: { app: { product: 'App', configOverrides: { level: 'two' }, configAction: 'apply' } },
+      });
+      const answer = { archiveDigest: other.effectiveConfigDigest ? step.archiveDigest : 'd'.repeat(64), ...other };
+      s.live(answer, answer);
+      await s.tick({ configDir });
+      s.disconnect();
+      await onceInNewProcess({ ...s.config, configDir, healthProbes: probe(false) });
+      assert.deepEqual(s.calls().map(c => c.digest), installed ? [step.archiveDigest] : []);
+      assert.equal(s.receipt().digest, installed ? step.archiveDigest : oldDigest);
+      assert.equal(existsSync(join(configDir, 'app', 'config.json')), false);
+    });
+  }
+}
+
+for (const version of ['2.0.0', '3.0.0']) {
+  test(`an unstaged Worker ${version} leaves both the old rollout and its settings unapplied`, async t => {
     const s = await site(t);
-    const step = s.release('App', 'online', '2.0.0');
-    const other = { action, entityId: 'worker-a', product: 'Worker', archiveDigest: 'd'.repeat(64), configOverrides: { threads: 2 } };
-    s.cache(apply(step));
-    s.live(other, other);
-    await s.tick();
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const worker = s.release('Worker', 'online', '2.0.0');
+    const target = { ...apply(worker), solution: 'App', entityId: 'worker', configOverrides: { level: 'two' } };
+    s.live({ action: 'apply_config', entityId: 'app', product: 'App', configOverrides: { level: 'old' } }, target);
+    await s.tick({ configDir });
+    s.live({
+      action: 'blocked', reason: 'entity_artifact_not_staged_on_hub', product: 'Worker', entityId: 'worker',
+      productVersion: version, archiveDigest: s.release('Worker', 'online', version).archiveDigest,
+      effectiveConfigDigest: oldDigest, artifactPath: null,
+    });
+    await s.tick({ configDir });
     s.disconnect();
-    assert.equal((await s.tick()).action, 'offline_applied');
-    assert.equal(s.receipt().digest, step.archiveDigest);
+    await onceInNewProcess({ ...s.config, configDir });
+    assert.deepEqual(s.calls(), []);
+    assert.equal(existsSync(join(configDir, 'worker', 'config.json')), false);
+    assert.deepEqual(read(join(configDir, 'app', 'config.json')), { level: 'old' });
+  });
+}
+
+test('an older independent settings grant survives a later site block', async t => {
+  const s = await site(t);
+  const configDir = join(s.config.archiveCacheDir, 'configs');
+  const worker = { product: 'Worker', entityId: 'worker', configOverrides: { level: 'pending' } };
+  s.cache({ action: 'apply_config', ...worker }, { lastDirectiveAction: 'apply_config', entities: { worker } });
+  s.live({ action: 'blocked', archiveDigest: oldDigest });
+  await s.tick({ configDir });
+  s.disconnect();
+  await onceInNewProcess({ ...s.config, configDir });
+  assert.deepEqual(read(join(configDir, 'worker', 'config.json')), worker.configOverrides);
+  assert.deepEqual(s.calls(), []);
+});
+
+for (const [name, respond, error, attempts = 1] of [
+  ['no directive', res => res.end('{"status":"ok"}'), /Invalid Hub heartbeat/],
+  ['Hub unavailable', res => res.writeHead(503).end('offline'), /Post-config heartbeat failed \(503\)/],
+  ['connection closed', res => res.socket.destroy(), /fetch failed|socket hang up|ECONNRESET/, 2],
+]) {
+  test(`a failed post-config reply preserves the published receipt on ${name}`, async t => {
+    const s = await site(t);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const change = level => ({ action: 'apply_config', entityId: 'app', product: 'App', configOverrides: { level } });
+    s.live(change('old'));
+    await s.tick({ configDir });
+    const start = s.reports.length;
+    let count = 0;
+    s.reply.handle = (_req, res) => {
+      if (++count === 1) return res.end(JSON.stringify({ directive: change('new') }));
+      if (count <= 1 + attempts) return respond(res);
+      res.writeHead(503).end();
+    };
+    await assert.rejects(s.tick({ configDir }), error);
+    const file = join(configDir, 'app', 'config.json');
+    assert.deepEqual(read(file), { level: 'new' });
+    const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+    const receipt = s.receipt();
+    assert.equal(receipt.entities.app.configDigest, digest);
+    assert.equal(receipt.health.status, 'healthy');
+    assert.equal(receipt.blockedReason, null);
+    assert.equal(s.reports.length - start, 1 + attempts);
+    const post = signedReport(s, start + 1);
+    if (attempts === 2) assert.deepEqual(s.reports.at(-1), post);
+    assert.equal(post.actual.entities.app.configDigest, digest);
+    assert.equal(post.health.status, 'healthy');
   });
 }
 
@@ -1720,13 +1804,16 @@ test('a noop for the installed digest cannot authorize installing it again after
   assert.deepEqual(s.calls(), []);
 });
 
-test('an older cache with a blocked last answer cannot revive the preceding apply', async t => {
-  const s = await site(t);
-  const step = s.release();
-  s.cache(apply(step), { lastDirectiveAction: 'blocked', lastArchiveDigest: step.archiveDigest });
-  await s.tick();
-  assert.deepEqual(s.calls(), []);
-});
+for (const installed of [false, true]) {
+  test(`an older cache with a blocked last answer cannot revive the preceding apply, installed=${installed}`, async t => {
+    const s = await site(t);
+    const step = s.release();
+    if (installed) s.installed(step.archiveDigest);
+    s.cache(apply(step), { lastDirectiveAction: 'blocked', lastArchiveDigest: step.archiveDigest });
+    await s.tick({ healthProbes: probe(false) });
+    assert.deepEqual(s.calls(), []);
+  });
+}
 
 for (const [afterBlock, expectedApp, expectedWorker] of [
   ['no permission', 'old', null],
@@ -1782,7 +1869,7 @@ test('an older blocked cache with no per-entity permission cannot install new se
   const s = await site(t);
   const configDir = join(s.config.archiveCacheDir, 'configs');
   s.cache({ action: 'blocked', archiveDigest: oldDigest }, {
-    lastBinaryAction: 'blocked',
+    lastDirectiveAction: 'blocked',
     entities: { app: { product: 'App', configOverrides: { level: 'new' } } },
   });
   await onceInNewProcess({ ...s.config, configDir });
@@ -1809,6 +1896,10 @@ for (const [reason, block, targetEntity, stop, later] of [
   ['another product', { entityId: 'worker', product: 'Worker' }, null, false],
   ['a sibling', { entityId: 'app-b', product: 'App' }, 'app-a', false],
   ['the named entity', { entityId: 'app-a', product: 'App' }, 'app-a', true],
+  ['an unstaged entity artifact with settings', {
+    entityId: 'app-a', product: 'App', reason: 'entity_artifact_not_staged_on_hub',
+    effectiveConfigDigest: oldDigest, artifactPath: null,
+  }, 'app-a', true],
   ['the whole product', { entityId: 'app-a', product: 'App' }, null, true],
   ['the site then apply_config', {}, null, true, { action: 'apply_config', entityId: 'w', product: 'Worker' }],
   ['the site then another block', {}, null, true, { action: 'blocked', entityId: 'w', product: 'Worker' }],
@@ -1902,7 +1993,9 @@ const sha =`));
     req.on('end', () => {
       const report = s.reports.at(-1);
       if (!report.health.checks?._rolloutInProgress) {
-        if (answer.reason === 'withdrawn_by_hub') return res.end(JSON.stringify({ directive: followUp ?? answer }));
+        if (answer.action === 'blocked' || answer.reason === 'withdrawn_by_hub') {
+          return res.end(JSON.stringify({ directive: followUp ?? answer }));
+        }
         return res.writeHead(503).end();
       }
       if (!answered && !(held || existsSync(ready))) return res.end(JSON.stringify({ directive: target }));
