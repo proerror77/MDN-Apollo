@@ -535,7 +535,9 @@ for (const outcome of ['success', 'failure', 'timeout']) {
     const adapter = readFileSync(s.config.adapter, 'utf8');
     writeFileSync(s.config.adapter, adapter.replace('const sha =', `
 const service = require('node:child_process').spawn(process.execPath, ['-e',
-  "setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 900)", ${JSON.stringify(flag)}],
+  "const fs = require('node:fs'), flag = process.argv[1]; const until = Date.now() + 15000; " +
+  "const poll = setInterval(() => { if (Date.now() > until) clearInterval(poll); " +
+  "if (fs.existsSync(flag + '.check')) { fs.writeFileSync(flag, 'alive'); clearInterval(poll); } }, 20)", ${JSON.stringify(flag)}],
   { stdio: 'ignore' });
 service.unref();
 fs.writeFileSync(${JSON.stringify(flag + '.started')}, 'started');
@@ -543,10 +545,12 @@ if ('${outcome}' === 'failure') process.exit(2);
 if ('${outcome}' === 'timeout') setTimeout(() => {}, 10000);
 const sha =`));
     s.cache(apply(s.release()));
-    const result = await onceInNewProcess({ ...s.config, adapterTimeoutMs: outcome === 'timeout' ? 600 : 5000 });
+    const result = await onceInNewProcess({ ...s.config, adapterTimeoutMs: outcome === 'timeout' ? 4000 : 10000 });
     assert.equal(result.action, outcome === 'success' ? 'offline_applied' : 'offline_failed');
     assert.ok(existsSync(flag + '.started'));
-    await delay(1250);
+    writeFileSync(flag + '.check', 'check after the Spoke exits');
+    const until = Date.now() + (outcome === 'success' ? 5000 : 600);
+    while (!existsSync(flag) && Date.now() < until) await delay(25);
     assert.equal(existsSync(flag), outcome === 'success');
   });
 }
