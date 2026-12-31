@@ -85,6 +85,19 @@ import {
 
 const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 
+// A disconnected site can report a failed rollout after a promotion.
+// Keep its signed report and audit event without failing the new target.
+// Reports without a usable target digest retain the old breaker behavior.
+function supersededRolloutFailure(reason, checks, desiredDigest) {
+  if (!/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return false;
+  const rollback = checks?.rollback;
+  const valid = digest => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
+  if (valid(rollback?.targetArchiveDigest)) return rollback.targetArchiveDigest !== desiredDigest;
+  if (!Array.isArray(rollback?.steps)) return false;
+  const targets = rollback.steps.map(step => step?.targetArchiveDigest).filter(valid);
+  return targets.length > 0 && !targets.includes(desiredDigest);
+}
+
 function resolvedSecretRef(ref, version) {
   return {
     name: ref.name,
@@ -2726,10 +2739,12 @@ export class PgFleetRegistry {
         inst.cleared_failed_target_digest &&
         inst.cleared_failed_target_digest === inst.desired_archive_digest,
       );
-      const isRollbackCircuitBreak = !isStalePreResumeFailure &&
+      const ignoreFailure = isStalePreResumeFailure ||
+        supersededRolloutFailure(blockedStr, report.health?.checks, inst.desired_archive_digest);
+      const isRollbackCircuitBreak = !ignoreFailure &&
         /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
-        !isStalePreResumeFailure &&
+        !ignoreFailure &&
         inst.desired_archive_digest &&
         installed !== inst.desired_archive_digest &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
@@ -2773,7 +2788,7 @@ export class PgFleetRegistry {
 
       let autoPaused = false;
       if (
-        !isStalePreResumeFailure &&
+        !ignoreFailure &&
         !inst.paused &&
         (isRollbackCircuitBreak || (inst.auto_pause_on_unhealthy && (report.health.status === 'unhealthy' || report.blockedReason)))
       ) {
@@ -4124,7 +4139,9 @@ export class PgFleetRegistry {
           continue;
         }
         const status = await this.statusOne(t.installation_id, client);
-        const failed = status.healthStatus === 'unhealthy' || Boolean(status.blockedReason) || status.drift === 'recalled';
+        const earlierFailure = supersededRolloutFailure(status.blockedReason, status.healthChecks, w.archive_digest);
+        const failed = status.drift === 'recalled' ||
+          (!earlierFailure && (status.healthStatus === 'unhealthy' || Boolean(status.blockedReason)));
         if (failed) {
           const reason = `batch_${activeBatch}_failure:${t.installation_id}:${status.blockedReason ?? status.healthStatus}`;
           await client.query(
