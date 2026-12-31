@@ -1303,8 +1303,11 @@ const sha =`));
     }
     req.on('end', () => {
       const report = s.reports.at(-1);
-      if (!report.health.checks?._rolloutInProgress) return res.writeHead(503).end();
-      if (!(held || existsSync(ready))) return res.end(JSON.stringify({ directive: target }));
+      if (!report.health.checks?._rolloutInProgress) {
+        if (answer.reason === 'withdrawn_by_hub') return res.end(JSON.stringify({ directive: answer }));
+        return res.writeHead(503).end();
+      }
+      if (!answered && !(held || existsSync(ready))) return res.end(JSON.stringify({ directive: target }));
       if (answered) {
         held?.();
         held = null;
@@ -1320,7 +1323,7 @@ const sha =`));
 for (const withCache of [true, false]) {
   for (const timing of ['download', 'between steps', 'running adapter']) {
     for (const action of ['blocked', 'recalled']) {
-      test(`a ${action} during ${timing} stops unstarted work, cache=${withCache}`, async t => {
+      test(`${action} stops unstarted work at ${timing}, cache=${withCache}`, async t => {
         const s = await site(t);
         const app = s.release('App', 'online', '2.0.0');
         const engine = s.release('Engine');
