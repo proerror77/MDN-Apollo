@@ -5248,6 +5248,18 @@ export async function reconcileOnce(config) {
       }
     }
 
+    // The main step owns the installation identity. Keep the per-kind
+    // digests from verified package steps, including reverse rollback.
+    const packageDigests = {};
+    function recordPackageDigest(kind, digest) {
+      if (kind === 'agent-pack') packageDigests.agentPackDigest = digest;
+      if (kind === 'function') packageDigests.functionDigest = digest;
+    }
+    function installationReadback(main, overlay, recovery = null) {
+      const source = recovery ?? (main ?? overlay)?.receipt?.installation;
+      return { ...(isPlainObject(source) ? source : {}), ...packageDigests };
+    }
+
     const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason, progress) => {
       try {
         const activeSol = currentLiveMain?.solution ?? state.solution;
@@ -5259,8 +5271,7 @@ export async function reconcileOnce(config) {
         const activeOci = currentLiveMain
           ? (currentLiveMain.ociImage ?? null)
           : (state.ociImage ?? null);
-        const readback = (currentLiveMain ?? currentLiveOverlay)?.receipt?.installation;
-        const instObj = isPlainObject(readback) ? readback : {};
+        const instObj = installationReadback(currentLiveMain, currentLiveOverlay);
         const activeComponentsObj = (Object.keys(componentsMap).length > 0 || hadInitialComponentsMap)
           ? componentsMap
           : null;
@@ -5562,6 +5573,7 @@ export async function reconcileOnce(config) {
             evolve_provenance: resolvedStepProv,
             receipt,
           };
+          recordPackageDigest(stepKind, liveOverlay.digest);
         }
         // The first durable result of a recovery is the hold with its
         // diagnostics. A verifying checkpoint could pass probes on restart.
@@ -5579,7 +5591,7 @@ export async function reconcileOnce(config) {
 
       // A co-located product reports its own installation. Only its component
       // and entity can advance. The main receipt remains the site's anchor.
-      const finalInst = (liveMain ?? liveOverlay)?.receipt?.installation ?? {};
+      const finalInst = installationReadback(liveMain, liveOverlay);
       const main = liveMain ?? state;
       const reportedArchiveDigest = main.archiveDigest
         ?? (isHotSmallPackage ? (finalInst.digest ?? directive.archiveDigest) : null);
@@ -5924,6 +5936,7 @@ export async function reconcileOnce(config) {
                 evolve_provenance: rbEvolveProv,
                 receipt: rbReceipt,
               };
+              recordPackageDigest(step.priorKind, liveOverlayAfter.digest);
             }
             if (step.hadPriorComponent) {
               postFailureComponents[step.product] = cloneJson(step.priorComponent);
@@ -6037,8 +6050,7 @@ export async function reconcileOnce(config) {
             ? (nonEmptyString(overlayRollbackReceipt?.installation?.overlayConfigDigest) ?? state.overlayConfigDigest ?? null)
             : (state.overlayConfigDigest ?? null)));
 
-      const readback = recoveryInstallation ?? (liveMainAfter ?? liveOverlayAfter)?.receipt?.installation;
-      const activeInstallation = isPlainObject(readback) ? readback : {};
+      const activeInstallation = installationReadback(liveMainAfter, liveOverlayAfter, recoveryInstallation);
       const identity = rolloutIdentity(state, liveMainAfter, liveOverlayAfter);
       if (recoveryInstallation) {
         pins = readFoundryPins(config, pins, { mutatesMain: true }, recoveryInstallation, identity.active_candidate_digest);
