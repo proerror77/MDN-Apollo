@@ -1458,32 +1458,72 @@ const sha =`));
 for (const withCache of [true, false]) {
   for (const timing of ['download', 'between steps', 'running adapter']) {
     for (const action of ['blocked', 'recalled']) {
-      test(`${action} stops unstarted work at ${timing}, cache=${withCache}`, async t => {
+      test(`${action} during ${timing} respects the rollout boundary, cache=${withCache}`, async t => {
         const s = await site(t);
         const app = s.release('App', 'online', '2.0.0');
-        const engine = s.release('Engine');
-        const target = timing === 'between steps' ? plan(engine, app) : apply(app);
+        const engine = s.release('Engine', 'online', '2.0.0');
+        const prior = s.release('App');
+        const priorEngine = s.release('Engine');
+        s.installed(prior.archiveDigest, { components: {
+          App: { version: '1.0.0', kind: 'solution', archiveDigest: prior.archiveDigest },
+          Engine: { version: '1.0.0', kind: 'engine', archiveDigest: priorEngine.archiveDigest },
+        } });
+        const multi = timing === 'between steps';
+        const target = multi ? plan(engine, app) : apply(app);
         const decision = { action, archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
         const cfg = duringRollout(s, target, decision, { adapter: timing !== 'download' });
         if (!withCache) Object.assign(cfg, { offlineReconcile: false, desiredStateCacheFile: null });
-        const result = await s.tick(cfg);
-        assert.deepEqual(s.calls().map(c => c.product), timing === 'download' ? [] : [timing === 'between steps' ? 'Engine' : 'App']);
-        const installed = timing === 'running adapter' ? app.archiveDigest : oldDigest;
+        const result = await s.tick({ ...cfg, rollbackOnFailure: true });
+        const started = timing !== 'download';
+        const finish = started && action === 'blocked';
+        const expected = !started ? [] : multi
+          ? [engine, finish ? app : priorEngine]
+          : finish ? [app] : [app, prior];
+        assert.deepEqual(s.calls().map(c => c.digest), expected.map(r => r.archiveDigest));
+        if (started && !finish) assert.equal(s.calls().at(-1).rollback, 'true');
+        const installed = finish ? app.archiveDigest : prior.archiveDigest;
         assert.equal(s.receipt().digest, installed);
-        if (timing === 'between steps') assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
-        assert.equal(result.action, action);
+        assert.equal(s.receipt().components.Engine.archiveDigest, multi && finish ? engine.archiveDigest : priorEngine.archiveDigest);
+        assert.equal(result.action, !started ? action : finish ? (multi ? 'applied_plan' : 'applied') : 'rolled_back');
         const report = signedReport(s, s.reports.length - 1);
         assert.equal(report.actual.archiveDigest, installed);
-        assert.match(report.blockedReason, /withdrawn_by_hub/);
+        assert.equal(report.blockedReason, null);
+        if (!finish) assert.deepEqual(report.health.checks.withdrawn, decision);
         assert.equal(s.receipt().failedTargetDigest, undefined);
-        if (action === 'recalled' && timing === 'running adapter') {
-          assert.equal(s.receipt().health.checks.recalled.recalledDigest, installed);
-        }
         assert.equal(existsSync(s.config.desiredStateCacheFile), withCache);
       });
     }
   }
 }
+
+test('a recall of the completed dependency rolls it back before the main step', async t => {
+  const s = await site(t);
+  const app = s.release('App', 'online', '2.0.0');
+  const engine = s.release('Engine', 'online', '2.0.0');
+  const prior = s.release('Engine');
+  s.installed(oldDigest, { components: { Engine: { version: '1.0.0', kind: 'engine', archiveDigest: prior.archiveDigest } } });
+  const decision = { action: 'recalled', archiveDigest: engine.archiveDigest, reason: 'withdrawn_by_hub' };
+  const cfg = duringRollout(s, plan(engine, app), decision, { adapter: true });
+  const result = await s.tick({ ...cfg, rollbackOnFailure: true });
+  assert.equal(result.action, 'rolled_back');
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, prior.archiveDigest]);
+  const report = signedReport(s, s.reports.length - 1);
+  assert.deepEqual(report.health.checks.withdrawn, decision);
+  assert.equal(report.blockedReason, null);
+});
+
+test('a recall with rollback disabled still reports the installed digest and the failure', async t => {
+  const s = await site(t);
+  const app = s.release('App', 'online', '2.0.0');
+  const decision = { action: 'recalled', archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
+  const cfg = duringRollout(s, apply(app), decision, { adapter: true });
+  await assert.rejects(s.tick({ ...cfg, rollbackOnFailure: false }), /withdrawn_by_hub/);
+  assert.deepEqual(s.calls().map(c => c.digest), [app.archiveDigest]);
+  const report = signedReport(s, s.reports.length - 1);
+  assert.match(report.blockedReason, /spoke_apply_failed:.*withdrawn_by_hub/);
+  assert.equal(report.health.checks.rollback.status, 'disabled');
+  assert.equal(report.health.checks.recalled.recalledDigest, app.archiveDigest);
+});
 
 test('a different apply during the download waits until the next tick', async t => {
   const s = await site(t);
