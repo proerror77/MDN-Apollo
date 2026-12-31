@@ -206,6 +206,7 @@ for (const online of [false, true]) {
       const [app, pack] = steps;
       s.installed(old[0].archiveDigest, {
         agentPackDigest: old[1].archiveDigest, functionDigest: old[2].archiveDigest, overlayDigest: old[1].archiveDigest,
+        overlayConfigDigest: '0'.repeat(64),
         components: Object.fromEntries(old.map(step => [step.product, {
           version: step.toVersion, archiveDigest: step.archiveDigest, kind: step.kind,
         }])),
@@ -216,8 +217,10 @@ for (const online of [false, true]) {
 if (product === 'Fn' && rollback !== 'true') fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
 const sha =`).replace('installation: { solution:', `installation: {
   ...(product === 'App' && { active_candidate_digest: 'a'.repeat(64) }),
-  ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64) }),
-  ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64) }),
+  ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64),
+    overlayConfigDigest: (rollback === 'true' ? '1' : '2').repeat(64) }),
+  ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64),
+    overlayConfigDigest: (rollback === 'true' ? '3' : '4').repeat(64) }),
   solution:`));
       const directive = { ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) };
       if (online) s.live(directive);
@@ -232,10 +235,13 @@ const sha =`).replace('installation: { solution:', `installation: {
       assert.equal(receipt.active_candidate_digest, 'a'.repeat(64));
       assert.equal(receipt.agentPackDigest, expected[1].archiveDigest);
       assert.equal(receipt.functionDigest, expected[2].archiveDigest);
+      assert.equal(receipt.overlayDigest, rollback ? old[1].archiveDigest : steps[2].archiveDigest);
+      assert.equal(receipt.overlayConfigDigest, (rollback ? '1' : '4').repeat(64));
       const report = await s.reconnect();
       assert.equal(report.archiveDigest, receipt.digest);
       assert.equal(report.components.Pack.archiveDigest, receipt.agentPackDigest);
       assert.equal(report.components.Fn.archiveDigest, receipt.functionDigest);
+      assert.equal(report.overlayConfigDigest, receipt.overlayConfigDigest);
     });
   }
 }
@@ -264,7 +270,7 @@ for (const [product, kind, field] of [
         gitRevision: 'app-build', installDir: '/app/current', units: ['app'], images: { api: 'app:2' },
         installedSolutionViews: [{ solution: 'App', version: app.toVersion }],
         components: { [product]: { kind, version: '1.0.0', archiveDigest: older } },
-        [field]: older,
+        [field]: older, overlayConfigDigest: older,
         appliedComponents: [unrelated, ...(kind === 'agent-pack' ? [] : [{ product, kind, version: '1.0.0' }])],
         ...(kind === 'agent-pack' && { packsDir: '/packs/previous', packsConfigMap: 'old' }),
       };
@@ -273,7 +279,7 @@ for (const [product, kind, field] of [
         units: ['old'], images: { api: 'app:1' }, installedSolutionViews: [], [field]: hot.archiveDigest,
         components: { [product]: { kind, version: hot.toVersion, archiveDigest: hot.archiveDigest, gitRevision: 'package-build' } },
         ...(kind === 'agent-pack' ? locations : { appliedComponents: [{ ...unrelated, version: '1.0.0' }, applied] }),
-        overlayConfigDigest: kind === 'overlay' ? configDigest : older,
+        overlayConfigDigest: configDigest,
       };
       const adapter = readFileSync(s.config.adapter, 'utf8');
       writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version, digest }',
@@ -297,7 +303,7 @@ for (const [product, kind, field] of [
     } else {
       assert.deepEqual(receipt.appliedComponents, [unrelated, applied]);
     }
-    assert.equal(receipt.overlayConfigDigest, kind === 'overlay' ? configDigest : undefined);
+    assert.equal(receipt.overlayConfigDigest, configDigest);
   });
 }
 

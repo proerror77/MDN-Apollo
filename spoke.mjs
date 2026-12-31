@@ -5218,7 +5218,7 @@ export async function reconcileOnce(config) {
           liveOverlay = {
             product: step.product,
             digest: extractHotPackageDigest(receipt?.installation, stepKind) ?? step.archiveDigest,
-            configDigest: (stepKind === 'overlay' ? nonEmptyString(receipt?.installation?.overlayConfigDigest) : null)
+            configDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest)
               ?? liveOverlay?.configDigest
               ?? state.overlayConfigDigest
               ?? null,
@@ -5573,7 +5573,7 @@ export async function reconcileOnce(config) {
                   ?? priorDigest
                   ?? state.overlayDigest
                   ?? null,
-                configDigest: (step.priorKind === 'overlay' ? nonEmptyString(rbReceipt?.installation?.overlayConfigDigest) : null)
+                configDigest: nonEmptyString(rbReceipt?.installation?.overlayConfigDigest)
                   ?? state.overlayConfigDigest
                   ?? null,
                 active_candidate_digest: rbCandidateDigest,

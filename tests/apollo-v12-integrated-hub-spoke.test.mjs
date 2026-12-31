@@ -1066,6 +1066,29 @@ async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release
   return { ...site, registry, prior, next, old, pack, oldIdentity, identity, failFlagFile, config, calls, receipt, target, startWave };
 }
 
+for (const [kind, field] of [['overlay', 'overlayDigest'], ['function', 'functionDigest'], ['agent-pack', 'agentPackDigest']]) {
+  test(`a real Hub converges after one ${kind} install with an overlay config digest`, async t => {
+    const { registry, config, installationId, pack, dir, calls, receipt } = await addonSite(t, { kind });
+    const overlayConfigDigest = 'c'.repeat(64);
+    config.adapter = makeAdapter(dir, 'adapter.mjs', {
+      logFile: join(dir, 'calls.log'),
+      productReadbacks: { [pack.archiveDigest]: { [field]: pack.archiveDigest, overlayConfigDigest } },
+    });
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await registry.setDesiredOverlay({ installationId, overlayDigest: pack.archiveDigest, overlayConfigDigest });
+    const actions = [];
+    for (let i = 0; i < 4; i++) actions.push((await reconcileOnce(config)).action);
+    assert.deepEqual(actions, ['applied', 'noop', 'noop', 'noop']);
+    assert.deepEqual(calls(), ['Pack 2.0.0']);
+    const status = await registry.statusOne(installationId);
+    assert.equal(status.drift, 'in_sync');
+    for (const record of [receipt(), status.actual]) {
+      assert.equal(record.overlayDigest, pack.archiveDigest);
+      assert.equal(record.overlayConfigDigest, overlayConfigDigest);
+    }
+  });
+}
+
 for (const plan of [false, true]) {
   test(`a real add-on wave installs ${plan ? 'Worker then Pack' : 'Pack'} once and completes`, async t => {
     const s = await addonSite(t, { plan, kind: plan ? 'overlay' : 'agent-pack' });
