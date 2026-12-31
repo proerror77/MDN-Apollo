@@ -28,6 +28,7 @@ import {
   optionalDigest,
   optionalIsoTimestamp,
   parseMaybeJson,
+  reportedEntityLookup,
   requireChannel,
   requireDigest,
   requireId,
@@ -3401,13 +3402,10 @@ export class PgFleetRegistry {
       recalls,
     });
 
+    const readEntity = reportedEntityLookup(entry, entry.actual?.solution);
     const entitiesPlan = (entry.entities ?? []).map(ent => {
-      const actualEnt = entry.actual?.entities?.[ent.entityId] ?? null;
-      const actualComp = entry.actual?.components?.[ent.product] ?? entry.components?.[ent.product] ?? null;
-      const actualDigest = actualEnt?.archiveDigest
-        ?? actualComp?.archiveDigest
-        ?? (ent.product === entry.actual?.solution ? entry.actual?.archiveDigest : null)
-        ?? null;
+      const actualEnt = readEntity(ent);
+      const actualDigest = actualEnt.archiveDigest ?? null;
       const actualConfigDigest = actualEnt?.configDigest ?? null;
       const actualSecretDigests = actualEnt?.secretDigests ?? {};
       const actualEffectiveConfigDigest = actualEnt?.effectiveConfigDigest

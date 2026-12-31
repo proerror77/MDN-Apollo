@@ -254,6 +254,26 @@ export function validateMigration(migration) {
   return out;
 }
 
+// Older Spokes can report only a product checkpoint. Once a report names
+// any copy of a product, that checkpoint cannot describe its siblings.
+export function reportedEntityLookup(entry, mainProduct) {
+  const actual = entry.actual ?? {};
+  const entities = actual.entities ?? {};
+  const namedProducts = new Set(Object.values(entities).map(record => record?.product));
+  return ({ entityId, product }) => {
+    const named = entities[entityId];
+    if (namedProducts.has(product)) return named ?? {};
+    const component = actual.components?.[product] ?? entry.components?.[product];
+    const main = product === mainProduct ? actual : null;
+    return {
+      ...named,
+      archiveDigest: named?.archiveDigest ?? component?.archiveDigest ?? main?.archiveDigest ?? null,
+      configDigest: named?.configDigest ?? component?.configDigest ?? main?.configDigest ?? null,
+      secretDigests: named?.secretDigests ?? main?.secretDigests ?? null,
+    };
+  };
+}
+
 export function computeDrift(installation, latestReport, activeRecalls) {
   if (installation.paused) return 'paused';
   if (!latestReport) return 'unreported';

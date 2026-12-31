@@ -19,7 +19,7 @@ import {
   verifyCandidateDeliveryConvergence,
 } from './evolve-provenance.mjs';
 import { canonicalJson } from './fleet-report.mjs';
-import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp, rejectLegacyFleetSettings } from './fleet-store.mjs';
+import { ADDON_PRODUCT_KINDS, optionalIsoTimestamp, rejectLegacyFleetSettings, reportedEntityLookup } from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
 import { computeEffectiveConfigDigest } from './secrets-vault.mjs';
@@ -977,23 +977,13 @@ export function createApolloHubServer({
       }
 
       // Check for drifted co-located entities (archive drift OR config/secret-only drift).
+      const readEntity = reportedEntityLookup(entry, entry.desired.solution);
       for (const ent of entry.entities ?? []) {
-        const actualEnt = entry.actual?.entities?.[ent.entityId] ?? null;
-        const actualComp = entry.actual?.components?.[ent.product] ?? entry.components?.[ent.product] ?? null;
-        const isPrimarySolution = ent.product === entry.desired.solution;
-        const actualEntDigest = actualEnt?.archiveDigest
-          ?? actualComp?.archiveDigest
-          ?? (isPrimarySolution ? actualDigest : null)
-          ?? null;
+        const actualEnt = readEntity(ent);
+        const actualEntDigest = actualEnt.archiveDigest;
         const digestDrifted = Boolean(ent.desiredDigest && actualEntDigest !== ent.desiredDigest);
-
-        const actualEntConfigDigest = actualEnt?.configDigest
-          ?? actualComp?.configDigest
-          ?? (isPrimarySolution ? (entry.actual?.configDigest ?? null) : null)
-          ?? null;
-        const actualEntSecretDigests = actualEnt?.secretDigests
-          ?? (isPrimarySolution ? (entry.actual?.secretDigests ?? null) : null)
-          ?? null;
+        const actualEntConfigDigest = actualEnt.configDigest;
+        const actualEntSecretDigests = actualEnt.secretDigests;
         const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
         const desiredEffectiveDigest = ent.effectiveConfigDigest ?? ent.configDigest ?? null;
         const hasSecrets = (ent.secretRefs?.length ?? 0) > 0;
