@@ -456,7 +456,9 @@ for (const appFirst of [false, true]) {
     }, publisher.privateKey, 'ci');
     const adapter = readFileSync(s.config.adapter, 'utf8');
     writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version,',
-      "installation: { active_candidate_digest: product === 'App' ? 'a'.repeat(64) : 'b'.repeat(64), ...(product === 'Pack' && { agentPackDigest: digest }), solution: product, solutionVersion: version,"));
+      `installation: {
+        active_candidate_digest: product === 'App' ? 'a'.repeat(64) : 'b'.repeat(64),
+        ...(product === 'Pack' && { agentPackDigest: digest }), solution: product, solutionVersion: version,`));
     const steps = appFirst ? [app, pack] : [pack, app];
     s.cache({ ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) });
     await cut(appFirst ? 'first App receipt' : 'before App');
