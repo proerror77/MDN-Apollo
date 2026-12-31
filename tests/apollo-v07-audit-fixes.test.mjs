@@ -235,6 +235,10 @@ test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, block
       const rec = state.recalls.get(params[0]);
       return { rows: rec ? [rec] : [], rowCount: rec ? 1 : 0 };
     }
+    if (norm.includes('FROM unnest($1::text[]) AS seen(archive_digest)')) {
+      const rows = params[0].map(digest => state.recalls.get(digest)).filter(Boolean);
+      return { rows, rowCount: rows.length };
+    }
     if (norm.includes('SELECT archive_digest FROM "apollo"."fleet_recalls" WHERE cleared_at IS NULL')) {
       const rows = [...state.recalls.values()];
       return { rows, rowCount: rows.length };
