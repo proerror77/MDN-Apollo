@@ -201,6 +201,10 @@ test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, block
       state.events.push({ seq, installation_id: params[0], kind: params[1], detail: params[2], actor: params[3], prev_hash: params[4], event_hash: params[5], at });
       return { rows: [{ seq, at }], rowCount: 1 };
     }
+    if (norm.includes('FROM "apollo"."fleet_releases" WHERE solution=$1')) {
+      const rows = [...state.releases.values()].filter(r => r.solution === params[0]);
+      return { rows, rowCount: rows.length };
+    }
     if (norm.includes('FROM "apollo"."fleet_releases" WHERE archive_digest=$1')) {
       const r = state.releases.get(params[0]);
       return { rows: r ? [r] : [], rowCount: r ? 1 : 0 };

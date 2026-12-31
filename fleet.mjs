@@ -23,6 +23,7 @@ import {
 import {
   assertExpectedCandidateDigestPrecondition,
   assertImmutableReleaseMetadata,
+  assertReleaseVersionAvailable,
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
@@ -986,6 +987,12 @@ export class FleetRegistry {
     return this._transaction(() => {
       const existing = this.db.prepare('SELECT * FROM fleet_releases WHERE archive_digest=?').get(archiveDigest);
       assertImmutableReleaseMetadata(existing, normalized);
+      if (!existing) {
+        const rows = this.db.prepare(`
+          SELECT archive_digest, solution_version, sealed, sealed_metadata_json FROM fleet_releases WHERE solution=?
+        `).all(solution);
+        assertReleaseVersionAvailable(rows, normalized);
+      }
       this.db.prepare(`
         INSERT INTO fleet_releases (
           archive_digest, solution, solution_version, kind, channel, foundry_version,

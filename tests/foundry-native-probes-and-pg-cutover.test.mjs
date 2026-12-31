@@ -871,6 +871,7 @@ test(
     const relV1 = sha('pg-cutover-rel-1.0.0');
     const relV2 = sha('pg-cutover-rel-1.1.0');
     const relRecalled = sha('pg-cutover-rel-1.0.1-recalled');
+    const legacyBuild = sha('pg-cutover-rel-1.0.0+git.legacy');
 
     sqliteReg.registerRelease({
       solution: 'mdn-company-workshop',
@@ -884,6 +885,10 @@ test(
       archiveDigest: relV2,
       channel: 'release',
     });
+    // A pre-guard catalog can contain distinct archives at the same precedence.
+    sqliteReg.db.prepare(`INSERT INTO fleet_releases (archive_digest, solution, solution_version, channel)
+      VALUES (?, 'mdn-company-workshop', '1.0.0+git.legacy', 'release')`).run(legacyBuild);
+    sqliteReg.registerRelease(sqliteReg.getRelease(relV1));
     sqliteReg.registerRelease({
       solution: 'mdn-company-workshop',
       solutionVersion: '1.0.1',
@@ -1103,7 +1108,7 @@ test(
     assert.equal(cutoverRes.quiescence.quiesced, true);
     assert.equal(cutoverRes.parity.ok, true);
     assert.equal(cutoverRes.parity.summary.installations.postgres, 2);
-    assert.equal(cutoverRes.parity.summary.releases.postgres, 3);
+    assert.equal(cutoverRes.parity.summary.releases.postgres, 4);
     assert.equal(cutoverRes.parity.summary.waves.postgres, 1);
     assert.equal(cutoverRes.parity.summary.changeRequests.postgres, 1);
     assert.equal(cutoverRes.parity.summary.recalls.postgres, 1);
@@ -1143,6 +1148,13 @@ test(
     const pgRegCheck = new PgFleetRegistry(localTestPgUrl, { schema: schemaMain });
     await pgRegCheck.initialize();
     try {
+      for (const targetDigest of [relV1, legacyBuild]) {
+        const plan = await pgRegCheck.solvePlan('mdn-company-local', { targetDigest });
+        assert.equal(plan.target.archiveDigest, targetDigest);
+      }
+      await assert.rejects(pgRegCheck.registerRelease({
+        solution: 'mdn-company-workshop', solutionVersion: '1.0.0+git.new', archiveDigest: sha('new-build'),
+      }), { code: 'release_version_conflict' });
       const parityOnDivergent = await verifySqliteToPgParity({
         sqlitePath,
         pgRegistry: pgRegCheck,

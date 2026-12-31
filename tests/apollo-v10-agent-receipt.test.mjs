@@ -16,7 +16,7 @@ const keys = () => generateKeyPairSync('ed25519', {
 });
 const previous = sha('before'), desired = sha('after');
 const solution = 'mdn-agents', installationId = 'test-agent', customer = 'test', stage = 'dev';
-const oldVersion = '0.3.0+git.111111111111', version = '0.3.0+git.222222222222';
+const oldVersion = '0.3.0+git.111111111111', version = '0.3.1+git.222222222222';
 
 function native(archiveDigest, release, digit) {
   return { instance: installationId, release, storage: 'db', projection: digit.repeat(40), bindings: { queue: 'pg' },

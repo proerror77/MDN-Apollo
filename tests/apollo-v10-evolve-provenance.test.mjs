@@ -1340,6 +1340,10 @@ test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_cand
       pgState.events.push({ seq, installation_id: params[0], kind: params[1], detail: params[2], actor: params[3], prev_hash: params[4], event_hash: params[5], at });
       return { rows: [{ seq, at }], rowCount: 1 };
     }
+    if (norm.includes('FROM "apollo"."fleet_releases" WHERE solution=$1')) {
+      const rows = [...pgState.releases.values()].filter(r => r.solution === params[0]);
+      return { rows, rowCount: rows.length };
+    }
     if (norm.includes('FROM "apollo"."fleet_releases" WHERE archive_digest=$1')) {
       const r = pgState.releases.get(params[0]);
       return { rows: r ? [r] : [], rowCount: r ? 1 : 0 };

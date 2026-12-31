@@ -12,6 +12,7 @@ import { canonicalJson, reportDigest, validateFleetReport, verifyFleetReportSign
 import {
   assertExpectedCandidateDigestPrecondition,
   assertImmutableReleaseMetadata,
+  assertReleaseVersionAvailable,
   CHANNEL_ORDER,
   computeAuditEventHash,
   computeDrift,
@@ -937,9 +938,19 @@ export class PgFleetRegistry {
     } = normalized;
 
     await this._withTx(async (client, events) => {
+      // Serialize new claims per product. Recall and promotion lock the row before
+      // the audit chain, so taking the audit lock here would invert that order.
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [this.schema, solution]);
       const exRes = await client.query(`SELECT * FROM ${this._t('fleet_releases')} WHERE archive_digest=$1 FOR UPDATE`, [archiveDigest]);
       const existing = exRes.rows[0] ?? null;
       assertImmutableReleaseMetadata(existing, normalized);
+      if (!existing) {
+        const { rows } = await client.query(
+          `SELECT archive_digest, solution_version, sealed, sealed_metadata_json
+           FROM ${this._t('fleet_releases')} WHERE solution=$1`, [solution],
+        );
+        assertReleaseVersionAvailable(rows, normalized);
+      }
       await client.query(
         `INSERT INTO ${this._t('fleet_releases')} (
            archive_digest, solution, solution_version, kind, channel, foundry_version,

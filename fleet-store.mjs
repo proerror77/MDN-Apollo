@@ -656,6 +656,26 @@ export function normalizeReleaseRegistrationInput(input, { mustSign, verifierKey
   };
 }
 
+export function assertReleaseVersionAvailable(productRows, { solution, solutionVersion, archiveDigest, sealed, sealedMetadata }) {
+  const version = parseSemver(solutionVersion);
+  if (!version) return; // Non-SemVer catalog entries have no solver precedence.
+  const content = sealed ? sealedMetadata?.plaintextSha256 : archiveDigest;
+  for (const row of productRows) {
+    const registered = parseSemver(row.solution_version);
+    if (!registered || compareSemver(version, registered) !== 0) continue;
+    const metadata = parseMaybeJson(row.sealed_metadata_json);
+    const registeredContent = row.sealed || metadata ? metadata?.plaintextSha256 : row.archive_digest;
+    if (content && content === registeredContent) continue;
+    const error = new Error(
+      `Cannot register ${solution}@${solutionVersion}: ${solution}@${row.solution_version} ` +
+      `already has digest ${row.archive_digest}. Publish a higher version. Build metadata does not order releases.`,
+    );
+    error.statusCode = 409;
+    error.code = 'release_version_conflict';
+    throw error;
+  }
+}
+
 export function assertImmutableReleaseMetadata(existing, normalized) {
   if (!existing) return;
   const { archiveDigest, solution, solutionVersion, kind, ociImage, foundryVersion, dependencies, compatibility, migration, evolveProvenance, signatureEnvelope, sealed, sealedMetadata } = normalized;
