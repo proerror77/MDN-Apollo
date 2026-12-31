@@ -1951,13 +1951,16 @@ test('a noop for the installed digest cannot authorize installing it again after
   assert.deepEqual(s.calls(), []);
 });
 
-test('an older cache with a blocked last answer cannot revive the preceding apply', async t => {
-  const s = await site(t);
-  const step = s.release();
-  s.cache(apply(step), { lastDirectiveAction: 'blocked', lastArchiveDigest: step.archiveDigest });
-  await s.tick();
-  assert.deepEqual(s.calls(), []);
-});
+for (const installed of [false, true]) {
+  test(`an older cache with a blocked last answer cannot revive the preceding apply, installed=${installed}`, async t => {
+    const s = await site(t);
+    const step = s.release();
+    if (installed) s.installed(step.archiveDigest);
+    s.cache(apply(step), { lastDirectiveAction: 'blocked', lastArchiveDigest: step.archiveDigest });
+    await s.tick({ healthProbes: probe(false) });
+    assert.deepEqual(s.calls(), []);
+  });
+}
 
 for (const [afterBlock, expectedApp, expectedWorker] of [
   ['no permission', 'old', null],
