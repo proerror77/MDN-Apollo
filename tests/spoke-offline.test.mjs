@@ -69,7 +69,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
   function release(product = 'App', mode = 'online', version = '1.0.0', directory = config.archiveCacheDir) {
     const bytes = Buffer.from(`${product} ${version} ${mode}`);
     const archiveDigest = createHash('sha256').update(bytes).digest('hex');
-    const kind = product === 'App' ? 'solution' : 'engine';
+    const kind = product === 'App' ? 'solution' : product === 'Pack' ? 'overlay' : 'engine';
     const releaseSignature = signReleaseAttestation({
       solution: product, solutionVersion: version, archiveDigest, kind, channel: 'release',
       migration: { mode, reversible: true },
@@ -994,5 +994,38 @@ for (const online of [false, true]) {
     s.cache(steps);
     for (let i = 0; i < 2; i++) assert.equal((await s.tick()).action, 'offline_noop');
     assert.deepEqual(s.calls().map(c => c.product), ['Worker', 'App']);
+  });
+}
+
+for (const owner of ['top level only', 'App', 'second package', 'no package record', 'replacement']) {
+  test(`online overlay replacement respects an identity from ${owner}`, async t => {
+    const s = await site(t);
+    const old = s.release('Pack');
+    const next = s.release('Pack', 'online', '2.0.0');
+    const identity = {
+      active_candidate_digest: 'c'.repeat(64), active_proposal_id: 'proposal', active_eval_run_id: 'evaluation',
+      evolve_provenance: { candidate_digest: 'c'.repeat(64), proposal_id: 'proposal', eval_run_id: 'evaluation', delivery_mode: 'artifact_backed' },
+    };
+    s.installed(oldDigest, {
+      ...identity, overlayDigest: old.archiveDigest,
+      components: {
+        App: { version: '1.0.0', kind: 'solution', archiveDigest: oldDigest, ...(owner === 'App' && identity) },
+        ...(owner !== 'no package record' && { Pack: { kind: 'overlay', archiveDigest: old.archiveDigest } }),
+        ...(owner === 'second package' && { Other: { kind: 'function', archiveDigest: 'd'.repeat(64), ...identity } }),
+      },
+    });
+    s.live({ ...apply(next), solution: 'App', solutionVersion: '1.0.0', productVersion: next.toVersion });
+    const replacement = { active_candidate_digest: 'f'.repeat(64) };
+    if (owner === 'replacement') {
+      const code = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, code.replace('installation: { solution:', `installation: { ...${JSON.stringify(replacement)}, solution:`));
+    }
+    const result = await s.tick();
+    assert.equal(result.action, 'applied');
+    const expected = owner === 'no package record' ? {} : owner === 'replacement' ? replacement : identity;
+    for (const doc of [s.receipt(), result.postReport.actual, await s.reconnect()]) {
+      assert.equal(doc.overlayDigest, next.archiveDigest);
+      for (const key of Object.keys(identity)) assert.deepEqual(doc[key], expected[key], key);
+    }
   });
 }
