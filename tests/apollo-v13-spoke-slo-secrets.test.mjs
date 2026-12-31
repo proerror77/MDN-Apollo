@@ -49,7 +49,7 @@ import {
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(__dirname);
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -332,9 +332,9 @@ apollo_custom_pending_jobs 9
 });
 
 // =============================================================================
-// 2. Deliverable 1: Structured SLO Telemetry Collection (Node + Rust parity)
+// 2. Deliverable 1: Structured SLO Telemetry Collection (module and launcher)
 // =============================================================================
-test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/errorRate) in Node & Rust Spokes', async (t) => {
+test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/errorRate) in the module and launcher', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-slo-')));
   let appSrv;
   let hubSrv;
@@ -442,14 +442,13 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
         privateKeyFile: keyPath,
         ...extraCfg,
       }, null, 2), { mode: 0o600 });
-      await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once']);
+      await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once']);
     }
     assert.equal(receivedReports.length, 1);
     return receivedReports[0];
   };
 
-  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
-  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin} for full Wave 2 parity`);
+  const modes = ['node', 'launcher'];
 
   for (const mode of modes) {
     // (a) Real HTTP probe latency & errorRate derivation
@@ -498,7 +497,7 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
     assert.equal(repUnlabeled.health.metrics.errorRate, 1, `${mode}: unlabeled http_requests_total must preserve probe errorRate=1`);
     assert.equal(repUnlabeled.health.metrics.throughputRps, 42);
 
-    // (c3) outcome="error" label ratio recognized in BOTH Node & Rust
+    // (c3) outcome="error" label ratio recognized in BOTH module and launcher
     const repOutcome = await runScenario(mode, 'prom-outcome', {
       healthUrl: `http://127.0.0.1:${appPort}/health-plain`,
       metricsUrl: `http://127.0.0.1:${appPort}/metrics-prom-outcome`,
@@ -538,7 +537,7 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
         privateKeyFile: keyPath,
         metricsUrl: `http://127.0.0.1:${appPort}/metrics-json`,
       }, null, 2), { mode: 0o600 });
-      await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once']);
+      await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once']);
     }
     assert.equal(receivedReports.length, 1);
     assert.equal(receivedReports[0].health.status, 'unknown');
@@ -548,9 +547,9 @@ test('v1.3 (2): Structured SLO telemetry (JSON, Prometheus, real probe latency/e
 
 // =============================================================================
 // 3. Deliverable 2: Encrypted Secret Envelope Resolution & Safe Materialization
-//    (X25519 + KEK + fail-closed + path traversal + tamper checks, Node & Rust)
+//    (X25519 + KEK + fail-closed + path traversal + tamper checks, module and launcher)
 // =============================================================================
-test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail-closed & security checks in Node & Rust Spokes', async (t) => {
+test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail-closed & security checks in the module and launcher', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-secrets-')));
   let hubSrv;
   t.after(async () => {
@@ -612,7 +611,7 @@ test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail
     expectedSecretDigests: { db_pass: sha256Hex('different-secret') },
   }), /digest mismatch/);
 
-  // Live Hub server for Node + Rust end-to-end apply_config tests
+  // Live Hub server for module and launcher end-to-end apply_config tests
   let currentDirective = null;
   let resolveHandler = null;
   const heartbeats = [];
@@ -651,8 +650,7 @@ test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail
   };
   const expectedEffectiveDigest = computeEffectiveConfigDigest(configOverrides, expectedSecretDigests);
 
-  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
-  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin}`);
+  const modes = ['node', 'launcher'];
 
   const execMode = async (mode, tag, opts) => {
     const runDir = join(dir, `${mode}-${tag}`);
@@ -703,7 +701,7 @@ test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail
       if (opts.decryptionRecipientId) cfg.decryptionRecipientId = opts.decryptionRecipientId;
       const cfgPath = join(runDir, 'spoke.json');
       writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
-      const res = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once']);
+      const res = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once']);
       stdout = res.stdout;
       resultObj = JSON.parse(stdout);
     }
@@ -916,9 +914,9 @@ test('v1.3 (3): Encrypted secret envelope resolution, 0600 materialization, fail
 
 // =============================================================================
 // 4. Deliverable 3: Multi-Entity Local Config Drift & Offline Entity Reconciliation
-//    (Node + Rust parity)
+//    (module and launcher)
 // =============================================================================
-test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal, window gating, and secretDrift in Node & Rust Spokes', async (t) => {
+test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal, window gating, and secretDrift in the module and launcher', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-offline-entities-')));
   let hubSrv;
   t.after(async () => {
@@ -1019,8 +1017,7 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
   const hubPort = await listenServer(hubSrv);
   const hubUrl = `http://127.0.0.1:${hubPort}`;
 
-  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
-  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin}`);
+  const modes = ['node', 'launcher'];
 
   for (const mode of modes) {
     const runDir = join(dir, mode);
@@ -1069,7 +1066,7 @@ test('v1.3 (4): Multi-entity desired-state cache, offline config drift self-heal
         decryptionKeyFile: decPath,
         ...extra,
       }, null, 2), { mode: 0o600 });
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once']);
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once']);
       return JSON.parse(stdout);
     };
 
@@ -1325,8 +1322,7 @@ test('v1.3 (5): Combined binary apply + config/secret materialization + safe ada
   });
   const hubPort = await listenServer(hubSrv);
 
-  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
-  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin}`);
+  const modes = ['node', 'launcher'];
 
   for (const mode of modes) {
     const modeDir = join(dir, mode);
@@ -1391,7 +1387,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app
         privateKeyFile: keyFile,
       }, null, 2), { mode: 0o600 });
       await assert.rejects(
-        () => execFileAsync(rustSpokeBin, ['--config', noKeyCfg, '--once']),
+        () => execFileAsync(spokeLauncher, ['--config', noKeyCfg, '--once']),
         (err) => /decryption|KEK/i.test(`${err.message} ${err.stderr ?? ''}`),
       );
     }
@@ -1432,7 +1428,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app
         privateKeyFile: keyFile,
         decryptionKeyFile: decFile,
       }, null, 2), { mode: 0o600 });
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', okCfg, '--once']);
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', okCfg, '--once']);
       out = JSON.parse(stdout);
     }
 
@@ -1458,7 +1454,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: 'acme-app
 // 6. Defense-in-depth regressions (#145): apply_config archiveDigest preservation,
 //    blocked cache non-poisoning, single-entity scoping, and no phantom "primary"
 // =============================================================================
-test('v1.3 (6): apply_config preserves installed archiveDigest, blocked never poisons cache, single-entity scoping & no phantom primary (Node & Rust)', async (t) => {
+test('v1.3 (6): apply_config preserves installed archiveDigest, blocked never poisons cache, single-entity scoping & no phantom primary (module and launcher)', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-defense-')));
   let hubSrv;
   t.after(async () => {
@@ -1494,8 +1490,7 @@ test('v1.3 (6): apply_config preserves installed archiveDigest, blocked never po
   const hubPort = await listenServer(hubSrv);
   const hubUrl = `http://127.0.0.1:${hubPort}`;
 
-  const modes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
-  assert.ok(modes.includes('rust'), `Rust binary must be built at ${rustSpokeBin}`);
+  const modes = ['node', 'launcher'];
 
   for (const mode of modes) {
     const runDir = join(dir, mode);
@@ -1548,7 +1543,7 @@ test('v1.3 (6): apply_config preserves installed archiveDigest, blocked never po
         secretsDir,
         privateKeyFile: keyPath,
       }, null, 2), { mode: 0o600 });
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once']);
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once']);
       return JSON.parse(stdout);
     };
 

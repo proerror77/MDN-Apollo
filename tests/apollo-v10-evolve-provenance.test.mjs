@@ -9,7 +9,6 @@ const execFileAsync = promisify(execFile);
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -31,6 +30,7 @@ import {
   assertEvolveProvenanceDigestIntegrity,
   assertExpectedCandidateDigestPrecondition,
   extractEvolveProvenance,
+  inspectReleaseArchiveProvenance,
   validateEvolveProvenance,
   verifyCandidateDeliveryConvergence,
 } from '../evolve-provenance.mjs';
@@ -42,8 +42,7 @@ import { reconcileOnce } from '../spoke.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
-const rustSpokeManifest = join(repoRoot, 'spoke-rs/Cargo.toml');
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 
@@ -73,15 +72,6 @@ function closeServer(srv) {
 function createTarGz(srcDir, outFile) {
   execFileSync('tar', ['-czf', outFile, '-C', srcDir, '.'], { stdio: ['ignore', 'pipe', 'pipe'] });
   return createHash('sha256').update(readFileSync(outFile)).digest('hex');
-}
-
-function ensureRustSpokeBuilt() {
-  execFileSync('cargo', ['build', '--manifest-path', rustSpokeManifest], {
-    cwd: repoRoot,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  assert.ok(existsSync(rustSpokeBin), `Expected compiled Rust spoke binary at ${rustSpokeBin}`);
-  return rustSpokeBin;
 }
 
 // =============================================================================
@@ -537,9 +527,9 @@ test('Item #91 (2): Hub publish rejects tampered/mismatched candidate_digest (40
 });
 
 // =============================================================================
-// 3. End-to-End Hub + Node/Rust Spoke + Foundry Ontology Adapter Rollout, Live Readback, & Full Rollback
+// 3. End-to-End Hub + Node/Spoke launcher + Foundry Ontology Adapter Rollout, Live Readback, & Full Rollback
 // =============================================================================
-test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (Node & Rust) + Foundry Ontology adapter echoes exact active_* readback and full rollback cleanly restores prior active_candidate_digest', async t => {
+test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (module and launcher) + Foundry Ontology adapter echoes exact active_* readback and full rollback cleanly restores prior active_candidate_digest', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-evolve-e2e-')));
   let foundrySrv;
   let hub;
@@ -551,7 +541,7 @@ test('Item #91 (3): End-to-end Evolve rollout over Hub + Spoke (Node & Rust) + F
 
   const pubKey = makeEd25519();
   const spokeNodeKey = makeEd25519();
-  const spokeRustKey = makeEd25519();
+  const spokeLauncherKey = makeEd25519();
   const operatorToken = 'op-secret-e2e-91';
 
   // Stateful mock Foundry control plane that persists & echoes active_candidate_digest, active_proposal_id, active_eval_run_id
@@ -922,8 +912,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
   assert.equal(convV2AfterRb.matched, false);
   assert.ok(convV2AfterRb.reasons.includes('candidate_digest_mismatch'));
 
-  // 3c. Verify Rust `apollo-spoke` parity: apply v1, fail v2 -> full rollback restores v1 active_candidate_digest!
-  const rustBin = ensureRustSpokeBuilt();
+  // 3c. Verify `apollo-spoke` launcher parity: apply v1, fail v2 -> full rollback restores v1 active_candidate_digest!
   foundryState.failOnCandidateDigest = null;
   foundryState.active_candidate_digest = null;
   foundryState.active_proposal_id = null;
@@ -933,33 +922,33 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
   assert.equal((await api('/api/v1/installations', {
     method: 'POST',
     body: {
-      installationId: 'company-rust-1',
+      installationId: 'company-launcher-1',
       customer: 'acme',
       stage: 'staging',
       channel: 'release',
       desiredSolution: 'MDNCompany',
       desiredSolutionVersion: '2.0.0',
       desiredArchiveDigest: v1Sha,
-      publicKeyPem: spokeRustKey.pub,
+      publicKeyPem: spokeLauncherKey.pub,
     },
   })).status, 201);
 
-  const rustReceiptFile = join(dir, 'rust-receipt.json');
-  const rustCacheDir = join(dir, 'rust-cache');
-  const rustKeyPath = join(dir, 'rust-spoke.pem');
-  const rustCfgPath = join(dir, 'rust-spoke.json');
-  writeFileSync(rustKeyPath, spokeRustKey.priv, { mode: 0o600 });
-  writeFileSync(rustCfgPath, JSON.stringify({
+  const launcherReceiptFile = join(dir, 'launcher-receipt.json');
+  const launcherCacheDir = join(dir, 'launcher-cache');
+  const launcherKeyPath = join(dir, 'launcher-spoke.pem');
+  const launcherCfgPath = join(dir, 'launcher-spoke.json');
+  writeFileSync(launcherKeyPath, spokeLauncherKey.priv, { mode: 0o600 });
+  writeFileSync(launcherCfgPath, JSON.stringify({
     hubUrl,
-    installationId: 'company-rust-1',
+    installationId: 'company-launcher-1',
     customer: 'acme',
     stage: 'staging',
-    target: 'company-rust-1',
+    target: 'company-launcher-1',
     solution: 'MDNCompany',
     adapter: adapterScript,
-    receiptFile: rustReceiptFile,
-    archiveCacheDir: rustCacheDir,
-    privateKeyFile: rustKeyPath,
+    receiptFile: launcherReceiptFile,
+    archiveCacheDir: launcherCacheDir,
+    privateKeyFile: launcherKeyPath,
     publisherPublicKeys: { 'pub-e2e': pubKey.pub },
     requirePublisherSignature: true,
     rollbackOnFailure: true,
@@ -968,44 +957,44 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
     },
   }, null, 2));
 
-  const { stdout: rustV1Stdout } = await execFileAsync(rustBin, ['--config', rustCfgPath, '--once'], { encoding: 'utf8' });
-  const rustV1Out = JSON.parse(rustV1Stdout);
-  assert.equal(rustV1Out.action, 'applied');
-  assert.equal(rustV1Out.postReport.actual.active_candidate_digest, v1Sha);
-  assert.equal(rustV1Out.postReport.actual.active_proposal_id, 'prop-evolve-200');
-  assert.equal(rustV1Out.postReport.actual.active_eval_run_id, 'eval-evolve-200');
+  const { stdout: launcherV1Stdout } = await execFileAsync(spokeLauncher, ['--config', launcherCfgPath, '--once'], { encoding: 'utf8' });
+  const launcherV1Out = JSON.parse(launcherV1Stdout);
+  assert.equal(launcherV1Out.action, 'applied');
+  assert.equal(launcherV1Out.postReport.actual.active_candidate_digest, v1Sha);
+  assert.equal(launcherV1Out.postReport.actual.active_proposal_id, 'prop-evolve-200');
+  assert.equal(launcherV1Out.postReport.actual.active_eval_run_id, 'eval-evolve-200');
 
-  const hubRustV1 = await api('/api/v1/installations/company-rust-1');
-  assert.equal(hubRustV1.body.active_candidate_digest, v1Sha);
-  assert.equal(hubRustV1.body.drift, 'in_sync');
+  const hubLauncherV1 = await api('/api/v1/installations/company-launcher-1');
+  assert.equal(hubLauncherV1.body.active_candidate_digest, v1Sha);
+  assert.equal(hubLauncherV1.body.drift, 'in_sync');
   assert.equal(
     verifyCandidateDeliveryConvergence({
       expectedCandidateDigest: v1Sha,
       expectedReleaseVersion: '2.0.0',
-      installationStatus: hubRustV1.body,
+      installationStatus: hubLauncherV1.body,
     }).matched,
     true,
   );
 
-  // Trigger v2 failure on Rust Spoke -> full rollback restores v1 active_candidate_digest!
-  assert.equal((await api('/api/v1/installations/company-rust-1/desired', {
+  // Trigger v2 failure on Spoke launcher -> full rollback restores v1 active_candidate_digest!
+  assert.equal((await api('/api/v1/installations/company-launcher-1/desired', {
     method: 'PUT',
     body: { desiredSolutionVersion: '2.1.0', desiredArchiveDigest: v2Sha, expected_candidate_digest: v2Sha },
   })).status, 200);
   foundryState.failOnCandidateDigest = v2Sha;
 
-  const { stdout: rustRbStdout } = await execFileAsync(rustBin, ['--config', rustCfgPath, '--once'], { encoding: 'utf8' });
-  const rustRbOut = JSON.parse(rustRbStdout);
-  assert.equal(rustRbOut.action, 'rolled_back');
-  assert.equal(rustRbOut.rollback.fullRollback, true);
-  assert.equal(rustRbOut.postReport.actual.active_candidate_digest, v1Sha);
-  assert.equal(rustRbOut.postReport.actual.active_proposal_id, 'prop-evolve-200');
-  assert.equal(rustRbOut.postReport.actual.active_eval_run_id, 'eval-evolve-200');
+  const { stdout: launcherRbStdout } = await execFileAsync(spokeLauncher, ['--config', launcherCfgPath, '--once'], { encoding: 'utf8' });
+  const launcherRbOut = JSON.parse(launcherRbStdout);
+  assert.equal(launcherRbOut.action, 'rolled_back');
+  assert.equal(launcherRbOut.rollback.fullRollback, true);
+  assert.equal(launcherRbOut.postReport.actual.active_candidate_digest, v1Sha);
+  assert.equal(launcherRbOut.postReport.actual.active_proposal_id, 'prop-evolve-200');
+  assert.equal(launcherRbOut.postReport.actual.active_eval_run_id, 'eval-evolve-200');
 
-  const hubRustAfterRb = await api('/api/v1/installations/company-rust-1');
-  assert.equal(hubRustAfterRb.body.active_candidate_digest, v1Sha);
-  assert.equal(hubRustAfterRb.body.active_proposal_id, 'prop-evolve-200');
-  assert.equal(hubRustAfterRb.body.active_eval_run_id, 'eval-evolve-200');
+  const hubLauncherAfterRb = await api('/api/v1/installations/company-launcher-1');
+  assert.equal(hubLauncherAfterRb.body.active_candidate_digest, v1Sha);
+  assert.equal(hubLauncherAfterRb.body.active_proposal_id, 'prop-evolve-200');
+  assert.equal(hubLauncherAfterRb.body.active_eval_run_id, 'eval-evolve-200');
 
   // 3d. Rollback from Evolve v2 back to a non-Evolve v0 cleanly clears active_candidate_digest to null
   const v0Src = join(dir, 'pkg-v0');
@@ -1579,4 +1568,27 @@ test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_cand
     }).matched,
     true,
   );
+});
+
+test('archive inspection rejects malformed, inconsistent and oversized release manifests', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-manifest-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const src = join(dir, 'src');
+  const archive = join(dir, 'release.tar.gz');
+  mkdirSync(src);
+  const inconsistent = {
+    evolveProvenance: {
+      candidateDigest: sha('first'), proposalId: 'prop-2', evalRunId: 'eval-2', deliveryMode: 'artifact_backed',
+    },
+    candidateDigest: sha('second'),
+  };
+  for (const [content, expected] of [
+    ['{bad json', /Invalid JSON/],
+    [JSON.stringify(inconsistent), /Conflicting candidate_digest/],
+    [JSON.stringify({ pad: 'x'.repeat(1024 * 1024 + 32) }), /exceeds 1 MiB/],
+  ]) {
+    writeFileSync(join(src, 'release.json'), content);
+    const digest = createTarGz(src, archive);
+    await assert.rejects(inspectReleaseArchiveProvenance(archive, digest), expected);
+  }
 });

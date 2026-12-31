@@ -500,7 +500,7 @@ test('signed Spokes preserve a reported Foundry recovery conflict and the Hub ho
   const candidateRelease = sha('candidate publication retained after 409');
   const recoveredRelease = sha('independently verified recovery successor');
   const held = [];
-  for (const [flavor, scenario] of ['node', 'rust'].flatMap(flavor => [
+  for (const [flavor, scenario] of ['node', 'launcher'].flatMap(flavor => [
     [flavor, 'forward'], [flavor, 'rollback'], [flavor, 'required'], [flavor, 'recovered'],
   ])) {
     const key = keyPair();
@@ -549,9 +549,9 @@ process.exit(existsSync(${JSON.stringify(dataFile)}) ? 1 : 0);
     })).status, 201);
     const configFile = join(dir, name + '-config.json');
     writeFileSync(configFile, JSON.stringify(settings), { mode: 0o600 });
-    const rust = fileURLToPath(new URL('../spoke-rs/target/debug/apollo-spoke', import.meta.url));
+    const launcher = fileURLToPath(new URL('../deploy/apollo-spoke', import.meta.url));
     const reconcile = flavor === 'node' ? () => reconcileOnce(settings) :
-      async () => JSON.parse((await exec(rust, ['--once', '--config=' + configFile])).stdout);
+      async () => JSON.parse((await exec(launcher, ['--once', '--config=' + configFile])).stdout);
     assert.equal((await reconcile()).action, 'applied_plan');
     assert.equal((await call(endpoint + '/desired', 'PUT', {
       desiredSolutionVersion: '0.8.3', desiredArchiveDigest: digests['0.8.3'],
@@ -587,7 +587,7 @@ process.exit(existsSync(${JSON.stringify(dataFile)}) ? 1 : 0);
     const node = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
     const restart = async () => JSON.parse((await (flavor === 'node'
       ? exec(process.execPath, [node, '--once', '--config=' + configFile])
-      : exec(rust, ['--once', '--config=' + configFile]))).stdout);
+      : exec(launcher, ['--once', '--config=' + configFile]))).stdout);
     assert.equal((await restart()).action, 'blocked');
     assert.equal(readFileSync(journal, 'utf8'), expected);
     held.push({ restart, journal, expected, endpoint, receiptFile });

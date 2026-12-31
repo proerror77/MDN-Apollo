@@ -33,29 +33,7 @@ import {
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
-const spokeManifest = join(repoRoot, 'spoke-rs/Cargo.toml');
-
-// Ensure the static Rust `apollo-spoke` binary is built and up-to-date before tests run.
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
-const rustSources = [
-  spokeManifest,
-  join(repoRoot, 'spoke-rs/Cargo.lock'),
-  join(repoRoot, 'spoke-rs/src/lib.rs'),
-  join(repoRoot, 'spoke-rs/src/main.rs'),
-  join(repoRoot, 'spoke-rs/src/config.rs'),
-  join(repoRoot, 'spoke-rs/src/crypto.rs'),
-  join(repoRoot, 'spoke-rs/src/probes.rs'),
-  join(repoRoot, 'spoke-rs/src/reconcile.rs'),
-];
-const binMtime = existsSync(rustSpokeBin) ? statSync(rustSpokeBin).mtimeMs : 0;
-const needsRustBuild = !binMtime || rustSources.some(src => statSync(src).mtimeMs > binMtime);
-if (needsRustBuild) {
-  execFileSync('cargo', ['build', '--manifest-path', spokeManifest, '--locked'], {
-    cwd: repoRoot,
-    stdio: 'inherit',
-  });
-}
-assert.ok(existsSync(rustSpokeBin), 'Compiled apollo-spoke binary must exist');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 function sha256(bufOrStr) {
   return createHash('sha256').update(bufOrStr).digest('hex');
@@ -113,8 +91,8 @@ function closeServer(srv) {
   });
 }
 
-test('v0.8 Rust apollo-spoke E2E against live Hub: Ed25519 heartbeat, streaming multi-MB pull, multi-step apply_plan, probes, cache GC, and daemon SIGTERM', async t => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v08-rust-e2e-')));
+test('v0.8 apollo-spoke launcher E2E against live Hub: Ed25519 heartbeat, streaming multi-MB pull, multi-step apply_plan, probes, cache GC, and daemon SIGTERM', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v08-launcher-e2e-')));
   let hub;
   let probeSrv;
   let daemonChild;
@@ -210,7 +188,7 @@ test('v0.8 Rust apollo-spoke E2E against live Hub: Ed25519 heartbeat, streaming 
   assert.equal((await opFetch('/api/v1/installations', {
     method: 'POST',
     body: JSON.stringify({
-      installationId: 'rs-prod-1',
+      installationId: 'cli-prod-1',
       customer: 'acme',
       stage: 'production',
       channel: 'release',
@@ -291,10 +269,10 @@ console.log(JSON.stringify({
   const spokeConfigPath = join(dir, 'spoke.json');
   writeFileSync(spokeConfigPath, JSON.stringify({
     hubUrl,
-    installationId: 'rs-prod-1',
+    installationId: 'cli-prod-1',
     customer: 'acme',
     stage: 'production',
-    target: 'rs-prod-1',
+    target: 'cli-prod-1',
     solution: 'eigos',
     adapter: adapterScript,
     receiptFile,
@@ -320,7 +298,7 @@ console.log(JSON.stringify({
     },
   }, null, 2));
 
-  const { stdout } = await execFileAsync(rustSpokeBin, ['--config', spokeConfigPath, '--once']);
+  const { stdout } = await execFileAsync(spokeLauncher, ['--config', spokeConfigPath, '--once']);
   const out = JSON.parse(stdout);
   assert.equal(out.action, 'applied_plan');
   assert.equal(out.appliedReceipts.length, 2);
@@ -334,8 +312,8 @@ console.log(JSON.stringify({
   // Verify adapter ran both steps in solver order with exact streamed byte sizes.
   const logLines = readFileSync(adapterLog, 'utf8').trim().split('\n');
   assert.deepEqual(logLines, [
-    `apply|rs-prod-1|mdn-foundry|engine|online|${dFoundry}|${foundryBytes.length}`,
-    `apply|rs-prod-1|eigos|solution|online|${dEigosV2}|${eigosV2Bytes.length}`,
+    `apply|cli-prod-1|mdn-foundry|engine|online|${dFoundry}|${foundryBytes.length}`,
+    `apply|cli-prod-1|eigos|solution|online|${dEigosV2}|${eigosV2Bytes.length}`,
   ]);
 
   // Verify receipt.json has 0o600 permissions and updated state.
@@ -354,12 +332,12 @@ console.log(JSON.stringify({
 
   // Verify Hub marks installation in_sync and healthy.
   const statusRes = await opFetch('/api/v1/installations');
-  const inst = statusRes.body.find(i => i.installationId === 'rs-prod-1');
+  const inst = statusRes.body.find(i => i.installationId === 'cli-prod-1');
   assert.equal(inst.drift, 'in_sync');
   assert.equal(inst.healthStatus, 'healthy');
 
   // Verify `--daemon` mode ticks cleanly and shuts down on SIGTERM.
-  daemonChild = spawn(rustSpokeBin, ['--config', spokeConfigPath, '--daemon', '--interval-ms=150'], {
+  daemonChild = spawn(spokeLauncher, ['--config', spokeConfigPath, '--daemon', '--interval-ms=150'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const firstDaemonLine = await new Promise((resolvePromise, rejectPromise) => {
@@ -390,7 +368,7 @@ test('v0.8 Non-blocking rollout state machine: background heartbeat keepalive pr
   });
 
   const publisher = makeEd25519();
-  const rsKey = makeEd25519();
+  const cliKey = makeEd25519();
   const jsKey = makeEd25519();
   const adminToken = 'apollo-v08-wave-token-0123456789abcdef';
   const artifactDir = join(dir, 'artifacts');
@@ -434,7 +412,7 @@ test('v0.8 Non-blocking rollout state machine: background heartbeat keepalive pr
   }, publisher.priv, 'pub-wave');
   assert.equal((await opFetch('/api/v1/releases', { method: 'POST', body: JSON.stringify({ signatureEnvelope: sigV2 }) })).status, 201);
 
-  for (const [id, pub] of [['ka-rs-1', rsKey.pub], ['ka-js-1', jsKey.pub]]) {
+  for (const [id, pub] of [['ka-cli-1', cliKey.pub], ['ka-js-1', jsKey.pub]]) {
     assert.equal((await opFetch('/api/v1/installations', {
       method: 'POST',
       body: JSON.stringify({
@@ -468,9 +446,9 @@ setTimeout(() => {
 }, 900);
 `, { mode: 0o755 });
 
-  const rsReceipt = join(dir, 'rs-receipt.json');
+  const cliReceipt = join(dir, 'cli-receipt.json');
   const jsReceipt = join(dir, 'js-receipt.json');
-  for (const rf of [rsReceipt, jsReceipt]) {
+  for (const rf of [cliReceipt, jsReceipt]) {
     writeFileSync(rf, JSON.stringify({
       solution: 'eigos',
       solutionVersion: '0.7.0',
@@ -480,22 +458,22 @@ setTimeout(() => {
     }));
   }
 
-  const rsKeyPath = join(dir, 'rs.pem');
+  const cliKeyPath = join(dir, 'rs.pem');
   const pubKeyPath = join(dir, 'pub.pem');
-  writeFileSync(rsKeyPath, rsKey.priv, { mode: 0o600 });
+  writeFileSync(cliKeyPath, cliKey.priv, { mode: 0o600 });
   writeFileSync(pubKeyPath, publisher.pub);
 
-  const rsCfgPath = join(dir, 'rs-spoke.json');
-  writeFileSync(rsCfgPath, JSON.stringify({
+  const cliCfgPath = join(dir, 'cli-spoke.json');
+  writeFileSync(cliCfgPath, JSON.stringify({
     hubUrl,
-    installationId: 'ka-rs-1',
+    installationId: 'ka-cli-1',
     customer: 'acme',
     stage: 'production',
-    target: 'ka-rs-1',
+    target: 'ka-cli-1',
     solution: 'eigos',
     adapter: slowAdapter,
-    receiptFile: rsReceipt,
-    privateKeyFile: rsKeyPath,
+    receiptFile: cliReceipt,
+    privateKeyFile: cliKeyPath,
     publisherPublicKeyFile: pubKeyPath,
     requirePublisherSignature: true,
     healthStatus: 'healthy',
@@ -504,7 +482,7 @@ setTimeout(() => {
   }));
 
   // Initial sync heartbeats before wave starts.
-  await execFileAsync(rustSpokeBin, ['--config', rsCfgPath, '--once']);
+  await execFileAsync(spokeLauncher, ['--config', cliCfgPath, '--once']);
   await reconcileOnce({
     hubUrl,
     installationId: 'ka-js-1',
@@ -537,21 +515,21 @@ setTimeout(() => {
   // Activate batch 0 via reconciler tick.
   await hub.reconciler.reconcileTick();
 
-  // Launch BOTH Rust apollo-spoke (--daemon --interval-ms=100) AND Node startSpokeDaemon concurrently
-  // while ticking Hub reconciler every 220ms — exercising Rust try_lock_owned() inFlight guard + immediate SIGTERM!
-  const rsDaemonProc = spawn(rustSpokeBin, ['--config', rsCfgPath, '--daemon', '--interval-ms=100'], {
+  // Launch the CLI (--daemon --interval-ms=100) and startSpokeDaemon concurrently
+  // while ticking Hub reconciler every 220ms — exercising the daemon in-flight guard + immediate SIGTERM!
+  const cliDaemonProc = spawn(spokeLauncher, ['--config', cliCfgPath, '--daemon', '--interval-ms=100'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const rsRolloutPromise = new Promise((resolvePromise, rejectPromise) => {
+  const cliRolloutPromise = new Promise((resolvePromise, rejectPromise) => {
     let stdoutBuf = '';
-    rsDaemonProc.stdout.on('data', chunk => {
+    cliDaemonProc.stdout.on('data', chunk => {
       stdoutBuf += chunk.toString('utf8');
       const nl = stdoutBuf.indexOf('\n');
       if (nl >= 0) {
         resolvePromise({ stdout: stdoutBuf.slice(0, nl) });
       }
     });
-    rsDaemonProc.once('error', rejectPromise);
+    cliDaemonProc.once('error', rejectPromise);
   });
 
   const jsResults = [];
@@ -585,14 +563,14 @@ setTimeout(() => {
     }
   })();
 
-  const [rsExec] = await Promise.all([rsRolloutPromise, jsDaemon.initialPromise, reconcilerLoop]);
+  const [cliExec] = await Promise.all([cliRolloutPromise, jsDaemon.initialPromise, reconcilerLoop]);
   jsDaemon.stop();
-  rsDaemonProc.kill('SIGTERM');
-  const rsDaemonExit = await new Promise(r => rsDaemonProc.once('exit', r));
-  assert.equal(rsDaemonExit, 0);
+  cliDaemonProc.kill('SIGTERM');
+  const cliDaemonExit = await new Promise(r => cliDaemonProc.once('exit', r));
+  assert.equal(cliDaemonExit, 0);
 
   assert.equal(jsErrors.length, 0);
-  assert.equal(JSON.parse(rsExec.stdout).action, 'applied');
+  assert.equal(JSON.parse(cliExec.stdout).action, 'applied');
   assert.equal(jsResults[0]?.action, 'applied');
   assert.ok(jsDaemon.getSkippedTicks() >= 3, `Expected inFlight mutex to skip overlapping ticks, got ${jsDaemon.getSkippedTicks()}`);
 
@@ -602,14 +580,14 @@ setTimeout(() => {
   // Verify adapter only ran ONCE for ka-js-1 (no overlapping daemon execution).
   const concurrencyEvents = readFileSync(slowAdapterCountFile, 'utf8').trim().split('\n');
   assert.equal(concurrencyEvents.filter(l => l.startsWith('START:ka-js-1:')).length, 1);
-  assert.equal(concurrencyEvents.filter(l => l.startsWith('START:ka-rs-1:')).length, 1);
+  assert.equal(concurrencyEvents.filter(l => l.startsWith('START:ka-cli-1:')).length, 1);
 
   // Verify background keepalive reports (_rolloutInProgress) were actually ingested into Hub!
   const allEvents = await hub.registry.listEvents({ limit: 100 });
-  const rsIngested = allEvents.filter(e => e.installationId === 'ka-rs-1' && e.kind === 'report_ingested');
+  const cliIngested = allEvents.filter(e => e.installationId === 'ka-cli-1' && e.kind === 'report_ingested');
   const jsIngested = allEvents.filter(e => e.installationId === 'ka-js-1' && e.kind === 'report_ingested');
   // Initial pre-wave + rollout pre-heartbeat + >=3 keepalive heartbeats + post-rollout heartbeat >= 5
-  assert.ok(rsIngested.length >= 5, `Expected >=5 ingested reports for ka-rs-1 (with keepalives), got ${rsIngested.length}`);
+  assert.ok(cliIngested.length >= 5, `Expected >=5 ingested reports for ka-cli-1 (with keepalives), got ${cliIngested.length}`);
   assert.ok(jsIngested.length >= 5, `Expected >=5 ingested reports for ka-js-1 (with keepalives), got ${jsIngested.length}`);
 
   // Final reconciler tick completes the wave!
@@ -619,7 +597,7 @@ setTimeout(() => {
   assert.equal(finalWave.haltReason, null);
 });
 
-test('v0.8 Auto-rollback on post-apply probe failure in both spoke-rs & spoke.mjs', async t => {
+test('v0.8 Auto-rollback on post-apply probe failure in the launcher and module', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v08-rollback-')));
   let hub;
   let badProbeSrv;
@@ -630,7 +608,7 @@ test('v0.8 Auto-rollback on post-apply probe failure in both spoke-rs & spoke.mj
   });
 
   const publisher = makeEd25519();
-  const rsKey = makeEd25519();
+  const cliKey = makeEd25519();
   const jsKey = makeEd25519();
   const adminToken = 'apollo-v08-rb-token-0123456789abcdef';
   const artifactDir = join(dir, 'artifacts');
@@ -641,7 +619,7 @@ test('v0.8 Auto-rollback on post-apply probe failure in both spoke-rs & spoke.mj
   writeFileSync(join(artifactDir, `${dBad}.tar.gz`), 'bad-v0.8.0');
 
   const activeDigests = new Map([
-    ['rb-rs', dGood],
+    ['rb-cli', dGood],
     ['rb-js', dGood],
   ]);
 
@@ -660,7 +638,7 @@ test('v0.8 Auto-rollback on post-apply probe failure in both spoke-rs & spoke.mj
   // Local HTTP state tracker so adapter updates activeDigests via file.
   const stateFilesDir = join(dir, 'active-state');
   mkdirSync(stateFilesDir, { recursive: true });
-  writeFileSync(join(stateFilesDir, 'rb-rs'), dGood);
+  writeFileSync(join(stateFilesDir, 'rb-cli'), dGood);
   writeFileSync(join(stateFilesDir, 'rb-js'), dGood);
 
   await closeServer(badProbeSrv);
@@ -708,7 +686,7 @@ test('v0.8 Auto-rollback on post-apply probe failure in both spoke-rs & spoke.mj
   }, publisher.priv, 'ci');
   assert.equal((await opFetch('/api/v1/releases', { method: 'POST', body: JSON.stringify({ signatureEnvelope: sigBad }) })).status, 201);
 
-  for (const [id, pub] of [['rb-rs', rsKey.pub], ['rb-js', jsKey.pub]]) {
+  for (const [id, pub] of [['rb-cli', cliKey.pub], ['rb-js', jsKey.pub]]) {
     assert.equal((await opFetch('/api/v1/installations', {
       method: 'POST',
       body: JSON.stringify({
@@ -739,7 +717,7 @@ console.log(JSON.stringify({
 }));
 `, { mode: 0o755 });
 
-  for (const [id, keyPair, isRust] of [['rb-rs', rsKey, true], ['rb-js', jsKey, false]]) {
+  for (const [id, keyPair, useLauncher] of [['rb-cli', cliKey, true], ['rb-js', jsKey, false]]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, `${dGood}.tar.gz`), 'good-v0.7.0');
@@ -752,7 +730,7 @@ console.log(JSON.stringify({
     }));
 
     let result;
-    if (isRust) {
+    if (useLauncher) {
       const kp = join(dir, `${id}.pem`);
       const pp = join(dir, `${id}-pub.pem`);
       const cp = join(dir, `${id}-cfg.json`);
@@ -774,7 +752,7 @@ console.log(JSON.stringify({
         rollbackOnFailure: true,
         healthUrl: `http://127.0.0.1:${livePort}/${id}`,
       }));
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cp, '--once']);
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cp, '--once']);
       result = JSON.parse(stdout);
     } else {
       result = await reconcileOnce({
@@ -804,8 +782,8 @@ console.log(JSON.stringify({
 
   const logEntries = readFileSync(rbLog, 'utf8').trim().split('\n');
   assert.deepEqual(logEntries, [
-    `rb-rs|${dBad}|false|true`,
-    `rb-rs|${dGood}|true|true`,
+    `rb-cli|${dBad}|false|true`,
+    `rb-cli|${dGood}|true|true`,
     `rb-js|${dBad}|false|true`,
     `rb-js|${dGood}|true|true`,
   ]);
@@ -892,7 +870,7 @@ console.log(JSON.stringify({
 }));
 `, { mode: 0o755 });
 
-  // 1. Rust apollo-spoke: OCI-only directive (artifactPath: null + signed ociImage) -> zero .tar.gz download!
+  // 1. apollo-spoke launcher: OCI-only directive (artifactPath: null + signed ociImage) -> zero .tar.gz download!
   const kp = join(dir, 'spoke.pem');
   const pp = join(dir, 'pub.pem');
   const cp = join(dir, 'cfg.json');
@@ -926,18 +904,18 @@ console.log(JSON.stringify({
     releaseSignature: signedOciEnvelope,
   };
   currentDirective = { ...baseOciDirective };
-  const rsOut = JSON.parse((await execFileAsync(rustSpokeBin, ['--config', cp, '--once'])).stdout);
-  assert.equal(rsOut.action, 'applied');
+  const cliOut = JSON.parse((await execFileAsync(spokeLauncher, ['--config', cp, '--once'])).stdout);
+  assert.equal(cliOut.action, 'applied');
   assert.equal(artifactDownloads, 0, 'OCI-only directive must not download a dummy .tar.gz');
 
-  // 2. Tampered ociImage in directive must be rejected by both spoke-rs and spoke.mjs!
+  // 2. Tampered ociImage in directive must be rejected by the launcher and module!
   const tamperedDirective = {
     ...baseOciDirective,
     ociImage: `ghcr.io/evil/rogue@sha256:${'f'.repeat(64)}`,
   };
   currentDirective = tamperedDirective;
   await assert.rejects(
-    execFileAsync(rustSpokeBin, ['--config', cp, '--once']),
+    execFileAsync(spokeLauncher, ['--config', cp, '--once']),
     /ociImage/i,
   );
   currentDirective = tamperedDirective;

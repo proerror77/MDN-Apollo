@@ -830,14 +830,3 @@ test('commercial pack: strips tests, .d.ts, .map, and dev docs, and supports opt
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
-test('spoke-rs release profile enforces symbol stripping, LTO, single codegen unit, and panic=abort', () => {
-  const cargoToml = readFileSync(join(REPO_ROOT, 'spoke-rs/Cargo.toml'), 'utf8');
-  const releaseIdx = cargoToml.indexOf('[profile.release]');
-  assert.ok(releaseIdx >= 0, 'Missing [profile.release] section in spoke-rs/Cargo.toml');
-  const releaseSection = cargoToml.slice(releaseIdx);
-  assert.match(releaseSection, /strip\s*=\s*true/);
-  assert.match(releaseSection, /lto\s*=\s*true/);
-  assert.match(releaseSection, /codegen-units\s*=\s*1/);
-  assert.match(releaseSection, /panic\s*=\s*"abort"/);
-});

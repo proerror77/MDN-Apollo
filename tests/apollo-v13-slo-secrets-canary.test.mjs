@@ -1227,7 +1227,7 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
     configOverrides: { mode: 'fast' },
   });
 
-  // (4a) Secret names containing ':' MUST be rejected (aligned with Node & Rust Spokes)
+  // (4a) Secret names containing ':' MUST be rejected (aligned with the module and launcher)
   const badColonSecret = await apiFetch(baseUrl, token, '/api/v1/installations/inst-reg/entities/edge-svc/secrets', {
     method: 'POST',
     body: JSON.stringify({ name: 'db:password', value: 'val' }),

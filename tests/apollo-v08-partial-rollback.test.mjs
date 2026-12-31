@@ -1,16 +1,14 @@
 import { testDatabase } from './postgres.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -27,26 +25,7 @@ import { readLocalState, reconcileOnce } from '../spoke.mjs';
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
-const spokeManifest = join(repoRoot, 'spoke-rs/Cargo.toml');
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
-const rustSources = [
-  spokeManifest,
-  join(repoRoot, 'spoke-rs/Cargo.lock'),
-  join(repoRoot, 'spoke-rs/src/lib.rs'),
-  join(repoRoot, 'spoke-rs/src/main.rs'),
-  join(repoRoot, 'spoke-rs/src/config.rs'),
-  join(repoRoot, 'spoke-rs/src/crypto.rs'),
-  join(repoRoot, 'spoke-rs/src/probes.rs'),
-  join(repoRoot, 'spoke-rs/src/reconcile.rs'),
-];
-const binMtime = existsSync(rustSpokeBin) ? statSync(rustSpokeBin).mtimeMs : 0;
-if (!binMtime || rustSources.some(src => statSync(src).mtimeMs > binMtime)) {
-  execFileSync('cargo', ['build', '--manifest-path', spokeManifest, '--locked'], {
-    cwd: repoRoot,
-    stdio: 'inherit',
-  });
-}
-assert.ok(existsSync(rustSpokeBin), 'Compiled apollo-spoke binary must exist');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 function sha256(bufOrStr) {
   return createHash('sha256').update(bufOrStr).digest('hex');
@@ -76,7 +55,7 @@ function closeServer(srv) {
 }
 
 async function runSpoke({
-  isRust,
+  useLauncher,
   dir,
   hubUrl,
   installationId,
@@ -88,7 +67,7 @@ async function runSpoke({
   rollbackOnFailure = true,
   healthProbes = null,
 }) {
-  if (isRust) {
+  if (useLauncher) {
     const kp = join(dir, `${installationId}.pem`);
     const pp = join(dir, `${installationId}-pub.pem`);
     const cp = join(dir, `${installationId}-cfg.json`);
@@ -110,7 +89,7 @@ async function runSpoke({
       rollbackOnFailure,
       ...(healthProbes ? { healthProbes } : {}),
     }, null, 2));
-    const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cp, '--once']);
+    const { stdout } = await execFileAsync(spokeLauncher, ['--config', cp, '--once']);
     return JSON.parse(stdout);
   }
   return reconcileOnce({
@@ -221,7 +200,7 @@ async function setupMultiStepHub(t, dir, {
   return { hub, hubUrl, opFetch };
 }
 
-test('Multi-step mid-flight failure with missing prior Engine archive -> partial rollback truth in BOTH spoke.mjs and spoke-rs', async t => {
+test('Multi-step mid-flight failure with missing prior Engine archive -> partial rollback truth through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-partial-rb-missing-')));
   let hub;
   t.after(async () => {
@@ -231,7 +210,7 @@ test('Multi-step mid-flight failure with missing prior Engine archive -> partial
 
   const publisher = makeEd25519();
   const jsKey = makeEd25519();
-  const rsKey = makeEd25519();
+  const cliKey = makeEd25519();
   const dEngine1 = sha256('engine-1.0.0');
   const dEngine2 = sha256('engine-2.0.0');
   const dApp1 = sha256('app-1.0.0');
@@ -245,7 +224,7 @@ test('Multi-step mid-flight failure with missing prior Engine archive -> partial
     dApp2,
     installations: [
       { id: 'partial-js', pub: jsKey.pub },
-      { id: 'partial-rs', pub: rsKey.pub },
+      { id: 'partial-cli', pub: cliKey.pub },
     ],
   });
   hub = setup.hub;
@@ -295,7 +274,7 @@ if (digest === ${JSON.stringify(dApp1)}) {
 process.exit(2);
 `, { mode: 0o755 });
 
-  for (const [id, spokeKey, isRust] of [['partial-js', jsKey, false], ['partial-rs', rsKey, true]]) {
+  for (const [id, spokeKey, useLauncher] of [['partial-js', jsKey, false], ['partial-cli', cliKey, true]]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
     // Prior App archive is cached, but prior Engine archive (dEngine1) is MISSING!
@@ -322,7 +301,7 @@ process.exit(2);
     }, null, 2));
 
     const result = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl: setup.hubUrl,
       installationId: id,
@@ -398,7 +377,7 @@ process.exit(2);
   }
 });
 
-test('Multi-step mid-flight failure with prior Engine archive cached -> full reverse-order rollback in BOTH spoke.mjs and spoke-rs', async t => {
+test('Multi-step mid-flight failure with prior Engine archive cached -> full reverse-order rollback through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-full-rb-cached-')));
   let hub;
   t.after(async () => {
@@ -408,7 +387,7 @@ test('Multi-step mid-flight failure with prior Engine archive cached -> full rev
 
   const publisher = makeEd25519();
   const jsKey = makeEd25519();
-  const rsKey = makeEd25519();
+  const cliKey = makeEd25519();
   const dEngine1 = sha256('engine-1.0.0');
   const dEngine2 = sha256('engine-2.0.0');
   const dApp1 = sha256('app-1.0.0');
@@ -422,7 +401,7 @@ test('Multi-step mid-flight failure with prior Engine archive cached -> full rev
     dApp2,
     installations: [
       { id: 'fullrb-js', pub: jsKey.pub },
-      { id: 'fullrb-rs', pub: rsKey.pub },
+      { id: 'fullrb-cli', pub: cliKey.pub },
     ],
   });
   hub = setup.hub;
@@ -481,7 +460,7 @@ if (digest === ${JSON.stringify(dApp1)}) {
 process.exit(2);
 `, { mode: 0o755 });
 
-  for (const [id, spokeKey, isRust] of [['fullrb-js', jsKey, false], ['fullrb-rs', rsKey, true]]) {
+  for (const [id, spokeKey, useLauncher] of [['fullrb-js', jsKey, false], ['fullrb-cli', cliKey, true]]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
     // BOTH prior App and prior Engine archives are cached!
@@ -509,7 +488,7 @@ process.exit(2);
     }, null, 2));
 
     const result = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl: setup.hubUrl,
       installationId: id,
@@ -575,7 +554,7 @@ process.exit(2);
   }
 });
 
-test('Multi-step post-apply probe failure: partial rollback with authoritative readback AND no-rollback truthful state in BOTH spoke.mjs and spoke-rs', async t => {
+test('Multi-step post-apply probe failure: partial rollback with authoritative readback AND no-rollback truthful state through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-probe-rb-truth-')));
   let hub;
   let probeSrv;
@@ -587,9 +566,9 @@ test('Multi-step post-apply probe failure: partial rollback with authoritative r
 
   const publisher = makeEd25519();
   const jsPartialKey = makeEd25519();
-  const rsPartialKey = makeEd25519();
+  const cliPartialKey = makeEd25519();
   const jsNoRbKey = makeEd25519();
-  const rsNoRbKey = makeEd25519();
+  const cliNoRbKey = makeEd25519();
   const dEngine1 = sha256('engine-1.0.0');
   const dEngine2 = sha256('engine-2.0.0');
   const dApp1 = sha256('app-1.0.0');
@@ -603,9 +582,9 @@ test('Multi-step post-apply probe failure: partial rollback with authoritative r
     dApp2,
     installations: [
       { id: 'probe-partial-js', pub: jsPartialKey.pub },
-      { id: 'probe-partial-rs', pub: rsPartialKey.pub },
+      { id: 'probe-partial-cli', pub: cliPartialKey.pub },
       { id: 'probe-norb-js', pub: jsNoRbKey.pub },
-      { id: 'probe-norb-rs', pub: rsNoRbKey.pub },
+      { id: 'probe-norb-cli', pub: cliNoRbKey.pub },
     ],
   });
   hub = setup.hub;
@@ -654,9 +633,9 @@ console.log(JSON.stringify({
 `, { mode: 0o755 });
 
   // Part A: Post-probe failure with missing prior Engine archive -> partial rollback + authoritative readback
-  for (const [id, spokeKey, isRust] of [
+  for (const [id, spokeKey, useLauncher] of [
     ['probe-partial-js', jsPartialKey, false],
-    ['probe-partial-rs', rsPartialKey, true],
+    ['probe-partial-cli', cliPartialKey, true],
   ]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
@@ -681,7 +660,7 @@ console.log(JSON.stringify({
     }, null, 2));
 
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl: setup.hubUrl,
       installationId: id,
@@ -714,9 +693,9 @@ console.log(JSON.stringify({
   }
 
   // Part B: Post-probe failure with rollbackOnFailure: false -> spoke_apply_failed + truthful 2.0.0/2.0.0 state
-  for (const [id, spokeKey, isRust] of [
+  for (const [id, spokeKey, useLauncher] of [
     ['probe-norb-js', jsNoRbKey, false],
-    ['probe-norb-rs', rsNoRbKey, true],
+    ['probe-norb-cli', cliNoRbKey, true],
   ]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
@@ -740,7 +719,7 @@ console.log(JSON.stringify({
 
     await assert.rejects(
       () => runSpoke({
-        isRust,
+        useLauncher,
         dir,
         hubUrl: setup.hubUrl,
         installationId: id,
@@ -775,7 +754,7 @@ console.log(JSON.stringify({
   }
 });
 
-test('Post-probe full rollback with minimal { target, digest } rollback receipt cleanly reverts foundryVersion, release, projection, and receiptFile in BOTH spoke.mjs and spoke-rs', async t => {
+test('Post-probe full rollback with minimal { target, digest } rollback receipt cleanly reverts foundryVersion, release, projection, and receiptFile through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-minimal-rb-')));
   let hub;
   let probeSrv;
@@ -788,9 +767,9 @@ test('Post-probe full rollback with minimal { target, digest } rollback receipt 
   const publisher = makeEd25519();
   const keys = {
     'min-prior-js': makeEd25519(),
-    'min-prior-rs': makeEd25519(),
+    'min-prior-cli': makeEd25519(),
     'min-null-js': makeEd25519(),
-    'min-null-rs': makeEd25519(),
+    'min-null-cli': makeEd25519(),
   };
   const dV1 = sha256('eigos-min-1.0.0');
   const dV2 = sha256('eigos-min-2.0.0');
@@ -893,7 +872,7 @@ console.log(JSON.stringify({
 `, { mode: 0o755 });
 
   // Variant A: prior receipt had 1.0.0 foundry, release, projection, bindings (no components map)
-  for (const [id, isRust] of [['min-prior-js', false], ['min-prior-rs', true]]) {
+  for (const [id, useLauncher] of [['min-prior-js', false], ['min-prior-cli', true]]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, `${dV1}.tar.gz`), 'eigos-min-1.0.0');
@@ -911,7 +890,7 @@ console.log(JSON.stringify({
     }, null, 2));
 
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -953,7 +932,7 @@ console.log(JSON.stringify({
   }
 
   // Variant B: prior receipt had NO foundry, NO release, NO projection, NO components -> must clear all 2.0.0 fields cleanly!
-  for (const [id, isRust] of [['min-null-js', false], ['min-null-rs', true]]) {
+  for (const [id, useLauncher] of [['min-null-js', false], ['min-null-cli', true]]) {
     const cacheDir = join(dir, `cache-${id}`);
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, `${dV1}.tar.gz`), 'eigos-min-1.0.0');
@@ -967,7 +946,7 @@ console.log(JSON.stringify({
     }, null, 2));
 
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
