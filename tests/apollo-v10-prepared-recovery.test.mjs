@@ -149,6 +149,7 @@ globalThis.fetch = async (url, options) => {
 };
 `);
   const config = {
+    ...(beforeReceipt && { desiredStateCacheFile: join(dir, 'desired.json') }),
     healthProbes: {
       http: [{ url: 'http://127.0.0.1:' + healthServer.address().port + '/health' }],
       commands: [{ command: commandProbe }],
@@ -258,7 +259,13 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
     assert.equal(JSON.parse(readFileSync(auditPath)).action, 'verified_pending_receipt');
     assert.deepEqual(readFileSync(receiptFile), heldBytes);
     assert.equal(readFileSync(calls, 'utf8'), 'apply\n');
-    assert.equal(JSON.parse((await recover()).stdout).action, 'recovered_prepared');
+    const completed = JSON.parse((await recover()).stdout);
+    assert.equal(completed.action, 'recovered_prepared');
+    assert.equal(completed.heartbeatAccepted, true);
+    const cached = JSON.parse(readFileSync(config.desiredStateCacheFile));
+    assert.equal(cached.installationId, installationId);
+    assert.equal(cached.lastDirectiveAction, 'blocked');
+    assert.equal(JSON.parse(readFileSync(receiptFile)).blockedReason, 'foundry_recovery_hold: PREPARED_RECOVERY_VERIFIED');
     assert.equal(readFileSync(calls, 'utf8'), 'apply\nverify\n');
     chosen = request;
   } else {
