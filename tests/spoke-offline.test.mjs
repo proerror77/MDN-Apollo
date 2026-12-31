@@ -1395,3 +1395,35 @@ for (const failure of ['pull', 'adapter', 'probe rollback', 'replacement']) {
     assert.equal(s.receipt().health.checks?.recalled, undefined);
   });
 }
+
+test('a recall in the acknowledgement retires the offline failure and keeps the new quarantine', async t => {
+  const s = await site(t);
+  const next = s.release('App', 'online', '2.0.0');
+  s.cache(apply(next));
+  writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+  assert.equal((await s.tick()).action, 'offline_failed');
+  const first = s.reports.length;
+  s.live(recall(oldDigest), recall(oldDigest), recall(oldDigest));
+  await s.tick({ healthProbes: probe(true) });
+  await onceInNewProcess({ ...s.config, healthProbes: probe(true) });
+  assert.match(signedReport(s, first).blockedReason, /^spoke_apply_failed:/);
+  assert.ok(signedReport(s, first).health.checks.rollback);
+  for (const doc of [s.receipt(), signedReport(s, s.reports.length - 1)]) {
+    assert.equal(doc.health.checks.rollback, undefined);
+    assert.equal(doc.health.checks.recalled.recalledDigest, oldDigest);
+    assert.match(doc.blockedReason, /^recalled_quarantined:/);
+  }
+});
+
+test('a configuration update cannot lift a binary quarantine', async t => {
+  const s = await site(t);
+  s.live(recall(oldDigest), recall(oldDigest));
+  await s.tick();
+  s.live({ action: 'apply_config', entityId: 'app', product: 'App', configOverrides: { replicas: 2 } });
+  await s.tick({ configDir: join(s.config.archiveCacheDir, 'config') });
+  for (const doc of [s.receipt(), signedReport(s, s.reports.length - 1)]) {
+    assert.match(doc.blockedReason, /^recalled_quarantined:/);
+    assert.equal(doc.health.status, 'unhealthy');
+    assert.equal(doc.health.checks.recalled.recalledDigest, oldDigest);
+  }
+});
