@@ -1,6 +1,7 @@
 import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -1461,7 +1462,11 @@ test('Item #91 (5): PgFleetRegistry parity for evolve_provenance + expected_cand
     requireSignature: true,
   });
   pgReg._initialized = true;
-  pgReg.pool = { query: pgQuery, connect: async () => ({ query: pgQuery, release() {} }), end: async () => {} };
+  pgReg.pool = {
+    query: pgQuery,
+    connect: async () => Object.assign(new EventEmitter(), { query: pgQuery, release() {} }),
+    end: async () => {},
+  };
 
   const d1 = sha('pg-evolve-v1');
   const prov1 = {
