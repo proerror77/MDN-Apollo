@@ -246,6 +246,15 @@ const sha =`).replace('installation: { solution:', `installation: {
   }
 }
 
+function packageRelease(s, product, kind) {
+  const step = s.release(product, 'online', '2.0.0');
+  const releaseSignature = signReleaseAttestation({
+    solution: product, solutionVersion: step.toVersion, kind, archiveDigest: step.archiveDigest,
+    channel: 'release', migration: { mode: 'online', reversible: true },
+  }, publisher.privateKey, 'ci');
+  return { ...step, kind, releaseSignature };
+}
+
 for (const [product, kind, field] of [
   ['Pack', 'agent-pack', 'agentPackDigest'], ['Fn', 'function', 'functionDigest'], ['Layer', 'overlay', 'overlayDigest'],
 ]) {
@@ -260,11 +269,7 @@ for (const [product, kind, field] of [
     for (const appFirst of [true, false]) {
       const s = await site(t);
       const app = s.release('App', 'online', '2.0.0');
-      const hot = { ...s.release(product, 'online', '2.0.0'), kind };
-      hot.releaseSignature = signReleaseAttestation({
-        solution: product, solutionVersion: hot.toVersion, kind, archiveDigest: hot.archiveDigest,
-        channel: 'release', migration: { mode: 'online', reversible: true },
-      }, publisher.privateKey, 'ci');
+      const hot = packageRelease(s, product, kind);
       const main = {
         solution: 'App', digest: app.archiveDigest, solutionVersion: app.toVersion, active_candidate_digest: appCandidate,
         gitRevision: 'app-build', installDir: '/app/current', units: ['app'], images: { api: 'app:2' },
@@ -305,6 +310,68 @@ for (const [product, kind, field] of [
     }
     assert.equal(receipt.overlayConfigDigest, configDigest);
   });
+
+  for (const order of ['App first', 'App last', ...(kind === 'agent-pack' ? ['rollback'] : [])]) {
+    test(`a sparse ${kind} readback respects step order with ${order}`, async t => {
+      const s = await site(t);
+      const rollback = order === 'rollback';
+      const app = s.release('App', 'online', '2.0.0');
+      const hot = packageRelease(s, product, kind);
+      // Observe the on-disk checkpoint after the pair, including in reverse order on rollback.
+      const observer = s.release('Observer', 'online', '2.0.0');
+      const old = [s.release(), s.release(product), s.release('Observer')];
+      const unrelated = { product: 'Separate', version: '3.0.0' };
+      const oldEntry = { product, kind, version: '1.0.0' };
+      const previous = {
+        [field]: old[1].archiveDigest,
+        ...(kind === 'agent-pack' && { packsDir: '/packs/before', packsConfigMap: 'before' }),
+        appliedComponents: [unrelated, oldEntry],
+      };
+      s.installed(old[0].archiveDigest, {
+        ...previous, installation: previous,
+        components: Object.fromEntries(old.map(r => [r.product, {
+          kind: r.product === product ? kind : r.kind, version: r.toVersion, archiveDigest: r.archiveDigest,
+        }])),
+      });
+      const snapshot = {
+        ...previous, overlayConfigDigest: '0'.repeat(64),
+        ...(kind === 'agent-pack' && { packsDir: '/packs/app', packsConfigMap: 'app' }),
+      };
+      const checkpoint = join(s.config.archiveCacheDir, 'after-pair.json');
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
+if (product === 'Observer' && (rollback === 'true') === ${rollback}) {
+  fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
+}
+const app = ${JSON.stringify(snapshot)};
+const installation = { solution: product, solutionVersion: version, digest,
+  ...(product === 'App' && { ...app, installation: app }) };
+console.log(JSON.stringify({ target, digest, installation }));
+`);
+      const steps = rollback ? [observer, hot, app] : order === 'App first' ? [app, hot, observer] : [hot, app, observer];
+      s.live({ ...plan(hot, app), steps: steps.map((r, i) => ({ ...r, order: i + 1 })) });
+      const result = await s.tick(rollback ? { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) } : {});
+      assert.equal(result.action, rollback ? 'rolled_back' : 'applied_plan', result.error);
+      const expectedDigest = rollback ? old[1].archiveDigest : hot.archiveDigest;
+      const laterApp = order === 'App last' ? snapshot : {};
+      for (const doc of [read(checkpoint), s.receipt()]) {
+        assert.equal(doc.components[product].archiveDigest, expectedDigest);
+        for (const fields of [doc, doc.installation]) {
+          assert.equal(fields.overlayConfigDigest, laterApp.overlayConfigDigest);
+          assert.equal(fields.overlayDigest, expectedDigest);
+          if (kind !== 'overlay') assert.equal(fields[field], laterApp[field]);
+          assert.equal(fields.packsDir, laterApp.packsDir);
+          assert.equal(fields.packsConfigMap, laterApp.packsConfigMap);
+          assert.deepEqual(fields.appliedComponents, laterApp.appliedComponents ?? [unrelated]);
+        }
+      }
+      for (const actual of [result.postReport.actual, await s.reconnect()]) {
+        assert.equal(actual.overlayDigest, expectedDigest);
+        assert.equal(actual.overlayConfigDigest, laterApp.overlayConfigDigest);
+        assert.equal(actual.components[product].archiveDigest, expectedDigest);
+      }
+    });
+  }
 }
 
 test('two cached hot products converge using their own component digests', async t => {
@@ -468,8 +535,9 @@ test('a legacy receipt reads the installed engine component before either Foundr
   assert.equal(readLocalState(s.config).foundryVersion, '2.0.0');
 });
 
-for (const [failed, bare] of [['App'], ['mdn-foundry'], ['probe'], ['probe', true]]) {
-  test(`App rollback with ${bare ? 'no installation' : 'no pins'} after ${failed} failure restores only its own fields`, async t => {
+for (const [failed, bare, staleAlias] of [['App'], ['mdn-foundry'], ['probe'], ['probe', true], ['probe', false, true]]) {
+  const readback = staleAlias ? 'a stale version alias' : bare ? 'no installation' : 'no pins';
+  test(`App rollback with ${readback} after ${failed} failure restores only its own fields`, async t => {
     const s = await site(t);
     const oldApp = s.release('App');
     const oldEngine = s.release('mdn-foundry');
@@ -496,7 +564,8 @@ for (const [failed, bare] of [['App'], ['mdn-foundry'], ['probe'], ['probe', tru
     const adapter = readFileSync(s.config.adapter, 'utf8');
     writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
 if (!rollback && product === ${JSON.stringify(failed)}) process.exit(3);
-const pins = rollback ? {} : product === 'App' ? ${JSON.stringify(appPins)} : ${JSON.stringify(enginePins)};
+const pins = rollback ? ${JSON.stringify(staleAlias ? { foundryVersion: prior.foundryVersion } : {})}
+  : product === 'App' ? ${JSON.stringify(appPins)} : ${JSON.stringify(enginePins)};
 const installation = rollback && ${Boolean(bare)} ? undefined : { solution: product, solutionVersion: version, digest, ...pins };
 console.log(JSON.stringify({ target, digest, installation }));
 `);
@@ -521,6 +590,14 @@ console.log(JSON.stringify({ target, digest, installation }));
     assert.deepEqual(active.domains.Other, prior);
     assert.equal(result.postReport.actual.ontologyRelease, prior.ontologyRelease);
     assert.equal(result.postReport.actual.projectionFingerprint, 'proj-1');
+    if (staleAlias) {
+      const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+      assert.equal(verifyFleetReportSignature(result.postReport, key), true);
+      for (const doc of [s.receipt(), result.postReport.actual, await s.reconnect()]) {
+        assert.equal(doc.components['mdn-foundry'].version, engine.toVersion);
+        assert.equal(doc.foundryVersion, doc.components['mdn-foundry'].version);
+      }
+    }
   });
 }
 
