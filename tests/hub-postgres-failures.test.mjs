@@ -107,6 +107,85 @@ test('the Hub replaces a terminated idle PostgreSQL connection', { timeout: 10_0
   assert.deepEqual(await response.json(), []);
 });
 
+for (const runningQuery of [false, true]) {
+  const timing = runningQuery ? 'during a blocked query' : 'between queries';
+  test(`a terminated transaction ${timing} rejects without stopping the Hub`, { timeout: 15_000 }, async t => {
+    const db = testDatabase(t);
+    const hub = testHub(t, db);
+    const { port } = await hub.start(0);
+    const { registry } = hub;
+    const messages = [];
+    t.mock.method(console, 'error', (...args) => messages.push(args.join(' ')));
+    const control = new Client({ connectionString: db.databaseUrl });
+    await control.connect();
+    let pid;
+    try {
+      const table = registry._t('fleet_freezes');
+      if (runningQuery) {
+        await control.query('BEGIN');
+        await control.query(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+      }
+      const terminate = async () => {
+        if (runningQuery) {
+          // Wait for this session to block this specific query before terminating it.
+          for (let i = 0; ; ++i) {
+            const { rows } = await control.query(
+              'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked', [pid]);
+            if (rows[0].blocked) break;
+            assert.ok(i < 200, 'transaction did not reach the lock');
+            await delay(10);
+          }
+        }
+        const { rows } = await control.query('SELECT pg_terminate_backend($1) AS ended', [pid]);
+        assert.equal(rows[0].ended, true);
+      };
+      await assert.rejects(registry._withTx(async client => {
+        pid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+        if (runningQuery) {
+          await Promise.all([client.query(`SELECT * FROM ${table}`), terminate()]);
+        } else {
+          const ended = new Promise(resolve => client.once('end', resolve));
+          await terminate();
+          await ended;
+          await client.query('SELECT 1');
+        }
+      }), { code: '57P01' });
+    } finally {
+      await control.end();
+    }
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /57P01/);
+    assert.doesNotMatch(messages[0], /administrator command|terminating connection|\n/i);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+    assert.deepEqual(await registry.listFreezes(), []);
+    assert.notEqual((await registry.pool.query('SELECT pg_backend_pid() AS pid')).rows[0].pid, pid);
+  });
+}
+
+test('a failed rollback discards the connection and preserves the original error', async t => {
+  const registry = await testRegistry(t);
+  const original = new Error('original transaction error');
+  const rollback = Object.assign(new Error('rollback details'), { code: 'ECONNRESET' });
+  const messages = [];
+  t.mock.method(console, 'error', (...args) => messages.push(args.join(' ')));
+  let releasedWith;
+  registry.pool.once('release', error => { releasedWith = error; });
+  await assert.rejects(registry._withTx(async client => {
+    const query = client.query.bind(client);
+    t.mock.method(client, 'query', async (sql, ...args) => {
+      if (sql === 'ROLLBACK') throw rollback;
+      return query(sql, ...args);
+    });
+    throw original;
+  }), error => error === original);
+  assert.equal(releasedWith, rollback);
+  assert.equal(registry.pool.idleCount, 0);
+  assert.equal(await registry.ping(), true);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /ECONNRESET/);
+  assert.doesNotMatch(messages[0], /rollback details|original transaction error/);
+});
+
 test('a server error after listening logs only its code and keeps the Hub available', async t => {
   const hub = testHub(t);
   const { port } = await hub.start(0);
