@@ -1982,8 +1982,8 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
   });
 }
 
-for (const promote of [false, true, 'wave']) {
-  test(`a late offline rollback is attributed to its failed digest, promoted=${promote}`, async t => {
+for (const [promote, named] of [[false, false], [true, false], ['wave', false], [false, true]]) {
+  test(`a late offline rollback is attributed to its failed digest, promoted=${promote} named=${named}`, async t => {
     const { hub, hubUrl, installationId, main, release, config, node, receipt } = await addonSite(t);
     const { registry } = hub;
     const failed = await release('App', '2.0.0', 'solution');
@@ -1993,6 +1993,9 @@ for (const promote of [false, true, 'wave']) {
       desiredSolution: 'App', desiredSolutionVersion: failed.version, desiredArchiveDigest: failed.archiveDigest,
       autoPauseOnUnhealthy: true,
     });
+    // The Hub can attach the site's one App entity for its settings even
+    // when the desired binary is set only on the installation.
+    if (named) await registry.upsertEntity(installationId, { entityId: 'app', product: 'App', kind: 'solution' });
     const initial = buildFleetReport({
       installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv,
       solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
@@ -2003,6 +2006,7 @@ for (const promote of [false, true, 'wave']) {
     });
     const { directive } = await response.json();
     assert.equal(directive.action, 'apply', directive.reason);
+    if (named) assert.equal(directive.entityId, 'app');
     writeFileSync(config.desiredStateCacheFile, JSON.stringify({ installationId, directive }));
     writeFileSync(join(config.archiveCacheDir, failed.archiveDigest + '.tar.gz'), 'App 2.0.0');
     const probe = `if (require(${JSON.stringify(config.receiptFile)}).digest === '${failed.archiveDigest}') process.exit(1)`;
