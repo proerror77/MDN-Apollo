@@ -982,47 +982,54 @@ test('Integrated (d): Cross-tenant GET /spoke/v1/artifacts/:digest returns 403 a
   assert.deepEqual(bOvOk.buf, betaOverlay.bytes);
 });
 
+async function entitySite(t, withDependency = false) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-entity-')));
+  const node = makeEd25519();
+  const pub = makeEd25519();
+  const operatorToken = 'op-entity-test-12345678';
+  const publisherPublicKeys = { fixture: pub.pub };
+  const hub = createApolloHubServer({
+    ...testDatabase(t), artifactDir: join(dir, 'registry'), operatorToken, publisherPublicKeys, requireSignature: true,
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  const hubUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const archiveCacheDir = join(dir, 'cache');
+  mkdirSync(archiveCacheDir);
+  async function release(solution, solutionVersion, kind) {
+    const bytes = Buffer.from(`${solution} ${solutionVersion}`);
+    const archiveDigest = sha(bytes);
+    const signatureEnvelope = signReleaseAttestation({
+      ...(withDependency && solutionVersion === '3.0.0' && { dependencies: { Worker: '>=2.0.0' } }),
+      solution, solutionVersion, kind, archiveDigest, channel: 'release', migration: { mode: 'online', reversible: true },
+    }, pub.priv, 'fixture');
+    const uploaded = await opApi(hubUrl, operatorToken, `/api/v1/artifacts/${archiveDigest}`, { method: 'PUT', body: bytes });
+    assert.equal(uploaded.status, 201);
+    await hub.registry.registerRelease({ signatureEnvelope });
+    if (solutionVersion === '1.0.0' || solution === 'App' && solutionVersion === '2.0.0') writeFileSync(join(archiveCacheDir, `${archiveDigest}.tar.gz`), bytes);
+    return { product: solution, version: solutionVersion, kind, archiveDigest };
+  }
+  const main = await release('App', '2.0.0', 'solution');
+  const upgrade = await release('App', '3.0.0', 'solution');
+  const prior = await release('Worker', '1.0.0', 'engine');
+  const next = await release('Worker', '2.0.0', 'engine');
+  const installationId = 'entity-node';
+  await hub.registry.registerInstallation({
+    installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+    desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
+  });
+  return { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, upgrade, prior, next, installationId };
+}
+
 const outcomes = ['success', 'adapter failure', 'probe failure', 'failed App step', 'unreverted probe failure'];
 for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].map(withEntity => ({ outcome, withEntity })))) {
   test(`a secondary product keeps the main solution intact on ${outcome} at a real Hub, App entity=${withEntity}`, async t => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-entity-')));
-    const node = makeEd25519();
-    const pub = makeEd25519();
-    const operatorToken = 'op-entity-test-12345678';
-    const publisherPublicKeys = { fixture: pub.pub };
-    const hub = createApolloHubServer({
-      ...testDatabase(t), artifactDir: join(dir, 'registry'), operatorToken, publisherPublicKeys, requireSignature: true,
-    });
-    const { port } = await hub.start(0, '127.0.0.1');
-    const hubUrl = `http://127.0.0.1:${port}`;
-    t.after(async () => {
-      await hub.close();
-      rmSync(dir, { recursive: true, force: true });
-    });
-    const archiveCacheDir = join(dir, 'cache');
-    mkdirSync(archiveCacheDir);
-    async function release(solution, solutionVersion, kind) {
-      const bytes = Buffer.from(`${solution} ${solutionVersion}`);
-      const archiveDigest = sha(bytes);
-      const signatureEnvelope = signReleaseAttestation({
-        ...(outcome === 'failed App step' && solutionVersion === '3.0.0' && { dependencies: { Worker: '>=2.0.0' } }),
-        solution, solutionVersion, kind, archiveDigest, channel: 'release', migration: { mode: 'online', reversible: true },
-      }, pub.priv, 'fixture');
-      const uploaded = await opApi(hubUrl, operatorToken, `/api/v1/artifacts/${archiveDigest}`, { method: 'PUT', body: bytes });
-      assert.equal(uploaded.status, 201);
-      await hub.registry.registerRelease({ signatureEnvelope });
-      if (solutionVersion === '1.0.0' || solution === 'App' && solutionVersion === '2.0.0') writeFileSync(join(archiveCacheDir, `${archiveDigest}.tar.gz`), bytes);
-      return { product: solution, version: solutionVersion, kind, archiveDigest };
-    }
-    const main = await release('App', '2.0.0', 'solution');
-    const upgrade = await release('App', '3.0.0', 'solution');
-    const prior = await release('Worker', '1.0.0', 'engine');
-    const next = await release('Worker', '2.0.0', 'engine');
-    const installationId = 'entity-node';
-    await hub.registry.registerInstallation({
-      installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
-      desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
-    });
+    const plan = outcome === 'failed App step';
+    const { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, upgrade, prior, next, installationId } =
+      await entitySite(t, plan);
     await hub.registry.upsertEntity(installationId, {
       entityId: 'worker-a', product: next.product, kind: next.kind, channel: 'release',
       desiredVersion: next.version, desiredDigest: next.archiveDigest,
@@ -1030,7 +1037,6 @@ for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].
     const requestApp = () => hub.registry.setDesired({
       installationId, desiredArchiveDigest: upgrade.archiveDigest, desiredSolutionVersion: upgrade.version,
     });
-    const plan = outcome === 'failed App step';
     if (plan) await requestApp();
     const receiptFile = join(dir, 'receipt.json');
     const identity = { ociImage: `demo/app@sha256:${'a'.repeat(64)}`, active_candidate_digest: 'a'.repeat(64),
@@ -1111,5 +1117,68 @@ for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].
       [main.archiveDigest, 'true', 'App', main.version],
     ]);
     assert.equal(JSON.parse(readFileSync(receiptFile)).digest, main.archiveDigest);
+  });
+}
+
+for (const mode of ['new siblings', 'only one named Worker', 'only one named App', 'legacy product report']) {
+  test(`a real Hub tracks unconfigured siblings separately with ${mode}`, async t => {
+    const { hub, hubUrl, installationId, node, publisherPublicKeys, dir, archiveCacheDir, main, prior, next } = await entitySite(t);
+    const legacy = mode === 'legacy product report';
+    const fresh = mode === 'new siblings';
+    const product = mode === 'only one named App' ? main : next;
+    for (const entityId of ['copy-a', 'copy-b']) {
+      await hub.registry.upsertEntity(installationId, {
+        entityId, product: product.product, kind: product.kind, channel: 'release',
+        desiredVersion: product.version, desiredDigest: product.archiveDigest,
+      });
+    }
+    const receiptFile = join(dir, 'receipt.json');
+    writeFileSync(receiptFile, JSON.stringify({
+      solution: main.product, solutionVersion: main.version, digest: main.archiveDigest,
+      components: { App: main, Worker: fresh ? prior : next },
+      entities: legacy ? { unrelated: main } : fresh ? {} : { 'copy-a': { ...product, status: 'converged' } },
+    }));
+    const logFile = join(dir, 'calls.log');
+    const config = {
+      hubUrl, installationId, customer: 'acme', solution: 'App', privateKeyPem: node.priv,
+      publisherPublicKeys, requirePublisherSignature: true, archiveCacheDir, receiptFile,
+      adapter: makeAdapter(dir, 'adapter.mjs', { logFile }),
+    };
+    const plan = async () => (await hub.registry.computeJointReconcilePlan(installationId)).entities;
+    const first = await reconcileOnce(config);
+    if (legacy) {
+      assert.equal(first.directive.reason, 'in_sync');
+      assert.equal(existsSync(logFile), false);
+      for (const row of await plan()) {
+        assert.equal(row.currentDigest, next.archiveDigest);
+        assert.equal(row.digestDrifted, false);
+      }
+      return;
+    }
+    if (fresh) {
+      assert.equal(first.directive.entityId, 'copy-a');
+      assert.equal(first.hubResponse.directive.entityId, 'copy-b', first.hubResponse.directive.reason);
+      const rows = await plan();
+      const sibling = rows.find(row => row.entityId === 'copy-b');
+      assert.equal(sibling.currentDigest, null);
+      assert.equal(sibling.digestDrifted, true);
+      assert.equal(rows.find(row => row.entityId === 'copy-a').digestDrifted, false);
+      assert.equal(first.postReport.actual.entities['copy-a'].archiveDigest, next.archiveDigest);
+      assert.equal(first.postReport.actual.entities['copy-b'], undefined);
+    }
+    const last = fresh ? await reconcileOnce(config) : first;
+    assert.equal(last.directive.entityId, 'copy-b', last.directive.reason);
+    assert.equal(last.hubResponse.directive.reason, 'in_sync');
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    const actual = (await hub.registry.statusOne(installationId)).actual;
+    for (const record of [actual, JSON.parse(readFileSync(receiptFile))]) {
+      for (const id of ['copy-a', 'copy-b']) {
+        assert.equal(record.entities[id].archiveDigest, product.archiveDigest);
+        assert.equal(record.entities[id].version, product.version);
+        assert.equal(record.entities[id].status, 'converged');
+      }
+    }
+    assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, fresh ? 2 : 1);
+    for (const row of await plan()) assert.equal(row.digestDrifted, false);
   });
 }
