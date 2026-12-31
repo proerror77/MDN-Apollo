@@ -185,18 +185,13 @@ function extractHotPackageDigest(obj, kind = null) {
 // Do not carry an identity across replacement of its owner without readback.
 function retainedHotIdentity(state, overlay) {
   if (!overlay) return state;
-  const candidate = state.active_candidate_digest;
-  if (overlay.active_candidate_digest && overlay.active_candidate_digest !== candidate) return {};
+  if (overlay.active_candidate_digest || overlay.active_proposal_id || overlay.active_eval_run_id || overlay.evolve_provenance) return {};
   const prior = state.components?.[overlay.product];
   const priorDigest = prior?.archiveDigest ?? prior?.digest ?? state.overlayDigest;
   if (!priorDigest || priorDigest === overlay.digest) return state;
-  if (candidate && (candidate === state.archiveDigest || Object.entries(state.components ?? {}).some(
-    ([product, component]) => product !== overlay.product && (
-      component?.active_candidate_digest === candidate || component?.evolve_provenance?.candidate_digest === candidate ||
-      (component?.archiveDigest ?? component?.digest) === candidate
-    ),
-  ))) return state;
-  return {};
+  if (!prior) return {};
+  const owner = prior.active_candidate_digest ?? prior.evolve_provenance?.candidate_digest;
+  return owner && owner === state.active_candidate_digest ? {} : state;
 }
 
 function resolvePreservedHotPackageDigest(installation, priorOverlayDigest) {
@@ -3811,8 +3806,9 @@ async function selectOfflineRollout(config, {
     }
   }
   const componentDrift = [...targets.values()].some(step => {
-    const installed = step.entityId ? state.entities?.[step.entityId] : state.components?.[step.product];
-    return (installed?.archiveDigest ?? installed?.digest) !== step.archiveDigest;
+    const component = state.components?.[step.product];
+    const entity = step.entityId ? state.entities?.[step.entityId] : null;
+    return (entity?.archiveDigest ?? component?.archiveDigest ?? component?.digest) !== step.archiveDigest;
   });
   const hasDigestDrift = Boolean(targetDigest && (currentDigest !== targetDigest || componentDrift));
   const needsSelfHeal = Boolean(
@@ -4977,15 +4973,8 @@ export async function reconcileOnce(config) {
         const mutatesOverlay = isHotSmallPackageKind(stepKind);
         const hadPriorComponent = Object.prototype.hasOwnProperty.call(updatedComponents, step.product);
         const productCheckpoint = hadPriorComponent ? cloneJson(updatedComponents[step.product]) : null;
-        // A sibling may have written the product checkpoint. Never use its
-        // archive, OCI reference or provenance to roll this entity back.
-        const priorEntity = step.entityId && materializedEntitiesMap[step.entityId];
-        const priorComponent = validSha256(priorEntity?.archiveDigest) &&
-          priorEntity.archiveDigest !== (productCheckpoint?.archiveDigest ?? productCheckpoint?.digest)
-          ? priorEntity : productCheckpoint;
-        const priorCompDigest = isPlainObject(priorComponent)
-          ? validSha256(priorComponent.archiveDigest ?? priorComponent.digest)
-          : null;
+        const priorEntity = step.entityId ? materializedEntitiesMap[step.entityId] : null;
+        const priorCompDigest = validSha256(productCheckpoint?.archiveDigest ?? productCheckpoint?.digest);
         const stateOverlayDigest = validSha256(state.overlayDigest);
         const stateOverlayOwnedByOther = Boolean(
           stateOverlayDigest && Object.entries(updatedComponents).some(
@@ -4994,46 +4983,31 @@ export async function reconcileOnce(config) {
               && validSha256(comp.archiveDigest ?? comp.digest) === stateOverlayDigest,
           ),
         );
-        const priorArchiveDigest = mutatesMain
-          ? (priorCompDigest ?? validSha256(state.archiveDigest))
-          : (priorCompDigest ?? (mutatesOverlay && !stateOverlayOwnedByOther ? stateOverlayDigest : null));
-        const priorVersion = (isPlainObject(priorComponent) && typeof priorComponent.version === 'string'
-          ? priorComponent.version
-          : null)
-          ?? (mutatesMain ? state.solutionVersion : null)
+        const priorArchiveDigest = validSha256(priorEntity?.archiveDigest) ?? priorCompDigest
+          ?? (mutatesMain ? validSha256(state.archiveDigest) : null)
+          ?? (mutatesOverlay && !stateOverlayOwnedByOther ? stateOverlayDigest : null);
+        // The product checkpoint and the site can belong to a newer sibling.
+        // Only records for the rollback digest can supply delivery metadata.
+        const sources = [priorEntity, productCheckpoint, mutatesMain ? state : null].filter(record =>
+          priorArchiveDigest && (record?.archiveDigest ?? record?.digest) === priorArchiveDigest);
+        const priorField = name => sources.find(record => record[name] != null)?.[name] ?? null;
+        const priorVersion = nonEmptyString(priorField('version')) ?? nonEmptyString(priorField('solutionVersion'))
           ?? (step.product === 'mdn-foundry' ? state.foundryVersion : null);
-        const priorKind = (isPlainObject(priorComponent) && typeof priorComponent.kind === 'string'
-          ? priorComponent.kind
-          : null)
-          ?? stepKind;
-        const priorCompOci = isPlainObject(priorComponent)
-          && typeof priorComponent.ociImage === 'string'
-          && ociImageRegex.test(priorComponent.ociImage)
-          ? priorComponent.ociImage
-          : null;
-        const stateOci = typeof state.ociImage === 'string' && ociImageRegex.test(state.ociImage)
-          ? state.ociImage
-          : null;
-        const priorOciImage = priorCompOci ?? (mutatesMain ? stateOci : null);
+        const priorKind = nonEmptyString(priorField('kind')) ?? stepKind;
+        const priorOciImage = sources.find(record => ociImageRegex.test(record.ociImage))?.ociImage ?? null;
+        const priorComponent = priorCompDigest === priorArchiveDigest ? productCheckpoint
+          : { archiveDigest: priorArchiveDigest, version: priorVersion, kind: priorKind };
 
         const sigMig = isPlainObject(step.releaseSignature?.migration) ? step.releaseSignature.migration : null;
         const stepReversible = (step.reversible === false || sigMig?.reversible === false) ? false : true;
-        const priorCompProv = isPlainObject(priorComponent?.evolve_provenance) ? cloneJson(priorComponent.evolve_provenance) : null;
-        const priorEvolveProvenance = priorCompProv
-          ?? (mutatesMain ? (state.evolve_provenance ? cloneJson(state.evolve_provenance) : null) : null);
-        const priorActiveCandidateDigest = (isPlainObject(priorComponent) && validSha256(priorComponent.active_candidate_digest))
-          ?? priorEvolveProvenance?.candidate_digest
-          ?? (mutatesMain ? (state.active_candidate_digest ?? null) : null);
-        const priorActiveProposalId = (isPlainObject(priorComponent) && typeof priorComponent.active_proposal_id === 'string'
-          ? priorComponent.active_proposal_id
-          : null)
-          ?? priorEvolveProvenance?.proposal_id
-          ?? (mutatesMain ? (state.active_proposal_id ?? null) : null);
-        const priorActiveEvalRunId = (isPlainObject(priorComponent) && typeof priorComponent.active_eval_run_id === 'string'
-          ? priorComponent.active_eval_run_id
-          : null)
-          ?? priorEvolveProvenance?.eval_run_id
-          ?? (mutatesMain ? (state.active_eval_run_id ?? null) : null);
+        const provenance = priorField('evolve_provenance');
+        const priorEvolveProvenance = isPlainObject(provenance) ? cloneJson(provenance) : null;
+        const priorActiveCandidateDigest = validSha256(priorField('active_candidate_digest'))
+          ?? priorEvolveProvenance?.candidate_digest ?? null;
+        const priorActiveProposalId = nonEmptyString(priorField('active_proposal_id'))
+          ?? priorEvolveProvenance?.proposal_id ?? null;
+        const priorActiveEvalRunId = nonEmptyString(priorField('active_eval_run_id'))
+          ?? priorEvolveProvenance?.eval_run_id ?? null;
 
         const stepRecord = {
           entityId: step.entityId,
@@ -5048,7 +5022,7 @@ export async function reconcileOnce(config) {
           mutatesMain,
           mutatesOverlay,
           hadPriorComponent,
-          priorComponent: productCheckpoint,
+          priorComponent,
           priorArchiveDigest,
           priorOciImage,
           priorVersion,
@@ -5832,7 +5806,7 @@ export async function reconcileOnce(config) {
             : (overlayRemainsUpgraded
               ? (liveOverlayAfter?.active_candidate_digest ?? lastAppliedOverlayStep?.resolvedActiveCandidateDigest ?? retained.active_candidate_digest ?? null)
               : (retained.active_candidate_digest ?? null))));
-      const activeFoundryCandidateDigest = mainRemainsUpgraded
+      const activeFoundryCandidateDigest = mainRemainsUpgraded || (mainStepReverted && activeArchiveDigest !== state.archiveDigest)
         ? (extractReceiptCandidateBundleDigest(activeInstallation) ?? activeCandidateDigest ?? null)
         : (extractReceiptCandidateBundleDigest(activeInstallation)
           ?? activeCandidateDigest
