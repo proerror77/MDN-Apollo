@@ -72,3 +72,10 @@ test('the launcher rejects a malformed inline publisher keyring without printing
   assert.match(result.stderr, /publisher keyring/i);
   assert.doesNotMatch(result.stderr + result.stdout, /sensitive-test-value/);
 });
+
+test('an empty signature policy cannot disable verification of a configured keyring', t => {
+  const { config, pem } = fixture(t);
+  const env = { APOLLO_PUBLISHER_PUBLIC_KEYS: pem, APOLLO_REQUIRE_PUBLISHER_SIGNATURE: '' };
+  assert.equal(loadSpokeRuntimeConfig({ config }, env).requirePublisherSignature, true);
+  assert.equal(loadSpokeRuntimeConfig({ config }, { ...env, APOLLO_REQUIRE_PUBLISHER_SIGNATURE: 'false' }).requirePublisherSignature, false);
+});
