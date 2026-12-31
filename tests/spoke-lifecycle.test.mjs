@@ -183,7 +183,7 @@ const { spawn } = cp;
 cp.spawn = (cmd, args, opts) => {
   if (cmd === ${JSON.stringify(s.config.adapter)} && args[0] === 'apply') {
     if (opts.env.MDN_ROLLBACK === 'true' && (point === 'before rollback' || point === 'undo ' + opts.env.MDN_PRODUCT_NAME)) stop();
-    if (point === 'before ' + opts.env.MDN_PRODUCT_NAME) stop();
+    if (point === 'before ' + opts.env.MDN_PRODUCT_NAME || point === 'before ' + args[2]) stop();
   }
   return spawn(cmd, args, opts);
 };
@@ -405,6 +405,19 @@ const sha =`);
     assert.deepEqual(failures[0].health.checks.rollback.revertedProducts, partial ? ['App'] : ['App', 'Engine']);
   });
 }
+
+test('a new site retries after secret resolution fails before the first adapter call', async t => {
+  const s = await site(t);
+  rmSync(s.config.receiptFile);
+  const order = apply(s.release());
+  s.live({ ...order, entityId: 'App', secretRefs: [{ name: 'KEY' }] });
+  await assert.rejects(s.tick(), /no Spoke decryption key/);
+  assert.deepEqual(s.calls(), []);
+  assert.equal(existsSync(s.config.receiptFile), false);
+  s.live(order);
+  assert.equal((await s.tick()).action, 'applied');
+  assert.equal(s.receipt().digest, order.archiveDigest);
+});
 
 test('the first failed apply with no receipt is held across restart', async t => {
   const s = await site(t);
@@ -843,6 +856,103 @@ const back = (step, recalled, reversible = true) => ({
   ...apply(step), action: 'rollback', reversible, recalledDigest: recalled.archiveDigest, reason: 'release_recalled',
 });
 
+for (const outcome of ['withdrawn', 'retry fails', 'replacement fails']) {
+  test(`an interrupted App bridge goes back through 1.5 when ${outcome}`, async t => {
+    const { s, old, app, cut, live } = await interruptedPlan(t);
+    const bridge = s.release('App', 'online', '1.5.0');
+    for (let i = 0; i < (outcome === 'retry fails' ? 5 : 1); i++) {
+      s.live(plan(bridge, app));
+      await cut('before ' + app.archiveDigest);
+    }
+    assert.deepEqual(s.receipt().rolloutProgress.undo.map(r => r.archiveDigest), [bridge.archiveDigest, app.archiveDigest]);
+    const next = outcome === 'replacement fails' ? s.release('App', 'online', '3.0.0') : app;
+    s.live(outcome === 'withdrawn' ? block(app) : apply(next));
+    await onceInNewProcess({ ...s.config, ...auto, healthProbes: failOnDigest(s, next.archiveDigest) });
+    assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [bridge.archiveDigest, old.archiveDigest]);
+    assert.equal(read(live).App.archiveDigest, old.archiveDigest);
+  });
+}
+
+for (const first of ['applied', 'irreversible applied', 'irreversible open']) {
+  test(`a replacement plan fails after Engine 2 was ${first}`, async t => {
+    const { s, old, engine, app, cut, live } = await interruptedPlan(t);
+    const original = read(live).Engine.archiveDigest;
+    s.live(plan({ ...engine, reversible: first === 'applied' }, app));
+    await cut(first === 'irreversible open' ? 'before Engine' : 'before App');
+    const engine3 = s.release('Engine', 'online', '3.0.0');
+    const app3 = s.release('App', 'online', '3.0.0');
+    s.live(plan(engine3, app3));
+    const result = await onceInNewProcess({ ...s.config, ...auto, healthProbes: failOnDigest(s, app3.archiveDigest) });
+    const expected = first === 'applied' ? [engine.archiveDigest, original]
+      : first === 'irreversible applied' ? [engine.archiveDigest] : [];
+    assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [old.archiveDigest, ...expected]);
+    assert.equal(result.action, first === 'applied' ? 'rolled_back' : 'partial_rollback');
+    assert.equal(read(live).Engine.archiveDigest, expected.at(-1) ?? engine3.archiveDigest);
+    assert.equal(s.receipt().components.Engine.archiveDigest, read(live).Engine.archiveDigest);
+  });
+}
+
+for (const phase of ['offline', 'applying', 'rollingBack']) {
+  test(`an Engine-only order cannot clear an open App step while ${phase}`, async t => {
+    const { s, app, old, cut, live } = await interruptedPlan(t);
+    const prior = read(live).Engine.archiveDigest;
+    const engine3 = s.release('Engine', 'online', '3.0.0');
+    s.live(apply(app));
+    await cut('before App');
+    s.live(plan(engine3, app));
+    await cut('before Engine');
+    if (phase === 'offline') {
+      s.disconnect();
+      s.cache(apply(engine3));
+      assert.equal((await onceInNewProcess({ ...s.config, ...auto })).action, 'offline_deferred');
+      assert.deepEqual(s.calls(), []);
+      assert.equal(s.receipt().rolloutProgress.undo.length, 2);
+      return;
+    }
+    if (phase === 'rollingBack') {
+      s.live(block(app));
+      await cut('undo Engine', auto);
+    }
+    s.live(apply(engine3));
+    await onceInNewProcess({ ...s.config, ...auto });
+    assert.deepEqual(s.calls().map(c => c.digest), [prior, old.archiveDigest]);
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
+}
+
+for (const withdraw of [false, true]) {
+  test(`an older failed target stays blocked after a ${withdraw ? 'withdrawal' : 'cut'}`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
+    write(s.config.receiptFile, { ...s.receipt(), failedTargetDigest: app.archiveDigest });
+    const next = s.release('App', 'online', '3.0.0');
+    s.live(apply(next));
+    await cut('before App');
+    if (withdraw) {
+      s.live(block(next));
+      await onceInNewProcess({ ...s.config, ...auto });
+      assert.equal(s.receipt().rolloutProgress, undefined);
+    }
+    assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
+    s.live(apply(app));
+    assert.equal((await onceInNewProcess(s.config)).reason, 'circuit_breaker_failed_target_digest');
+    assert.ok(!s.calls().some(c => c.digest === app.archiveDigest));
+  });
+}
+
+test('a resumed rollback sends keepalives until the slow adapter finishes', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('before rollback', { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) });
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8') + '\nsetTimeout(() => {}, 350);');
+  const before = s.reports.length;
+  s.live(block(app));
+  const result = await onceInNewProcess({ ...s.config, heartbeatKeepaliveMs: 50 });
+  assert.equal(result.action, 'rolled_back');
+  assert.ok(s.reports.slice(before + 1, -1).some(r => r.health.status === 'unknown' &&
+    r.health.checks._rolloutInProgress?.targetDigest === app.archiveDigest));
+  assert.equal(s.reports.at(-1).health.checks.rollback.fullRollback, true);
+});
+
 for (const reversible of [false, true]) {
   test(`the same digest now requires rollback, reversible=${reversible}`, async t => {
     const { s, app, old, cut } = await interruptedPlan(t);
@@ -1000,6 +1110,38 @@ test('a restarted offline apply reports missing secrets', async t => {
   await onceInNewProcess({ ...s.config, ...opts });
   assert.equal(s.receipt().health.status, 'degraded');
   assert.equal(s.receipt().blockedReason, 'offline_secret_drift_requires_hub');
+});
+
+test('an offline verification cut keeps missing secrets degraded after a passing probe', async t => {
+  const { s, app, old, cut } = await interruptedPlan(t);
+  const at = '2026-01-01T01:00:00.000Z';
+  const opts = { configDir: join(s.config.archiveCacheDir, 'cfg'), secretsDir: join(s.config.archiveCacheDir, 'secrets') };
+  write(s.config.receiptFile, { ...s.receipt(), lastVerifiedAt: at });
+  s.cache(apply(app), { entities: { App: { product: 'App', archiveDigest: app.archiveDigest,
+    configOverrides: { replicas: 2 }, secretRefs: [{ name: 'KEY' }], secretDigests: { KEY: 'c'.repeat(64) } } } });
+  await cut('verifying', opts);
+  s.live({ action: 'noop' });
+  await onceInNewProcess({ ...s.config, ...opts, healthProbes: failOnDigest(s, old.archiveDigest) });
+  for (const record of [s.receipt(), s.reports.at(-1)]) {
+    assert.equal(record.health.status, 'degraded');
+    assert.equal(record.blockedReason, 'offline_secret_drift_requires_hub');
+    assert.equal(record.health.lastVerifiedAt, at);
+    assert.deepEqual(record.health.checks.secretDrift, [{ entityId: 'App', secretName: 'KEY',
+      expectedDigest: 'c'.repeat(64), actualDigest: null, reason: 'missing' }]);
+  }
+  assert.equal(s.receipt().lastVerifiedAt, at);
+});
+
+test('an online verification cut ignores secret drift on another entity', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  write(s.config.receiptFile, { ...s.receipt(), entities: { worker: { product: 'Engine', status: 'secret_drift' } } });
+  s.live(apply(app));
+  await cut('verifying');
+  s.live({ action: 'noop' });
+  await onceInNewProcess(s.config);
+  assert.equal(s.receipt().entities.worker.status, 'secret_drift');
+  assert.equal(s.receipt().health.status, 'healthy');
+  assert.equal(s.reports.at(-1).health.status, 'healthy');
 });
 
 test('a live restart republishes missing settings before activation', async t => {
