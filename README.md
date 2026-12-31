@@ -246,6 +246,9 @@ Spoke waits for fresh permission even after the local window reopens.
 It can still repair an installed release from its signed delivery details
 unless the Hub recalls it or blocks that version. A block for the next
 version leaves repair of the installed release available.
+After an upgrade, the Spoke needs one fresh Hub reply to restore full
+offline installation and repair because older caches may omit which product
+a block or setting belongs to.
 
 Once the first adapter starts, a closed window, a freeze or another
 `blocked` reply lets the full plan finish. A dependency can be incompatible

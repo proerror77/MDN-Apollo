@@ -97,7 +97,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
     return archiveDigest;
   }
   const cache = (directive, extra = {}) => write(config.desiredStateCacheFile, {
-    format: 'mdn-apollo-spoke-desired-cache-v1', installationId, directive, ...extra,
+    format: 'mdn-apollo-spoke-desired-cache-v1', installationId, directive, lastDirectiveAction: directive.action, ...extra,
   });
   async function tick(overrides = {}) {
     requests.length = 0;
