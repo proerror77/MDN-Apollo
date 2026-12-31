@@ -1930,7 +1930,8 @@ function mergeSloMetrics(probeTelemetry, endpointMetrics) {
 }
 
 function spokeChildEnv() {
-  const { MDN_PREPARED_RECOVERY, MDN_PREPARED_FORWARD, ...env } = process.env;
+  const { MDN_PREPARED_RECOVERY, MDN_PREPARED_FORWARD, _APOLLO_DEFAULTED_PROXY, ...env } = process.env;
+  if (_APOLLO_DEFAULTED_PROXY === '1') delete env.NODE_USE_ENV_PROXY;
   return env;
 }
 
@@ -4309,10 +4310,8 @@ export async function reconcileOnce(config) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
   }
 
-  // Persist last verified Hub directive & local window policy for autonomous offline reconciliation.
-  if (offlineAutonomyEnabled) {
-    persistDesiredStateCache(config, { installationId, directive, hbBody, cachedAt: heartbeatAt });
-  }
+  // Keep an explicit cache fresh even while offline recovery is disabled.
+  persistDesiredStateCache(config, { installationId, directive, hbBody, cachedAt: heartbeatAt });
 
   // Hub resume() circuit-breaker unlock protocol: clear local failedTargetDigest whenever Hub advances
   // `resumeGeneration` past our persisted `lastResumeGeneration` (or explicitly clears our failed target).
@@ -4587,6 +4586,11 @@ export async function reconcileOnce(config) {
       const postBody = await postRes.json();
       if (!postRes.ok) {
         throw new Error(`Post-config heartbeat failed (${postRes.status}): ${postBody.error ?? 'unknown'}`);
+      }
+      if (isPlainObject(postBody.directive)) {
+        persistDesiredStateCache(config, {
+          installationId, directive: postBody.directive, hbBody: postBody, cachedAt: postReport.reportedAt,
+        });
       }
       return {
         action: 'applied_config',

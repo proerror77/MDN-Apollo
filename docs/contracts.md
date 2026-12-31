@@ -118,8 +118,10 @@ The switches `--once`, `--daemon`, `--verbose`, `--offline-reconcile` and
 `--allow-irreversible-rollback` accept a bare flag, `true` or `1` for on and
 `false` or `0` for off. Other values stop startup. An explicit flag wins over
 the file, then the environment. An enabled `--once` takes priority over daemon
-mode. Setting offline reconciliation to false disables both cache updates and
-offline recovery even with a cache path or local air-gap directory.
+mode. Setting offline reconciliation to false stops offline recovery even
+with a cache path or local air-gap directory. While the Hub is reachable,
+the Spoke still refreshes an explicitly configured cache so that later
+offline recovery uses current state.
 
 The loader trims environment values and treats blanks as unset, except for
 the inline publisher keyring. Invalid numeric settings log only the setting
@@ -128,7 +130,8 @@ enabled, set `desiredStateCacheFile` to reuse an existing cache whose name
 differs from `<receipt>.desired-cache.json`.
 
 The image launcher enables `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` by setting
-`NODE_USE_ENV_PROXY=1` when unset. Set it to `0` to opt out. Direct invocations
+`NODE_USE_ENV_PROXY=1` when unset. Set it to `0` to opt out. Adapters and
+command probes inherit only an operator-supplied value. Direct invocations
 need `NODE_USE_ENV_PROXY=1` in the environment before Node starts.
 [Node proxy support](https://nodejs.org/en/learn/http/enterprise-network-configuration)
 starts in 22.21.0 for the 22.x line. In the 24.x line, Hub polls using `fetch`
