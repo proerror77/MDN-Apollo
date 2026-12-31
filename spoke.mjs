@@ -444,6 +444,7 @@ function sanitizeEntityRecordForPersistence(raw) {
   if (!isPlainObject(raw)) return null;
   const out = {};
   if (nonEmptyString(raw.product)) out.product = raw.product;
+  if (nonEmptyString(raw.version)) out.version = raw.version;
   if (nonEmptyString(raw.kind)) out.kind = raw.kind;
   if (validSha256(raw.archiveDigest)) out.archiveDigest = raw.archiveDigest;
   if (validSha256(raw.configDigest)) out.configDigest = raw.configDigest;
@@ -915,25 +916,23 @@ function isAuthorizedForEntityCache(directive) {
   return action === 'noop' && directive?.reason !== 'unhealthy_on_desired_digest';
 }
 
+function stepTargetsEntity(step, entityId, product) {
+  const target = nonEmptyString(step?.entityId);
+  if (target) return target === entityId;
+  return (nonEmptyString(step?.product) ?? nonEmptyString(step?.solution)) === (product ?? entityId);
+}
+
 function scopeDirectiveEntitySpecs(directive, specs, steps = null) {
   const action = directive?.action;
   const explicitEntityId = nonEmptyString(directive?.entityId);
-  if ((action === 'apply_config' || action === 'apply') && explicitEntityId) {
+  if ((action === 'apply_config' || action === 'apply' || action === 'rollback') && explicitEntityId) {
     return specs.filter(s => s.entityId === explicitEntityId);
   }
   const stepList = Array.isArray(steps) && steps.length > 0
     ? steps
     : (Array.isArray(directive?.steps) ? directive.steps : []);
   if (action === 'apply_plan' && stepList.length > 0) {
-    const stepEntityIds = new Set(stepList.map(s => nonEmptyString(s?.entityId)).filter(Boolean));
-    const stepProducts = new Set(
-      stepList.map(s => nonEmptyString(s?.product) ?? nonEmptyString(s?.solution)).filter(Boolean),
-    );
-    return specs.filter(s =>
-      stepEntityIds.has(s.entityId) ||
-      stepProducts.has(s.entityId) ||
-      (s.product && stepProducts.has(s.product)),
-    );
+    return specs.filter(s => stepList.some(step => stepTargetsEntity(step, s.entityId, s.product)));
   }
   return specs;
 }
@@ -1064,7 +1063,7 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       // The Hub supplies the entity channel on the entity, but its migration
       // policy can be present only on the corresponding rollout step.
       const step = directive.action === 'apply_plan' && Array.isArray(directive.steps)
-        ? directive.steps.findLast(s => s.entityId ? s.entityId === spec.entityId : s.product === spec.product)
+        ? directive.steps.findLast(s => stepTargetsEntity(s, spec.entityId, spec.product))
         : null;
       const prev = isPlainObject(cachedEntities[spec.entityId]) ? cachedEntities[spec.entityId] : {};
       const nextConfigOverrides = spec.configOverrides !== undefined && spec.configOverrides !== null
@@ -3637,6 +3636,7 @@ function rolloutSteps(directive) {
   }
   return [{
     order: 1,
+    entityId: nonEmptyString(directive.entityId),
     product: directive.product ?? directive.solution,
     kind: singleKind,
     toVersion: directive.productVersion ?? directive.solutionVersion,
@@ -3817,7 +3817,7 @@ async function selectOfflineRollout(config, {
       const installedDigest = validSha256(prevEnt.archiveDigest)
         ?? validSha256(state.components?.[product]?.archiveDigest)
         ?? (product === state.solution ? state.archiveDigest : null);
-      const awaitingStep = needsArchiveAction && steps.some(step => step.entityId === item.entityId || step.product === product);
+      const awaitingStep = needsArchiveAction && steps.some(step => stepTargetsEntity(step, item.entityId, product));
       nextEntities[item.entityId] = {
         ...prevEnt,
         ...(item.entity.product ? { product: item.entity.product } : {}),
@@ -4791,8 +4791,7 @@ export async function reconcileOnce(config) {
     function recordEntityStep(step, rollback = false) {
       for (const [eid, entity] of Object.entries(materializedEntitiesMap)) {
         if (!isPlainObject(entity)) continue;
-        const matches = s => s.entityId === eid || s.product === eid || s.product === entity.product ||
-          (directive.action === 'apply' && eid === primaryDirectiveEntityId);
+        const matches = s => stepTargetsEntity(s, eid, entity.product);
         if (!matches(step)) continue;
         entity.archiveDigest = rollback ? step.priorArchiveDigest : step.archiveDigest;
         const version = rollback ? step.priorVersion : step.toVersion;
@@ -5517,6 +5516,7 @@ export async function reconcileOnce(config) {
                 ociImage: step.priorOciImage ?? null,
                 evolveProvenance: step.priorEvolveProvenance ?? null,
                 isRollback: true,
+                entityId: nonEmptyString(step.entityId) ?? step.product,
               }),
               adapterTimeoutMs,
             );
