@@ -211,7 +211,10 @@ for (const online of [false, true]) {
         }])),
       });
       const adapter = readFileSync(s.config.adapter, 'utf8');
-      writeFileSync(s.config.adapter, adapter.replace('installation: { solution:', `installation: {
+      const checkpoint = join(s.config.archiveCacheDir, 'before-function.json');
+      writeFileSync(s.config.adapter, adapter.replace('const sha =', `
+if (product === 'Fn' && rollback !== 'true') fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
+const sha =`).replace('installation: { solution:', `installation: {
   ...(product === 'App' && { active_candidate_digest: 'a'.repeat(64) }),
   ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64) }),
   ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64) }),
@@ -222,6 +225,7 @@ for (const online of [false, true]) {
       const result = await s.tick({ rollbackOnFailure: true, ...(rollback && { healthProbes: failOnDigest(s, app.archiveDigest) }) });
       assert.equal(result.action, online ? (rollback ? 'rolled_back' : 'applied_plan') : (rollback ? 'offline_failed' : 'offline_applied'));
       if (rollback) assert.equal(result.rollback.fullRollback, true);
+      assert.equal(read(checkpoint).agentPackDigest, pack.archiveDigest);
       const expected = rollback ? old : steps;
       const receipt = s.receipt();
       assert.equal(receipt.digest, expected[0].archiveDigest);
