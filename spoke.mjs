@@ -3792,8 +3792,16 @@ async function selectOfflineRollout(config, {
   const steps = isRolloutDirective(directive) ? rolloutSteps(directive) : [];
   const targetDigest = steps.length ? validSha256(directive.archiveDigest) : null;
   if (steps.length && !targetDigest) throw new Error('Invalid cached rollout archiveDigest');
-  const currentDigest = state.entities?.[directive?.entityId]?.archiveDigest
-    ?? (isHotSmallPackageKind(directive?.kind) ? state.overlayDigest : state.archiveDigest);
+  function installedProductDigest(step) {
+    const component = state.components?.[step.product];
+    const entity = step.entityId ? state.entities?.[step.entityId] : null;
+    return entity?.archiveDigest ?? component?.archiveDigest ?? component?.digest;
+  }
+  const single = directive?.action !== 'apply_plan' && steps[0];
+  const currentDigest = single && single.product !== state.solution && !isHotSmallPackageKind(single.kind)
+    ? installedProductDigest(single)
+    : state.entities?.[directive?.entityId]?.archiveDigest
+      ?? (isHotSmallPackageKind(directive?.kind) ? state.overlayDigest : state.archiveDigest);
   // A bridge plan may update the same product twice. Only its final version
   // should remain installed, though every intermediate step must be verified.
   const targets = new Map();
@@ -3802,11 +3810,7 @@ async function selectOfflineRollout(config, {
       targets.set(step.entityId ? `entity:${step.entityId}` : `product:${step.product}`, step);
     }
   }
-  const componentDrift = [...targets.values()].some(step => {
-    const component = state.components?.[step.product];
-    const entity = step.entityId ? state.entities?.[step.entityId] : null;
-    return (entity?.archiveDigest ?? component?.archiveDigest ?? component?.digest) !== step.archiveDigest;
-  });
+  const componentDrift = [...targets.values()].some(step => installedProductDigest(step) !== step.archiveDigest);
   const hasDigestDrift = Boolean(targetDigest && (currentDigest !== targetDigest || componentDrift));
   const needsSelfHeal = Boolean(
     targetDigest &&
