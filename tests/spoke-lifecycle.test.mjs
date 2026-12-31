@@ -434,6 +434,123 @@ for (const point of ['before App', 'returned App']) {
   }
 }
 
+for (const stage of ['first marker', 'second marker', 'completed step', 'rollback']) {
+  test(`a receipt write error at ${stage} cannot suppress the outcome or start an unmarked step`, async t => {
+    const { s, old, engine, app, directive, live } = await interruptedPlan(t);
+    const oldEngine = read(live).Engine.archiveDigest;
+    s.live(directive);
+    if (stage === 'rollback') {
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.replace('current[product] =', `
+if (product === 'App' && rollback !== 'true') process.exit(1);
+current[product] =`));
+    }
+    const failed = join(s.config.archiveCacheDir, 'write-failed');
+    const preload = instrument(`
+const stage = ${JSON.stringify(stage)};
+let readOnly = false;
+fs.renameSync = (from, to) => {
+  if (to !== ${JSON.stringify(s.config.receiptFile)}) return renameSync(from, to);
+  const progress = JSON.parse(fs.readFileSync(from)).rolloutProgress;
+  if (progress?.phase === 'applying' && stage === (progress.completed ? 'second marker' : 'first marker') ||
+      stage === 'completed step' && progress?.phase === 'verifying' ||
+      stage === 'rollback' && progress?.phase === 'rollingBack') readOnly = true;
+  if (readOnly) {
+    fs.writeFileSync(${JSON.stringify(failed)}, 'failed');
+    throw new Error('receipt volume read-only');
+  }
+  return renameSync(from, to);
+};`);
+    const extra = { rollbackOnFailure: true };
+    const run = runOnce(s, { extra, preload });
+    if (stage === 'first marker') {
+      await assert.rejects(run, /Cannot checkpoint rollout progress/);
+      assert.deepEqual(s.calls(), []);
+      assert.match(s.reports.at(-1).blockedReason, /^spoke_apply_failed:/);
+    } else {
+      const { stdout } = await run;
+      const success = stage === 'completed step';
+      assert.equal(JSON.parse(stdout).action, success ? 'applied_plan' : 'rolled_back');
+      const report = s.reports.at(-1);
+      assert.equal(report.actual.archiveDigest, success ? app.archiveDigest : old.archiveDigest);
+      assert.equal(report.actual.components.Engine.archiveDigest, success ? engine.archiveDigest : oldEngine);
+      if (success) {
+        assert.equal(report.health.status, 'healthy');
+        s.live({ action: 'noop', archiveDigest: app.archiveDigest });
+        await onceInNewProcess(s.config);
+        assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
+      } else {
+        assert.match(report.blockedReason, /^auto_rolled_back:/);
+        assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, ...(stage === 'rollback' ? [old.archiveDigest] : []), oldEngine]);
+      }
+    }
+    assert.ok(existsSync(failed));
+    assert.equal(read(live).Engine.archiveDigest, stage === 'completed step' ? engine.archiveDigest : oldEngine);
+    assert.equal(read(live).App.archiveDigest, stage === 'completed step' ? app.archiveDigest : old.archiveDigest);
+  });
+}
+
+for (const cached of [false, true]) {
+  test(`a new Hub target supersedes a cut App step without requesting its retired archive, cached=${cached}`, async t => {
+    const { s, app, engine, cut, live } = await interruptedPlan(t);
+    const next = s.release('App', 'online', '3.0.0');
+    await cut('before App');
+    if (!cached) rmSync(join(s.config.archiveCacheDir, app.archiveDigest + '.tar.gz'));
+    s.live(apply(next));
+    const deliver = s.reply.handle;
+    const retired = [];
+    s.reply.handle = (req, res) => {
+      if (req.url === app.artifactPath) {
+        retired.push(req.url);
+        return res.writeHead(403).end();
+      }
+      return deliver(req, res);
+    };
+    assert.equal((await onceInNewProcess(s.config)).action, 'applied');
+    assert.equal((await onceInNewProcess(s.config)).action, 'noop');
+    assert.deepEqual(retired, []);
+    assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, next.archiveDigest]);
+    assert.equal(read(live).App.archiveDigest, next.archiveDigest);
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
+}
+
+test('a failed download of the replacement cannot revive the retired plan during an outage', async t => {
+  const { s, engine, cut } = await interruptedPlan(t);
+  const next = s.release('App', 'online', '3.0.0');
+  await cut('before App');
+  rmSync(join(s.config.archiveCacheDir, next.archiveDigest + '.tar.gz'));
+  s.live(apply(next));
+  await assert.rejects(onceInNewProcess(s.config), /Artifact pull failed \(404\)/);
+  s.disconnect();
+  await onceInNewProcess(s.config);
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest]);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
+for (const outcome of ['success', 'failure', 'timeout']) {
+  test(`a background service survives only an adapter with a successful exit, outcome=${outcome}`, async t => {
+    const s = await site(t);
+    const flag = join(s.config.archiveCacheDir, 'service');
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('const sha =', `
+const service = require('node:child_process').spawn(process.execPath, ['-e',
+  "setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'alive'), 900)", ${JSON.stringify(flag)}],
+  { stdio: 'ignore' });
+service.unref();
+fs.writeFileSync(${JSON.stringify(flag + '.started')}, 'started');
+if ('${outcome}' === 'failure') process.exit(2);
+if ('${outcome}' === 'timeout') setTimeout(() => {}, 10000);
+const sha =`));
+    s.cache(apply(s.release()));
+    const result = await onceInNewProcess({ ...s.config, adapterTimeoutMs: outcome === 'timeout' ? 600 : 5000 });
+    assert.equal(result.action, outcome === 'success' ? 'offline_applied' : 'offline_failed');
+    assert.ok(existsSync(flag + '.started'));
+    await delay(1250);
+    assert.equal(existsSync(flag), outcome === 'success');
+  });
+}
+
 test('the first App receipt preserves a Foundry recovery hold across restart', async t => {
   const { s, app, engine, cut } = await interruptedPlan(t);
   const diagnostic = { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR', failedStage: 'prepare_solution_upgrade' };
