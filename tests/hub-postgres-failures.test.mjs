@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { once } from 'node:events';
+import { errorMonitor, once } from 'node:events';
 import { createServer } from 'node:net';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
@@ -144,9 +144,10 @@ for (const runningQuery of [false, true]) {
         if (runningQuery) {
           await Promise.all([client.query(`SELECT * FROM ${table}`), terminate()]);
         } else {
-          const ended = new Promise(resolve => client.once('end', resolve));
+          // Observe the disconnect without handling the client's error on its behalf.
+          const disconnected = new Promise(resolve => client.once(errorMonitor, resolve));
           await terminate();
-          await ended;
+          await disconnected;
           await client.query('SELECT 1');
         }
       }), { code: '57P01' });
