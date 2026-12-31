@@ -189,6 +189,49 @@ function plan(engine, app) {
     steps: [{ order: 1, ...engine }, { order: 2, ...app }] };
 }
 
+test('a secondary-only cached plan converges without replacing the main archive', async t => {
+  const s = await site(t);
+  const engine = s.release('Engine');
+  const pack = s.release('Pack', 'online', '2.0.0');
+  s.cache(plan(engine, pack));
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal(s.receipt().digest, oldDigest);
+  assert.equal(s.receipt().solutionVersion, '1.0.0');
+  assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
+  assert.equal(s.receipt().components.Pack.archiveDigest, pack.archiveDigest);
+  for (let i = 0; i < 2; i++) assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.product), ['Engine', 'Pack']);
+});
+
+for (const online of [true, false]) {
+  test(`a secondary-only plan keeps live overlay identity when ${online ? 'online' : 'cached'}`, async t => {
+    const s = await site(t);
+    const pack = s.release('Pack', 'online', '2.0.0');
+    const directive = plan(s.release('Engine'), pack);
+    const identity = {
+      active_candidate_digest: 'c'.repeat(64), active_proposal_id: 'proposal', active_eval_run_id: 'evaluation',
+      evolve_provenance: { candidate_digest: 'c'.repeat(64), proposal_id: 'proposal', eval_run_id: 'evaluation', delivery_mode: 'artifact_backed' },
+    };
+    s.installed(oldDigest, { active_candidate_digest: oldDigest });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution:',
+      `installation: { ...(product === 'Pack' && ${JSON.stringify(identity)}), solution:`));
+    if (online) s.live(directive);
+    else s.cache(directive);
+    const result = await s.tick();
+    assert.equal(result.action, online ? 'applied_plan' : 'offline_applied');
+    for (const doc of [s.receipt(), ...(online ? [result.postReport.actual] : []), await s.reconnect()]) {
+      assert.equal(doc.digest ?? doc.archiveDigest, oldDigest);
+      assert.equal(doc.solutionVersion, '1.0.0');
+      assert.equal(doc.overlayDigest, pack.archiveDigest);
+      for (const [key, value] of Object.entries(identity)) {
+        assert.deepEqual(doc.components.Pack[key], value, key);
+        assert.deepEqual(doc[key], value, key);
+      }
+    }
+  });
+}
+
 for (const scenario of ['App current', 'both stale', 'no keys']) {
   test(`cached plan converges Engine and App in order with ${scenario}`, async t => {
     const s = await site(t);
