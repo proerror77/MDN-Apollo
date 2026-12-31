@@ -11,6 +11,7 @@ import {
   extractEvolveProvenance,
   extractExpectedCandidateDigest,
   inspectReleaseArchiveProvenance,
+  reportedComponent,
   resolveActiveEvolveReadback,
   validateEvolveProvenance,
   verifyCandidateDeliveryConvergence,
@@ -257,18 +258,18 @@ export function validateMigration(migration) {
 // Select the product before resolving any of its identity fields. Only the
 // main report may use catalog provenance, keyed by the archive it reports.
 export function installedReleaseRecord(actual, release, mainCatalog = null) {
-  let record = actual ?? null;
-  if (ADDON_PRODUCT_KINDS.has(release?.kind)) {
-    const component = actual?.components?.[release.solution];
-    const digest = component?.archiveDigest ?? component?.digest;
-    record = typeof digest === 'string' && sha256Regex.test(digest)
-      ? { ...component, archiveDigest: digest, solutionVersion: component.version ?? component.solutionVersion ?? null }
-      : null;
+  const addon = ADDON_PRODUCT_KINDS.has(release?.kind);
+  const record = addon ? reportedComponent(actual, release.solution) : actual ?? null;
+  if (addon) {
     mainCatalog = null;
   } else if (actual?.archiveDigest && actual.archiveDigest === release?.archiveDigest) {
     mainCatalog = release;
   }
-  return { actual: record, ...resolveActiveEvolveReadback(record, mainCatalog) };
+  return {
+    actual: record,
+    active_product: addon ? release.solution : actual?.solution ?? null,
+    ...resolveActiveEvolveReadback(record, mainCatalog),
+  };
 }
 
 export function installedReleaseDigest(actual, release) {

@@ -1916,9 +1916,10 @@ export function createApolloHubServer({
           const mainDigest = status.actual?.archiveDigest;
           const mainCatalog = !ADDON_PRODUCT_KINDS.has(release?.kind) && mainDigest && mainDigest !== digest
             ? await registry.getRelease(mainDigest) : null;
+          const { actual: _record, ...active } = installedReleaseRecord(status.actual, release, mainCatalog);
           return sendJson(res, 200, verifyCandidateDeliveryConvergence({
             ...body,
-            installationStatus: { ...status, ...installedReleaseRecord(status.actual, release, mainCatalog) },
+            installationStatus: { ...status, ...active },
           }));
         }
 
