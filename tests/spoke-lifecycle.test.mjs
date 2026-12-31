@@ -55,7 +55,9 @@ require('node:child_process').spawn(process.execPath, ['-e',
   path], { stdio: 'ignore' });
 setTimeout(() => fs.writeFileSync(path + '.adapter', 'late'), 800);
 `);
-    const child = spawn(process.execPath, [cli, mode, '--config', configFile(s, { shutdownGraceMs: 100 })], { stdio: 'ignore' });
+    const child = spawn(process.execPath, [cli, mode, '--config', configFile(s, { shutdownGraceMs: 100 })], {
+      stdio: 'ignore', env: { ...process.env, TMPDIR: s.config.archiveCacheDir },
+    });
     t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); });
     const exited = once(child, 'exit');
     const deadline = Date.now() + 5000;
@@ -67,6 +69,7 @@ setTimeout(() => fs.writeFileSync(path + '.adapter', 'late'), 800);
     assert.equal(existsSync(marker + '.adapter'), false);
     assert.equal(existsSync(marker + '.late'), false);
     assert.equal(code, 1);
+    assert.deepEqual(readdirSync(s.config.archiveCacheDir).filter(name => name.startsWith('mdn-apollo-spoke-')), []);
   });
 }
 
@@ -280,6 +283,18 @@ for (const point of ['before rollback', 'saved rollback']) {
   });
 }
 
+test('a failure of the only reverse step after restart names the unreverted release', async t => {
+  const { s, old, app, cut } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('before rollback', { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) });
+  rmSync(join(s.config.archiveCacheDir, old.archiveDigest + '.tar.gz'));
+  const result = await onceInNewProcess(s.config);
+  assert.equal(result.action, 'partial_rollback');
+  assert.match(s.reports.at(-1).blockedReason, /^partial_rollback:.*App@2\.0\.0/);
+  assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
+  assert.equal(s.receipt().digest, app.archiveDigest);
+});
+
 for (const [mode, signal, stopAt, next] of [
   ['--once', 'SIGTERM', 'Engine', 'same'],
   ['--daemon', 'SIGTERM', 'Engine', 'same'],
@@ -331,7 +346,7 @@ const sha =`);
       const sent = s.reports.length;
       child.kill(signal);
       assert.equal((await exited)[0], 1);
-      assert.deepEqual(readFileSync(s.config.receiptFile), before);
+      assert.ok(before.equals(readFileSync(s.config.receiptFile)), 'shutdown must preserve the rollback checkpoint');
       assert.equal(s.reports.length, sent);
     }
     assert.equal(s.receipt().rolloutProgress?.phase, 'rollingBack');
@@ -342,6 +357,10 @@ const sha =`);
     if (next === 'offline') s.disconnect();
     else s.live(next === 'new target' ? apply(replacement) : directive);
     rmSync(join(s.config.archiveCacheDir, app.archiveDigest + '.tar.gz'));
+    // Completing an authorized rollback needs no permission for new offline installs.
+    if (next === 'offline' && signal === 'SIGKILL') {
+      Object.assign(config, { offlineReconcile: false, localAirgapDir: null, desiredStateCacheFile: null });
+    }
     const result = await onceInNewProcess({ ...s.config, ...config });
     const after = s.calls().slice(count);
     const receipt = s.receipt();
