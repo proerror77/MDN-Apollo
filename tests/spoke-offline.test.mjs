@@ -2245,33 +2245,28 @@ test('a recall with rollback disabled still reports the installed digest and the
   assert.equal(report.health.checks.recalled.recalledDigest, app.archiveDigest);
 });
 
-for (const grant of ['same release', 'new release', 'sibling']) {
-  test(`a keepalive version block followed by permission for the ${grant} checks the held download`, async t => {
+for (const [reply, allowed] of [
+  ['apply B', true], ['apply C', false], ['noop A', false], ['noop B', false], ['plan B', true],
+]) {
+  test(`a keepalive version block on B followed by ${reply} checks the held download`, async t => {
     const s = await site(t);
     const app = s.release('App', 'online', '2.0.0');
-    const target = { ...apply(app), entityId: 'app-a' };
-    const block = { action: 'blocked', entityId: 'app-a', product: 'App', archiveDigest: app.archiveDigest };
-    const followUp = grant === 'sibling' ? { ...target, entityId: 'app-b' }
-      : grant === 'new release' ? { ...apply(s.release('App', 'online', '3.0.0')), entityId: 'app-a' }
-      : target;
+    const target = apply(app);
+    const block = { action: 'blocked', reason: 'freeze', archiveDigest: app.archiveDigest };
+    const followUp = {
+      'apply B': target,
+      'apply C': apply(s.release('App', 'online', '3.0.0')),
+      'noop A': { action: 'noop', archiveDigest: oldDigest },
+      'noop B': { action: 'noop', archiveDigest: app.archiveDigest },
+      'plan B': { ...target, action: 'apply_plan', steps: [{ ...app, order: 1 }] },
+    }[reply];
     const result = await s.tick(duringRollout(s, target, block, { followUp }));
-    const allowed = grant === 'same release';
     assert.equal(result.action, allowed ? 'applied' : 'blocked');
     assert.deepEqual(s.calls().map(c => c.digest), allowed ? [app.archiveDigest] : []);
-    assert.equal(read(s.config.desiredStateCacheFile).directive.archiveDigest, followUp.archiveDigest);
+    assert.equal(s.receipt().digest, allowed ? app.archiveDigest : oldDigest);
+    if (reply === 'apply C') assert.equal(read(s.config.desiredStateCacheFile).directive.archiveDigest, followUp.archiveDigest);
   });
 }
-
-test('a keepalive version block still holds when a new plan changes only a dependency', async t => {
-  const s = await site(t);
-  const app = s.release('App', 'online', '2.0.0');
-  const target = plan(s.release('Engine', 'online', '2.0.0'), app);
-  const block = { action: 'blocked', reason: 'freeze', archiveDigest: app.archiveDigest };
-  const followUp = plan(s.release('Engine', 'online', '3.0.0'), app);
-  const result = await s.tick(duringRollout(s, target, block, { followUp }));
-  assert.equal(result.action, 'blocked');
-  assert.deepEqual(s.calls(), []);
-});
 
 test('a different apply during the download waits until the next tick', async t => {
   const s = await site(t);
@@ -2363,6 +2358,15 @@ for (const code of ['CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'ENETDOWN
     assert.deepEqual(s.calls().map(call => call.digest), [next.archiveDigest]);
   });
 }
+
+test('an HTTPParserError without a code cannot start offline work', async t => {
+  const s = await site(t);
+  s.cache(apply(s.release()));
+  const cause = Object.assign(new Error('invalid HTTP response'), { name: 'HTTPParserError' });
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed', { cause }); });
+  await assert.rejects(s.tick(), error => error.cause === cause);
+  assert.deepEqual(s.calls(), []);
+});
 
 for (const protocol of ['non-HTTP', 'malformed JSON']) {
   test(`a ${protocol} heartbeat response stops the tick with no offline work`, async t => {
