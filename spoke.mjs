@@ -1224,13 +1224,13 @@ function installedProductDigest(step, directive, state) {
 
 const PROTECTED_COMPONENT_STRING_FIELDS = new Set(['version', 'archiveDigest', 'kind', 'ociImage']);
 
-function mergeComponentsFromReceipt(targetMap, receipt, step) {
+function mergeComponentsFromReceipt(targetMap, receipt, step, plannedProducts) {
   const instComponents = receipt?.installation?.components;
   if (!isPlainObject(instComponents)) return;
   for (const [k, v] of Object.entries(instComponents)) {
-    // A secondary adapter can report the whole installation. It can only
-    // establish a new checkpoint for the product it actually touched.
-    if (!step.mutatesMain && k !== step.product) continue;
+    // A solution can discover additional components, but a product with
+    // its own step always supplies its own checkpoint.
+    if (k !== step.product && (!step.mutatesMain || plannedProducts.has(k))) continue;
     if (!isPlainObject(v)) continue;
     const existing = targetMap[k];
     if (isPlainObject(existing)) {
@@ -4920,16 +4920,37 @@ export async function reconcileOnce(config) {
       }
     }
 
-    // The main step owns the installation identity. Keep the per-kind
-    // digests from verified package steps, including reverse rollback.
-    const packageDigests = {};
-    function recordPackageDigest(kind, digest) {
-      if (kind === 'agent-pack') packageDigests.agentPackDigest = digest;
-      if (kind === 'function') packageDigests.functionDigest = digest;
+    // Main adapters may return stale package snapshots and vice versa.
+    // Keep the owning step's readback across checkpoints and reverse rollback.
+    const plannedProducts = new Set(stagedSteps.map(step => step.product));
+    const packageFields = {};
+    const appliedByProduct = new Map();
+    const appliedProduct = item => item?.product ?? item?.componentId ?? item?.solution ?? item?.name ?? item?.id;
+    function recordPackageReadback(product, kind, digest, installation) {
+      if (kind === 'agent-pack') {
+        packageFields.agentPackDigest = digest;
+        for (const key of ['packsDir', 'packsConfigMap']) {
+          if (installation?.[key] != null) packageFields[key] = installation[key];
+          else delete packageFields[key];
+        }
+      }
+      if (kind === 'function') packageFields.functionDigest = digest;
+      if (Array.isArray(installation?.appliedComponents)) {
+        const entries = installation.appliedComponents.filter(item => appliedProduct(item) === product);
+        appliedByProduct.set(product, entries);
+      } else {
+        appliedByProduct.delete(product);
+      }
     }
     function installationReadback(main, overlay, recovery = null) {
-      const source = recovery ?? (main ?? overlay)?.receipt?.installation;
-      return { ...(isPlainObject(source) ? source : {}), ...packageDigests };
+      const source = recovery ?? (main ? main.receipt?.installation : initialReceipt ?? overlay?.receipt?.installation);
+      const installation = { ...(isPlainObject(source) ? source : {}), ...packageFields };
+      if (appliedByProduct.size) {
+        const entries = Array.isArray(installation.appliedComponents) ? installation.appliedComponents : [];
+        installation.appliedComponents = entries.filter(item => !appliedByProduct.has(appliedProduct(item)));
+        for (const owned of appliedByProduct.values()) installation.appliedComponents.push(...owned);
+      }
+      return installation;
     }
 
     const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason) => {
@@ -5176,7 +5197,7 @@ export async function reconcileOnce(config) {
           ...(resolvedStepEvalRunId ? { active_eval_run_id: resolvedStepEvalRunId } : {}),
           ...(resolvedStepProv ? { evolve_provenance: resolvedStepProv } : {}),
         };
-        mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord);
+        mergeComponentsFromReceipt(updatedComponents, receipt, stepRecord, plannedProducts);
         pins = readFoundryPins(config, pins, stepRecord, receipt.installation, resolvedStepCandidateDigest, updatedComponents);
         if (stepRecord.priorPins) stepRecord.pinsAfter = pins;
         if (mutatesMain) {
@@ -5197,7 +5218,7 @@ export async function reconcileOnce(config) {
           liveOverlay = {
             product: step.product,
             digest: extractHotPackageDigest(receipt?.installation, stepKind) ?? step.archiveDigest,
-            configDigest: nonEmptyString(receipt?.installation?.overlayConfigDigest)
+            configDigest: (stepKind === 'overlay' ? nonEmptyString(receipt?.installation?.overlayConfigDigest) : null)
               ?? liveOverlay?.configDigest
               ?? state.overlayConfigDigest
               ?? null,
@@ -5207,7 +5228,7 @@ export async function reconcileOnce(config) {
             evolve_provenance: resolvedStepProv,
             receipt,
           };
-          recordPackageDigest(stepKind, liveOverlay.digest);
+          recordPackageReadback(step.product, stepKind, liveOverlay.digest, receipt.installation);
         }
         if (!foundryRecovery) recordEntityStep(step);
         appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
@@ -5552,7 +5573,7 @@ export async function reconcileOnce(config) {
                   ?? priorDigest
                   ?? state.overlayDigest
                   ?? null,
-                configDigest: nonEmptyString(rbReceipt?.installation?.overlayConfigDigest)
+                configDigest: (step.priorKind === 'overlay' ? nonEmptyString(rbReceipt?.installation?.overlayConfigDigest) : null)
                   ?? state.overlayConfigDigest
                   ?? null,
                 active_candidate_digest: rbCandidateDigest,
@@ -5561,14 +5582,14 @@ export async function reconcileOnce(config) {
                 evolve_provenance: rbEvolveProv,
                 receipt: rbReceipt,
               };
-              recordPackageDigest(step.priorKind, liveOverlayAfter.digest);
+              recordPackageReadback(step.product, step.priorKind, liveOverlayAfter.digest, rbReceipt.installation);
             }
             if (step.hadPriorComponent) {
               postFailureComponents[step.product] = cloneJson(step.priorComponent);
             } else {
               delete postFailureComponents[step.product];
             }
-            mergeComponentsFromReceipt(postFailureComponents, rbReceipt, step);
+            mergeComponentsFromReceipt(postFailureComponents, rbReceipt, step, plannedProducts);
             pins = readFoundryPins(config, pins, step, rbReceipt.installation, rbCandidateDigest, postFailureComponents);
             // Guarantee component archiveDigest matches verified rollback digest if component exists.
             if (isPlainObject(postFailureComponents[step.product])) {
