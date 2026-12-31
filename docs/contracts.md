@@ -201,9 +201,11 @@ Use `airgap.mjs apply` to install a bundle explicitly while the Hub is away.
 Installing a different version requires an outstanding `apply`, `apply_plan`
 or `rollback` for that target. A `noop` can retain delivery details for
 repair of the installed version. A block or recall revokes that permission.
-A block for settings (`effectiveConfigDigest`) or an `apply_config`
-reply leaves the binary decision in place. A version block for an entity
-applies to a step for that entity or a product-wide step for its product.
+An `apply_config` reply or a settings block with `effectiveConfigDigest`
+and no `artifactPath` leaves the binary decision in place. An unstaged
+artifact has `artifactPath: null` and blocks the version even when the
+entity has settings. A version block for an entity applies to a step
+for that entity or a product-wide step for its product.
 The Hub can repeat the site's archive digest in an unrelated settings reply.
 
 After a block the Spoke can repair a file whose configuration digest is

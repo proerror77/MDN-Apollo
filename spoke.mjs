@@ -1075,7 +1075,8 @@ function lastBinaryAction(cache) {
 function isBinaryDecision(directive, rollout) {
   if (directive.action === 'apply_config') return false;
   if (directive.action !== 'blocked') return true;
-  if (Object.hasOwn(directive, 'effectiveConfigDigest')) return false;
+  // The Hub includes artifactPath even when the requested archive is missing (null).
+  if (Object.hasOwn(directive, 'effectiveConfigDigest') && !Object.hasOwn(directive, 'artifactPath')) return false;
   if (!directive.entityId) return true;
   return isRolloutDirective(rollout) && rolloutSteps(rollout).some(step =>
     stepTargetsEntity(step, directive.entityId, directive.product));
