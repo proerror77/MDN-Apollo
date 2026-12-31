@@ -1890,10 +1890,10 @@ test('an older independent settings grant survives a later site block', async t 
   assert.deepEqual(s.calls(), []);
 });
 
-for (const [name, respond, error] of [
+for (const [name, respond, error, attempts = 1] of [
   ['no directive', res => res.end('{"status":"ok"}'), /Invalid Hub heartbeat/],
   ['Hub unavailable', res => res.writeHead(503).end('offline'), /Post-config heartbeat failed \(503\)/],
-  ['connection closed', res => res.socket.destroy(), /socket hang up|ECONNRESET/],
+  ['connection closed', res => res.socket.destroy(), /fetch failed|socket hang up|ECONNRESET/, 2],
 ]) {
   test(`a failed post-config reply preserves the published receipt on ${name}`, async t => {
     const s = await site(t);
@@ -1905,7 +1905,7 @@ for (const [name, respond, error] of [
     let count = 0;
     s.reply.handle = (_req, res) => {
       if (++count === 1) return res.end(JSON.stringify({ directive: change('new') }));
-      if (count === 2) return respond(res);
+      if (count <= 1 + attempts) return respond(res);
       res.writeHead(503).end();
     };
     await assert.rejects(s.tick({ configDir }), error);
@@ -1916,8 +1916,9 @@ for (const [name, respond, error] of [
     assert.equal(receipt.entities.app.configDigest, digest);
     assert.equal(receipt.health.status, 'healthy');
     assert.equal(receipt.blockedReason, null);
-    assert.equal(s.reports.length - start, 2);
+    assert.equal(s.reports.length - start, 1 + attempts);
     const post = signedReport(s, start + 1);
+    if (attempts === 2) assert.deepEqual(s.reports.at(-1), post);
     assert.equal(post.actual.entities.app.configDigest, digest);
     assert.equal(post.health.status, 'healthy');
   });
