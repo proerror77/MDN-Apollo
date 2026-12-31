@@ -220,9 +220,9 @@ failure reason. An installed quarantine, a failed recovery or disabled
 rollback still requires attention. A late failure remains in the audit
 trail. The Hub compares `health.checks.rollback.targetArchiveDigest` with
 the current target for the main solution, independent overlay or named
-`targetEntityId` before opening the breaker or pausing the site. For older
-reports it checks the target digests in the rollback steps. Reports without
-a target digest retain the main solution's behavior.
+`targetEntityId` before opening the breaker or pausing the site. Without
+`targetArchiveDigest` the failure belongs to the current target. Older Spokes list only
+attempted steps, so a dependency failure can leave the target out of the list.
 
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across
@@ -230,7 +230,12 @@ a process restart. Subsequent heartbeats report current probe health.
 The failed target remains protected by the circuit breaker until resume.
 An installed digest keeps its quarantine through configuration changes,
 failed delivery and automatic rollback to that digest. The Spoke clears it
-after the Hub lifts the recall or a different digest replaces it.
+when the Hub sends a `noop` or rollout naming that digest, including a
+step in a plan, or when a different digest replaces it.
+
+For a named entity with no archive digest, the Hub and Spoke can use the
+product checkpoint unless a sibling reports a digest for the same product.
+Settings alone do not identify which copy owns the installed binary.
 
 The Node Spoke exits with status 1 when `--once` returns `offline_failed`.
 A failed cached rollback stays blocked across restarts until the Hub gives

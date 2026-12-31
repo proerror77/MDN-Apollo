@@ -1235,11 +1235,10 @@ function stepMutatesMainSolution(step, directive, state) {
   return !isHotSmallPackageKind(step.kind) && step.product === (directive.solution ?? state.solution);
 }
 
-// A product checkpoint describes no particular copy. Only legacy reports
-// without a named sibling can use it for convergence or rollback.
+// A settings-only sibling does not identify the owner of the product checkpoint.
 function hasReportedSibling(step, entities) {
   return step.entityId && Object.entries(entities ?? {}).some(([id, record]) =>
-    id !== step.entityId && record?.product === step.product);
+    id !== step.entityId && record?.product === step.product && record.archiveDigest);
 }
 
 function installedProductDigest(step, directive, state) {
@@ -3578,19 +3577,29 @@ function rememberHubReply(config, report, body) {
   if (!decisions) return;
   decisions.latest = directive;
   const recalled = directive.action === 'recalled';
-  const digest = recalled ? directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest
-    : directive.archiveDigest;
-  if (!digest) return;
+  const changed = new Set();
   if (recalled) {
+    const digest = directive.recalledDigest ?? directive.archiveDigest ?? report.actual.archiveDigest;
+    if (!digest) return;
     decisions.quarantines.set(digest, {
       quarantined: true, recalledDigest: digest, reason: directive.reason ?? 'release_recalled',
     });
-  } else if (directive.action !== 'noop' || !decisions.quarantines.delete(digest)) {
-    return;
+    changed.add(digest);
+  } else if (directive.action === 'noop' || isRolloutDirective(directive)) {
+    // A fresh rollout can be the first answer after a recall is lifted.
+    // Never clear an unrelated quarantine, including the source of a rollback.
+    const permit = digest => {
+      if (decisions.quarantines.delete(digest)) changed.add(digest);
+    };
+    permit(directive.archiveDigest);
+    if (directive.action === 'apply_plan' && Array.isArray(directive.steps)) {
+      for (const step of directive.steps) permit(step?.archiveDigest);
+    }
   }
-  if (!receiptFile || !existsSync(receiptFile)) return;
+  if (!changed.size || !receiptFile || !existsSync(receiptFile)) return;
   const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
-  if ((receipt.digest ?? receipt.archiveDigest) !== digest) return;
+  const digest = receipt.digest ?? receipt.archiveDigest;
+  if (!changed.has(digest)) return;
   // Prepared recovery and unlock own their receipt until the Hub releases the hold.
   if (receipt.blockedReason?.startsWith('foundry_recovery_hold:') || receipt.preparedUnlockPending) return;
   if (recalled) {
