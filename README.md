@@ -184,6 +184,13 @@ For example, this window allows maintenance every Sunday from 01:00 to 02:00 UTC
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
+The Node Spoke keeps the main archive separate from installed components.
+A step for the main solution or `mdn-foundry` can update the receipt pins used
+by Foundry probes. Each field follows the latest adapter readback, including
+during rollback. An engine step preserves omitted pins. A new solution clears
+an omitted definition or implementation digest. Other components keep their
+own versions and digests without changing the Foundry pins.
+
 ```sh
 # Engine rollout (kind: engine) against a declarative multi-instance host config:
 node adapters/foundry/mdn-foundry-rollout.mjs apply local-mac "$ARCHIVE_SHA256" /path/to/mdn-foundry-engine.tgz online --config /etc/mdn-foundry/topology.json

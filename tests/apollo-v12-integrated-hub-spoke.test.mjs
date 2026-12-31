@@ -1066,6 +1066,29 @@ async function addonSite(t, { plan = false, kind = 'overlay', channel = 'release
   return { ...site, registry, prior, next, old, pack, oldIdentity, identity, failFlagFile, config, calls, receipt, target, startWave };
 }
 
+for (const [kind, field] of [['overlay', 'overlayDigest'], ['function', 'functionDigest'], ['agent-pack', 'agentPackDigest']]) {
+  test(`a real Hub converges after one ${kind} install with an overlay config digest`, async t => {
+    const { registry, config, installationId, pack, dir, calls, receipt } = await addonSite(t, { kind });
+    const overlayConfigDigest = 'c'.repeat(64);
+    config.adapter = makeAdapter(dir, 'adapter.mjs', {
+      logFile: join(dir, 'calls.log'),
+      productReadbacks: { [pack.archiveDigest]: { [field]: pack.archiveDigest, overlayConfigDigest } },
+    });
+    assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await registry.setDesiredOverlay({ installationId, overlayDigest: pack.archiveDigest, overlayConfigDigest });
+    const actions = [];
+    for (let i = 0; i < 4; i++) actions.push((await reconcileOnce(config)).action);
+    assert.deepEqual(actions, ['applied', 'noop', 'noop', 'noop']);
+    assert.deepEqual(calls(), ['Pack 2.0.0']);
+    const status = await registry.statusOne(installationId);
+    assert.equal(status.drift, 'in_sync');
+    for (const record of [receipt(), status.actual]) {
+      assert.equal(record.overlayDigest, pack.archiveDigest);
+      assert.equal(record.overlayConfigDigest, overlayConfigDigest);
+    }
+  });
+}
+
 for (const plan of [false, true]) {
   test(`a real add-on wave installs ${plan ? 'Worker then Pack' : 'Pack'} once and completes`, async t => {
     const s = await addonSite(t, { plan, kind: plan ? 'overlay' : 'agent-pack' });
@@ -1193,15 +1216,7 @@ for (const mode of ['component', 'entity', 'overlay', 'revoked key']) {
     assert.equal(updated.action, 'applied', updated.directive.reason);
     assert.equal(updated.directive.archiveDigest, next.archiveDigest);
     assert.equal(s.receipt().components[next.product].archiveDigest, next.archiveDigest);
-    // The older Spoke can report Worker as its primary release. In that
-    // case the Hub must restore App before declaring the site in sync.
-    if (!overlay && s.receipt().digest === next.archiveDigest) {
-      const restore = await reconcileOnce(config);
-      assert.equal(restore.action, 'applied');
-      assert.equal(restore.directive.archiveDigest, main.archiveDigest);
-    }
     assert.equal(s.receipt().digest, main.archiveDigest);
-    assert.equal(s.receipt().components[next.product].archiveDigest, next.archiveDigest);
     assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
     assert.equal((await registry.statusOne(installationId)).drift, 'in_sync');
   });
@@ -1792,3 +1807,137 @@ test('the exported convergence check keeps identity and version on the same prod
   assert.equal(missing.observed.archive_digest, null);
   assert.equal(missing.observed.active_candidate_digest, null);
 });
+
+async function entitySite(t, withDependency = false) {
+  const site = await productSite(t, { mainVersion: '2.0.0' });
+  const upgrade = await site.release('App', '3.0.0', 'solution', withDependency && { Worker: '>=2.0.0' });
+  const prior = await site.release('Worker', '1.0.0', 'engine');
+  const next = await site.release('Worker', '2.0.0', 'engine');
+  return { ...site, upgrade, prior, next };
+}
+
+const outcomes = ['success', 'adapter failure', 'probe failure', 'failed App step', 'unreverted probe failure'];
+for (const { outcome, withEntity } of outcomes.flatMap(outcome => [true, false].map(withEntity => ({ outcome, withEntity })))) {
+  test(`a secondary product keeps the main solution intact on ${outcome} at a real Hub, App entity=${withEntity}`, async t => {
+    const plan = outcome === 'failed App step';
+    const { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, upgrade, prior, next, installationId } =
+      await entitySite(t, plan);
+    await hub.registry.upsertEntity(installationId, {
+      entityId: 'worker-a', product: next.product, kind: next.kind, channel: 'release',
+      desiredVersion: next.version, desiredDigest: next.archiveDigest,
+    });
+    const requestApp = () => hub.registry.setDesired({
+      installationId, desiredArchiveDigest: upgrade.archiveDigest, desiredSolutionVersion: upgrade.version,
+    });
+    if (plan) await requestApp();
+    const receiptFile = join(dir, 'receipt.json');
+    const identity = { ociImage: `demo/app@sha256:${'a'.repeat(64)}`, active_candidate_digest: 'a'.repeat(64),
+      active_proposal_id: 'app-proposal', active_eval_run_id: 'app-run' };
+    const pins = {
+      plaintextSha256: '1'.repeat(64), definitionDigest: '2'.repeat(64), runtimeId: '3'.repeat(64),
+      foundryVersion: '1.5.0', foundry: { version: '1.5.0', engineDigest: '4'.repeat(64) },
+      domains: { App: { definitionDigest: '2'.repeat(64), implementationDigest: '3'.repeat(64) } },
+    };
+    writeFileSync(receiptFile, JSON.stringify({
+      ...pins,
+      solution: main.product, solutionVersion: main.version, digest: main.archiveDigest, ...identity,
+      components: { App: main, Worker: prior },
+      entities: { ...(withEntity && { App: { ...main, status: 'converged' } }), 'worker-a': { ...prior, status: 'converged' } },
+    }));
+    const logFile = join(dir, 'calls.log');
+    const failFlagFile = join(dir, 'fail');
+    function adapterFor(failDigest) {
+      // Some adapters include a whole-site snapshot in their response. A
+      // Worker readback must not replace App's deployment or pins.
+      return makeAdapter(dir, 'adapter.mjs', {
+        logFile, failFlagFile, failDigest,
+        productReadbacks: { Worker: {
+          components: { App: { version: '0.0.1', archiveDigest: next.archiveDigest } },
+          foundry: { version: '9.0.0' }, domains: { App: { definitionDigest: next.archiveDigest } },
+          definitionDigest: next.archiveDigest, runtimeId: next.archiveDigest, active_candidate_digest: next.archiveDigest,
+        } },
+      });
+    }
+    if (outcome === 'adapter failure' || plan) writeFileSync(failFlagFile, '1');
+    const adapter = adapterFor(plan ? upgrade.archiveDigest : next.archiveDigest);
+    const probe = outcome.includes('probe failure')
+      ? `if (require(${JSON.stringify(receiptFile)}).components.Worker.archiveDigest === '${next.archiveDigest}') process.exit(1)`
+      : 'process.exit(0)';
+    const config = { hubUrl, installationId, customer: 'acme', solution: 'App', privateKeyPem: node.priv,
+      publisherPublicKeys, requirePublisherSignature: true, archiveCacheDir, adapter, receiptFile,
+      rollbackOnFailure: outcome !== 'unreverted probe failure',
+      healthProbes: { commands: [{ command: process.execPath, args: ['-e', probe] }] } };
+    const calls = () => readFileSync(logFile, 'utf8').trim().split('\n').map(line => line.split('|').slice(2));
+    if (outcome === 'success') {
+      const result = await reconcileOnce(config);
+      assert.equal(result.directive.reason, 'entity_rollout_permitted');
+      assert.equal(result.hubResponse.directive.reason, 'in_sync');
+      assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    } else if (config.rollbackOnFailure) {
+      assert.equal((await reconcileOnce(config)).action, 'rolled_back');
+    } else {
+      await assert.rejects(reconcileOnce(config), /health_probe_failed/);
+    }
+    const expectRollback = outcome !== 'success' && config.rollbackOnFailure;
+    const sequence = plan ? [next, upgrade, main, prior] : expectRollback ? [next, prior] : [next];
+    assert.deepEqual(calls().map(c => c[0]), sequence.map(r => r.archiveDigest));
+    const receipt = JSON.parse(readFileSync(receiptFile));
+    const expected = expectRollback ? prior : next;
+    if (!plan) for (const [key, value] of Object.entries(pins)) assert.deepEqual(receipt[key], value, key);
+    const entry = await hub.registry.statusOne(installationId);
+    for (const doc of [receipt, entry.actual]) {
+      assert.equal(doc.solution, 'App');
+      assert.equal(doc.solutionVersion, main.version);
+      assert.equal(doc.digest ?? doc.archiveDigest, main.archiveDigest);
+      assert.equal(doc.components.App.archiveDigest, main.archiveDigest);
+      if (withEntity) assert.equal(doc.entities.App.archiveDigest, main.archiveDigest);
+      assert.equal(doc.components.Worker.archiveDigest, expected.archiveDigest);
+      assert.equal(doc.entities['worker-a'].archiveDigest, expected.archiveDigest);
+      for (const [key, value] of Object.entries(identity)) assert.equal(doc[key], value, key);
+    }
+
+    if (plan || !config.rollbackOnFailure) return;
+    // A later App failure must use the App archive and version even on sites
+    // with no separate App entity in the receipt.
+    await hub.registry.resume(installationId);
+    await requestApp();
+    writeFileSync(failFlagFile, '1');
+    const rollback = await reconcileOnce({ ...config, adapter: adapterFor(upgrade.archiveDigest) });
+    assert.equal(rollback.action, 'rolled_back', rollback.directive?.reason);
+    assert.deepEqual(calls().slice(-2), [
+      [upgrade.archiveDigest, '0', 'App', upgrade.version],
+      [main.archiveDigest, 'true', 'App', main.version],
+    ]);
+    assert.equal(JSON.parse(readFileSync(receiptFile)).digest, main.archiveDigest);
+  });
+}
+
+for (const rollback of [false, true]) {
+  test(`a secondary-only add-on plan preserves App and reports live identity after ${rollback ? 'rollback' : 'success'}`, async t => {
+    const s = await addonSite(t, { plan: true });
+    const { config, registry, main, installationId, pack, old, prior, next } = s;
+    await registry.setDesired({ installationId, desiredArchiveDigest: pack.archiveDigest, desiredSolutionVersion: main.version });
+    const probe = rollback
+      ? `if (require(${JSON.stringify(config.receiptFile)}).overlayDigest === '${pack.archiveDigest}') process.exit(1)`
+      : 'process.exit(0)';
+    config.healthProbes = { commands: [{ command: process.execPath, args: ['-e', probe] }] };
+    const first = await reconcileOnce(config);
+    assert.equal(first.action, rollback ? 'rolled_back' : 'applied_plan');
+    const expectedCalls = ['Worker 2.0.0', 'Pack 2.0.0', ...(rollback ? ['Pack 1.0.0', 'Worker 1.0.0'] : [])];
+    assert.deepEqual(s.calls(), expectedCalls);
+    const entry = await registry.statusOne(installationId);
+    for (const actual of [s.receipt(), entry.actual]) {
+      assert.equal(actual.digest ?? actual.archiveDigest, main.archiveDigest);
+      assert.equal(actual.solutionVersion, main.version);
+      assert.equal(actual.components.Worker.archiveDigest, (rollback ? prior : next).archiveDigest);
+      assert.equal(actual.components.Pack.archiveDigest, (rollback ? old : pack).archiveDigest);
+      assert.equal(actual.overlayDigest, actual.components.Pack.archiveDigest);
+      for (const [key, value] of Object.entries(rollback ? s.oldIdentity : s.identity)) assert.equal(actual[key], value, key);
+    }
+    if (rollback) return;
+    for (let n = 0; n < 2; n++) assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+    await new Promise(resolve => s.hub.server.close(resolve));
+    for (let n = 0; n < 2; n++) assert.equal((await reconcileOnce(config)).action, 'offline_noop');
+    assert.deepEqual(s.calls(), expectedCalls);
+  });
+}

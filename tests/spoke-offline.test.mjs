@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
-import { loadSpokeRuntimeConfig, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
+import { loadSpokeRuntimeConfig, readLocalState, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
 
 const keyPair = () => generateKeyPairSync('ed25519', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -69,7 +69,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
   function release(product = 'App', mode = 'online', version = '1.0.0', directory = config.archiveCacheDir) {
     const bytes = Buffer.from(`${product} ${version} ${mode}`);
     const archiveDigest = createHash('sha256').update(bytes).digest('hex');
-    const kind = product === 'App' ? 'solution' : ['Pack', 'Pack2'].includes(product) ? 'overlay' : 'engine';
+    const kind = ['App', 'Other'].includes(product) ? 'solution' : ['Pack', 'Pack2'].includes(product) ? 'overlay' : 'engine';
     const releaseSignature = signReleaseAttestation({
       solution: product, solutionVersion: version, archiveDigest, kind, channel: 'release',
       migration: { mode, reversible: true },
@@ -187,6 +187,486 @@ test('a permitted cached rollback invokes the adapter in rollback mode', async t
 function plan(engine, app) {
   return { action: 'apply_plan', solution: 'App', solutionVersion: app.toVersion, archiveDigest: app.archiveDigest,
     steps: [{ order: 1, ...engine }, { order: 2, ...app }] };
+}
+
+for (const online of [false, true]) {
+  const cases = [[false, 'reported', '4'], [true, 'reported', '1']];
+  if (online) cases.push([false, 'site', '0'], [false, 'package', '2'], [true, 'package', '3']);
+  for (const [rollback, configSource, expectedConfig] of cases) {
+    test(`mixed plan keeps Pack and Function readback beside App, online=${online} rollback=${rollback} config=${configSource}`, async t => {
+      const s = await site(t);
+      const omitPackConfig = configSource === 'site' || (rollback && configSource === 'package');
+      const omitFunctionConfig = !rollback && configSource !== 'reported';
+      const old = [s.release(), packageRelease(s, 'Pack', 'agent-pack', '1.0.0'), packageRelease(s, 'Fn', 'function', '1.0.0')];
+      const steps = [s.release('App', 'online', '2.0.0'), packageRelease(s, 'Pack', 'agent-pack'), packageRelease(s, 'Fn', 'function')];
+      const [app, pack] = steps;
+      s.installed(old[0].archiveDigest, {
+        agentPackDigest: old[1].archiveDigest, functionDigest: old[2].archiveDigest, overlayDigest: old[1].archiveDigest,
+        overlayConfigDigest: '0'.repeat(64),
+        components: Object.fromEntries(old.map(step => [step.product, {
+          version: step.toVersion, archiveDigest: step.archiveDigest, kind: step.kind,
+        }])),
+      });
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      const checkpoint = join(s.config.archiveCacheDir, 'before-function.json');
+      writeFileSync(s.config.adapter, adapter.replace('const sha =', `
+if (product === 'Fn' && rollback !== 'true') fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
+const sha =`).replace('installation: { solution:', `installation: {
+  ...(product === 'App' && { active_candidate_digest: 'a'.repeat(64) }),
+  ...(product === 'Pack' && { agentPackDigest: digest, active_candidate_digest: 'b'.repeat(64),
+    overlayConfigDigest: ${omitPackConfig} ? undefined : (rollback === 'true' ? '1' : '2').repeat(64) }),
+  ...(product === 'Fn' && { functionDigest: digest, active_candidate_digest: 'c'.repeat(64),
+    overlayConfigDigest: ${omitFunctionConfig} ? undefined : (rollback === 'true' ? '3' : '4').repeat(64) }),
+  solution:`));
+      const directive = { ...plan(pack, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) };
+      if (online) s.live(directive);
+      else s.cache(directive);
+      const result = await s.tick({ rollbackOnFailure: true, ...(rollback && { healthProbes: failOnDigest(s, app.archiveDigest) }) });
+      assert.equal(result.action, online ? (rollback ? 'rolled_back' : 'applied_plan') : (rollback ? 'offline_failed' : 'offline_applied'));
+      if (rollback) assert.equal(result.rollback.fullRollback, true);
+      assert.equal(read(checkpoint).agentPackDigest, pack.archiveDigest);
+      const expected = rollback ? old : steps;
+      const receipt = s.receipt();
+      assert.equal(receipt.digest, expected[0].archiveDigest);
+      assert.equal(receipt.active_candidate_digest, 'a'.repeat(64));
+      assert.equal(receipt.agentPackDigest, expected[1].archiveDigest);
+      assert.equal(receipt.functionDigest, expected[2].archiveDigest);
+      assert.equal(receipt.overlayDigest, rollback ? old[1].archiveDigest : steps[2].archiveDigest);
+      assert.equal(receipt.overlayConfigDigest, expectedConfig.repeat(64));
+      const report = await s.reconnect();
+      assert.equal(report.archiveDigest, receipt.digest);
+      assert.equal(report.components.Pack.archiveDigest, receipt.agentPackDigest);
+      assert.equal(report.components.Fn.archiveDigest, receipt.functionDigest);
+      assert.equal(report.overlayConfigDigest, receipt.overlayConfigDigest);
+    });
+  }
+}
+
+function packageRelease(s, product, kind, version = '2.0.0') {
+  const step = s.release(product, 'online', version);
+  const releaseSignature = signReleaseAttestation({
+    solution: product, solutionVersion: step.toVersion, kind, archiveDigest: step.archiveDigest,
+    channel: 'release', migration: { mode: 'online', reversible: true },
+  }, publisher.privateKey, 'ci');
+  return { ...step, kind, releaseSignature };
+}
+
+for (const [product, kind, field] of [
+  ['Pack', 'agent-pack', 'agentPackDigest'], ['Fn', 'function', 'functionDigest'], ['Layer', 'overlay', 'overlayDigest'],
+]) {
+  test(`a mixed App and ${kind} plan keeps the complete receipt in either order`, async t => {
+    const receipts = [];
+    const appCandidate = 'a'.repeat(64);
+    const older = '0'.repeat(64);
+    const configDigest = 'c'.repeat(64);
+    const locations = { packsDir: '/packs/current', packsConfigMap: 'current-packs' };
+    const applied = { product, kind, version: '2.0.0' };
+    const unrelated = { product: 'Separate', kind: 'overlay', version: '3.0.0' };
+    for (const appFirst of [true, false]) {
+      const s = await site(t);
+      const app = s.release('App', 'online', '2.0.0');
+      const hot = packageRelease(s, product, kind);
+      const main = {
+        solution: 'App', digest: app.archiveDigest, solutionVersion: app.toVersion, active_candidate_digest: appCandidate,
+        gitRevision: 'app-build', installDir: '/app/current', units: ['app'], images: { api: 'app:2' },
+        installedSolutionViews: [{ solution: 'App', version: app.toVersion }],
+        components: { [product]: { kind, version: '1.0.0', archiveDigest: older } },
+        [field]: older, overlayConfigDigest: older,
+        appliedComponents: [unrelated, ...(kind === 'agent-pack' ? [] : [{ product, kind, version: '1.0.0' }])],
+        ...(kind === 'agent-pack' && { packsDir: '/packs/previous', packsConfigMap: 'old' }),
+      };
+      const addon = {
+        ...main, active_candidate_digest: 'b'.repeat(64), gitRevision: 'old-build', installDir: '/app/previous',
+        units: ['old'], images: { api: 'app:1' }, installedSolutionViews: [], [field]: hot.archiveDigest,
+        components: { [product]: { kind, version: hot.toVersion, archiveDigest: hot.archiveDigest, gitRevision: 'package-build' } },
+        ...(kind === 'agent-pack' ? locations : { appliedComponents: [{ ...unrelated, version: '1.0.0' }, applied] }),
+        overlayConfigDigest: configDigest,
+      };
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product, solutionVersion: version, digest }',
+        `installation: product === 'App' ? ${JSON.stringify(main)} : ${JSON.stringify(addon)}`));
+      const steps = appFirst ? [app, hot] : [hot, app];
+      s.live({ ...plan(hot, app), steps: steps.map((step, i) => ({ ...step, order: i + 1 })) });
+      assert.equal((await s.tick()).action, 'applied_plan');
+      receipts.push(s.receipt());
+    }
+    assert.deepEqual(receipts[1], receipts[0]);
+    const [receipt] = receipts;
+    assert.equal(receipt.active_candidate_digest, appCandidate);
+    assert.equal(receipt.gitRevision, 'app-build');
+    assert.equal(receipt.installDir, '/app/current');
+    assert.equal(receipt.components[product].gitRevision, 'package-build');
+    assert.equal(receipt.components[product].archiveDigest, receipt.overlayDigest);
+    assert.equal(receipt[field], receipt.overlayDigest);
+    if (kind === 'agent-pack') {
+      assert.equal(receipt.packsDir, locations.packsDir);
+      assert.equal(receipt.packsConfigMap, locations.packsConfigMap);
+    } else {
+      assert.deepEqual(receipt.appliedComponents, [unrelated, applied]);
+    }
+    assert.equal(receipt.overlayConfigDigest, configDigest);
+  });
+
+  // Which live App, if any, may supply fields omitted by the package?
+  for (const [order, action, source] of [
+    ['App first', 'applied_plan', null],
+    ['App last', 'applied_plan', 2],
+    ['App first', 'partial_rollback', 1],
+    ['App last', 'partial_rollback', 1],
+    ['App first', 'rolled_back', 1],
+    ['App last', 'rolled_back', null],
+  ]) {
+    test(`a sparse ${kind} readback follows the live App with ${order}, ${action}`, async t => {
+      const s = await site(t);
+      const rollback = action !== 'applied_plan';
+      const app = s.release('App', 'online', '2.0.0');
+      const hot = { ...packageRelease(s, product, kind), reversible: action !== 'partial_rollback' };
+      // Observe the on-disk checkpoint after the pair, including in reverse order on rollback.
+      const observer = s.release('Observer', 'online', '2.0.0');
+      const old = [s.release(), s.release(product), s.release('Observer')];
+      const unrelated = { product: 'Separate', version: '3.0.0' };
+      const oldEntry = { product, kind, version: '1.0.0' };
+      const retained = { product: 'Retained', version: '1.0.0' };
+      const previous = {
+        [field]: old[1].archiveDigest,
+        ...(kind === 'agent-pack' && { packsDir: '/packs/before', packsConfigMap: 'before' }),
+        appliedComponents: [unrelated, oldEntry],
+      };
+      s.installed(old[0].archiveDigest, {
+        ...previous, installation: previous, appliedComponents: [retained, oldEntry],
+        components: Object.fromEntries(old.map(r => [r.product, {
+          kind: r.product === product ? kind : r.kind, version: r.toVersion, archiveDigest: r.archiveDigest,
+        }])),
+      });
+      const snapshot = n => ({
+        [field]: String(n).repeat(64), overlayConfigDigest: String(n).repeat(64),
+        appliedComponents: [unrelated, { product, kind, version: `${n}.0.0` }],
+        ...(kind === 'agent-pack' && { packsDir: `/packs/app${n}`, packsConfigMap: `app${n}` }),
+      });
+      const checkpoint = join(s.config.archiveCacheDir, 'after-pair.json');
+      const adapter = readFileSync(s.config.adapter, 'utf8');
+      writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
+if (product === 'Observer' && (rollback === 'true') === ${rollback}) {
+  fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
+}
+const app = rollback === 'true' ? ${JSON.stringify(snapshot(1))} : ${JSON.stringify(snapshot(2))};
+const installation = { solution: product, solutionVersion: version, digest,
+  ...(product === 'App' && { ...app, installation: app }) };
+console.log(JSON.stringify({ target, digest, installation }));
+`);
+      const pair = order === 'App first' ? [app, hot] : [hot, app];
+      const steps = rollback ? [observer, ...pair] : [...pair, observer];
+      s.live({ ...plan(hot, app), steps: steps.map((r, i) => ({ ...r, order: i + 1 })) });
+      const result = await s.tick(rollback ? { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) } : {});
+      assert.equal(result.action, action, result.error);
+      const expectedDigest = action === 'rolled_back' ? old[1].archiveDigest : hot.archiveDigest;
+      const laterApp = source ? snapshot(source) : {};
+      const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+      assert.equal(verifyFleetReportSignature(result.postReport, key), true);
+      for (const doc of [read(checkpoint), s.receipt()]) {
+        assert.equal(doc.components[product].archiveDigest, expectedDigest);
+        for (const fields of [doc, doc.installation]) {
+          assert.equal(fields.overlayConfigDigest, laterApp.overlayConfigDigest);
+          assert.equal(fields.overlayDigest, expectedDigest);
+          if (kind !== 'overlay') assert.equal(fields[field], laterApp[field]);
+          assert.equal(fields.packsDir, laterApp.packsDir);
+          assert.equal(fields.packsConfigMap, laterApp.packsConfigMap);
+          assert.deepEqual(fields.appliedComponents, [unrelated, retained, ...(source ? [laterApp.appliedComponents[1]] : [])]);
+        }
+      }
+      for (const actual of [result.postReport.actual, await s.reconnect()]) {
+        assert.equal(actual.overlayDigest, expectedDigest);
+        assert.equal(actual.overlayConfigDigest, laterApp.overlayConfigDigest);
+        assert.equal(actual.components[product].archiveDigest, expectedDigest);
+      }
+    });
+  }
+}
+
+test('two cached hot products converge using their own component digests', async t => {
+  const s = await site(t);
+  const steps = ['Pack', 'Pack2', 'App'].map((p, i) => ({ ...s.release(p), order: i + 1 }));
+  const directive = { ...plan(steps[0], steps[2]), steps };
+  s.cache(directive);
+  assert.equal((await s.tick()).action, 'offline_applied');
+  for (const step of steps) assert.equal(s.receipt().components[step.product].archiveDigest, step.archiveDigest);
+  for (let i = 0; i < 2; i++) assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.product), ['Pack', 'Pack2', 'App']);
+  const changed = s.receipt();
+  changed.components.Pack2.archiveDigest = oldDigest;
+  changed.overlayDigest = steps[1].archiveDigest;
+  write(s.config.receiptFile, changed);
+  s.cache({ ...apply(steps[1]), solution: 'App' });
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.product), ['Pack', 'Pack2', 'App', 'Pack2']);
+});
+
+for (const [name, products, failure] of [
+  ['engine alone', ['mdn-foundry']],
+  ['engine then App', ['mdn-foundry', 'App']],
+  ['engine then App with a stale version alias', ['mdn-foundry', 'App']],
+  ['App then engine', ['App', 'mdn-foundry']],
+  ['engine fails', ['mdn-foundry'], 'mdn-foundry'],
+  ['App fails after engine', ['mdn-foundry', 'App'], 'App'],
+  ['unrelated engine', ['Worker']],
+  ['missing ontology', ['mdn-foundry']],
+  ['probe fails without rollback', ['mdn-foundry'], 'probe'],
+]) {
+  test(`a secondary Foundry update uses live receipt pins when running ${name}`, async t => {
+    const s = await site(t);
+    const old = Object.fromEntries(['App', 'mdn-foundry', 'Worker'].map(p => [p, s.release(p)]));
+    const steps = products.map(p => s.release(p, 'online', '2.0.0'));
+    const app = steps.find(step => step.product === 'App');
+    const engine = steps.find(step => step.product === 'mdn-foundry');
+    const pin = (label, v) => createHash('sha256').update(label + v).digest('hex');
+    const pins = (engineVersion, appVersion) => ({
+      foundryVersion: engineVersion, engineCoreDigest: pin('core', engineVersion),
+      implementationDigest: pin('impl', engineVersion), definitionDigest: pin('def', appVersion),
+      ontologyRelease: pin('ontology', appVersion),
+    });
+    const prior = pins('1.0.0', '1.0.0');
+    const managed = name !== 'missing ontology';
+    s.installed(old.App.archiveDigest, {
+      ...prior, release: prior.ontologyRelease, projection: prior.definitionDigest,
+      foundry: { version: prior.foundryVersion, engineDigest: prior.engineCoreDigest },
+      foundryEngineDigest: prior.engineCoreDigest, runtimeId: prior.implementationDigest,
+      ...(managed && { domains: { App: prior, Other: prior } }),
+      components: Object.fromEntries(Object.entries(old).map(([p, r]) =>
+        [p, { version: r.toVersion, archiveDigest: r.archiveDigest, kind: r.kind }])),
+    });
+    const livePins = () => {
+      const calls = s.calls();
+      const version = p => calls.findLast(c => c.product === p)?.digest === old[p].archiveDigest
+        || !calls.some(c => c.product === p) ? '1.0.0' : '2.0.0';
+      return pins(version('mdn-foundry'), version('App'));
+    };
+    const health = createServer((_req, res) => {
+      const live = livePins();
+      if (!managed) delete live.ontologyRelease;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ status: 'ok', ...live }));
+    });
+    health.listen(0, '127.0.0.1');
+    await once(health, 'listening');
+    t.after(() => health.close());
+    const url = `http://127.0.0.1:${health.address().port}`;
+    const healthProbes = { foundry: [{
+      name: 'App', url, preferReceiptBindings: true, expectEngineCoreDigest: prior.engineCoreDigest,
+      expectImplementationDigest: prior.implementationDigest, expectFoundryVersion: prior.foundryVersion,
+    }] };
+    // Use the engine adapter's real readback with staged releases and no service manager.
+    const baseDir = join(s.config.archiveCacheDir, 'engine');
+    for (const r of [old['mdn-foundry'], engine].filter(Boolean)) {
+      const dest = join(baseDir, 'releases', r.archiveDigest);
+      mkdirSync(dest, { recursive: true });
+      write(join(dest, 'manifest.json'), { version: r.toVersion, engineCoreDigest: pin('core', r.toVersion) });
+    }
+    const configPath = join(baseDir, 'target.json');
+    write(configPath, {
+      baseDir, stateDir: baseDir, serviceManager: 'none', healthTimeoutMs: 1000,
+      instances: [{ name: 'gateway', envFile: join(baseDir, 'engine.env'), healthUrl: url }],
+    });
+    const adapterPath = fileURLToPath(new URL('../adapters/foundry/mdn-foundry-rollout.mjs', import.meta.url));
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    const checkpoint = join(baseDir, 'checkpoint.json');
+    writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
+if (product === ${JSON.stringify(failure ?? '')} && !rollback) process.exit(3);
+if (product === 'mdn-foundry') {
+  process.stdout.write(require('node:child_process').execFileSync(process.execPath,
+    [${JSON.stringify(adapterPath)}, op, target, digest, archive, '--config', ${JSON.stringify(configPath)}]));
+} else if (product === 'Worker') {
+  const otherPins = ${JSON.stringify(pins('9.0.0', '9.0.0'))};
+  console.log(JSON.stringify({ target, digest, installation: { ...otherPins, digest } }));
+} else {
+  if (!rollback) fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
+  fetch(${JSON.stringify(url)}).then(r => r.json()).then(live => {
+    const { ontologyRelease: release, definitionDigest, implementationDigest } = live;
+    console.log(JSON.stringify({ target, digest, installation: { solution: product, solutionVersion: version, digest,
+      // The ontology adapter can fall back to the previous installation's version.
+      ...${JSON.stringify(name === 'engine then App with a stale version alias' ? { foundryVersion: prior.foundryVersion } : {})},
+      release, definitionDigest, implementationDigest, projection: definitionDigest } }));
+  });
+}`);
+    if (failure === 'probe') {
+      const check = `if (require(${JSON.stringify(s.config.receiptFile)}).components['mdn-foundry'].version === '2.0.0') process.exit(1)`;
+      healthProbes.commands = [{ command: process.execPath, args: ['-e', check] }];
+    }
+    s.live(app ? { ...plan(engine, app), steps: steps.map((r, i) => ({ ...r, order: i + 1 })) }
+      : { ...apply(steps[0]), solution: 'App', productVersion: '2.0.0', solutionVersion: '1.0.0' });
+    const result = s.tick({ healthProbes, rollbackOnFailure: failure !== 'probe' });
+    if (failure === 'probe') await assert.rejects(result, /health_probe_failed/);
+    else {
+      const tick = await result;
+      assert.equal(tick.action, failure ? 'rolled_back' : app ? 'applied_plan' : 'applied', tick.error);
+      if (name.endsWith('stale version alias')) {
+        const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+        assert.equal(verifyFleetReportSignature(tick.postReport, key), true);
+        assert.equal(tick.postReport.actual.foundryVersion, tick.postReport.actual.components['mdn-foundry'].version);
+      }
+    }
+    const rolledBack = failure && failure !== 'probe';
+    const expected = pins(engine && !rolledBack ? '2.0.0' : '1.0.0', app && !rolledBack ? '2.0.0' : '1.0.0');
+    function checkPins(receipt, expectedPins) {
+      assert.equal(receipt.foundryVersion, expectedPins.foundryVersion);
+      assert.equal(receipt.foundry.engineDigest, expectedPins.engineCoreDigest);
+      assert.equal(receipt.runtimeId, expectedPins.implementationDigest);
+      assert.equal(receipt.definitionDigest, expectedPins.definitionDigest);
+      assert.equal(receipt.release, expectedPins.ontologyRelease);
+      assert.equal(receipt.projection, expectedPins.definitionDigest);
+      if (managed) {
+        assert.deepEqual(receipt.domains.App, expectedPins);
+        assert.deepEqual(receipt.domains.Other, prior);
+      }
+    }
+    if (name.startsWith('engine then App')) checkPins(read(checkpoint), pins('2.0.0', '1.0.0'));
+    const receipt = s.receipt();
+    checkPins(receipt, expected);
+    const active = readLocalState(s.config);
+    assert.equal(active.foundryEngineDigest, expected.engineCoreDigest);
+    assert.equal(active.implementationDigest, expected.implementationDigest);
+    assert.equal(active.ontologyRelease, expected.ontologyRelease);
+    assert.equal(active.archiveDigest, app && !rolledBack ? app.archiveDigest : old.App.archiveDigest);
+    assert.equal(active.solutionVersion, app && !rolledBack ? '2.0.0' : '1.0.0');
+    if (failure === 'App') assert.deepEqual(s.calls().map(c => c.digest),
+      [engine.archiveDigest, app.archiveDigest, old.App.archiveDigest, old['mdn-foundry'].archiveDigest]);
+    if (failure !== 'probe') {
+      s.live({ action: 'noop', archiveDigest: receipt.digest });
+      const report = (await s.tick({ healthProbes })).report;
+      assert.equal(report.health.status, 'healthy');
+      assert.equal(report.actual.archiveDigest, receipt.digest);
+      assert.equal(report.actual.foundryVersion, expected.foundryVersion);
+    }
+  });
+}
+
+test('a legacy receipt reads the installed engine component before either Foundry version alias', async t => {
+  const s = await site(t);
+  s.installed(oldDigest, {
+    foundryVersion: '1.0.0', foundry: { version: '1.0.0' },
+    components: { 'mdn-foundry': { kind: 'engine', version: '2.0.0' } },
+  });
+  assert.equal(readLocalState(s.config).foundryVersion, '2.0.0');
+});
+
+for (const [failed, bare, staleAlias] of [['App'], ['mdn-foundry'], ['probe'], ['probe', true], ['probe', false, true]]) {
+  const readback = staleAlias ? 'a stale version alias' : bare ? 'no installation' : 'no pins';
+  test(`App rollback with ${readback} after ${failed} failure restores only its own fields`, async t => {
+    const s = await site(t);
+    const oldApp = s.release('App');
+    const oldEngine = s.release('mdn-foundry');
+    const app = s.release('App', 'online', '2.0.0');
+    const engine = s.release('mdn-foundry', 'online', '2.0.0');
+    const engineStays = failed === 'probe';
+    const prior = {
+      foundryVersion: '1.0.0', engineCoreDigest: '1'.repeat(64), implementationDigest: '2'.repeat(64),
+      definitionDigest: '3'.repeat(64), ontologyRelease: 'onto-1', activeCandidateDigest: '4'.repeat(64),
+    };
+    const enginePins = { foundryVersion: '2.0.0', engineCoreDigest: '5'.repeat(64), implementationDigest: '6'.repeat(64) };
+    const appPins = {
+      implementationDigest: '7'.repeat(64), definitionDigest: '8'.repeat(64), release: 'onto-2',
+      projection: 'proj-2', ontology: 'AppNext', active_candidate_digest: '9'.repeat(64),
+    };
+    s.installed(oldApp.archiveDigest, {
+      ...prior, ontology: 'App', projection: 'proj-1', active_candidate_digest: prior.activeCandidateDigest,
+      domains: { App: prior, Other: prior },
+      components: {
+        App: { version: '1.0.0', archiveDigest: oldApp.archiveDigest, kind: 'solution' },
+        'mdn-foundry': { version: '1.0.0', archiveDigest: oldEngine.archiveDigest, kind: 'engine' },
+      },
+    });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
+if (!rollback && product === ${JSON.stringify(failed)}) process.exit(3);
+const pins = rollback ? ${JSON.stringify(staleAlias ? { foundryVersion: prior.foundryVersion } : {})}
+  : product === 'App' ? ${JSON.stringify(appPins)} : ${JSON.stringify(enginePins)};
+const installation = rollback && ${Boolean(bare)} ? undefined : { solution: product, solutionVersion: version, digest, ...pins };
+console.log(JSON.stringify({ target, digest, installation }));
+`);
+    const steps = [{ ...app, order: 1 }, { ...engine, order: 2, reversible: !engineStays }];
+    s.live(failed === 'App' ? apply(app) : { ...plan(engine, app), steps });
+    const check = `if (require(${JSON.stringify(s.config.receiptFile)}).digest === ${JSON.stringify(app.archiveDigest)}) process.exit(1)`;
+    const result = await s.tick({ rollbackOnFailure: true, healthProbes: engineStays
+      ? { commands: [{ command: process.execPath, args: ['-e', check] }] } : { foundry: [] } });
+    assert.equal(result.action, engineStays ? 'partial_rollback' : 'rolled_back', result.error);
+    const expected = engineStays ? { ...prior, ...enginePins } : prior;
+    const active = readLocalState(s.config);
+    assert.equal(active.archiveDigest, oldApp.archiveDigest);
+    assert.equal(active.foundryVersion, expected.foundryVersion);
+    assert.equal(active.foundryEngineDigest, expected.engineCoreDigest);
+    assert.equal(active.implementationDigest, expected.implementationDigest);
+    assert.equal(active.definitionDigest, prior.definitionDigest);
+    assert.equal(active.ontologyRelease, prior.ontologyRelease);
+    assert.equal(active.projectionFingerprint, 'proj-1');
+    assert.equal(active.primaryOntology, 'App');
+    assert.equal(active.foundryCandidateDigest, prior.activeCandidateDigest);
+    assert.deepEqual(active.domains.App, expected);
+    assert.deepEqual(active.domains.Other, prior);
+    assert.equal(result.postReport.actual.ontologyRelease, prior.ontologyRelease);
+    assert.equal(result.postReport.actual.projectionFingerprint, 'proj-1');
+    if (staleAlias) {
+      const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+      assert.equal(verifyFleetReportSignature(result.postReport, key), true);
+      for (const doc of [s.receipt(), result.postReport.actual, await s.reconnect()]) {
+        assert.equal(doc.components['mdn-foundry'].version, engine.toVersion);
+        assert.equal(doc.foundryVersion, doc.components['mdn-foundry'].version);
+      }
+    }
+  });
+}
+
+test('a main adapter that omits definition and implementation clears both pins', async t => {
+  const s = await site(t);
+  const stale = { definitionDigest: oldDigest, implementationDigest: oldDigest };
+  s.installed(oldDigest, { ...stale, domains: { App: stale } });
+  s.live(apply(s.release('App', 'online', '2.0.0')));
+  assert.equal((await s.tick({ healthProbes: { foundry: [] } })).action, 'applied');
+  const active = readLocalState(s.config);
+  assert.equal(active.definitionDigest, null);
+  assert.equal(active.implementationDigest, null);
+});
+
+test('a secondary-only cached plan converges without replacing the main archive', async t => {
+  const s = await site(t);
+  const engine = s.release('Engine');
+  const pack = s.release('Pack', 'online', '2.0.0');
+  s.cache(plan(engine, pack));
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal(s.receipt().digest, oldDigest);
+  assert.equal(s.receipt().solutionVersion, '1.0.0');
+  assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
+  assert.equal(s.receipt().components.Pack.archiveDigest, pack.archiveDigest);
+  for (let i = 0; i < 2; i++) assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.product), ['Engine', 'Pack']);
+});
+
+for (const online of [true, false]) {
+  test(`a secondary-only plan keeps live overlay identity when ${online ? 'online' : 'cached'}`, async t => {
+    const s = await site(t);
+    const pack = s.release('Pack', 'online', '2.0.0');
+    const directive = plan(s.release('Engine'), pack);
+    const identity = {
+      active_candidate_digest: 'c'.repeat(64), active_proposal_id: 'proposal', active_eval_run_id: 'evaluation',
+      evolve_provenance: { candidate_digest: 'c'.repeat(64), proposal_id: 'proposal', eval_run_id: 'evaluation', delivery_mode: 'artifact_backed' },
+    };
+    s.installed(oldDigest, { active_candidate_digest: oldDigest });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.replace('installation: { solution:',
+      `installation: { ...(product === 'Pack' && ${JSON.stringify(identity)}), solution:`));
+    if (online) s.live(directive);
+    else s.cache(directive);
+    const result = await s.tick();
+    assert.equal(result.action, online ? 'applied_plan' : 'offline_applied');
+    for (const doc of [s.receipt(), ...(online ? [result.postReport.actual] : []), await s.reconnect()]) {
+      assert.equal(doc.digest ?? doc.archiveDigest, oldDigest);
+      assert.equal(doc.solutionVersion, '1.0.0');
+      assert.equal(doc.overlayDigest, pack.archiveDigest);
+      for (const [key, value] of Object.entries(identity)) {
+        assert.deepEqual(doc.components.Pack[key], value, key);
+        assert.deepEqual(doc[key], value, key);
+      }
+    }
+  });
 }
 
 for (const scenario of ['App current', 'both stale', 'no keys']) {
@@ -812,6 +1292,55 @@ for (const owner of ['replaced', 'same digest', 'main solution']) {
   }
 }
 
+for (const [description, solution, desired, firstInstall] of [
+  ['rename without config', undefined, 'Other', false],
+  ['rename with stale config', 'App', 'Other', false],
+  ['local alias', 'app-local-name', 'App', false],
+  ['first installation with local alias', 'app-local-name', 'App', true],
+]) {
+  test(`the Hub names the main solution across polls and an outage: ${description}`, async t => {
+    const s = await site(t);
+    if (firstInstall) rmSync(s.config.receiptFile);
+    const step = s.release(desired, 'online', '2.0.0');
+    const directive = apply(step);
+    const received = [];
+    s.live();
+    const serveArtifact = s.reply.handle;
+    s.reply.handle = (req, res) => {
+      if (req.url !== '/spoke/v1/heartbeat') return serveArtifact(req, res);
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const report = JSON.parse(body);
+        received.push(report);
+        const current = report.actual.archiveDigest === directive.archiveDigest;
+        res.end(JSON.stringify({ directive: current
+          ? { action: 'noop', reason: 'in_sync', archiveDigest: directive.archiveDigest } : directive }));
+      });
+    };
+    const actions = [];
+    for (let i = 0; i < 3; i++) actions.push((await s.tick({ solution })).action);
+    assert.deepEqual(actions, ['applied', 'noop', 'noop']);
+    const installed = s.receipt();
+    assert.equal(installed.solution, desired);
+    assert.equal(installed.solutionVersion, step.toVersion);
+    assert.equal(installed.digest, step.archiveDigest);
+    assert.equal(received[1].actual.solution, desired);
+    const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+    for (const report of received.slice(1)) {
+      assert.equal(verifyFleetReportSignature(report, key), true);
+      assert.equal(report.actual.archiveDigest, step.archiveDigest);
+    }
+    s.disconnect();
+    s.cache(directive);
+    // A receipt without a components map still identifies the main archive.
+    delete installed.components;
+    write(s.config.receiptFile, installed);
+    assert.equal((await s.tick({ solution })).action, 'offline_noop');
+    assert.deepEqual(s.calls().map(c => c.product), [desired]);
+  });
+}
+
 function workers(s) {
   const v1 = s.release('Worker');
   const v2 = s.release('Worker', 'online', '2.0.0');
@@ -841,7 +1370,11 @@ for (const source of ['live', 'cached']) {
       const report = source === 'live' ? result.postReport : null;
       if (report) assert.equal(verifyFleetReportSignature(report, createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' })), true);
       const actual = source === 'live' ? report.actual : await s.reconnect();
-      for (const { entities } of [s.receipt(), actual]) {
+      for (const doc of [s.receipt(), actual]) {
+        const { entities } = doc;
+        assert.equal(doc.digest ?? doc.archiveDigest, oldDigest);
+        assert.equal(doc.components.App.archiveDigest, oldDigest);
+        assert.equal(doc.components.Worker.archiveDigest, v2.archiveDigest);
         assert.equal(entities['worker-a'].archiveDigest, v2.archiveDigest);
         assert.equal(entities['worker-b'].archiveDigest, prior.archiveDigest);
         assert.equal(entities['worker-a'].version, '2.0.0');
@@ -860,6 +1393,22 @@ test('a product-wide step still updates both siblings', async t => {
   assert.equal((await s.tick()).action, 'offline_applied');
   for (const entity of Object.values(s.receipt().entities)) assert.equal(entity.archiveDigest, v2.archiveDigest);
   assert.equal(s.calls()[0].entityId, 'Worker');
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.equal(s.calls().length, 1);
+});
+
+test('an offline secondary step with no entity receipt converges on its component', async t => {
+  const s = await site(t);
+  const { directive, v2 } = workers(s);
+  const installed = s.receipt();
+  delete installed.entities;
+  write(s.config.receiptFile, installed);
+  s.cache(directive);
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal(s.receipt().digest, oldDigest);
+  assert.equal(s.receipt().components.Worker.archiveDigest, v2.archiveDigest);
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.equal(s.calls().length, 1);
 });
 
 test('a config repair for a sibling does not wait for an unrelated failed step', async t => {
