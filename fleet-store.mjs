@@ -21,12 +21,16 @@ import { validateOciImage, verifyReleaseAttestation } from './signing.mjs';
 import { PRODUCT_KINDS } from './solver.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+export const CONTROLLER_UPGRADE_HELP = 'Run history with the old build, original configuration and old fleet. ' +
+  'Settle applying, uncertain and verifying rows there, recheck history and take a final backup before editing the configuration.';
+
 // Reject mixed settings too. Silently connecting to an empty fleet would bypass its gates.
 export function rejectLegacyFleetSettings(settings = {}) {
   const obsolete = { ...settings, APOLLO_HUB_DB: process.env.APOLLO_HUB_DB };
   for (const [name, value] of Object.entries(obsolete)) {
     if (value !== undefined) {
-      throw new Error(`SQLite fleet setting ${name} is no longer supported. The last migration tag is v0.10.0 (scripts/migrate-sqlite-to-pg.mjs). For newer schemas see the README before switching to PostgreSQL.`);
+      const help = name === 'fleet.database' ? CONTROLLER_UPGRADE_HELP + ' ' : '';
+      throw new Error(`SQLite fleet setting ${name} is no longer supported. ${help}The last migration tag is v0.10.0 (scripts/migrate-sqlite-to-pg.mjs). For newer schemas see the README before switching to PostgreSQL.`);
     }
   }
 }

@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { basename, isAbsolute } from 'node:path';
 import { enrollTargets, ensureBindingTable, requireBinding } from './infrastructure/bindings.mjs';
 import { probeResource, validateTargets } from './infrastructure/providers.mjs';
-import { rejectLegacyFleetSettings } from './fleet-store.mjs';
+import { CONTROLLER_UPGRADE_HELP, rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 
 const [command, configFile, ...args] = process.argv.slice(2);
@@ -144,9 +144,16 @@ function probe(target) {
   checkBinding(target);
   return cloudObservation(target);
 }
+function checkRolloutConfig(target) {
+  if (one(`SELECT 1 FROM deployment WHERE target=? AND config<>?
+      AND state IN ('applying','uncertain','verifying')`, target, configHash)) {
+    throw Error('Interrupted rollout uses another controller configuration. ' + CONTROLLER_UPGRADE_HELP);
+  }
+}
 function qualifyLocal(stage, digest) {
   const index = stages.indexOf(stage);
   if (index < 0) throw Error('Unknown stage');
+  checkRolloutConfig(targets[index]);
   if (index && one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", targets[index-1]))
     throw Error('Previous stage has an unresolved rollout');
   if (index) {
@@ -220,6 +227,7 @@ function registration(stage, digest) {
 }
 async function execute(id) {
   const row = one('SELECT * FROM deployment WHERE id=? AND solution=?', id, config.solution);
+  if (row) checkRolloutConfig(row.target);
   if (!row || row.config !== configHash) throw Error('Plan or controller configuration mismatch');
   checkBinding(row.target);
   if (!infrastructure && row.state === 'verified' && command !== 'recover') return JSON.parse(row.receipt);
@@ -351,6 +359,7 @@ try {
     result = await execute(args[0]);
   } else if (command === 'status' && args.length === 1 && stages.includes(args[0])) {
     const stage = args[0];
+    checkRolloutConfig(config.targets[stage]);
     const row = latest(config.solution,stage,config.targets[stage]);
     if (!row || row.config !== configHash) throw Error('No matching verified deployment');
     if (one("SELECT id FROM deployment WHERE target=? AND state IN ('applying','uncertain','verifying')", row.target))

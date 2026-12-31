@@ -98,7 +98,23 @@ expects the environment variable.
 
 PostgreSQL fleets can upgrade in place. Back up the fleet schema first.
 Apollo 0.11.0 rejects old SQLite fleet settings, including mixed configurations.
-Stop all fleet writers and back up the old database before migration.
+If you use `deploy.mjs`, **settle interrupted deployments before editing any
+controller configuration**. The journal records a hash of the exact file bytes.
+Even a formatting change prevents verification and recovery of an old plan.
+
+1. Pause new rollouts. With the old build, original configuration and old fleet,
+   run `node deploy.mjs history CONFIG` for each controller. If you already edited
+   the file, restore the old build and the original file first.
+2. Settle every row in `applying`, `uncertain` or `verifying`. Use
+   `node deploy.mjs verify CONFIG PLAN_ID` to verify the attempted deployment or
+   `node deploy.mjs recover CONFIG PLAN_ID` to reconcile the prior state. Recovery
+   may reapply an archive. Keep the old fleet authoritative until this is done.
+3. Run `history` again. Stop if any of those rows remain open. Stop all writers
+   and take the final backup of the fleet, controller journal and configuration.
+   Preserve the verified archives and their digests.
+
+For a Hub without controllers, stop all fleet writers and take a final backup
+before migration.
 [v0.10.0](https://github.com/proerror77/MDN-Apollo/tree/v0.10.0) is the last
 tag with `scripts/migrate-sqlite-to-pg.mjs`. For a fleet that ran newer
 development builds, the tagged script omits later tables such as secrets and
@@ -106,6 +122,14 @@ platform acceptances. Use the [last pre-removal checkout](https://github.com/pro
 with its matching migration script. Verify counts, desired states and the audit
 chain in a fresh PostgreSQL schema before switching writers. Remove the old
 fleet settings only after verification. Keep the source backup for rollback.
+
+After changing the file, create new plans for any rows still in `planned`.
+Old verified rows remain in `history`. To restore `status CONFIG STAGE` under
+the new configuration, run `node deploy.mjs plan CONFIG STAGE ARCHIVE SHA256`
+with the last verified archive and its exact digest. Then run
+`node deploy.mjs apply CONFIG NEW_PLAN_ID`. For an unchanged digest the adapter
+verifies the target without redeploying. Confirm with
+`node deploy.mjs status CONFIG STAGE` before promoting further.
 
 A target needs no database server. Leave its local SQLite files in place.
 The top-level `config.database` holds deployment history, locks, infrastructure
