@@ -1264,3 +1264,131 @@ test('an older cache with a blocked last answer cannot revive the preceding appl
   await s.tick();
   assert.deepEqual(s.calls(), []);
 });
+
+// Pause a real download or adapter until the Spoke has sent two keepalives.
+// Seeing the second request proves the first response was consumed.
+function duringRollout(s, target, answer, { adapter = false, failPull = false } = {}) {
+  const ready = join(s.config.archiveCacheDir, 'started');
+  const resume = join(s.config.archiveCacheDir, 'resume');
+  if (adapter) {
+    const code = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, code.replace('const sha =', `
+fs.writeFileSync(${JSON.stringify(ready)}, '1');
+const deadline = Date.now() + 5000;
+while (!fs.existsSync(${JSON.stringify(resume)})) {
+  if (Date.now() > deadline) process.exit(4);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+}
+const sha =`));
+  }
+  let held;
+  let sent = false;
+  let answered = false;
+  const bytes = url => readFileSync(join(s.config.archiveCacheDir, url.split('/').at(-1) + '.tar.gz'));
+  s.reply.status = 200;
+  s.reply.handle = (req, res) => {
+    if (req.url.startsWith('/spoke/v1/artifacts/')) {
+      if (adapter) return res.end(bytes(req.url));
+      const timeout = setTimeout(() => res.writeHead(504).end(), 5000);
+      held = () => {
+        clearTimeout(timeout);
+        if (failPull) res.writeHead(404).end();
+        else res.end(bytes(req.url));
+      };
+      return;
+    }
+    if (!sent) {
+      sent = true;
+      return res.end(JSON.stringify({ directive: target }));
+    }
+    req.on('end', () => {
+      const report = s.reports.at(-1);
+      if (!report.health.checks?._rolloutInProgress) return res.writeHead(503).end();
+      if (!(held || existsSync(ready))) return res.end(JSON.stringify({ directive: target }));
+      if (answered) {
+        held?.();
+        held = null;
+        if (adapter) writeFileSync(resume, '1');
+      }
+      answered = true;
+      res.end(JSON.stringify({ directive: answer }));
+    });
+  };
+  return { heartbeatKeepaliveMs: 50 };
+}
+
+for (const withCache of [true, false]) {
+  for (const timing of ['download', 'between steps', 'running adapter']) {
+    for (const action of ['blocked', 'recalled']) {
+      test(`a ${action} during ${timing} stops unstarted work, cache=${withCache}`, async t => {
+        const s = await site(t);
+        const app = s.release('App', 'online', '2.0.0');
+        const engine = s.release('Engine');
+        const target = timing === 'between steps' ? plan(engine, app) : apply(app);
+        const decision = { action, archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
+        const cfg = duringRollout(s, target, decision, { adapter: timing !== 'download' });
+        if (!withCache) Object.assign(cfg, { offlineReconcile: false, desiredStateCacheFile: null });
+        const result = await s.tick(cfg);
+        assert.deepEqual(s.calls().map(c => c.product), timing === 'download' ? [] : [timing === 'between steps' ? 'Engine' : 'App']);
+        const installed = timing === 'running adapter' ? app.archiveDigest : oldDigest;
+        assert.equal(s.receipt().digest, installed);
+        if (timing === 'between steps') assert.equal(s.receipt().components.Engine.archiveDigest, engine.archiveDigest);
+        assert.equal(result.action, action);
+        const report = signedReport(s, s.reports.length - 1);
+        assert.equal(report.actual.archiveDigest, installed);
+        assert.match(report.blockedReason, /withdrawn_by_hub/);
+        assert.equal(s.receipt().failedTargetDigest, undefined);
+        if (action === 'recalled' && timing === 'running adapter') {
+          assert.equal(s.receipt().health.checks.recalled.recalledDigest, installed);
+        }
+        assert.equal(existsSync(s.config.desiredStateCacheFile), withCache);
+      });
+    }
+  }
+}
+
+test('a different apply during the download waits until the next tick', async t => {
+  const s = await site(t);
+  const app = s.release('App', 'online', '2.0.0');
+  const next = s.release('App', 'online', '3.0.0');
+  const cfg = duringRollout(s, apply(app), apply(next));
+  await assert.rejects(s.tick(cfg), /Post-rollout heartbeat failed \(503\)/);
+  assert.deepEqual(s.calls().map(c => c.digest), [app.archiveDigest]);
+  assert.equal(s.receipt().digest, app.archiveDigest);
+  assert.equal(read(s.config.desiredStateCacheFile).directive.archiveDigest, next.archiveDigest);
+});
+
+for (const failure of ['pull', 'adapter', 'probe rollback', 'replacement']) {
+  test(`a quarantine received mid-rollout follows the installed digest through ${failure}`, async t => {
+    const s = await site(t);
+    const old = s.release();
+    s.installed(old.archiveDigest);
+    const app = s.release('App', 'online', '2.0.0');
+    const cfg = duringRollout(s, apply(app), recall(old.archiveDigest), { failPull: failure === 'pull' });
+    if (failure === 'adapter') writeFileSync(s.config.adapter, '#!/bin/sh\nexit 3\n');
+    if (failure === 'probe rollback') {
+      const result = await s.tick({ ...cfg, rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) });
+      assert.equal(result.action, 'rolled_back');
+    } else {
+      await assert.rejects(s.tick(cfg), failure === 'pull' ? /404/ : failure === 'replacement' ? /Post-rollout heartbeat failed/ : /3/);
+    }
+    const receipt = s.receipt();
+    const failureReport = signedReport(s, s.reports.length - 1);
+    const index = s.reports.length;
+    s.live({ action: 'noop', archiveDigest: receipt.digest });
+    await onceInNewProcess({ ...s.config, healthProbes: probe(true) });
+    const first = signedReport(s, index);
+    if (failure === 'replacement') {
+      assert.equal(receipt.digest, app.archiveDigest);
+      for (const doc of [receipt, first, failureReport]) assert.equal(doc.health.checks?.recalled, undefined);
+      return;
+    }
+    assert.equal(receipt.digest, old.archiveDigest);
+    for (const doc of [receipt, first, failureReport]) {
+      assert.equal(doc.health.checks?.recalled?.recalledDigest, old.archiveDigest);
+      assert.equal(doc.health.status, 'unhealthy');
+    }
+    assert.match(failureReport.blockedReason, /auto_rolled_back|spoke_apply_failed|pull_failed/);
+    assert.equal(s.receipt().health.checks?.recalled, undefined);
+  });
+}
