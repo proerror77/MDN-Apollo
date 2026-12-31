@@ -1444,9 +1444,9 @@ function readFoundryPins(config, prior, step, inst, candidate, components = inst
       if (key !== 'domains' && prior[key] === step.pinsAfter[key]) prior[key] = step.priorPins[key];
     }
   }
-  // A solution bundle can name an older engine in foundry.version
-  // even when the installed engine could not be rolled back.
-  const version = nonEmptyString(inst?.foundryVersion ?? components?.['mdn-foundry']?.version ?? inst?.foundry?.version);
+  // A solution adapter can repeat an old version in either alias. Use
+  // the installed engine component first, just as readLocalState does.
+  const version = nonEmptyString(components?.['mdn-foundry']?.version ?? inst?.foundryVersion ?? inst?.foundry?.version);
   const core = engine
     ? nonEmptyString(inst?.engineCoreDigest ?? inst?.foundry?.engineCoreDigest) ?? extractReceiptEngineCoreDigest(inst)
     : extractReceiptEngineCoreDigest(inst);
