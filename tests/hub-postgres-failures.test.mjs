@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { Client } from 'pg';
 import { createApolloHubServer } from '../hub.mjs';
 import { testDatabase, testRegistry } from './postgres.mjs';
 
@@ -48,7 +49,7 @@ for (const duringClose of [false, true]) {
     const freeze = await hub.registry.createFreeze({ reason: 'release review' });
     const closing = duringClose ? hub.close() : null;
     await setImmediate();
-    lookup.reject(new Error('sensitive database details'));
+    lookup.reject(Object.assign(new Error('sensitive database details'), { code: 'ECONNRESET' }));
     if (closing) {
       await closing;
     } else {
@@ -63,7 +64,7 @@ for (const duringClose of [false, true]) {
     }
     assert.equal(hub.counters.webhookDispatchErrors, 1);
     assert.equal(messages.length, 1);
-    assert.match(messages[0], /webhook dispatch failed/i);
+    assert.match(messages[0], /webhook dispatch failed.*ECONNRESET/i);
     assert.doesNotMatch(messages[0], /sensitive database details/);
     assert.equal(hub.server.listening, false);
     assert.equal(pool.ended, true);
@@ -74,6 +75,49 @@ for (const duringClose of [false, true]) {
     assert.equal((await reader.verifyAuditChain({ full: true })).valid, true);
   });
 }
+
+test('the Hub replaces a terminated idle PostgreSQL connection', { timeout: 10_000 }, async t => {
+  const db = testDatabase(t);
+  const hub = testHub(t, db);
+  const { port } = await hub.start(0);
+  const pool = hub.registry.pool;
+  const { rows: [{ pid }] } = await pool.query('SELECT pg_backend_pid() AS pid');
+  assert.equal(pool.idleCount, 1);
+  const messages = [];
+  t.mock.method(console, 'error', (...args) => messages.push(args.join(' ')));
+  const control = new Client({ connectionString: db.databaseUrl });
+  await control.connect();
+  try {
+    // Only disconnect this test Hub's idle session, never any other test worker.
+    const removed = new Promise(resolve => pool.once('remove', resolve));
+    const { rows } = await control.query('SELECT pg_terminate_backend($1) AS ended', [pid]);
+    assert.equal(rows[0].ended, true);
+    await removed;
+  } finally {
+    await control.end();
+  }
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /57P01/);
+  assert.doesNotMatch(messages[0], /administrator command|terminating connection|\n/i);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+  const response = await fetch(`http://127.0.0.1:${port}/api/v1/freezes`, {
+    headers: { authorization: 'Bearer ' + operatorToken },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), []);
+});
+
+test('a server error after listening logs only its code and keeps the Hub available', async t => {
+  const hub = testHub(t);
+  const { port } = await hub.start(0);
+  const messages = [];
+  t.mock.method(console, 'error', (...args) => messages.push(args.join(' ')));
+  hub.server.emit('error', Object.assign(new Error('sensitive details'), { code: 'EMFILE' }));
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /EMFILE/);
+  assert.doesNotMatch(messages[0], /sensitive details|\n/);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+});
 
 test('shutdown releases listener and pool even if the reconciler fails to stop', async t => {
   const hub = testHub(t);
