@@ -2149,7 +2149,9 @@ function drainableTick(run) {
 function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const scope = tickCommands.getStore();
-    if (scope?.cancelled) return rejectPromise(new Error('Spoke is stopping'));
+    // Only drain waits for a shutdown kill. Never resume a cancelled tick
+    // into a failure handler or let it start another command.
+    if (scope?.cancelled) return;
     let stopped = null;
     let timer = null;
     const useProcessGroup = timeoutMs > 0 && process.platform !== 'win32';
@@ -2185,6 +2187,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
       clearTimeout(timer);
       scope?.active.delete(cancel);
       closed.resolve();
+      if (scope?.cancelled) return;
       if (stopped) return rejectPromise(stopped);
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
@@ -3644,6 +3647,7 @@ function rolloutDecision(directive) {
 }
 
 function rememberHubReply(config, report, body) {
+  if (tickCommands.getStore()?.cancelled) return;
   const reply = body?.directive;
   if (!isPlainObject(reply) || typeof reply.action !== 'string') {
     throw new Error('Invalid Hub heartbeat: expected a directive with a string action');
@@ -3763,7 +3767,7 @@ function startRolloutKeepalive({
   const timer = setInterval(() => {
     if (stopped) return;
     inFlightPromise = inFlightPromise.then(async () => {
-      if (stopped) return;
+      if (stopped || tickCommands.getStore()?.cancelled) return;
       const kaDate = advanceClock(now().getTime());
       const kaReport = buildSpokeReport(config, {
         ...reportTemplate,
@@ -3987,12 +3991,14 @@ function rolloutStepIds(steps, installationId, target, isRollback) {
 }
 
 function interruptedPlan(progress, installationId, target) {
-  if (!['applying', 'ready'].includes(progress?.phase) || !progress.directive) return null;
+  if (!['applying', 'ready', 'rollingBack'].includes(progress?.phase) || !progress.directive) return null;
   const { directive, completed, undo } = progress;
+  const rollingBack = progress.phase === 'rollingBack';
   const steps = rolloutSteps(directive);
   const ids = rolloutStepIds(steps, installationId, target, directive.action === 'rollback');
   if (!isRolloutDirective(directive) || progress.planId !== recoveryFingerprint(ids) ||
-      !Array.isArray(undo) || undo.length !== completed || completed >= steps.length ||
+      !Array.isArray(undo) || undo.length !== completed || completed > steps.length ||
+      (rollingBack ? !completed || typeof progress.failure !== 'string' : completed === steps.length) ||
       progress.targetDigest !== directive.archiveDigest ||
       (progress.phase === 'applying' && progress.stepId !== ids[completed])) {
     throw new Error('Interrupted rollout does not match this installation or plan');
@@ -4327,20 +4333,17 @@ function acknowledgeOfflineFailure(config, state, probe) {
   writeSpokeReceipt(config, receipt);
 }
 
-// A completed apply only needs its health check. An interrupted rollback
-// cannot be called successful and must never requeue the failed target.
+// A completed apply only needs its health check.
 function finishInterruptedRollout(config, state, probe, now) {
   const progress = state.rolloutProgress;
-  if (!config.receiptFile || !['verifying', 'rollingBack'].includes(progress?.phase)) return;
+  if (!config.receiptFile || progress?.phase !== 'verifying') return;
   const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
-  const rollback = progress.phase === 'rollingBack';
-  const failed = rollback || (probe && !probe.ok);
+  const failed = probe && !probe.ok;
   delete receipt.rolloutProgress;
   if (failed) {
     receipt.failedTargetDigest = progress.targetDigest;
     receipt.offlineFailurePending = true;
-    receipt.blockedReason = rollback ? 'partial_rollback: interrupted before verification'
-      : truncateChars(`spoke_apply_failed: ${probe.blockedReason}`, 480);
+    receipt.blockedReason = truncateChars(`spoke_apply_failed: ${probe.blockedReason}`, 480);
   } else {
     delete receipt.failedTargetDigest;
     receipt.blockedReason = null;
@@ -4955,8 +4958,9 @@ export async function reconcileOnce(config) {
 
   // Spoke-side circuit breaker: never blindly re-execute the exact target digest that already failed/rolled back.
   // Only a fresh live rollback order can retry a failed fallback.
+  const resumingRollback = interrupted?.phase === 'rollingBack';
   const respectFailedTarget = !isRollbackDirective || Boolean(offline);
-  if (respectFailedTarget && state.failedTargetDigest && state.failedTargetDigest === directive.archiveDigest) {
+  if (!resumingRollback && respectFailedTarget && state.failedTargetDigest && state.failedTargetDigest === directive.archiveDigest) {
     if (offline) return offlineResult('offline_blocked', 'circuit_breaker_failed_target_digest');
     const cbBlocked = truncateChars(
       `circuit_breaker: refusing to retry failed target digest ${directive.archiveDigest}`,
@@ -5115,7 +5119,7 @@ export async function reconcileOnce(config) {
           // earlier step. Verify an interrupted apply before retrying it.
           const decision = withdrawal();
           if (decision?.action === 'recalled') interruptedRecall = decision;
-          if (stagedSteps.length < interrupted.completed || interruptedRecall) {
+          if (resumingRollback || stagedSteps.length < interrupted.completed || interruptedRecall) {
             stagedSteps.push({ ...normalizedStep, archivePath: '', adapterDigest: step.plaintextSha256 ?? step.archiveDigest });
             continue;
           }
@@ -5240,7 +5244,7 @@ export async function reconcileOnce(config) {
     const marker = (phase, count) => ({
       phase, planId, completed: count, targetDigest: directive.archiveDigest,
       ...(phase === 'applying' && { stepId: stepIds[count] }),
-      ...(['ready', 'applying'].includes(phase) && {
+      ...(['ready', 'applying', 'rollingBack'].includes(phase) && {
         directive: interruptedPlanDirective(directive, steps),
         undo: touchedSteps.map(({ receipt, ...step }) => step),
       }),
@@ -5446,6 +5450,12 @@ export async function reconcileOnce(config) {
     };
 
     try {
+      // Resume at the original failure boundary. Do not reapply a failed
+      // release, fetch its archive or publish its settings again.
+      if (resumingRollback) {
+        if (interrupted.withdrawn) throw new RolloutRecalled(interrupted.withdrawn);
+        throw new Error(interrupted.failure);
+      }
       // A keepalive can withdraw this rollout during any secret request.
       // Finish all network reads before publishing even the first file.
       const pendingEntities = [];
@@ -5873,11 +5883,32 @@ export async function reconcileOnce(config) {
       // Rollback starts a new sequence. Never borrow config from the failed release.
       previousPackageConfig = state.overlayConfigDigest ?? null;
 
-      const canRollBack = !foundryRecovery && !isRollbackDirective && rollbackOnFailure;
+      const canRollBack = !foundryRecovery && !isRollbackDirective && (rollbackOnFailure || resumingRollback);
       if (canRollBack && touchedSteps.length > 0) {
-        checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter, 'rollback_in_progress', marker('rollingBack', 0));
+        const saveRollback = () => checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter,
+          'rollback_in_progress', {
+            ...marker('rollingBack', touchedSteps.length),
+            failure: truncateChars(rolloutError.message, 480),
+            ...(rolloutError instanceof RolloutRecalled && { withdrawn: rolloutError.decision }),
+          });
+        const recordReverted = step => {
+          revertedStepsCount++;
+          addUnique(revertedProducts, step.product);
+          if (step.mutatesOverlay) overlayStepReverted = true;
+          rollbackSteps.push({
+            order: step.order, product: step.product, kind: step.kind, applied: step.applied,
+            mutatesMain: step.mutatesMain, fromVersion: step.priorVersion, toVersion: step.toVersion,
+            priorArchiveDigest: step.priorArchiveDigest, targetArchiveDigest: step.archiveDigest,
+            status: 'rolled_back', remainingVersion: step.priorVersion, remainingArchiveDigest: step.priorArchiveDigest,
+          });
+        };
+        if (!resumingRollback) saveRollback();
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
+          if (step.reverted) {
+            recordReverted(step);
+            continue;
+          }
           const priorDigest = step.priorArchiveDigest;
 
           // Refuse automatic binary rollback for steps marked `reversible: false` once `apply` has executed.
@@ -6025,8 +6056,6 @@ export async function reconcileOnce(config) {
               : (step.priorEvolveProvenance ?? null);
             step.reverted = true;
             recordEntityStep(step, true);
-            revertedStepsCount += 1;
-            addUnique(revertedProducts, step.product);
             if (step.mutatesMain) {
               liveMainAfter = {
                 solution: state.solution,
@@ -6042,7 +6071,6 @@ export async function reconcileOnce(config) {
               };
             }
             if (step.mutatesOverlay) {
-              overlayStepReverted = true;
               overlayRollbackReceipt = rbReceipt;
               liveOverlayAfter = {
                 product: step.product,
@@ -6072,22 +6100,8 @@ export async function reconcileOnce(config) {
                 postFailureComponents[step.product].version = step.priorVersion;
               }
             }
-            rollbackSteps.push({
-              order: step.order,
-              product: step.product,
-              kind: step.kind,
-              applied: step.applied,
-              mutatesMain: step.mutatesMain,
-              fromVersion: step.priorVersion,
-              toVersion: step.toVersion,
-              priorArchiveDigest: priorDigest,
-              targetArchiveDigest: step.archiveDigest,
-              status: 'rolled_back',
-              remainingVersion: step.priorVersion,
-              remainingArchiveDigest: priorDigest,
-            });
-            // Atomically checkpoint receiptFile after every completed rollback step.
-            checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter, 'rollback_in_progress', marker('rollingBack', 0));
+            recordReverted(step);
+            saveRollback();
           } catch (rbErr) {
             unrevertedStepsCount += 1;
             addUnique(unrevertedProducts, step.product);
@@ -6188,8 +6202,8 @@ export async function reconcileOnce(config) {
         lastResumeGeneration: state.lastResumeGeneration ?? 0,
       };
 
-      let fullRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount === 0);
-      const partialRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
+      let fullRollback = Boolean(canRollBack && revertedStepsCount > 0 && unrevertedStepsCount === 0);
+      const partialRollback = Boolean(canRollBack && revertedStepsCount > 0 && unrevertedStepsCount > 0);
       let rollbackProbe = null;
       let rollbackProbeFailed = false;
       if (fullRollback) {
@@ -6213,7 +6227,7 @@ export async function reconcileOnce(config) {
       const failTime = advanceClock(now().getTime());
       const rollbackStatus = foundryRecovery?.status ?? (isRollbackDirective
         ? 'failed'
-        : (!rollbackOnFailure
+        : (!canRollBack
           ? 'disabled'
           : (rollbackProbeFailed
             ? 'probe_failed'

@@ -206,8 +206,11 @@ the requested digest. A matching receipt completes the step. Otherwise
 the Spoke runs `apply` again to repair the installation. A failed retry
 uses the normal rollback policy. A Foundry recovery hold retains its
 diagnostics through restart. After the last successful step the Spoke
-finishes verification. An interrupted automatic rollback keeps the failed
-target blocked until the Hub authorizes a retry.
+finishes verification. After an interrupted automatic rollback, the Spoke
+uses cached archives to finish the remaining steps in reverse order, even
+without the Hub. It skips steps already recorded as restored and reports
+the original failure. The failed target stays blocked until the Hub allows
+a retry.
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 

@@ -280,6 +280,10 @@ starting the adapter. If it cannot write the marker, it stops that step
 and runs the failure path. Later checkpoint errors do not prevent rollback
 or a report to the Hub. A successful adapter can leave a service running.
 A failed exit, timeout or shutdown deadline stops the adapter process group.
+At the shutdown deadline the Spoke leaves the last checkpoint intact.
+After a restart, `rollingBack` resumes from the cache in reverse order.
+The adapter may receive the same rollback again if the Spoke stopped
+before it recorded the result. Steps marked `reverted` are skipped.
 
 ### Environment Variables
 - `MDN_MIGRATION_MODE=maintenance|online` — controls maintenance vs zero-downtime rolling upgrades.
