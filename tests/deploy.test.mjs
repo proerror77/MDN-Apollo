@@ -118,3 +118,51 @@ for (const interrupted of [true, false]) {
     assert.deepEqual(cli('history').slice(0, before.length), before);
   });
 }
+
+function upgradeConfig(t, path) {
+  const config = JSON.parse(readFileSync(path('config')));
+  writeFileSync(path('config'), JSON.stringify({...config, fleet: testDatabase(t)}));
+}
+
+test('restore verified A before recreating the pending plan for B', t => {
+  const {path, cli, sha} = controller(t);
+  const plan = version => cli('plan', 'dev', path(version), sha(version)).id;
+  writeFileSync(path('A'), 'A');
+  writeFileSync(path('B'), 'B');
+  cli('apply', plan('A'));
+  const original = plan('B');
+  upgradeConfig(t, path);
+  assert.throws(() => cli('apply', original), /configuration mismatch/);
+
+  // Recreating B too early records the old verified row as its predecessor.
+  const premature = plan('B');
+  cli('apply', plan('A'));
+  assert.equal(cli('status', 'dev').digest, sha('A'));
+  assert.throws(() => cli('apply', premature), /Stale plan/);
+  assert.equal(readFileSync(path('writes'), 'utf8'), 'customer-dev\n');
+  cli('apply', plan('B'));
+  assert.equal(cli('status', 'dev').digest, sha('B'));
+  assert.equal(cli('history').find(row => row.id === original).state, 'planned');
+});
+
+test('a lagging stage keeps its verified history and regains status on promotion', t => {
+  const {path, cli, sha} = controller(t);
+  const plan = (stage, version) => cli('plan', stage, path(version), sha(version)).id;
+  writeFileSync(path('A'), 'A');
+  writeFileSync(path('B'), 'B');
+  cli('apply', plan('dev', 'A'));
+  cli('apply', plan('staging', 'A'));
+  cli('apply', plan('dev', 'B'));
+  const writes = readFileSync(path('writes'), 'utf8');
+  upgradeConfig(t, path);
+  cli('apply', plan('dev', 'B'));
+  assert.throws(() => plan('staging', 'A'), /Previous stage must verify this exact archive first/);
+  assert.throws(() => cli('status', 'staging'), /No matching verified deployment/);
+  const latest = cli('history').findLast(row => row.stage === 'staging' && row.state === 'verified');
+  assert.equal(latest.digest, sha('A'));
+  assert.equal(readFileSync(path('writes'), 'utf8'), writes);
+
+  cli('apply', plan('staging', 'B'));
+  assert.equal(cli('status', 'staging').digest, sha('B'));
+  assert.equal(readFileSync(path('writes'), 'utf8'), writes + 'customer-stage\n');
+});
