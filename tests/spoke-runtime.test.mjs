@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -78,4 +78,14 @@ test('an empty signature policy cannot disable verification of a configured keyr
   const env = { APOLLO_PUBLISHER_PUBLIC_KEYS: pem, APOLLO_REQUIRE_PUBLISHER_SIGNATURE: '' };
   assert.equal(loadSpokeRuntimeConfig({ config }, env).requirePublisherSignature, true);
   assert.equal(loadSpokeRuntimeConfig({ config }, { ...env, APOLLO_REQUIRE_PUBLISHER_SIGNATURE: 'false' }).requirePublisherSignature, false);
+});
+
+test('the image retains the Spoke entry point, account and state paths', () => {
+  const image = readFileSync(new URL('../deploy/Dockerfile.spoke', import.meta.url), 'utf8');
+  assert.match(image, /^USER 10001:10001$/m);
+  assert.match(image, /^ENTRYPOINT \["\/usr\/local\/bin\/apollo-spoke"\]$/m);
+  assert.ok(image.includes('APOLLO_ARCHIVE_CACHE=/var/lib/mdn-apollo/cache'));
+  assert.ok(image.includes('APOLLO_RECEIPT_FILE=/var/lib/mdn-apollo/receipt.json'));
+  assert.ok(image.includes('deploy/apollo-spoke'), 'install the Node launcher');
+  assert.ok(image.includes('spoke.mjs'), 'include the Spoke entry module');
 });

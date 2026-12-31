@@ -269,4 +269,10 @@ console.log(JSON.stringify({ target, digest, installation }));
     functionDigest: dFunc,
   }));
   assert.equal(readLocalState({ receiptFile: fnOnlyReceipt }).overlayDigest, dFunc);
+
+  const preferred = sha('explicit-overlay');
+  writeFileSync(packOnlyReceipt, JSON.stringify({
+    digest: dBase, overlayDigest: preferred, agentPackDigest: dPackRestart, functionDigest: dFunc,
+  }));
+  assert.equal(readLocalState({ receiptFile: packOnlyReceipt }).overlayDigest, preferred);
 });
