@@ -298,3 +298,29 @@ test('an unknown adapter readback after a cut never starts a second apply or a r
   assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
   assert.match(s.receipt().blockedReason, /readback/);
 });
+
+for (const point of ['returned Engine', 'saved Engine', 'before App']) {
+  for (const action of ['blocked', 'recalled']) {
+    test(`a restart after ${point} handles a ${action} target without leaving a mixed plan`, async t => {
+      const { s, old, engine, app, cut, live } = await interruptedPlan(t);
+      const originalEngine = read(live).Engine.archiveDigest;
+      await cut(point, { rollbackOnFailure: true });
+      const decision = { action, archiveDigest: app.archiveDigest, reason: action === 'blocked' ? 'window closed' : 'withdrawn' };
+      s.live(decision);
+      await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
+      const finish = action === 'blocked';
+      const actual = read(live);
+      assert.equal(actual.App.archiveDigest, finish ? app.archiveDigest : old.archiveDigest);
+      assert.equal(actual.Engine.archiveDigest, finish ? engine.archiveDigest : originalEngine);
+      assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, finish ? app.archiveDigest : originalEngine]);
+      if (!finish) assert.equal(s.calls().at(-1).rollback, 'true');
+      const report = s.reports.at(-1);
+      assert.equal(report.blockedReason, null);
+      assert.equal(report.actual.archiveDigest, actual.App.archiveDigest);
+      assert.equal(report.actual.components.Engine.archiveDigest, actual.Engine.archiveDigest);
+      if (!finish) assert.deepEqual(report.health.checks.withdrawn, decision);
+      assert.equal(s.receipt().rolloutProgress, undefined);
+      assert.equal(s.receipt().failedTargetDigest, undefined);
+    });
+  }
+}
