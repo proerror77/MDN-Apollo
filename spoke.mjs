@@ -6997,7 +6997,7 @@ function parseFlags(argv) {
     if (!arg.startsWith('--')) continue;
     const eq = arg.indexOf('=');
     if (eq > 0) out[arg.slice(2, eq)] = arg.slice(eq + 1);
-    else if (argv[i + 1] && !argv[i + 1].startsWith('--')) out[arg.slice(2)] = argv[++i];
+    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) out[arg.slice(2)] = argv[++i];
     else out[arg.slice(2)] = true;
   }
   return out;
@@ -7046,6 +7046,13 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
     // An explicitly empty keyring must not turn signature verification off.
     if (value || key === 'APOLLO_PUBLISHER_PUBLIC_KEYS') env[key] = value;
   }
+  for (const flag of [
+    'config', 'desired-state-cache', 'local-airgap-dir', 'decryption-key-file', 'decryption-kek',
+    'decryption-recipient-id', 'metrics-url', 'secrets-dir', 'config-dir', 'recover-prepared',
+    'forward-prepared', 'unlock-prepared', 'approval-token-file',
+  ]) {
+    if (flags[flag] !== undefined && !nonEmptyString(flags[flag])) throw new Error(`--${flag} requires a value`);
+  }
   const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG;
   const cfg = configPath ? parseSpokeJson(readFileSync(configPath, 'utf8'), 'Spoke config') : {};
   if (!isPlainObject(cfg)) throw new Error('Spoke config must be a JSON object');
@@ -7083,18 +7090,16 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const decryptionPrivateKeyPem = cfg.decryptionPrivateKeyPem
     ?? env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM
     ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : env.APOLLO_DECRYPTION_PRIVATE_KEY);
-  const cliKek = flags['decryption-kek'];
-  if (cliKek !== undefined && (typeof cliKek !== 'string' || !cliKek.trim())) {
-    throw new Error('--decryption-kek requires a value. You can also set APOLLO_DECRYPTION_KEK.');
-  }
-  const decryptionKek = cliKek ?? cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK;
+  const decryptionKek = flags['decryption-kek'] ?? cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK;
   const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID;
   const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE;
   const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR;
   const offlineReconcile = enabled('offlineReconcile', 'APOLLO_OFFLINE_RECONCILE', 'offline-reconcile')
     ?? Boolean(desiredStateCacheFile || localAirgapDir);
   const maintenanceWindow = cfg.maintenanceWindow ?? envJson('APOLLO_MAINTENANCE_WINDOW');
-  const suppressionWindows = cfg.suppressionWindows ?? envJson('APOLLO_SUPPRESSION_WINDOWS');
+  const suppressionWindows = cfg.suppressionWindows?.length
+    ? cfg.suppressionWindows
+    : envJson('APOLLO_SUPPRESSION_WINDOWS') ?? cfg.suppressionWindows;
   const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL;
   const healthProbes = cfg.healthProbes ?? cfg.probes ?? envJson('APOLLO_HEALTH_PROBES');
   const metricsUrl = nonEmptyString(flags['metrics-url'])?.trim() ?? nonEmptyString(cfg.metricsUrl)?.trim() ?? env.APOLLO_METRICS_URL;
