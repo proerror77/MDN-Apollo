@@ -704,7 +704,7 @@ test('bundle-crypto CLI: keygen (0600), seal, inspect, verify, and in-memory / s
 });
 
 // ============================================================================
-// 3. Commercial Stripped Packaging & Rust Hardening
+// 3. Commercial packaging
 // ============================================================================
 
 for (const commercial of [false, true]) {

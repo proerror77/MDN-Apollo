@@ -5,8 +5,10 @@ set -euo pipefail
 image=${1:?expected a local Spoke image}
 state=$(docker volume create)
 fixture=
+oneshot=
 daemon=
 cleanup() {
+  if [[ -n $oneshot ]]; then docker rm -f "$oneshot" >/dev/null; fi
   if [[ -n $daemon ]]; then docker rm -f "$daemon" >/dev/null; fi
   if [[ -n $fixture ]]; then docker rm -f "$fixture" >/dev/null; fi
   docker volume rm "$state" >/dev/null
@@ -52,8 +54,13 @@ wait_for_log() {
 wait_for_log "$fixture" ready
 common=(--network "container:$fixture" -v "$mount" -e APOLLO_SPOKE_KEY_ID=image-key)
 config=--config=/var/lib/mdn-apollo/spoke.json
-result=$(docker run --rm "${common[@]}" "$image" "$config" --once)
-grep -Eq '"action": *"noop"' <<< "$result"
+oneshot=$(docker run -d "${common[@]}" "$image" "$config" --once)
+wait_for_log "$oneshot" '"action": "noop"'
+for i in {1..100}; do
+  [[ $(docker inspect --format '{{.State.Running}}' "$oneshot") == false ]] && break
+  sleep 0.1
+done
+[[ $(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$oneshot") == exited:0 ]]
 daemon=$(docker run -d "${common[@]}" "$image" "$config" --daemon)
 wait_for_log "$daemon" '"action":"noop"'
 docker stop --signal TERM --timeout 10 "$daemon" >/dev/null

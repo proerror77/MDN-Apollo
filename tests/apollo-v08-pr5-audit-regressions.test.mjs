@@ -33,6 +33,7 @@ import {
   validateVerifyEndpoint,
 } from '../adapters/agents-descriptor.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
+import { verifyFleetReportSignature } from '../fleet-report.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -2288,4 +2289,28 @@ printf '{"target":"%s","digest":"%s","installation":{"solution":"eigos","solutio
   assert.equal(receipt.digest, archiveDigest);
   assert.equal(receipt.configDigest, configDigest);
   assert.equal(receipt.entities.eigos.configDigest, configDigest);
+});
+
+test('the launcher reports each unavailable Foundry domain in a signed unhealthy heartbeat', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-domain-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hub = await startMockHub({ action: 'noop', reason: 'in_sync' });
+  t.after(() => hub.close());
+  const key = makeEd25519();
+  const config = join(dir, 'spoke.json');
+  const domains = ['first', 'second'];
+  writeFileSync(config, JSON.stringify({
+    hubUrl: hub.url, customer: 'test', installationId: 'domains', solution: 'workshop',
+    privateKeyPem: key.priv,
+    healthProbes: { foundry: domains.map(name => ({ name, url: hub.url })) },
+  }), { mode: 0o600 });
+  await execFileAsync(spokeLauncher, ['--once', '--config', config]);
+  assert.equal(hub.heartbeats.length, 1);
+  const [report] = hub.heartbeats;
+  assert.equal(verifyFleetReportSignature(report, key.pub), true);
+  assert.equal(report.health.status, 'unhealthy');
+  for (const name of domains) {
+    assert.equal(report.health.checks[name].ok, false);
+    assert.ok(report.blockedReason.includes(name));
+  }
 });
