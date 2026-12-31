@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { canonicalJson } from '../fleet-report.mjs';
+import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { loadSpokeRuntimeConfig, reconcileOnce } from '../spoke.mjs';
 
@@ -337,3 +337,106 @@ test('startup rejects the same invalid freeze scope as the Hub', async t => {
   write(file, { ...s.config, suppressionWindows: [{ active: true, scope: 'channel:other' }] });
   assert.throws(() => loadSpokeRuntimeConfig({ config: file }, {}), /suppressionWindows\[0\].*channel/i);
 });
+
+for (const policy of ['product freeze', 'maintenance window']) {
+  test(`an allowed binary rollout defers a different entity under its own ${policy}`, async t => {
+    const s = await site(t);
+    const configDir = join(s.config.archiveCacheDir, 'configs');
+    const otherFile = join(configDir, 'Other', 'config.json');
+    mkdirSync(join(configDir, 'Other'), { recursive: true });
+    write(otherFile, { keep: true });
+    s.cache(apply(s.release()), { entities: {
+      App: { product: 'App', configOverrides: { replicas: 2 } },
+      Other: { product: 'Other', configOverrides: { replicas: 3 },
+        migrationMode: policy === 'maintenance window' ? 'maintenance' : 'online' },
+    } });
+    const result = await s.tick({
+      configDir, maintenanceWindow: outside,
+      suppressionWindows: policy === 'product freeze' ? [{ active: true, scope: 'product:Other' }] : [],
+    });
+    assert.equal(result.action, 'offline_applied');
+    assert.deepEqual(s.calls().map(c => c.product), ['App']);
+    assert.deepEqual(read(otherFile), { keep: true });
+    assert.deepEqual(read(join(configDir, 'App', 'config.json')), { replicas: 2 });
+    assert.deepEqual(result.healedEntities, ['App']);
+    assert.deepEqual(result.deferredEntities, ['Other']);
+    assert.deepEqual(s.receipt().health.checks.offlineConfigReconcile.deferredEntities, ['Other']);
+    assert.equal(s.receipt().entities.Other, undefined);
+  });
+}
+
+for (const kind of ['overlay', 'function', 'agent-pack']) {
+  for (const probeFails of [false, true]) {
+    test(`offline OCI ${kind} with no live readback leaves provenance unset on ${probeFails ? 'probe failure' : 'success'}`, async t => {
+      const s = await site(t);
+      const archiveDigest = 'b'.repeat(64);
+      const ociImage = `demo/pack@sha256:${archiveDigest}`;
+      const evolve_provenance = {
+        candidate_digest: archiveDigest, proposal_id: 'proposal', eval_run_id: 'evaluation', delivery_mode: 'artifact_backed',
+      };
+      const releaseSignature = signReleaseAttestation({
+        solution: 'Pack', solutionVersion: '2.0.0', kind, archiveDigest, ociImage, evolve_provenance,
+        migration: { mode: 'online', reversible: true },
+      }, publisher.privateKey, 'ci');
+      s.cache({ action: 'apply', solution: 'App', solutionVersion: '1.0.0', product: 'Pack', productVersion: '2.0.0',
+        kind, archiveDigest, ociImage, evolve_provenance, releaseSignature, migrationMode: 'online' });
+      writeFileSync(s.config.adapter, `#!/usr/bin/env node
+const [, , , target, digest] = process.argv;
+if (process.env.MDN_OCI_IMAGE !== ${JSON.stringify(ociImage)} || process.env.MDN_EVOLVE_CANDIDATE_DIGEST !== digest) process.exit(2);
+console.log(JSON.stringify({ target, digest, installation: {} }));
+`, { mode: 0o755 });
+      const healthProbes = probeFails ? { commands: [{ command: process.execPath, args: ['-e', 'process.exit(1)'] }] } : undefined;
+      const result = await s.tick({ healthProbes });
+      assert.equal(result.action, probeFails ? 'offline_failed' : 'offline_applied');
+      const receipt = s.receipt();
+      assert.equal(receipt.overlayDigest, archiveDigest);
+      assert.equal(receipt.components.Pack.archiveDigest, archiveDigest);
+      assert.deepEqual(read(s.config.desiredStateCacheFile).directive.evolve_provenance, evolve_provenance);
+      s.reply.status = 200;
+      s.reply.body = JSON.stringify({ directive: { action: 'noop' } });
+      const { report } = await s.tick();
+      const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+      assert.equal(verifyFleetReportSignature(report, key), true);
+      for (const actual of [receipt, receipt.components.Pack, report.actual, report.actual.components.Pack]) {
+        for (const field of ['active_candidate_digest', 'active_proposal_id', 'active_eval_run_id', 'evolve_provenance']) {
+          assert.equal(actual[field], undefined, field);
+        }
+      }
+    });
+  }
+}
+
+for (const name of ['APOLLO_MAINTENANCE_WINDOW', 'APOLLO_SUPPRESSION_WINDOWS']) {
+  test(`blank ${name} is unset at startup`, async t => {
+    const s = await site(t);
+    const file = join(s.config.archiveCacheDir, 'spoke.json');
+    write(file, s.config);
+    const defaults = loadSpokeRuntimeConfig({ config: file }, {});
+    for (const value of ['', '  ']) {
+      assert.deepEqual(loadSpokeRuntimeConfig({ config: file }, { [name]: value }), defaults);
+    }
+  });
+}
+
+test('a release signature does not determine the installation channel for an offline freeze', async t => {
+  const s = await site(t);
+  const step = s.release();
+  assert.equal(step.releaseSignature.channel, 'release');
+  s.cache(apply(step));
+  const freeze = { active: true, scope: 'channel:dev' };
+  assert.equal((await s.tick({ suppressionWindows: [freeze] })).action, 'offline_deferred');
+  assert.deepEqual(s.calls(), []);
+  assert.equal((await s.tick({ suppressionWindows: [{ ...freeze, end: '2021-01-01' }] })).action, 'offline_applied');
+});
+
+for (const action of ['noop', 'blocked']) {
+  test(`a cached ${action} with a Hub digest prevents a competing bundle install`, async t => {
+    const s = await site(t);
+    s.cache({ action, reason: action === 'noop' ? 'in_sync' : 'frozen', archiveDigest: oldDigest }, { lastDirectiveAction: action });
+    s.bundle(oldDigest);
+    const result = await s.tick();
+    assert.equal(result.source, 'desired_cache');
+    assert.deepEqual(s.calls(), []);
+    assert.equal(s.receipt().digest, oldDigest);
+  });
+}
