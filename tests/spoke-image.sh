@@ -38,7 +38,7 @@ fixture=$(docker run -d --network none -v "$mount" --entrypoint node "$image" --
     assert.equal(report.signature.keyId, "image-key");
     assert.ok(verifyFleetReportSignature(report, pub));
     console.log("signed heartbeat");
-    res.end("{}");
+    res.end(JSON.stringify({ ingested: true, directive: { action: "noop", reason: "in_sync" } }));
   }).listen(8090, "127.0.0.1", () => console.log("ready"));
 ')
 
