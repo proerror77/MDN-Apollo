@@ -1562,3 +1562,32 @@ test('a configuration update cannot lift a binary quarantine', async t => {
     assert.equal(doc.health.checks.recalled.recalledDigest, oldDigest);
   }
 });
+
+for (const code of ['CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'ENETDOWN', 'EPIPE', 'UND_ERR_BODY_TIMEOUT']) {
+  test(`a heartbeat with no response can use verified local work on ${code}`, async t => {
+    const s = await site(t);
+    const next = s.release();
+    s.cache(apply(next));
+    t.mock.method(globalThis, 'fetch', async () => {
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+    });
+    assert.equal((await reconcileOnce(s.config)).action, 'offline_applied');
+    assert.deepEqual(s.calls().map(call => call.digest), [next.archiveDigest]);
+  });
+}
+
+for (const protocol of ['non-HTTP', 'malformed JSON']) {
+  test(`a ${protocol} heartbeat response stops the tick with no offline work`, async t => {
+    const s = await site(t);
+    s.cache(apply(s.release()));
+    s.reply.status = 200;
+    s.reply.handle = (req, res) => {
+      if (protocol === 'non-HTTP') res.socket.end('unrecognized protocol\r\n');
+      else res.end('not json');
+    };
+    await assert.rejects(s.tick(), error => protocol === 'non-HTTP'
+      ? /^HPE_/.test(error.cause?.code)
+      : error.statusCode === 200);
+    assert.deepEqual(s.calls(), []);
+  });
+}
