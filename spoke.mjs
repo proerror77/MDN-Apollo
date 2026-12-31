@@ -1688,7 +1688,8 @@ function httpGetProbeOnce(rawUrl, timeoutMs, accept = 'application/json') {
       parsedUrl,
       {
         method: 'GET',
-        agent: false,
+        // Use the environment-aware global agent when the launcher enables it.
+        agent: process.env.NODE_USE_ENV_PROXY === '1' ? undefined : false,
         headers: {
           accept,
           connection: 'close',
@@ -4270,11 +4271,7 @@ export async function reconcileOnce(config) {
     keyId,
   });
 
-  const offlineAutonomyEnabled = Boolean(
-    config.offlineReconcile === true ||
-    config.desiredStateCacheFile ||
-    config.localAirgapDir,
-  );
+  const offlineAutonomyEnabled = config.offlineReconcile ?? Boolean(config.desiredStateCacheFile || config.localAirgapDir);
   let hbRes;
   let hbBody;
   try {
@@ -7006,104 +7003,127 @@ function parseFlags(argv) {
   return out;
 }
 
-function parsePublisherKeys(raw) {
-  if (raw == null) return null;
-  if (!raw.trim()) throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
-  if (!raw.trimStart().startsWith('{')) return raw;
+function parseSpokeJson(text, name) {
   try {
-    return JSON.parse(raw);
+    return JSON.parse(text);
   } catch {
-    // JSON.parse errors can contain part of the key material.
-    throw new Error('Invalid publisher keyring JSON. Check publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEYS.');
+    // SyntaxError may include part of a credential or private key.
+    throw new Error(`Invalid ${name} JSON`);
   }
 }
 
-export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
-  const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG ?? null;
-  const cfg = configPath ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
+function parsePublisherKeys(raw) {
+  if (raw == null) return null;
+  if (!raw.trim()) throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
+  return raw.trimStart().startsWith('{') ? parseSpokeJson(raw, 'publisher keyring') : raw;
+}
+
+function spokeSwitch(value, name) {
+  if (value == null) return undefined;
+  if (value === true || value === 'true' || value === '1' || value === 1) return true;
+  if (value === false || value === 'false' || value === '0' || value === 0) return false;
+  throw new Error(`Invalid ${name}. Expected true, false, 1 or 0.`);
+}
+
+function spokeNumber(sources, fallback, { minimum = 100, allowZero = false, maximum = 2_147_483_647 } = {}) {
+  const source = sources.find(([, value]) => value != null);
+  if (!source) return fallback;
+  const [name, raw] = source;
+  const value = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+  // Node timers turn out-of-range delays into a one-millisecond loop.
+  if (!Number.isSafeInteger(value) || value < 0 || (!allowZero && value === 0) || value > maximum) {
+    console.warn(`Invalid ${name}. Using the default.`);
+    return fallback;
+  }
+  return Math.max(minimum, value);
+}
+
+export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
+  const env = {};
+  for (const [key, raw] of Object.entries(environment)) {
+    if (!key.startsWith('APOLLO_') && key !== 'MDN_ADAPTER_TIMEOUT_MS') continue;
+    const value = raw?.trim();
+    // An explicitly empty keyring must not turn signature verification off.
+    if (value || key === 'APOLLO_PUBLISHER_PUBLIC_KEYS') env[key] = value;
+  }
+  const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG;
+  const cfg = configPath ? parseSpokeJson(readFileSync(configPath, 'utf8'), 'Spoke config') : {};
+  if (!isPlainObject(cfg)) throw new Error('Spoke config must be a JSON object');
+  const envJson = key => env[key] ? parseSpokeJson(env[key], key) : undefined;
+  const enabled = (field, key, flag) =>
+    (flag ? spokeSwitch(flags[flag], '--' + flag) : undefined)
+    ?? spokeSwitch(cfg[field], field)
+    ?? spokeSwitch(env[key], key);
   const hubUrl = cfg.hubUrl ?? env.APOLLO_HUB_URL ?? null;
   const installationId = cfg.installationId ?? env.APOLLO_INSTALLATION_ID ?? null;
   const customer = cfg.customer ?? env.APOLLO_CUSTOMER ?? null;
   const stage = cfg.stage ?? env.APOLLO_STAGE ?? 'production';
   const target = cfg.target ?? env.APOLLO_TARGET ?? installationId;
-  const solution = cfg.solution ?? env.APOLLO_SOLUTION ?? undefined;
-  const adapter = cfg.adapter ?? env.APOLLO_ADAPTER ?? undefined;
-  const receiptFile = cfg.receiptFile ?? env.APOLLO_RECEIPT_FILE ?? undefined;
-  const releaseFile = cfg.releaseFile ?? env.APOLLO_RELEASE_FILE ?? undefined;
+  const solution = cfg.solution ?? env.APOLLO_SOLUTION;
+  const adapter = cfg.adapter ?? env.APOLLO_ADAPTER;
+  const receiptFile = cfg.receiptFile ?? env.APOLLO_RECEIPT_FILE;
+  const releaseFile = cfg.releaseFile ?? env.APOLLO_RELEASE_FILE;
   const archiveCacheDir = cfg.archiveCacheDir ?? env.APOLLO_ARCHIVE_CACHE ?? null;
-  const maxCachedArchives = cfg.maxCachedArchives ?? (env.APOLLO_MAX_CACHED_ARCHIVES ? Number(env.APOLLO_MAX_CACHED_ARCHIVES) : 5);
-  const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY ?? null;
+  const maxCachedArchives = spokeNumber([
+    ['maxCachedArchives', cfg.maxCachedArchives], ['APOLLO_MAX_CACHED_ARCHIVES', env.APOLLO_MAX_CACHED_ARCHIVES],
+  ], 5, { minimum: 0, allowZero: true, maximum: Number.MAX_SAFE_INTEGER });
+  const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY;
   const privateKeyPem = cfg.privateKeyPem ?? (privateKeyFile ? readFileSync(privateKeyFile, 'utf8') : null);
-  const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY ?? null;
-  const keyId = cfg.keyId ?? (env.APOLLO_SPOKE_KEY_ID?.trim() || 'spoke-default');
+  const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY;
+  const keyId = cfg.keyId ?? env.APOLLO_SPOKE_KEY_ID ?? 'spoke-default';
   const publisherPublicKeys = cfg.publisherPublicKeys ?? parsePublisherKeys(
     publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : env.APOLLO_PUBLISHER_PUBLIC_KEYS,
   );
-  const signaturePolicy = env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE?.trim();
-  const requirePublisherSignature = cfg.requirePublisherSignature !== undefined
-    ? Boolean(cfg.requirePublisherSignature)
-    : (signaturePolicy ? signaturePolicy === 'true' : Boolean(publisherPublicKeys));
-  const rollbackOnFailure = cfg.rollbackOnFailure !== undefined
-    ? Boolean(cfg.rollbackOnFailure)
-    : env.APOLLO_ROLLBACK_ON_FAILURE === 'true';
-  const allowIrreversibleRollback = flags['allow-irreversible-rollback'] !== undefined
-    ? Boolean(flags['allow-irreversible-rollback'])
-    : (cfg.allowIrreversibleRollback !== undefined
-      ? Boolean(cfg.allowIrreversibleRollback)
-      : (env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === 'true' || env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === '1'));
-  const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE ?? null;
+  if (typeof publisherPublicKeys === 'string' && !publisherPublicKeys.trim()) throw new Error('Empty publisher keyring in Spoke config');
+  const requirePublisherSignature = enabled('requirePublisherSignature', 'APOLLO_REQUIRE_PUBLISHER_SIGNATURE')
+    ?? Boolean(publisherPublicKeys);
+  const rollbackOnFailure = enabled('rollbackOnFailure', 'APOLLO_ROLLBACK_ON_FAILURE') ?? false;
+  const allowIrreversibleRollback = enabled('allowIrreversibleRollback', 'APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK', 'allow-irreversible-rollback') ?? false;
+  const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE;
   const decryptionPrivateKeyPem = cfg.decryptionPrivateKeyPem
-    ?? nonEmptyString(env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM)
-    ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : (env.APOLLO_DECRYPTION_PRIVATE_KEY ?? null));
+    ?? env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM
+    ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : env.APOLLO_DECRYPTION_PRIVATE_KEY);
   const cliKek = flags['decryption-kek'];
   if (cliKek !== undefined && (typeof cliKek !== 'string' || !cliKek.trim())) {
     throw new Error('--decryption-kek requires a value. You can also set APOLLO_DECRYPTION_KEK.');
   }
-  const decryptionKek = cliKek ?? cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK ?? null;
-  const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID ?? null;
-  const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE ?? undefined;
-  const offlineReconcile = flags['offline-reconcile'] !== undefined
-    ? Boolean(flags['offline-reconcile'])
-    : (cfg.offlineReconcile !== undefined
-      ? Boolean(cfg.offlineReconcile)
-      : (env.APOLLO_OFFLINE_RECONCILE === 'true' || env.APOLLO_OFFLINE_RECONCILE === '1'));
-  const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR ?? undefined;
-  const maintenanceWindow = cfg.maintenanceWindow
-    ?? (env.APOLLO_MAINTENANCE_WINDOW ? JSON.parse(env.APOLLO_MAINTENANCE_WINDOW) : undefined);
-  const suppressionWindows = cfg.suppressionWindows
-    ?? (env.APOLLO_SUPPRESSION_WINDOWS ? JSON.parse(env.APOLLO_SUPPRESSION_WINDOWS) : undefined);
-  const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL ?? null;
-  const healthProbes = cfg.healthProbes ?? cfg.probes ?? (env.APOLLO_HEALTH_PROBES ? JSON.parse(env.APOLLO_HEALTH_PROBES) : undefined);
-  const metricsUrl = flags['metrics-url'] ?? cfg.metricsUrl ?? env.APOLLO_METRICS_URL ?? undefined;
-  const rawMetricsTimeout = flags['metrics-timeout-ms'] ?? cfg.metricsTimeoutMs ?? env.APOLLO_METRICS_TIMEOUT_MS;
-  const metricsTimeoutMs = rawMetricsTimeout !== undefined && rawMetricsTimeout !== null && rawMetricsTimeout !== ''
-    && Number.isFinite(Number(rawMetricsTimeout)) && Number(rawMetricsTimeout) > 0
-    ? Math.max(100, Math.floor(Number(rawMetricsTimeout)))
-    : undefined;
-  const probeMetrics = cfg.probeMetrics ?? undefined;
-  const secretsDir = flags['secrets-dir'] ?? cfg.secretsDir ?? env.APOLLO_SECRETS_DIR ?? undefined;
-  const configDir = flags['config-dir'] ?? cfg.configDir ?? env.APOLLO_CONFIG_DIR ?? undefined;
-  const intervalMs = Math.max(100, Number(flags['interval-ms'] ?? cfg.intervalMs ?? env.APOLLO_POLL_INTERVAL_MS ?? 30000));
-  const heartbeatKeepaliveMs = Number(
-    flags['heartbeat-keepalive-ms']
-    ?? cfg.heartbeatKeepaliveMs
-    ?? env.APOLLO_HEARTBEAT_KEEPALIVE_MS
-    ?? Math.max(100, Math.min(15000, Math.floor(intervalMs / 2))),
-  );
-  const adapterTimeoutMs = resolveAdapterTimeoutMs(
-    {
-      adapterTimeoutMs: flags['adapter-timeout-ms'] ?? cfg.adapterTimeoutMs,
-    },
-    env,
-  );
-  const rawGrace = flags['shutdown-grace-ms'] ?? cfg.shutdownGraceMs ?? env.APOLLO_SHUTDOWN_GRACE_MS;
-  const shutdownGraceMs = rawGrace !== undefined && rawGrace !== null && rawGrace !== '' && Number.isFinite(Number(rawGrace)) && Number(rawGrace) > 0
-    ? Math.max(100, Math.floor(Number(rawGrace)))
-    : 30_000;
-  const verbose = Boolean(flags.verbose || cfg.verbose || env.APOLLO_VERBOSE === 'true');
-  const daemon = flags.once
-    ? false
-    : Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
+  const decryptionKek = cliKek ?? cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK;
+  const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID;
+  const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE;
+  const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR;
+  const offlineReconcile = enabled('offlineReconcile', 'APOLLO_OFFLINE_RECONCILE', 'offline-reconcile')
+    ?? Boolean(desiredStateCacheFile || localAirgapDir);
+  const maintenanceWindow = cfg.maintenanceWindow ?? envJson('APOLLO_MAINTENANCE_WINDOW');
+  const suppressionWindows = cfg.suppressionWindows ?? envJson('APOLLO_SUPPRESSION_WINDOWS');
+  const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL;
+  const healthProbes = cfg.healthProbes ?? cfg.probes ?? envJson('APOLLO_HEALTH_PROBES');
+  const metricsUrl = nonEmptyString(flags['metrics-url'])?.trim() ?? nonEmptyString(cfg.metricsUrl)?.trim() ?? env.APOLLO_METRICS_URL;
+  const probeMetrics = cfg.probeMetrics;
+  const metricsTimeoutMs = spokeNumber([
+    ['--metrics-timeout-ms', flags['metrics-timeout-ms']], ['metricsTimeoutMs', cfg.metricsTimeoutMs],
+    ['APOLLO_METRICS_TIMEOUT_MS', env.APOLLO_METRICS_TIMEOUT_MS],
+    ['probeMetrics.timeoutMs', probeMetrics?.timeoutMs], ['healthProbes.metricsTimeoutMs', healthProbes?.metricsTimeoutMs],
+  ], 5000);
+  const secretsDir = nonEmptyString(flags['secrets-dir'])?.trim() ?? nonEmptyString(cfg.secretsDir)?.trim() ?? env.APOLLO_SECRETS_DIR;
+  const configDir = nonEmptyString(flags['config-dir'])?.trim() ?? nonEmptyString(cfg.configDir)?.trim() ?? env.APOLLO_CONFIG_DIR;
+  const intervalMs = spokeNumber([
+    ['--interval-ms', flags['interval-ms']], ['intervalMs', cfg.intervalMs], ['APOLLO_POLL_INTERVAL_MS', env.APOLLO_POLL_INTERVAL_MS],
+  ], 30000, { allowZero: true });
+  const heartbeatKeepaliveMs = spokeNumber([
+    ['--heartbeat-keepalive-ms', flags['heartbeat-keepalive-ms']], ['heartbeatKeepaliveMs', cfg.heartbeatKeepaliveMs],
+    ['APOLLO_HEARTBEAT_KEEPALIVE_MS', env.APOLLO_HEARTBEAT_KEEPALIVE_MS],
+  ], Math.max(100, Math.min(15000, Math.floor(intervalMs / 2))), { minimum: 50, allowZero: true });
+  const adapterTimeoutMs = spokeNumber([
+    ['--adapter-timeout-ms', flags['adapter-timeout-ms']], ['adapterTimeoutMs', cfg.adapterTimeoutMs],
+    ['MDN_ADAPTER_TIMEOUT_MS', env.MDN_ADAPTER_TIMEOUT_MS], ['APOLLO_ADAPTER_TIMEOUT_MS', env.APOLLO_ADAPTER_TIMEOUT_MS],
+  ], DEFAULT_ADAPTER_TIMEOUT_MS);
+  const shutdownGraceMs = spokeNumber([
+    ['--shutdown-grace-ms', flags['shutdown-grace-ms']], ['shutdownGraceMs', cfg.shutdownGraceMs],
+    ['APOLLO_SHUTDOWN_GRACE_MS', env.APOLLO_SHUTDOWN_GRACE_MS],
+  ], 30000);
+  const verbose = enabled('verbose', 'APOLLO_VERBOSE', 'verbose') ?? false;
+  const daemonRequested = enabled('daemon', 'APOLLO_DAEMON', 'daemon') ?? false;
+  const daemon = spokeSwitch(flags.once, '--once') ? false : daemonRequested;
 
   if (!hubUrl || !installationId || !customer || !privateKeyPem) {
     throw new Error(
@@ -7141,7 +7161,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     ...(healthUrl ? { healthUrl } : {}),
     ...(healthProbes !== undefined ? { healthProbes } : {}),
     ...(metricsUrl !== undefined ? { metricsUrl } : {}),
-    ...(metricsTimeoutMs !== undefined ? { metricsTimeoutMs } : {}),
+    metricsTimeoutMs,
     ...(probeMetrics !== undefined ? { probeMetrics } : {}),
     ...(secretsDir !== undefined ? { secretsDir } : {}),
     ...(configDir !== undefined ? { configDir } : {}),
@@ -7158,13 +7178,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   process.umask(0o077);
   const flags = parseFlags(process.argv.slice(2));
   const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
+  const onceOnly = spokeSwitch(flags.once, '--once') && !spokeSwitch(flags.daemon, '--daemon');
   if (flags['unlock-prepared']) {
-    if (flags.once !== true || flags.daemon || flags['recover-prepared'] || flags['forward-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
+    if (!onceOnly || flags['recover-prepared'] || flags['forward-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
     console.log(JSON.stringify(await unlockPreparedOnce(runtimeCfg, {
       requestFile: flags['unlock-prepared'], approvalTokenFile: flags['approval-token-file'],
     }), null, 2));
   } else if (flags['recover-prepared'] || flags['forward-prepared']) {
-    if (flags.once !== true || flags.daemon || (flags['recover-prepared'] && flags['forward-prepared'])) throw new Error('Prepared recovery requires --once');
+    if (!onceOnly || (flags['recover-prepared'] && flags['forward-prepared'])) throw new Error('Prepared recovery requires --once');
     console.log(JSON.stringify(await recoverPreparedOnce(runtimeCfg, {
       requestFile: flags['forward-prepared'] ?? flags['recover-prepared'], approvalTokenFile: flags['approval-token-file'],
       forward: Boolean(flags['forward-prepared']),

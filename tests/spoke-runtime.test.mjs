@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { verifyFleetReportSignature } from '../fleet-report.mjs';
 import { loadSpokeRuntimeConfig, reconcileOnce } from '../spoke.mjs';
 
@@ -56,14 +56,14 @@ test('inline publisher PEM and structured keyrings require signatures and preser
       APOLLO_PUBLISHER_PUBLIC_KEYS: typeof keys === 'string' ? keys : JSON.stringify(keys),
     });
     assert.equal(cfg.requirePublisherSignature, true);
-    assert.deepEqual(cfg.publisherPublicKeys, keys);
+    assert.ok(isDeepStrictEqual(cfg.publisherPublicKeys, typeof keys === 'string' ? keys.trim() : keys));
   }
   const file = config + '.pub';
   writeFileSync(file, pem);
   const env = { APOLLO_PUBLISHER_PUBLIC_KEY: file, APOLLO_PUBLISHER_PUBLIC_KEYS: 'unused' };
-  assert.equal(loadSpokeRuntimeConfig({ config }, env).publisherPublicKeys, pem);
+  assert.ok(loadSpokeRuntimeConfig({ config }, env).publisherPublicKeys === pem);
   const explicit = fixture(t, { publisherPublicKeys: ring });
-  assert.deepEqual(loadSpokeRuntimeConfig({ config: explicit.config }, env).publisherPublicKeys, ring);
+  assert.ok(isDeepStrictEqual(loadSpokeRuntimeConfig({ config: explicit.config }, env).publisherPublicKeys, ring));
 });
 
 test('the launcher rejects a malformed inline publisher keyring without printing its contents', t => {
