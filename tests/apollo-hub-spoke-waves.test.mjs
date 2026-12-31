@@ -339,7 +339,7 @@ console.log(JSON.stringify({
 
   // Reconnect to the original fleet only after returning the signed receipt.
   const imported = JSON.parse(execFileSync(process.execPath, [
-    'fleet.mjs', 'ingest-report', '--database-url', db.databaseUrl, '--pg-schema', db.pgSchema, receiptOut,
+    'fleet.mjs', 'ingest-report', '--database-url', db.databaseUrl, '--pg-schema', db.pgSchema, '--report', receiptOut,
   ], { encoding: 'utf8' }));
   assert.equal(imported.status.drift, 'in_sync');
   assert.equal(imported.status.signatureVerified, true);

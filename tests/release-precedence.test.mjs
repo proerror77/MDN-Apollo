@@ -62,3 +62,25 @@ test('postgres: only one concurrent registration can claim a version', async t =
   assert.equal(error.statusCode, 409);
   assert.equal((await registry.listReleases()).length, 1);
 });
+
+test('legacy equal-precedence releases stay selectable by digest but cannot gain a third build', async t => {
+  const registry = await testRegistry(t);
+  const release = { solution: 'example', solutionVersion: '1.0.0', archiveDigest: sha('original'), channel: 'release' };
+  await registry.registerRelease(release);
+  // Older catalogs could contain two different archives at the same precedence.
+  const legacy = sha('legacy');
+  await registry.pool.query(`INSERT INTO ${registry._t('fleet_releases')}
+    (archive_digest, solution, solution_version, channel)
+    VALUES ($1, $2, '1.0.0+git.legacy', 'release')`, [legacy, release.solution]);
+  await registry.registerInstallation({
+    installationId: 'site', customer: 'demo', stage: 'production',
+    desiredSolution: release.solution, desiredSolutionVersion: '0.9.0',
+  });
+  for (const targetDigest of [release.archiveDigest, legacy]) {
+    const plan = await registry.solvePlan('site', { targetDigest });
+    assert.equal(plan.target.archiveDigest, targetDigest);
+  }
+  await assert.rejects(registry.registerRelease({
+    ...release, solutionVersion: '1.0.0+git.new', archiveDigest: sha('new'),
+  }), conflict);
+});

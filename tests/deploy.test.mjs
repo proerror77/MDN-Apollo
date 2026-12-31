@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {testDatabase} from './postgres.mjs';
 import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
@@ -6,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-test('promote verified bytes and reconcile interrupted writes', t => {
+function controller(t) {
   const dir = mkdtempSync(join(tmpdir(),'mdn-deploy-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
   const path = name => join(dir,name);
@@ -29,6 +30,11 @@ console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
   const archive = path('archive');
   const sha = value => createHash('sha256').update(value).digest('hex');
   const plan = (stage,value) => cli('plan',stage,archive,sha(value)).id;
+  return {path, cli, archive, plan, sha};
+}
+
+test('promote verified bytes and reconcile interrupted writes', t => {
+  const {path, cli, archive, plan, sha} = controller(t);
   writeFileSync(archive,'first');
   assert.throws(() => plan('production','first'),/Previous stage/);
   const first = plan('dev','first');
@@ -62,3 +68,53 @@ console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
   assert.equal(history.find(row=>row.id===retry).state,'verified');
   assert.equal(readFileSync(path('writes'),'utf8').trim().split('\n').length,5);
 });
+
+for (const interrupted of [true, false]) {
+  test(`controller config upgrade preserves ${interrupted ? 'interrupted' : 'verified'} history`, t => {
+    const {path, cli, archive, plan, sha} = controller(t);
+    const original = readFileSync(path('config'));
+    const config = JSON.parse(original);
+    const save = fleet => writeFileSync(path('config'), JSON.stringify({...config, fleet}));
+    const fleet = testDatabase(t);
+    writeFileSync(archive, 'first');
+    const first = plan('dev', 'first');
+    cli('apply', first);
+    const stale = plan('dev', 'first');
+    assert.equal(cli('status', 'dev').digest, sha('first'));
+
+    if (interrupted) {
+      writeFileSync(archive, 'next');
+      const next = plan('dev', 'next');
+      writeFileSync(path('fail-before'), '');
+      assert.throws(() => cli('apply', next));
+      assert.equal(cli('history').at(-1).state, 'uncertain');
+      save({database: path('legacy')});
+      const stop = /history.*old build.*original configuration.*old fleet/i;
+      assert.throws(() => cli('recover', next), stop);
+      save(fleet);
+      for (const op of ['verify', 'recover']) assert.throws(() => cli(op, next), stop);
+      assert.throws(() => plan('dev', 'next'), stop);
+      assert.equal(cli('history').at(-1).state, 'uncertain');
+
+      // Restore the exact bytes accepted by the original controller before settling.
+      writeFileSync(path('config'), original);
+      rmSync(path('fail-before'));
+      cli('recover', next);
+      assert.equal(cli('history').at(-1).state, 'recovered');
+    }
+    const before = cli('history');
+    save(fleet);
+    assert.throws(() => cli('apply', stale), /configuration mismatch/);
+    assert.throws(() => cli('status', 'dev'), /No matching verified deployment/);
+    // Re-plan the last verified archive. Applying the same digest only verifies it.
+    writeFileSync(archive, 'first');
+    const writes = readFileSync(path('writes'), 'utf8');
+    cli('apply', plan('dev', 'first'));
+    assert.equal(cli('status', 'dev').digest, sha('first'));
+    assert.equal(readFileSync(path('writes'), 'utf8'), writes);
+    writeFileSync(archive, 'next');
+    cli('apply', plan('dev', 'next'));
+    assert.equal(cli('status', 'dev').digest, sha('next'));
+    assert.deepEqual(cli('history').slice(0, before.length), before);
+  });
+}
