@@ -983,7 +983,7 @@ test('Integrated (d): Cross-tenant GET /spoke/v1/artifacts/:digest returns 403 a
   assert.deepEqual(bOvOk.buf, betaOverlay.bytes);
 });
 
-async function productSite(t, { channel = 'release', mainVersion = '1.0.0' } = {}) {
+async function productSite(t, { channel = 'release', mainVersion = '1.0.0', mainDependencies, autoPauseOnUnhealthy = false } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-entity-')));
   const node = makeEd25519();
   const pub = makeEd25519();
@@ -1002,13 +1002,13 @@ async function productSite(t, { channel = 'release', mainVersion = '1.0.0' } = {
   await hub.registry.addPublisherKey({ keyId: 'addon', publicKeyPem: addon.pub });
   const archiveCacheDir = join(dir, 'cache');
   mkdirSync(archiveCacheDir);
-  async function release(solution, solutionVersion, kind, dependencies) {
+  async function release(solution, solutionVersion, kind, dependencies, reversible = true) {
     const bytes = Buffer.from(`${solution} ${solutionVersion}`);
     const archiveDigest = sha(bytes);
     const pack = solution === 'Pack';
     const signatureEnvelope = signReleaseAttestation({
       ...(dependencies && { dependencies }),
-      solution, solutionVersion, kind, archiveDigest, channel, migration: { mode: 'online', reversible: true },
+      solution, solutionVersion, kind, archiveDigest, channel, migration: { mode: 'online', reversible },
     }, pack ? addon.priv : pub.priv, pack ? 'addon' : 'fixture');
     const uploaded = await opApi(hubUrl, operatorToken, `/api/v1/artifacts/${archiveDigest}`, { method: 'PUT', body: bytes });
     assert.equal(uploaded.status, 201);
@@ -1018,10 +1018,10 @@ async function productSite(t, { channel = 'release', mainVersion = '1.0.0' } = {
     }
     return { product: solution, version: solutionVersion, kind, archiveDigest };
   }
-  const main = await release('App', mainVersion, 'solution');
+  const main = await release('App', mainVersion, 'solution', mainDependencies);
   const installationId = 'entity-node';
   await hub.registry.registerInstallation({
-    installationId, customer: 'acme', stage: 'production', channel, publicKeyPem: node.pub,
+    installationId, customer: 'acme', stage: 'production', channel, publicKeyPem: node.pub, autoPauseOnUnhealthy,
     desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
   });
   return { dir, node, hub, hubUrl, publisherPublicKeys, archiveCacheDir, main, installationId, release };
@@ -1510,5 +1510,139 @@ for (const promote of [false, true, 'wave']) {
     assert.equal(status.failedTargetDigest, promote ? null : failed.archiveDigest);
     assert.equal(status.paused, !promote);
     assert.equal(events.some(e => e.kind === 'auto_paused'), !promote);
+  });
+}
+
+// Hold the first real download or adapter until a keepalive has delivered
+// a new Hub decision. All reports and artifact requests still reach the Hub.
+async function gatePlan(t, gate, beforeStart) {
+  const site = await productSite(t, { mainDependencies: { Engine: '<2.0.0' }, autoPauseOnUnhealthy: true });
+  const { hub, hubUrl, dir, installationId, main, node, release, archiveCacheDir, publisherPublicKeys } = site;
+  const { registry } = hub;
+  const old = await release('Engine', '1.0.0', 'engine');
+  const engine = await release('Engine', '2.0.0', 'engine', null, gate !== 'irreversible');
+  const app = await release('App', '2.0.0', 'solution', { Engine: '>=2.0.0' });
+  const receiptFile = join(dir, 'receipt.json');
+  const logFile = join(dir, 'calls.log');
+  const resume = join(dir, 'resume');
+  const adapter = makeAdapter(dir, 'adapter.mjs', { logFile, productReadbacks: {} });
+  if (!beforeStart) {
+    writeFileSync(adapter, readFileSync(adapter, 'utf8').replace('console.log(JSON.stringify({', `
+if (digest === '${engine.archiveDigest}') {
+  const deadline = Date.now() + 10000;
+  while (!existsSync(${JSON.stringify(resume)})) {
+    if (Date.now() > deadline) throw new Error('missing keepalive');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+console.log(JSON.stringify({`));
+  }
+  writeFileSync(receiptFile, JSON.stringify({
+    solution: main.product, solutionVersion: main.version, digest: main.archiveDigest, components: { App: main, Engine: old },
+  }));
+  const config = {
+    hubUrl, installationId, customer: 'acme', solution: 'App', privateKeyPem: node.priv,
+    publisherPublicKeys, requirePublisherSignature: true, archiveCacheDir, adapter, receiptFile,
+    rollbackOnFailure: true, heartbeatKeepaliveMs: 80, healthProbes: { http: [{ url: hubUrl + '/health' }] },
+  };
+  assert.equal((await reconcileOnce(config)).directive.reason, 'in_sync');
+  const wave = await registry.createWave({ solution: 'App', archiveDigest: app.archiveDigest, batchSizes: [1], soakSeconds: 0 });
+  assert.equal((await registry.tickWave(wave.id)).state, 'rolling');
+  const send = globalThis.fetch;
+  const held = Promise.withResolvers();
+  let downloading = false;
+  let decision;
+  let freeze;
+  const intercept = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (beforeStart && url.endsWith('/artifacts/' + engine.archiveDigest)) {
+      const response = await send(url, init);
+      downloading = true;
+      const deadline = setTimeout(() => held.resolve(), 10000);
+      await held.promise;
+      clearTimeout(deadline);
+      return response;
+    }
+    if (!url.endsWith('/heartbeat') || !JSON.parse(init.body).health.checks?._rolloutInProgress ||
+        !(beforeStart ? downloading : existsSync(logFile))) return send(url, init);
+    if (decision) {
+      // The client has consumed the previous response before it can send another one.
+      held.resolve();
+      writeFileSync(resume, 'go');
+      return send(url, init);
+    }
+    if (gate === 'window') {
+      await registry.setMaintenanceWindow(installationId, {
+        daysOfWeek: [(new Date().getUTCDay() + 3) % 7], startHour: 0, durationMinutes: 60, enforceForAll: true,
+      });
+    } else if (gate === 'freeze') {
+      freeze = await registry.createFreeze({ scope: 'global', reason: 'pause new starts' });
+    } else {
+      await registry.recallRelease({ archiveDigest: app.archiveDigest, reason: 'withdraw App' });
+    }
+    const response = await send(url, init);
+    decision = (await response.clone().json()).directive;
+    return response;
+  });
+  const result = await reconcileOnce(config).catch(error => error);
+  intercept.mock.restore();
+  const status = () => registry.statusOne(installationId);
+  const calls = () => existsSync(logFile) ? readFileSync(logFile, 'utf8').trim().split('\n').map(line => line.split('|').slice(4).join(' ')) : [];
+  const tickWave = () => registry.tickWave(wave.id);
+  const reopen = () => freeze ? registry.liftFreeze(freeze.id) : registry.setMaintenanceWindow(installationId, null);
+  assert.ok(decision, result.message ?? result.directive?.reason);
+  assert.equal(decision.archiveDigest, app.archiveDigest);
+  return { registry, config, status, calls, tickWave, reopen, decision, result, app, engine, main, old };
+}
+
+for (const gate of ['window', 'freeze']) {
+  for (const beforeStart of [true, false]) {
+    test(`a canary ${gate} closes ${beforeStart ? 'before Engine' : 'after Engine starts'} without failing the site`, async t => {
+      const s = await gatePlan(t, gate, beforeStart);
+      const current = await s.status();
+      assert.equal(s.decision.action, 'blocked', s.decision.reason);
+      assert.equal(current.blockedReason, null);
+      assert.equal(current.paused, false);
+      assert.equal(current.failedTargetDigest, null);
+      if (beforeStart) {
+        assert.deepEqual(s.calls(), []);
+        assert.equal((await s.tickWave()).state, 'rolling');
+        assert.deepEqual(current.healthChecks.withdrawn, {
+          action: 'blocked', reason: s.decision.reason, archiveDigest: s.app.archiveDigest,
+        });
+      } else {
+        assert.equal(s.result.action, 'applied_plan');
+      }
+      await s.reopen();
+      if (beforeStart) assert.equal((await reconcileOnce(s.config)).action, 'applied_plan');
+      assert.deepEqual(s.calls(), ['Engine 2.0.0', 'App 2.0.0']);
+      assert.equal((await s.tickWave()).state, 'completed');
+      assert.equal((await s.registry.getRelease(s.app.archiveDigest)).recalled, false);
+      assert.equal((await s.status()).paused, false);
+    });
+  }
+}
+
+for (const irreversible of [false, true]) {
+  test(`a canary recall after Engine starts restores or reports the remaining step, irreversible=${irreversible}`, async t => {
+    const s = await gatePlan(t, irreversible ? 'irreversible' : 'recall', false);
+    const current = await s.status();
+    assert.equal(s.decision.action, 'recalled', s.decision.reason);
+    assert.equal(current.actual.archiveDigest, s.main.archiveDigest);
+    assert.equal(current.actual.components.Engine.archiveDigest, (irreversible ? s.engine : s.old).archiveDigest);
+    if (irreversible) {
+      assert.deepEqual(s.calls(), ['Engine 2.0.0']);
+      assert.match(current.blockedReason, /irreversible_migration_blocked:.*Engine/);
+      assert.deepEqual(current.rollbackStatus.unrevertedProducts, ['Engine']);
+      assert.equal(current.paused, true);
+    } else {
+      assert.deepEqual(s.calls(), ['Engine 2.0.0', 'Engine 1.0.0']);
+      assert.equal(s.result.action, 'rolled_back');
+      assert.equal(current.blockedReason, null);
+      assert.equal(current.paused, false);
+      assert.equal(current.failedTargetDigest, null);
+      assert.deepEqual(current.healthChecks.withdrawn, {
+        action: 'recalled', reason: s.decision.reason, archiveDigest: s.app.archiveDigest,
+      });
+    }
   });
 }
