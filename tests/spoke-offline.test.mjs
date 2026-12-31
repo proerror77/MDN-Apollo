@@ -338,6 +338,71 @@ if (product === 'mdn-foundry') {
   });
 }
 
+test('a legacy receipt reads the installed engine component before either Foundry version alias', async t => {
+  const s = await site(t);
+  s.installed(oldDigest, {
+    foundryVersion: '1.0.0', foundry: { version: '1.0.0' },
+    components: { 'mdn-foundry': { kind: 'engine', version: '2.0.0' } },
+  });
+  assert.equal(readLocalState(s.config).foundryVersion, '2.0.0');
+});
+
+for (const [failed, bare] of [['App'], ['mdn-foundry'], ['probe'], ['probe', true]]) {
+  test(`App rollback with ${bare ? 'no installation' : 'no pins'} after ${failed} failure restores only its own fields`, async t => {
+    const s = await site(t);
+    const oldApp = s.release('App');
+    const oldEngine = s.release('mdn-foundry');
+    const app = s.release('App', 'online', '2.0.0');
+    const engine = s.release('mdn-foundry', 'online', '2.0.0');
+    const engineStays = failed === 'probe';
+    const prior = {
+      foundryVersion: '1.0.0', engineCoreDigest: '1'.repeat(64), implementationDigest: '2'.repeat(64),
+      definitionDigest: '3'.repeat(64), ontologyRelease: 'onto-1', activeCandidateDigest: '4'.repeat(64),
+    };
+    const enginePins = { foundryVersion: '2.0.0', engineCoreDigest: '5'.repeat(64), implementationDigest: '6'.repeat(64) };
+    const appPins = {
+      implementationDigest: '7'.repeat(64), definitionDigest: '8'.repeat(64), release: 'onto-2',
+      projection: 'proj-2', ontology: 'AppNext', active_candidate_digest: '9'.repeat(64),
+    };
+    s.installed(oldApp.archiveDigest, {
+      ...prior, ontology: 'App', projection: 'proj-1', active_candidate_digest: prior.activeCandidateDigest,
+      domains: { App: prior, Other: prior },
+      components: {
+        App: { version: '1.0.0', archiveDigest: oldApp.archiveDigest, kind: 'solution' },
+        'mdn-foundry': { version: '1.0.0', archiveDigest: oldEngine.archiveDigest, kind: 'engine' },
+      },
+    });
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
+if (!rollback && product === ${JSON.stringify(failed)}) process.exit(3);
+const pins = rollback ? {} : product === 'App' ? ${JSON.stringify(appPins)} : ${JSON.stringify(enginePins)};
+const installation = rollback && ${Boolean(bare)} ? undefined : { solution: product, solutionVersion: version, digest, ...pins };
+console.log(JSON.stringify({ target, digest, installation }));
+`);
+    const steps = [{ ...app, order: 1 }, { ...engine, order: 2, reversible: !engineStays }];
+    s.live(failed === 'App' ? apply(app) : { ...plan(engine, app), steps });
+    const check = `if (require(${JSON.stringify(s.config.receiptFile)}).digest === ${JSON.stringify(app.archiveDigest)}) process.exit(1)`;
+    const result = await s.tick({ rollbackOnFailure: true, healthProbes: engineStays
+      ? { commands: [{ command: process.execPath, args: ['-e', check] }] } : { foundry: [] } });
+    assert.equal(result.action, engineStays ? 'partial_rollback' : 'rolled_back', result.error);
+    const expected = engineStays ? { ...prior, ...enginePins } : prior;
+    const active = readLocalState(s.config);
+    assert.equal(active.archiveDigest, oldApp.archiveDigest);
+    assert.equal(active.foundryVersion, expected.foundryVersion);
+    assert.equal(active.foundryEngineDigest, expected.engineCoreDigest);
+    assert.equal(active.implementationDigest, expected.implementationDigest);
+    assert.equal(active.definitionDigest, prior.definitionDigest);
+    assert.equal(active.ontologyRelease, prior.ontologyRelease);
+    assert.equal(active.projectionFingerprint, 'proj-1');
+    assert.equal(active.primaryOntology, 'App');
+    assert.equal(active.foundryCandidateDigest, prior.activeCandidateDigest);
+    assert.deepEqual(active.domains.App, expected);
+    assert.deepEqual(active.domains.Other, prior);
+    assert.equal(result.postReport.actual.ontologyRelease, prior.ontologyRelease);
+    assert.equal(result.postReport.actual.projectionFingerprint, 'proj-1');
+  });
+}
+
 test('a main adapter that omits definition and implementation clears both pins', async t => {
   const s = await site(t);
   const stale = { definitionDigest: oldDigest, implementationDigest: oldDigest };
