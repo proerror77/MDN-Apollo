@@ -287,3 +287,53 @@ test('without a cached target the offline tick checks the signed bundle predeces
   assert.equal(s.receipt().digest, digest);
   assert.deepEqual(s.calls(), [{ product: 'App', digest }]);
 });
+
+test('a plan with a bridge version compares the final target of each product on the next tick', async t => {
+  const s = await site(t);
+  const bridge = s.release('App', 'online', '0.9.0');
+  const app = s.release();
+  s.cache(plan(bridge, app));
+  assert.equal((await s.tick()).action, 'offline_applied');
+  assert.equal(s.receipt().components.App.archiveDigest, app.archiveDigest);
+  assert.equal((await s.tick()).action, 'offline_noop');
+  assert.deepEqual(s.calls().map(c => c.digest), [bridge.archiveDigest, app.archiveDigest]);
+});
+
+test('an offline adapter failure stays local and the cached resume marker cannot clear its circuit breaker', async t => {
+  const s = await site(t);
+  const step = s.release();
+  s.cache({ ...apply(step), resumeGeneration: 4, clearedFailedTargetDigest: step.archiveDigest });
+  writeFileSync(s.config.adapter, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const failed = await s.tick();
+  assert.equal(failed.action, 'offline_failed');
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+  assert.equal((await s.tick()).reason, 'circuit_breaker_failed_target_digest');
+});
+
+test('a cached binary rollout heals local config and keeps missing secrets degraded without a Hub request', async t => {
+  const s = await site(t);
+  const step = s.release();
+  const configOverrides = { replicas: 2 };
+  const secretDigests = { token: 'd'.repeat(64) };
+  const configDigest = createHash('sha256').update(canonicalJson(configOverrides)).digest('hex');
+  const configDir = join(s.config.archiveCacheDir, 'config');
+  const entity = { entityId: 'App', product: 'App', configOverrides, configDigest, secretDigests, migrationMode: 'online' };
+  s.cache({ ...apply(step), ...entity, secretRefs: [{ name: 'token' }] }, { entities: { App: entity } });
+  const result = await s.tick({ configDir });
+  assert.equal(result.action, 'offline_applied');
+  assert.deepEqual(result.healedEntities, ['App']);
+  assert.deepEqual(read(join(configDir, 'App', 'config.json')), configOverrides);
+  assert.equal(s.receipt().configDigest, configDigest);
+  assert.equal(s.receipt().entities.App.status, 'secret_drift');
+  assert.equal(s.receipt().health.status, 'degraded');
+  assert.equal(s.receipt().blockedReason, 'offline_secret_drift_requires_hub');
+  assert.equal((await s.tick({ configDir })).action, 'offline_blocked');
+  assert.equal(s.calls().length, 1);
+});
+
+test('startup rejects the same invalid freeze scope as the Hub', async t => {
+  const s = await site(t);
+  const file = join(s.config.archiveCacheDir, 'spoke.json');
+  write(file, { ...s.config, suppressionWindows: [{ active: true, scope: 'channel:other' }] });
+  assert.throws(() => loadSpokeRuntimeConfig({ config: file }, {}), /suppressionWindows\[0\].*channel/i);
+});
