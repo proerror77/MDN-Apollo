@@ -3309,7 +3309,7 @@ async function pullAndVerifyArtifact({
   }
   if (releaseSignature && step) {
     assertStepMatchesReleaseSignature(step, releaseSignature, {
-      isRollback: Boolean(step.isRollback || step.preferVerifiedCache),
+      isRollback: Boolean(step.isRollback),
     });
   }
   if (publisherPublicKeys || requirePublisherSignature) {
@@ -3902,10 +3902,48 @@ function rolloutSteps(directive) {
   }];
 }
 
+// The Hub can replace the cached target on the next heartbeat. A plan
+// already under way owns its delivery details and its reverse steps until
+// it finishes. Configs, secrets and adapter output stay out of this marker.
+function interruptedPlanDirective(directive, steps) {
+  return {
+    action: directive.action, solution: directive.solution, solutionVersion: directive.solutionVersion,
+    archiveDigest: directive.archiveDigest,
+    steps: steps.map(step => ({
+      order: step.order, product: step.product, kind: step.kind, entityId: step.entityId,
+      toVersion: step.toVersion, archiveDigest: step.archiveDigest, artifactPath: step.artifactPath,
+      migrationMode: step.migrationMode, reversible: step.reversible, ociImage: step.ociImage,
+      sealed: step.sealed, plaintextSha256: step.plaintextSha256,
+      evolve_provenance: step.evolve_provenance, releaseSignature: step.releaseSignature,
+    })),
+  };
+}
+
+function rolloutStepIds(steps, installationId, target, isRollback) {
+  return steps.map(step => recoveryFingerprint([
+    installationId, target, isRollback, step.product, step.kind ?? 'solution', step.entityId ?? null,
+    step.toVersion ?? null, step.archiveDigest,
+  ]));
+}
+
+function interruptedPlan(progress, installationId, target) {
+  if (!['applying', 'ready'].includes(progress?.phase) || !progress.directive) return null;
+  const { directive, completed, undo } = progress;
+  const steps = rolloutSteps(directive);
+  const ids = rolloutStepIds(steps, installationId, target, false);
+  if (directive.action !== 'apply_plan' || progress.planId !== recoveryFingerprint(ids) ||
+      !Array.isArray(undo) || undo.length !== completed || completed >= steps.length ||
+      progress.targetDigest !== directive.archiveDigest ||
+      (progress.phase === 'applying' && progress.stepId !== ids[completed])) {
+    throw new Error('Interrupted rollout does not match this installation or plan');
+  }
+  return progress;
+}
+
 // Resolve the local target and configuration drift. Binary work always goes through
 // the same rollback guard, staging, adapter loop and receipt handling as a live tick.
 async function selectOfflineRollout(config, {
-  state,
+  state, interrupted,
   effectiveHealthStatus,
   effectiveLastVerifiedAt,
   effectiveChecks,
@@ -3925,6 +3963,12 @@ async function selectOfflineRollout(config, {
     } catch {
       cached = null;
     }
+  }
+
+  if (interrupted) {
+    config.decisions.latest = cached?.directive;
+    return { directive: interrupted.directive, localAirgapDir, source: 'receipt', hubError: hubError.message,
+      reason: 'interrupted_plan', secretDrift: [] };
   }
 
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
@@ -4289,7 +4333,8 @@ export async function reconcileOnce(config) {
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
-  const probeResult = recoveryHold ? null : await runConfiguredProbes(config, state, now);
+  const interrupted = interruptedPlan(state.rolloutProgress, installationId, target);
+  const probeResult = recoveryHold || interrupted ? null : await runConfiguredProbes(config, state, now);
   if (!recoveryHold) finishInterruptedRollout(config, state, probeResult, now);
   const initialDate = now();
   let lastReportedMs = initialDate.getTime();
@@ -4347,6 +4392,12 @@ export async function reconcileOnce(config) {
     }
   }
 
+  if (interrupted) {
+    // An unfinished checkpoint is neither a verified site nor a failed rollout.
+    effectiveHealthStatus = 'unknown';
+    effectiveBlockedReason = null;
+    effectiveChecks = { _rolloutInProgress: { action: 'apply_plan', targetDigest: interrupted.targetDigest } };
+  }
   const initialReport = buildSpokeReport(config, {
     installationId,
     customer,
@@ -4394,7 +4445,7 @@ export async function reconcileOnce(config) {
         archiveDigest: state.failedTargetDigest, hubError: hubErr.message };
     }
     offline = await selectOfflineRollout(config, {
-      state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
+      state, interrupted, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
     });
     if (!offline) throw hubErr;
     if (offline.action) return offline;
@@ -4407,7 +4458,7 @@ export async function reconcileOnce(config) {
     effectiveHealthStatus = probeResult?.healthStatus ?? 'unknown';
     effectiveLastVerifiedAt = probeResult?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
   }
-  const directive = offline?.directive ?? hbBody?.directive;
+  const directive = interrupted?.directive ?? offline?.directive ?? hbBody?.directive;
   if (recoveryHold) return { action: 'blocked', reason: recoveryHold, report: initialReport, directive };
   if (!directive) {
     return { action: 'noop', reason: 'none', report: initialReport, directive };
@@ -4931,8 +4982,9 @@ export async function reconcileOnce(config) {
     },
   });
 
+  let interruptedRecall;
   function withdrawal(started = false) {
-    const answer = config.decisions.latest;
+    const answer = interruptedRecall ?? config.decisions.latest;
     if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
     const archiveDigest = answer.recalledDigest ?? answer.archiveDigest;
     if (!archiveDigest || !steps.some(step => step.archiveDigest === archiveDigest &&
@@ -4951,6 +5003,14 @@ export async function reconcileOnce(config) {
 
   async function reportWithdrawal(withdrawn) {
     await stopKeepalive();
+    if (interrupted) {
+      // verify observed the prior digest. No adapter committed the first step.
+      const receipt = JSON.parse(readFileSync(config.receiptFile, 'utf8'));
+      delete receipt.rolloutProgress;
+      receipt.blockedReason = null;
+      receipt.health = { status: 'unknown', checks: { withdrawn } };
+      writeSpokeReceipt(config, receipt);
+    }
     const report = buildSpokeReport(config, {
       ...state, installationId, customer, stage, privateKeyPem, keyId,
       blockedReason: null, reportedAt: advanceClock(now().getTime()).toISOString(),
@@ -4979,7 +5039,16 @@ export async function reconcileOnce(config) {
           ociImage: step.ociImage ?? step.releaseSignature?.ociImage ?? null,
           evolve_provenance: rawStepProv ?? sigProv ?? null,
         };
-        if (offline) {
+        if (interrupted) {
+          // Never depend on downloading a withdrawn archive to undo an
+          // earlier step. An uncertain apply must be read back first.
+          const decision = withdrawal();
+          if (decision?.action === 'recalled') interruptedRecall = decision;
+          if (stagedSteps.length < interrupted.completed || interruptedRecall) {
+            stagedSteps.push({ ...normalizedStep, archivePath: '', adapterDigest: step.plaintextSha256 ?? step.archiveDigest });
+            continue;
+          }
+        } else if (offline) {
           const policy = evaluateLocalRolloutPolicy({
             maintenanceWindow: offline.maintenanceWindow, suppressionWindows: offline.suppressionWindows,
             now: offline.now, installationId, customer, product: normalizedStep.product,
@@ -4994,6 +5063,7 @@ export async function reconcileOnce(config) {
           step: {
             ...normalizedStep,
             evolve_provenance: rawStepProv,
+            preferVerifiedCache: Boolean(interrupted) || normalizedStep.preferVerifiedCache,
           },
           archiveDigest: normalizedStep.archiveDigest,
           artifactPath: normalizedStep.artifactPath,
@@ -5014,7 +5084,7 @@ export async function reconcileOnce(config) {
           archiveCacheDir,
           now,
         });
-        const withdrawn = withdrawal();
+        const withdrawn = !interrupted && withdrawal();
         if (withdrawn) return reportWithdrawal(withdrawn);
         stagedSteps.push({
           ...normalizedStep,
@@ -5026,7 +5096,7 @@ export async function reconcileOnce(config) {
       }
     } catch (pullErr) {
       await stopKeepalive();
-      const withdrawn = withdrawal();
+      const withdrawn = !interrupted && withdrawal();
       if (withdrawn) return reportWithdrawal(withdrawn);
       if (offline) {
         if (pullErr.code === 'cached_archive_unavailable') return offlineResult('offline_blocked', pullErr.code);
@@ -5090,21 +5160,22 @@ export async function reconcileOnce(config) {
         initialReceipt = null;
       }
     }
-    const stepIds = stagedSteps.map(step => recoveryFingerprint([
-      installationId, target, isRollbackDirective, step.product, step.kind, step.entityId ?? null,
-      step.toVersion ?? null, step.archiveDigest,
-    ]));
+    const stepIds = rolloutStepIds(stagedSteps, installationId, target, isRollbackDirective);
     const planId = recoveryFingerprint(stepIds);
     const progress = state.rolloutProgress;
     const completed = progress?.planId === planId && Number.isInteger(progress.completed)
       && progress.completed > 0 && progress.completed < stagedSteps.length ? progress.completed : 0;
+    const touchedSteps = interrupted?.undo.slice() ?? [];
     const marker = (phase, count) => ({
       phase, planId, completed: count, targetDigest: directive.archiveDigest,
       ...(phase === 'applying' && { stepId: stepIds[count] }),
+      ...(directive.action === 'apply_plan' && ['ready', 'applying'].includes(phase) && {
+        directive: interruptedPlanDirective(directive, steps),
+        undo: touchedSteps.map(({ receipt, ...step }) => step),
+      }),
     });
     const hadInitialComponentsMap = isPlainObject(state.components);
     const updatedComponents = hadInitialComponentsMap ? cloneJson(state.components) : {};
-    const touchedSteps = [];
     const appliedReceipts = [];
     let finalReceipt = null;
     let liveMain = null;
@@ -5118,12 +5189,12 @@ export async function reconcileOnce(config) {
     const configDir = resolveConfigDir(config);
     const secretsDir = resolveSecretsDir(config);
     // A disconnected rollout can heal cached configuration, but must never resolve secrets via the Hub.
-    const directiveEntitySpecs = offline ? [] : scopeDirectiveEntitySpecs(
+    const directiveEntitySpecs = offline || interrupted ? [] : scopeDirectiveEntitySpecs(
       directive,
       extractDirectiveEntitySpecs(directive, state),
       stagedSteps,
     );
-    const healed = offline?.healDriftedConfigs();
+    const healed = offline?.healDriftedConfigs?.();
     const healedEntities = healed?.healed.map(item => item.entityId) ?? [];
     const deferredEntities = healed?.deferredEntities ?? [];
     const configChanges = {
@@ -5252,8 +5323,11 @@ export async function reconcileOnce(config) {
 
       for (let index = completed; index < stagedSteps.length; index++) {
         const step = stagedSteps[index];
-        const withdrawn = withdrawal(touchedSteps.length > 0);
-        if (withdrawn) return reportWithdrawal(withdrawn);
+        const mustVerify = index === completed && progress?.phase === 'applying' && progress.stepId === stepIds[index];
+        if (!mustVerify) {
+          const withdrawn = withdrawal(touchedSteps.length > 0);
+          if (withdrawn) return reportWithdrawal(withdrawn);
+        }
         const stepKind = step.kind ?? 'solution';
         const mutatesMain = stepMutatesMainSolution(step, directive, state);
         const mutatesOverlay = isHotSmallPackageKind(stepKind);
@@ -5355,7 +5429,7 @@ export async function reconcileOnce(config) {
           adapter, [op, target, stepAdapterDigest, step.archivePath], env, adapterTimeoutMs,
         ));
         let receipt;
-        if (index === completed && progress?.phase === 'applying' && progress.stepId === stepIds[index]) {
+        if (mustVerify) {
           // The process could have stopped on either side of the adapter's
           // commit. Only a readback of the prior digest permits a retry.
           const observed = await runStep('verify');

@@ -191,8 +191,12 @@ time for the Spoke to stop the adapter's process group and wait for its exit.
 An adapter must keep its children in that group.
 
 Keep the receipt and archive cache together across restarts. The Spoke
-checks the signed plan again and skips completed steps of that plan. If a
-stop interrupted an adapter call, the Spoke asks the adapter to `verify`
+keeps the plan and the information needed for rollback in the receipt.
+It checks the remaining signed steps and skips completed steps. A closed
+window stops a fresh rollout. A plan already under way finishes after a
+restart, even if the window has closed. A recall of any step sends the
+plan through the same reverse rollback as a failure. If a stop interrupted
+an adapter call, the Spoke asks the adapter to `verify`
 the installed digest before it decides whether to resume. Inconclusive
 readback holds the rollout for inspection. After the last step the Spoke
 finishes verification. An interrupted automatic rollback keeps the failed
