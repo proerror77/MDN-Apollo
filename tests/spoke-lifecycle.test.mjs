@@ -252,6 +252,9 @@ test('a failed probe after the last checkpoint cannot replay or roll a target ba
   assert.equal(s.receipt().failedTargetDigest, app.archiveDigest);
   assert.notEqual(s.receipt().health.checks.rollback?.fullRollback, true);
   assert.equal(s.receipt().health.status, 'unhealthy');
+  s.live({ action: 'blocked', archiveDigest: app.archiveDigest });
+  await onceInNewProcess({ ...s.config, ...extra });
+  assert.equal(s.reports.at(-1).health.checks.rollback?.targetArchiveDigest, app.archiveDigest);
 });
 
 for (const point of ['before rollback', 'saved rollback']) {
@@ -269,6 +272,7 @@ for (const point of ['before rollback', 'saved rollback']) {
     s.live({ action: 'blocked', archiveDigest: app.archiveDigest });
     await onceInNewProcess({ ...s.config, ...extra });
     assert.match(s.reports.at(-1).blockedReason, /rollback|rolled_back/);
+    assert.equal(s.reports.at(-1).health.checks.rollback.targetArchiveDigest, app.archiveDigest);
   });
 }
 
