@@ -56,19 +56,10 @@ jobs:
             foundry/package-lock.json
       - run: bash -n adapters/vm/mdn-rollout
       - run: bash -n kubernetes/mdn-kubernetes
-      - name: Check Rust and build the integration dependencies
-        shell: bash
+      - name: Install Apollo and build the Foundry integration dependency
         run: |
-          # Only the integration tests depend on both builds. Keep one Cargo target directory.
-          (
-            cargo clippy --locked --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
-            cargo test --locked --manifest-path spoke-rs/Cargo.toml
-            cargo build --locked --manifest-path spoke-rs/Cargo.toml
-          ) &
-          rust=$!
           npm ci --no-audit --no-fund
           (cd ../foundry && npm ci --no-audit --no-fund && npm run build)
-          wait "$rust"
       - name: Run unit and integration tests with Agents and Foundry
         env:
           MDN_AGENTS_REPO: ${{ github.workspace }}/agents
@@ -77,7 +68,7 @@ jobs:
         run: |
           git -C "$MDN_AGENTS_REPO" log -1 --format='MDN-Agents %H'
           test -f "$MDN_AGENTS_REPO/scripts/pack-apollo-release.mjs"
-          test -x spoke-rs/target/debug/apollo-spoke
+          test -x deploy/apollo-spoke
           npm test
       - run: sudo bash tests/systemd-test.sh "$(command -v node)" "$(command -v npm)"
   images:
@@ -101,6 +92,8 @@ jobs:
             bash -n /opt/mdn-apollo/kubernetes/mdn-kubernetes
             node --check /opt/mdn-apollo/adapters/agents-descriptor.mjs
           '
+      - name: Verify signed Spoke polls and SIGTERM in the image
+        run: bash tests/spoke-image.sh mdn-apollo-spoke:ci
   release-candidate:
     needs: [unit-and-systemd, images, kubernetes]
     runs-on: ubuntu-24.04

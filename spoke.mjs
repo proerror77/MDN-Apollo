@@ -5633,7 +5633,7 @@ export async function reconcileOnce(config) {
         keyId,
       });
     } catch (rolloutError) {
-      // Stop `health: healthy` keepalives immediately on rollout failure before running rollback (matches spoke-rs).
+      // Stop `health: healthy` keepalives immediately on rollout failure before running rollback.
       await stopKeepalive();
 
       const postFailureComponents = cloneJson(updatedComponents);

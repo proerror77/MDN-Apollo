@@ -6,7 +6,7 @@ Layer 3 consists of three integrated capabilities:
 
 1. **Offline Ed25519 Commercial Licensing (`license.mjs`, `bin/apollo-license.mjs`)** — canonical JSON licenses (`mdn-license-v1`) with fail-closed verification, host/cluster binding, grace periods, read-only degradation signaling, entitlement checks, and multi-key rotation/revocation.
 2. **Per-Customer Envelope-Encrypted Release Bundles (`bundle-crypto.mjs`, `bin/apollo-seal.mjs`)** — AES-256-GCM authenticated encryption bound to canonical customer/product/version AAD, X25519 ephemeral-static ECDH + HKDF-SHA256 + AES-256-GCM DEK wrapping (or explicit KEK for air-gapped KMS/vaults), Ed25519 encrypt-then-sign publisher attestation, and zero-disk-write in-memory unsealing (`unsealBundleToBuffer`).
-3. **Commercial Stripped Packaging & Rust Spoke Hardening (`scripts/pack-release.mjs --commercial`, `spoke-rs/Cargo.toml`)** — commercial release tarballs stripped of tests, `.d.ts` declarations, `.map` source maps, and dev docs, optionally sealed per customer, plus stripped/LTO/abort-on-panic Rust Spoke release binaries.
+3. **Commercial packaging**. `scripts/pack-release.mjs --commercial` excludes tests, declarations, source maps and development docs. It can seal each archive for one customer.
 
 ---
 
@@ -218,7 +218,7 @@ node bin/apollo-seal.mjs unseal \
 
 ---
 
-## 3. Commercial Stripped Packaging & Rust Spoke Hardening
+## 3. Commercial packaging
 
 ### Stripped Commercial Tarballs
 
@@ -230,19 +230,6 @@ Run `npm run pack:commercial` (or `node scripts/pack-release.mjs --commercial`) 
 - Excludes development documentation and example configs (`docs/`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `config.example.json`).
 - Runs a post-pack `tar -tzf` audit that fails closed if any excluded file leaks into the archive.
 - Optionally seals the resulting archive directly for a customer via `--seal --customer ... --tenant-id ... --publisher-key ... --recipient-key ... [--seal-only]`.
-
-### Rust Spoke Release Hardening (`spoke-rs/Cargo.toml`)
-
-```toml
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
-panic = "abort"
-```
-
-Commercial `apollo-spoke` release binaries strip all debug symbols and symbol tables (`strip = true`), enable link-time optimization (`lto = true`, `codegen-units = 1`), and abort cleanly without unwind tables (`panic = "abort"`).
 
 ---
 
@@ -256,5 +243,5 @@ Layer 3 is designed to be **cryptographically sound and honest about its threat 
 | Copying Customer A's sealed bundle onto Customer B's site or downgrading/replaying across versions | **Yes** | Per-customer X25519/KEK DEK wrapping + canonical AAD binding `format + product + version + customer + tenantId + plaintextSha256` + Ed25519 publisher signature. |
 | Modifying license entitlements, expiry date, or binding fields offline | **Yes** | Ed25519 signature over deterministic canonical JSON; verified before any time/binding checks. |
 | Running an unentitled module or copying a strict-bound license to an unauthorized host/cluster | **Yes** | Fail-closed `verifyLicense` (`strict` host fingerprint / `clusterUid` binding) + `evaluateEntitlement`. |
-| Leaking unit tests, source maps, `.d.ts` files, dev docs, or Rust debug symbols in commercial builds | **Yes** | `pack-release.mjs --commercial` post-pack audit + `spoke-rs` `strip = true`, `lto = true`, `panic = "abort"`. |
+| Leaking unit tests, source maps, `.d.ts` files, or dev docs in commercial builds | **Yes** | `pack-release.mjs --commercial` post-pack audit. |
 | **Hostile customer root user** inspecting live RAM, attaching a debugger, or patching runtime binaries on an untrusted host | **No (not alone)** | Once software executes on a CPU controlled by a hostile root user, decrypted memory or JavaScript/binary license checks can be inspected or patched. Pair Layer 3 with **Foundry Layer 1–2** compiled native/WASM execution boundaries and optional **Confidential Computing / TEEs** (AMD SEV-SNP, Intel TDX, AWS Nitro Enclaves) with remote attestation when defending against hostile-root threat models. |

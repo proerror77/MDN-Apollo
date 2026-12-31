@@ -1,13 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=node:22.22.3-bookworm-slim
-
-FROM ${RUST_IMAGE} AS spoke-builder
-WORKDIR /src/spoke-rs
-COPY spoke-rs/Cargo.toml spoke-rs/Cargo.lock ./
-COPY spoke-rs/src ./src
-RUN cargo build --release --locked
-
 FROM ${RUNTIME_IMAGE}
 ARG INSTALL_K8S_TOOLS=false
 ARG TARGETARCH=amd64
@@ -48,7 +40,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /opt/mdn-apollo
 
-COPY --from=spoke-builder /src/spoke-rs/target/release/apollo-spoke /usr/local/bin/apollo-spoke
+COPY spoke.mjs auth.mjs bundle-crypto.mjs evolve-provenance.mjs fleet-report.mjs prepared-recovery.mjs semver.mjs signing.mjs ./
+COPY --chmod=0755 deploy/apollo-spoke ./deploy/apollo-spoke
+RUN ln -s /opt/mdn-apollo/deploy/apollo-spoke /usr/local/bin/apollo-spoke
 COPY adapters ./adapters
 COPY infrastructure ./infrastructure
 RUN node --check infrastructure/resident-ssh.mjs

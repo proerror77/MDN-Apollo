@@ -31,15 +31,15 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Autonomous Waves with Rollback Preservation**: Multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with canary auto-recall on Batch 0 failure. Persists `previous_desired_version`, `previous_desired_archive_digest`, and `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering subsequent manual operator changes.
 - **Maintenance Windows & Scoped Freezes**: Timezone-aware maintenance windows (including cross-midnight wrap and `online` vs `maintenance` migration differentiation) and time-bounded freezes (`global`, `customer:<id>`, `installation:<id>`).
 
-### 3. Truthful Recall Propagation, Rollback & Spoke Pull Agents (`spoke.mjs`, `spoke-rs/`)
-- **Node.js & Static Rust Pull Agents**: Both `spoke.mjs` and the zero-dependency static Rust `apollo-spoke` binary ([`spoke-rs/`](spoke-rs/)) operate outbound-only from customer VPCs/NATs with Ed25519 authentication, dual-key rotation (`POST /api/v1/installations/:id/rotate-key`), non-blocking rollout execution with background heartbeat keepalive, bounded archive cache GC, quiet `noop` daemon ticks (`--verbose` / `APOLLO_VERBOSE=true`), manual `307` redirect handling that strips `x-apollo-*` auth headers, and graceful `SIGTERM`/`SIGINT` draining.
-- **Pre-`in_sync` Recall & Revoked-Key Propagation**: Hub checks active recalls and revoked publisher keys on `actual.archiveDigest` *before* returning `in_sync`, emitting explicit `rollback` directives (with a verified safe fallback release) or `recalled` quarantine + pause directives when no safe fallback exists. Both Node and Rust Spokes execute `rollback` (`MDN_ROLLBACK=true`) and `recalled` quarantine directives.
+### 3. Recall, rollback and the Spoke pull agent (`spoke.mjs`)
+- **Node.js pull agent**. `spoke.mjs` makes outbound connections from customer networks. It authenticates with Ed25519 and supports dual-key rotation. Background heartbeats continue during rollout. The Spoke bounds the archive cache, suppresses repeated `noop` messages unless verbose, strips `x-apollo-*` headers on redirects and drains on `SIGTERM` or `SIGINT`.
+- **Pre-`in_sync` Recall & Revoked-Key Propagation**: Hub checks active recalls and revoked publisher keys on `actual.archiveDigest` *before* returning `in_sync`, emitting explicit `rollback` directives (with a verified safe fallback release) or `recalled` quarantine + pause directives when no safe fallback exists. The Spoke executes `rollback` (`MDN_ROLLBACK=true`) and `recalled` quarantine directives.
 - **Rollback Verification, Cache Integrity & Irreversible Migration Guard**:
   - Re-verifies cached rollback archive SHA-256 before passing to the adapter (refuses corrupted cache entries).
   - Refuses automatic binary rollback for steps marked `reversible: false` once `apply` has executed, reporting `irreversible_migration_blocked` for manual/forward remediation.
   - Runs configured live health probes (`runConfiguredProbes`) *after* rollback adapter execution before marking rollback healthy; reports `healthStatus: 'unhealthy'` and `blockedReason: 'rollback_probe_failed'` on failure and never fabricates `lastVerifiedAt`.
 - **Retry Circuit-Breaker**: Persists `failedTargetDigest` on both Hub (`fleet_installations`) and Spoke (`receiptFile`) and auto-pauses on rollback failure regardless of `autoPauseOnUnhealthy` until resumed or promoted to a new digest, preventing infinite upgrade→fail→rollback loops.
-- **Pinned Spoke Container**: [`deploy/Dockerfile.spoke`](deploy/Dockerfile.spoke) bundles the static Rust `apollo-spoke` binary with pinned `node:22.22.3-bookworm-slim` (for JS/Bash adapters) and SHA-256-verified `kubectl` (`v1.32.2`) / `helm` (`v3.17.1`) when `INSTALL_K8S_TOOLS=true`.
+- **Pinned Spoke Container**: [`deploy/Dockerfile.spoke`](deploy/Dockerfile.spoke) runs `spoke.mjs` through `/usr/local/bin/apollo-spoke` on `node:22.22.3-bookworm-slim` and SHA-256-verified `kubectl` (`v1.32.2`) / `helm` (`v3.17.1`) when `INSTALL_K8S_TOOLS=true`.
 
 ### 4. First-Class Native Adapters & macOS `launchd` Support (`adapters/`, `kubernetes/`)
 - **Native `mdn-foundry` Engine Adapter (`kind: engine`)**: [`adapters/foundry/mdn-foundry-rollout.mjs`](adapters/foundry/mdn-foundry-rollout.mjs) (with shared [`adapters/foundry-descriptor.mjs`](adapters/foundry-descriptor.mjs), also routed via [`adapters/vm/mdn-rollout`](adapters/vm/mdn-rollout)) supports `mdn-foundry-engine-<version>.tgz` + `manifest.json` (including `package/` unwrap) and pre-built directories, declarative multi-instance host topologies (e.g. `MDNCompany :4780`, `PersonalLife :4781`, `mdn-mcp :4782`, `indexer`/`worker`/`gateway`/`mcp`/`engine` roles), atomic staging, `MDN_FOUNDRY_ENGINE_DIR` env backup & atomic swap, guarded migrations, ordered restarts, live `/health` readback, and automatic in-adapter rollback.
@@ -55,7 +55,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 ### 6. Commercial Distribution & IP Protection (Layer 3) (`license.mjs`, `bundle-crypto.mjs`, `bin/apollo-license.mjs`, `bin/apollo-seal.mjs`, `scripts/pack-release.mjs`)
 - **Offline Ed25519 Commercial Licensing (`mdn-license-v1`)**: Zero-dependency (`node:crypto`) canonical-JSON customer licenses with fail-closed verification (schema -> Ed25519 signature & multi-key rotation/revocation -> scope expectations -> strict/advisory/unbound host `machineFingerprint` or `clusterUid` binding -> validity window & grace period), read-only degradation signaling (`full` / `grace_warning` / `read_only` / `deny`), feature and numeric quota entitlement evaluation (`evaluateEntitlement`), and the `apollo-license` CLI (`keygen`, `fingerprint`, `issue`, `verify`, `inspect`).
 - **Per-Customer Envelope-Encrypted Release Bundles (`mdn-sealed-bundle-v1`)**: Binary container (`MDNSB1\x00\x01`) with AES-256-GCM authenticated encryption bound to canonical customer/tenant/product/version/`plaintextSha256` AAD, X25519 ephemeral-static ECDH + HKDF-SHA256 + AES-256-GCM DEK wrapping (or explicit KEK for air-gapped KMS/vaults) with explicit key-material zeroization, Ed25519 encrypt-then-sign publisher attestation verified before any unwrap or decryption, strict zero-disk-write in-memory unsealing (`unsealBundleToBuffer`), and the `apollo-seal` CLI (`keygen`, `seal`, `verify`, `unseal`).
-- **Commercial Stripped Packaging & Rust Spoke Release Hardening**: `npm run pack:commercial` (`scripts/pack-release.mjs --commercial`) produces commercial tarballs stripped of tests, `.d.ts` declarations, `.map` source maps, and development docs with a fail-closed post-pack `tar -tzf` audit and optional per-customer sealing (`--seal` / `--seal-only`); `spoke-rs` release builds enforce `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = true`, and `panic = "abort"`. See [`docs/commercial-protection.md`](docs/commercial-protection.md) for schema details, CLI examples, and threat-model boundaries.
+- **Commercial packaging**. `npm run pack:commercial` excludes tests, declarations, source maps and development docs. The post-pack audit checks the archive. Use `--seal` or `--seal-only` for per-customer sealing. See [commercial protection](docs/commercial-protection.md).
 
 ## Palantir Apollo Alignment
 
@@ -146,20 +146,37 @@ The old verified rows remain in `history`.
 
 A target needs no database server. Leave its local SQLite files in place.
 The top-level `config.database` holds deployment history, locks, infrastructure
-lifecycle state and bindings. Both Spokes coordinate prepared recovery through
+lifecycle state and bindings. The Spoke locks prepared recovery through
 `<receipt>.prepared-recovery.sqlite`. None of these files contains the fleet.
 
-### Run Spoke Pull Agent (Node.js or Static Rust `apollo-spoke`)
+### Run the Spoke
+
+Use Node.js 22.13 or newer and the complete release directory. Keep the
+adapter and its tools installed. The image includes Node.js and uses the
+same arguments through `/usr/local/bin/apollo-spoke`.
 
 ```sh
-# Node.js Spoke:
-node spoke.mjs --config=/etc/mdn-apollo/spoke.json          # single reconciliation pass
-node spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon # continuous pull loop
-
-# Static Rust Spoke (spoke-rs):
-cargo build --release --locked --manifest-path spoke-rs/Cargo.toml
-./spoke-rs/target/release/apollo-spoke --config /etc/mdn-apollo/spoke.json --daemon
+node spoke.mjs --config=/etc/mdn-apollo/spoke.json --once
+node spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon
 ```
+
+### Move from the Rust Spoke
+
+1. Save the old binary or image for rollback. Wait for the active rollout or
+   recovery to finish and stop the old Spoke. Never run both on the same installation.
+2. Preserve the installation ID, keys, receipt, `<receipt>.prepared-recovery.sqlite`,
+   recovery audits, cached desired state and archives. Keep the same paths,
+   ownership, permissions and volume mounts.
+3. Run Node once with the same configuration. Check the signed report, actual
+   digest and health in the Hub. Respect any existing hold. Start the daemon
+   only after verifying the result.
+4. To roll back, stop Node at a safe point and start the saved binary or image
+   with the same configuration and state.
+
+The launcher accepts `--decryption-kek`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`,
+`APOLLO_PUBLISHER_PUBLIC_KEYS` and `APOLLO_SPOKE_KEY_ID`. Prefer protected
+configuration or key files to command-line secrets. See the [Spoke configuration
+rules](docs/contracts.md#spoke-key-settings).
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
@@ -224,10 +241,7 @@ at a disposable PostgreSQL 17 database. Unset `EIGOS_TEST_DATABASE_URL` because
 it takes precedence in this test.
 
 ```sh
-cargo build --manifest-path spoke-rs/Cargo.toml
 MDN_AGENTS_REPO=/path/to/MDN-Agents npm test
-cargo clippy --manifest-path spoke-rs/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path spoke-rs/Cargo.toml
 helm lint deploy/chart/apollo-hub
 npm run pack:release
 npm run pack:commercial

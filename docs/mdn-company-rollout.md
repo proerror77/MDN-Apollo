@@ -119,7 +119,7 @@ node spoke.mjs --once --config "$SPOKE_CONFIG" --recover-prepared "$REQUEST_FILE
 ```
 
 For the separately approved forward release, use `--forward-prepared` instead
-of `--recover-prepared` (supported by both Node `spoke.mjs` and Rust `apollo-spoke`).
+of `--recover-prepared`.
 Include `approvalName`, `customer`, `stage` and `anchorInstallationId`. Bind
 `signatureSha256` to the current trusted publisher envelope and keep the original
 archive digest, Workshop anchor and native prepare. If the old hold already records
@@ -149,7 +149,7 @@ apply and independent restore diagnostics, along with this attempt's outcome.
 If the process stops after persisting the verified hold, repeat the exact same
 request as the original approver. The command repairs its audit checkpoint
 without calling apply. Run the ordinary Spoke once to send the held heartbeat
-if the Hub did not receive it. The normal Node and Rust Spoke loops preserve
+if the Hub did not receive it. The normal Spoke loop preserves
 recovery holds.
 
 ### Signed successor for an uninstalled, held first onboarding
@@ -222,7 +222,7 @@ unexpired request with the same principal. The Hub rechecks the held state
 and returns the existing authorization.
 
 The command persists the verified unlock audit and sets a local guard. After
-`prepared_unlock_verified`, run a normal Node or Rust Spoke tick to report
+`prepared_unlock_verified`, run a normal Spoke tick to report
 the guard and the closed-audit binding. Submit `POST /api/v1/installations/{installationId}/resume-prepared`
 with the unlock `requestId` using an authenticated named `approve` principal.
 
@@ -236,7 +236,7 @@ original unlock audit, and authorizes completion of that same resume. It
 does not grant apply or replace the original request. Repeat the same
 confirmation ID with the same named principal if its response is lost.
 
-Normal Node or Rust polling checks the durable local audits and verifies the
+Normal Spoke polling checks the durable local audits and verifies the
 Hub's response for the same release. A healthy signed poll lets the Hub
 commit the resume and completion audit together. The Spoke clears its local
 guard after reading back that completed authorization. The same polling

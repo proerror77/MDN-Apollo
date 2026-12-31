@@ -30,8 +30,6 @@ EnvironmentFile=-/etc/mdn-apollo/spoke.env
 #   APOLLO_ROLLBACK_ON_FAILURE=true
 #   APOLLO_HEALTH_URL=http://127.0.0.1:8080/health
 #   APOLLO_DAEMON=true
-# Zero-dependency static Rust binary drop-in (recommended for minimal VM footprint):
-# ExecStart=/usr/local/bin/apollo-spoke --config=/etc/mdn-apollo/spoke.json --daemon
 ExecStart=/usr/bin/node /opt/mdn-apollo/spoke.mjs --config=/etc/mdn-apollo/spoke.json --daemon
 Restart=always
 RestartSec=5
