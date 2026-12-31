@@ -208,68 +208,108 @@ test('two cached hot products converge using their own component digests', async
   assert.deepEqual(s.calls().map(c => c.product), ['Pack', 'Pack2', 'App', 'Pack2']);
 });
 
-for (const outcome of ['success', 'managed domain', 'rollback', 'unreverted']) {
-  test(`a secondary Foundry update preserves App and checks the live engine pin on ${outcome}`, async t => {
+for (const outcome of ['success', 'managed domain', 'before App', 'before Worker', 'rollback', 'unreverted']) {
+  test(`a secondary Foundry update uses the live engine receipt on ${outcome}`, async t => {
     const s = await site(t);
     const prior = s.release('mdn-foundry');
     const step = s.release('mdn-foundry', 'online', '2.0.0');
-    const oldPin = '1'.repeat(64);
-    const nextPin = '2'.repeat(64);
-    const appRuntime = '3'.repeat(64);
-    const managed = outcome === 'managed domain';
-    const priorDomain = { engineCoreDigest: oldPin, foundryVersion: '1.0.0', implementationDigest: appRuntime };
+    const oldPins = {
+      foundryVersion: '1.0.0', engineCoreDigest: '1'.repeat(64), implementationDigest: '3'.repeat(64),
+      definitionDigest: '5'.repeat(64), ontologyRelease: 'prior',
+    };
+    const nextPins = {
+      foundryVersion: '2.0.0', engineCoreDigest: '2'.repeat(64), implementationDigest: '4'.repeat(64),
+      ...(outcome !== 'success' && { definitionDigest: '6'.repeat(64), ontologyRelease: 'current' }),
+    };
+    const app = outcome === 'before App' ? s.release('App', 'online', '2.0.0') : null;
+    const other = outcome === 'before Worker' ? s.release('Worker') : null;
+    const appPins = { implementationDigest: '7'.repeat(64), release: 'app' };
+    const managed = outcome !== 'success';
     s.installed(oldDigest, {
-      foundry: { version: '1.0.0', engineDigest: oldPin },
-      engineCoreDigest: oldPin, foundryVersion: '1.0.0', runtimeId: appRuntime,
-      ...(managed && { domains: { App: priorDomain, Other: priorDomain } }),
-      components: { 'mdn-foundry': { version: '1.0.0', archiveDigest: prior.archiveDigest, kind: 'engine' } },
+      ...oldPins, release: oldPins.ontologyRelease, projection: oldPins.definitionDigest,
+      foundry: { version: oldPins.foundryVersion, engineDigest: oldPins.engineCoreDigest },
+      runtimeId: oldPins.implementationDigest,
+      ...(managed && { domains: { App: oldPins, Other: oldPins } }),
+      components: { 'mdn-foundry': { version: prior.toVersion, archiveDigest: prior.archiveDigest, kind: 'engine' } },
     });
-    const adapter = readFileSync(s.config.adapter, 'utf8');
-    writeFileSync(s.config.adapter, adapter.replace('installation: { solution: product', `installation: {
-      engineCoreDigest: digest === '${step.archiveDigest}' ? '${nextPin}' : '${oldPin}',
-      implementationDigest: digest, solution: product`));
     const health = createServer((_req, res) => {
-      const installed = s.calls().at(-1)?.digest === step.archiveDigest;
+      const calls = s.calls();
+      const updated = calls.findLast(c => c.product === 'mdn-foundry')?.digest === step.archiveDigest;
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({
-        status: 'ok', foundryVersion: installed ? '2.0.0' : '1.0.0',
-        engineCoreDigest: installed ? nextPin : oldPin, implementationDigest: appRuntime,
+        status: 'ok', ...(updated ? nextPins : oldPins),
+        ...(calls.at(-1)?.product === 'App' && { implementationDigest: appPins.implementationDigest, ontologyRelease: appPins.release }),
       }));
     });
     health.listen(0, '127.0.0.1');
     await once(health, 'listening');
     t.after(() => health.close());
+    const url = `http://127.0.0.1:${health.address().port}`;
     const healthProbes = { foundry: [{
-      name: 'App', url: `http://127.0.0.1:${health.address().port}`,
-      preferReceiptBindings: true, expectEngineCoreDigest: oldPin, expectFoundryVersion: '1.0.0',
+      name: 'App', url, preferReceiptBindings: true, expectEngineCoreDigest: oldPins.engineCoreDigest,
+      expectImplementationDigest: oldPins.implementationDigest, expectFoundryVersion: oldPins.foundryVersion,
     }] };
+    // Run the real engine adapter against staged release directories and no service manager.
+    const baseDir = join(s.config.archiveCacheDir, 'engine');
+    for (const [release, pins] of [[prior, oldPins], [step, nextPins]]) {
+      const dest = join(baseDir, 'releases', release.archiveDigest);
+      mkdirSync(dest, { recursive: true });
+      write(join(dest, 'manifest.json'), { version: release.toVersion, engineCoreDigest: pins.engineCoreDigest });
+    }
+    const configPath = join(baseDir, 'target.json');
+    write(configPath, {
+      baseDir, stateDir: baseDir, serviceManager: 'none', healthTimeoutMs: 1000,
+      instances: [{ name: 'gateway', envFile: join(baseDir, 'engine.env'), healthUrl: url }],
+    });
+    const engine = fileURLToPath(new URL('../adapters/foundry/mdn-foundry-rollout.mjs', import.meta.url));
+    const adapter = readFileSync(s.config.adapter, 'utf8');
+    writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
+if (product === 'mdn-foundry') {
+  process.stdout.write(require('node:child_process').execFileSync(process.execPath,
+    [${JSON.stringify(engine)}, op, target, digest, archive, '--config', ${JSON.stringify(configPath)}]));
+} else {
+  fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(join(baseDir, 'checkpoint.json'))});
+  const pins = product === 'App' ? ${JSON.stringify(appPins)} : ${JSON.stringify(oldPins)};
+  console.log(JSON.stringify({ target, digest, installation: { ...pins, solution: product, solutionVersion: version, digest } }));
+}`);
     if (outcome === 'rollback' || outcome === 'unreverted') {
       const check = `if (require(${JSON.stringify(s.config.receiptFile)}).components['mdn-foundry'].version === '2.0.0') process.exit(1)`;
       healthProbes.commands = [{ command: process.execPath, args: ['-e', check] }];
     }
-    s.live({ ...apply(step), solution: 'App', productVersion: step.toVersion, solutionVersion: '1.0.0' });
+    s.live(app || other ? plan(step, app ?? other)
+      : { ...apply(step), solution: 'App', productVersion: step.toVersion, solutionVersion: '1.0.0' });
     const result = s.tick({ healthProbes, rollbackOnFailure: outcome !== 'unreverted' });
     if (outcome === 'unreverted') await assert.rejects(result, /health_probe_failed/);
     else assert.equal((await result).action, outcome === 'rollback' ? 'rolled_back' : 'applied');
-    const pin = outcome === 'rollback' ? oldPin : nextPin;
-    const receipt = s.receipt();
-    assert.equal(receipt.digest, oldDigest);
-    assert.equal(receipt.solutionVersion, '1.0.0');
-    assert.equal(receipt.runtimeId, appRuntime);
-    assert.equal(receipt.foundry.engineDigest, pin);
-    assert.equal(receipt.engineCoreDigest, pin);
-    if (managed) {
-      assert.equal(receipt.domains.App.engineCoreDigest, pin);
-      assert.equal(receipt.domains.App.implementationDigest, appRuntime);
-      assert.deepEqual(receipt.domains.Other, priorDomain);
+    const expected = outcome === 'rollback' ? oldPins : {
+      ...oldPins, ...nextPins, ...(app && { implementationDigest: appPins.implementationDigest, ontologyRelease: appPins.release }),
+    };
+    function checkPins(receipt, pins) {
+      assert.equal(receipt.foundryVersion, pins.foundryVersion);
+      assert.equal(receipt.foundry.engineDigest, pins.engineCoreDigest);
+      assert.equal(receipt.engineCoreDigest, pins.engineCoreDigest);
+      assert.equal(receipt.implementationDigest, pins.implementationDigest);
+      assert.equal(receipt.runtimeId, pins.implementationDigest);
+      assert.equal(receipt.definitionDigest, pins.definitionDigest);
+      assert.equal(receipt.release, pins.ontologyRelease);
+      assert.equal(receipt.projection, pins.definitionDigest);
+      if (managed) {
+        assert.deepEqual(receipt.domains.App, pins);
+        assert.deepEqual(receipt.domains.Other, oldPins);
+      }
     }
+    if (app || other) checkPins(read(join(baseDir, 'checkpoint.json')), nextPins);
+    const receipt = s.receipt();
+    checkPins(receipt, expected);
+    assert.equal(receipt.digest, app?.archiveDigest ?? oldDigest);
+    assert.equal(receipt.solutionVersion, app?.toVersion ?? '1.0.0');
     if (outcome !== 'unreverted') {
       delete healthProbes.commands;
-      s.live({ action: 'noop', archiveDigest: oldDigest });
+      s.live({ action: 'noop', archiveDigest: receipt.digest });
       const report = (await s.tick({ healthProbes })).report;
       assert.equal(report.health.status, 'healthy');
-      assert.equal(report.actual.archiveDigest, oldDigest);
-      assert.equal(report.actual.foundryVersion, outcome === 'rollback' ? '1.0.0' : '2.0.0');
+      assert.equal(report.actual.archiveDigest, receipt.digest);
+      assert.equal(report.actual.foundryVersion, expected.foundryVersion);
     }
   });
 }
