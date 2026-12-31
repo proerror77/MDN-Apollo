@@ -656,7 +656,7 @@ for (const [name, answer] of [
   ['the site', { action: 'blocked' }],
   ['a recall', { action: 'recalled' }],
 ]) {
-  test(`a single interrupted apply handles a block or recall for ${name} at the same digest`, async t => {
+  test(`a single interrupted apply handles ${name} at the same digest`, async t => {
     const { s, app, old, cut, live } = await interruptedPlan(t);
     s.cache({ ...apply(app), entityId: 'app-a' });
     await cut('before App');
@@ -665,7 +665,7 @@ for (const [name, answer] of [
     await onceInNewProcess({ ...s.config, rollbackOnFailure: true });
     const recalled = answer.action === 'recalled';
     const expected = recalled ? old.archiveDigest : app.archiveDigest;
-    assert.deepEqual(s.calls().map(c => [c.entityId, c.digest, c.rollback]), [['app-a', expected, String(recalled)]]);
+    assert.deepEqual(s.calls().map(c => [c.entityId, c.digest, c.rollback]), [['app-a', expected, recalled ? 'true' : undefined]]);
     assert.equal(read(live).App.archiveDigest, expected);
     assert.equal(s.receipt().digest, expected);
     assert.equal(s.reports.at(-1).actual.archiveDigest, expected);
@@ -693,4 +693,17 @@ test('a restart and rollback fill sparse package fields from the restored App', 
   assert.equal(receipt.overlayConfigDigest, old.archiveDigest);
   assert.deepEqual(receipt.appliedComponents, [{ product: 'Pack', version: old.toVersion }]);
   assert.equal(s.reports.at(-1).actual.overlayConfigDigest, old.archiveDigest);
+});
+
+test('a single interrupted rollback keeps its adapter mode when the window closes', async t => {
+  const { s, app, old, cut, live } = await interruptedPlan(t);
+  s.installed(app.archiveDigest);
+  write(live, { App: { archiveDigest: app.archiveDigest, version: app.toVersion } });
+  s.cache({ ...apply(old), action: 'rollback', reversible: true, recalledDigest: app.archiveDigest });
+  await cut('before App');
+  s.live({ action: 'blocked', archiveDigest: old.archiveDigest, reason: 'window closed' });
+  await onceInNewProcess(s.config);
+  assert.deepEqual(s.calls().map(c => [c.digest, c.rollback]), [[old.archiveDigest, 'true']]);
+  assert.equal(read(live).App.archiveDigest, old.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
 });
