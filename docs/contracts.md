@@ -170,8 +170,9 @@ Keep these files on the target. They hold no fleet data.
 - **Offline Apply (`airgap.mjs apply`)**: verifies both Ed25519 signatures, archive SHA-256, and target `installationId`; invokes the local adapter with `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and (when present) `MDN_OCI_IMAGE`; executes configured live health probes (`--probes-file` / `--health-url` via `runConfiguredProbes`); and writes a signed `mdn-fleet-report-v1` receipt for sneakernet ingestion into Hub.
 
 The Node Spoke can reconcile from its desired-state cache after a connection
-failure or an HTTP 5xx response. A heartbeat redirect or 4xx stops the tick
-regardless of the body. Set `hubUrl` to the direct HTTP or HTTPS base URL
+failure or an HTTP 5xx response. A failed TLS handshake counts as a
+connection failure. A heartbeat redirect, a 4xx, invalid JSON on success or
+a non-HTTP response stops the tick. Set `hubUrl` to the direct HTTP or HTTPS base URL
 without credentials, query or fragment. Invalid URLs stop startup.
 A cached recall defers all work. A cached rollback still requires a
 reversible migration or an explicit override and sets `MDN_ROLLBACK=true`.
@@ -202,11 +203,19 @@ repair of the installed version. A block or recall revokes that permission.
 An `apply_config` reply or a block for an unrelated entity with a different
 digest leaves the main binary decision in place.
 
-The Spoke also checks keepalive replies during a rollout, even without a
-cache file. A block or recall for a step stops work before the next adapter
-call. An adapter already running finishes first. The signed report identifies
-the withdrawal and shows which steps finished. A different `apply` waits
-for the next poll.
+Keepalive replies apply even without a cache file. Before the first
+adapter starts, a `blocked` or `recalled` reply for a step stops the rollout.
+After it starts, a block allows the plan to finish. A recall of any step,
+including a completed one, sends the touched steps through the ordinary
+reverse rollback. A different target waits for the next poll.
+
+A stop before the first step or a complete recovery after recall records
+the action, reason and digest in `health.checks.withdrawn`. Neither sets a
+failure reason. An installed quarantine, a failed recovery or disabled
+rollback still requires attention. A late failure remains in the audit
+trail. Only a failure of the current target can open its circuit breaker
+or pause that rollout. Older reports without a target digest still use the
+current target.
 
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across

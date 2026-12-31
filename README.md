@@ -199,11 +199,19 @@ If the target offers both an archive and an immutable OCI image, the Spoke
 checks the local archive first. It uses the image only when the archive is
 absent. A corrupt archive stops the rollout.
 
-The last Hub decision for a release controls offline installation. If the
-Hub stops an update because the maintenance window closed, the Spoke waits
+The last Hub decision for a release controls offline installation. If a
+maintenance window closes before the first adapter starts, the Spoke waits
 for fresh permission from the Hub, even after the local window reopens.
 A `noop` can retain the signed delivery details needed to repair the installed
 version. A block or recall for that version also stops automatic repair.
+
+Once the first adapter starts, a closed window, a freeze or another
+`blocked` reply lets the full plan finish. A dependency can be incompatible
+with the old application until its next step runs. A `recalled` reply for
+any step stops further installs and requests rollback in reverse order.
+Check the reported remaining steps if rollback is disabled or incomplete.
+A revoked publisher key can produce `blocked` during a rollout. The plan
+then finishes and the next poll checks the installed release for recovery.
 
 At a site with a Spoke, stop it before applying the bundle. Pass the path of
 its existing receipt in `--receipt-file` so the installer can check the previous
