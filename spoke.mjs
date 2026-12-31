@@ -7014,8 +7014,18 @@ function parseSpokeJson(text, name) {
 
 function parsePublisherKeys(raw) {
   if (raw == null) return null;
-  if (!raw.trim()) throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
-  return raw.trimStart().startsWith('{') ? parseSpokeJson(raw, 'publisher keyring') : raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
+    if (!raw.trimStart().startsWith('{')) return raw;
+    raw = parseSpokeJson(raw, 'publisher keyring');
+  }
+  const keys = isPlainObject(raw.keys) ? raw.keys : raw;
+  const revoked = raw.revokedKeyIds;
+  if (!isPlainObject(keys) || !Object.values(keys).every(nonEmptyString) ||
+      (revoked !== undefined && (!Array.isArray(revoked) || !revoked.every(nonEmptyString)))) {
+    throw new Error('Invalid publisher keyring. Check keys and revokedKeyIds.');
+  }
+  return raw;
 }
 
 function spokeSwitch(value, name) {
@@ -7036,6 +7046,19 @@ function spokeNumber(sources, fallback, { minimum = 100, allowZero = false, maxi
     return fallback;
   }
   return Math.max(minimum, value);
+}
+
+function validateSpokeProbes(healthProbes, source) {
+  if (!isPlainObject(healthProbes)) throw new Error(`${source} must be an object`);
+  for (const group of ['http', 'commands', 'foundry']) {
+    if (healthProbes[group] === undefined) continue;
+    if (!Array.isArray(healthProbes[group])) throw new Error(`${source}.${group} must be an array`);
+    for (const [i, probe] of healthProbes[group].entries()) {
+      const path = `${source}.${group}[${i}]`;
+      if (!isPlainObject(probe)) throw new Error(`${path} must be an object`);
+      if (probe.timeoutMs != null) probe.timeoutMs = spokeNumber([[`${path}.timeoutMs`, probe.timeoutMs]], 5000);
+    }
+  }
 }
 
 export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
@@ -7078,10 +7101,9 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const privateKeyPem = cfg.privateKeyPem ?? (privateKeyFile ? readFileSync(privateKeyFile, 'utf8') : null);
   const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY;
   const keyId = cfg.keyId ?? env.APOLLO_SPOKE_KEY_ID ?? 'spoke-default';
-  const publisherPublicKeys = cfg.publisherPublicKeys ?? parsePublisherKeys(
-    publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : env.APOLLO_PUBLISHER_PUBLIC_KEYS,
-  );
-  if (typeof publisherPublicKeys === 'string' && !publisherPublicKeys.trim()) throw new Error('Empty publisher keyring in Spoke config');
+  const publisherPublicKeys = parsePublisherKeys(cfg.publisherPublicKeys ?? (
+    publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : env.APOLLO_PUBLISHER_PUBLIC_KEYS
+  ));
   const requirePublisherSignature = enabled('requirePublisherSignature', 'APOLLO_REQUIRE_PUBLISHER_SIGNATURE')
     ?? Boolean(publisherPublicKeys);
   const rollbackOnFailure = enabled('rollbackOnFailure', 'APOLLO_ROLLBACK_ON_FAILURE') ?? false;
@@ -7097,11 +7119,19 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const offlineReconcile = enabled('offlineReconcile', 'APOLLO_OFFLINE_RECONCILE', 'offline-reconcile')
     ?? Boolean(desiredStateCacheFile || localAirgapDir);
   const maintenanceWindow = cfg.maintenanceWindow ?? envJson('APOLLO_MAINTENANCE_WINDOW');
+  if (cfg.suppressionWindows != null && !Array.isArray(cfg.suppressionWindows)) {
+    throw new Error('suppressionWindows must be an array');
+  }
   const suppressionWindows = cfg.suppressionWindows?.length
     ? cfg.suppressionWindows
     : envJson('APOLLO_SUPPRESSION_WINDOWS') ?? cfg.suppressionWindows;
+  if (suppressionWindows != null && !Array.isArray(suppressionWindows)) {
+    throw new Error('APOLLO_SUPPRESSION_WINDOWS must be an array');
+  }
   const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL;
-  const healthProbes = cfg.healthProbes ?? cfg.probes ?? envJson('APOLLO_HEALTH_PROBES');
+  const fileProbes = cfg.healthProbes ?? cfg.probes;
+  const healthProbes = fileProbes ?? envJson('APOLLO_HEALTH_PROBES');
+  if (healthProbes != null) validateSpokeProbes(healthProbes, fileProbes != null ? 'healthProbes' : 'APOLLO_HEALTH_PROBES');
   const metricsUrl = nonEmptyString(flags['metrics-url'])?.trim() ?? nonEmptyString(cfg.metricsUrl)?.trim() ?? env.APOLLO_METRICS_URL;
   const probeMetrics = cfg.probeMetrics;
   const metricsTimeoutMs = spokeNumber([
