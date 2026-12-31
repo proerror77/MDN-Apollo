@@ -3,6 +3,7 @@ import { assertHeldPreparedRecovery, assertOrdinaryResume, assertPreparedRelease
   preparedRecoveryHold, preparedResumeAuthorization, preparedResumeRequest, requireNamedPreparedActor, recoveryFingerprint,
   samePreparedUnlock, successorTarget, validatePreparedForward, validatePreparedRecovery, validatePreparedRejection, validatePreparedUnlock } from './prepared-recovery.mjs';
 import { isNamedApprovalActor } from './auth.mjs';
+import { logErrorCode } from './observability.mjs';
 // PostgreSQL 17 High-Availability Storage Backend for MDN Apollo Hub (v0.8.0).
 // Implements the full FleetRegistry contract asynchronously over `pg.Pool`, enabling
 // multi-Hub active-standby deployments with atomic leader leases, batched read queries,
@@ -145,9 +146,37 @@ export class PgFleetRegistry {
       throw new Error(`PostgreSQL backend requires the "pg" package installed: ${err.message}`);
     }
     const Pool = pg.Pool ?? pg.default?.Pool;
-    this.pool = new Pool({ connectionString: this.databaseUrl, max: this.poolMax });
+    const Client = pg.Client ?? pg.default?.Client;
+    // A pool-level connectionTimeoutMillis also expires requests waiting for a
+    // checked-out client. Only time the handshake on a new physical connection.
+    class FleetClient extends Client {
+      constructor(config) {
+        super({ ...config, connectionTimeoutMillis: 5_000 });
+      }
+    }
+    this.pool = new Pool({ connectionString: this.databaseUrl, max: this.poolMax, Client: FleetClient });
+    // pg-pool evicts a disconnected idle client before emitting this error.
+    this.pool.on('error', error => logErrorCode('Apollo idle PostgreSQL connection lost.', error));
+    try {
+      await this._initializeSchema();
+      this._initialized = true;
+    } catch (error) {
+      await this.close();
+      if (error.code === '55P03') {
+        throw new Error('Timed out waiting for a PostgreSQL schema lock. Retry after the conflicting transaction finishes.');
+      }
+      if (error.code === 'ETIMEDOUT' || error.message === 'timeout expired') {
+        throw new Error('PostgreSQL connection timed out. Check database availability.');
+      }
+      throw error;
+    }
+  }
+
+  async _initializeSchema() {
     const s = this.schema;
     await this.pool.query(`
+      BEGIN;
+      SET LOCAL lock_timeout = '5s';
       CREATE SCHEMA IF NOT EXISTS "${s}";
       CREATE TABLE IF NOT EXISTS "${s}".fleet_installations (
         installation_id TEXT PRIMARY KEY,
@@ -489,8 +518,8 @@ export class PgFleetRegistry {
       ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_version TEXT;
       ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_archive_digest TEXT;
       ALTER TABLE "${s}".fleet_wave_targets ADD COLUMN IF NOT EXISTS previous_desired_oci_image TEXT;
+      COMMIT;
     `);
-    this._initialized = true;
   }
 
   async close() {
@@ -503,6 +532,11 @@ export class PgFleetRegistry {
 
   async _withTx(fn, lease) {
     const client = await this.pool.connect();
+    // pg-pool removes its idle error listener for the duration of a checkout.
+    // A backend termination can emit both a server error and a socket error.
+    let connectionError;
+    const rememberError = error => { connectionError ??= error; };
+    client.on('error', rememberError);
     const emittedEvents = [];
     try {
       await client.query('BEGIN');
@@ -524,10 +558,21 @@ export class PgFleetRegistry {
       }
       return result;
     } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
+      const original = connectionError ?? error;
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        connectionError ??= rollbackError;
+      }
+      if (connectionError) {
+        // A running query gets the FATAL SQLSTATE before the socket closes.
+        logErrorCode('Apollo PostgreSQL transaction connection failed.',
+          original?.severity === 'FATAL' ? original : connectionError);
+      }
+      throw original;
     } finally {
-      client.release();
+      client.off('error', rememberError);
+      client.release(connectionError);
     }
   }
 

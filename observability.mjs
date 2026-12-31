@@ -10,6 +10,12 @@ import { canonicalJson } from './fleet-report.mjs';
 
 const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 
+// Error messages can contain connection details or webhook payloads.
+export function logErrorCode(context, error) {
+  const code = error?.code;
+  console.error(context, typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'UNKNOWN');
+}
+
 function escLabel(val) {
   return String(val ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }
@@ -78,6 +84,10 @@ export function renderPrometheusMetrics(overview, counters = {}) {
   lines.push('# TYPE apollo_webhook_deliveries_total counter');
   lines.push(`apollo_webhook_deliveries_total{outcome="ok"} ${counters.webhooksOk ?? 0}`);
   lines.push(`apollo_webhook_deliveries_total{outcome="error"} ${counters.webhooksErr ?? 0}`);
+
+  lines.push('# HELP apollo_webhook_dispatch_errors_total Webhook dispatch failures outside individual delivery attempts.');
+  lines.push('# TYPE apollo_webhook_dispatch_errors_total counter');
+  lines.push(`apollo_webhook_dispatch_errors_total ${counters.webhookDispatchErrors ?? 0}`);
 
   const auditChain = overview.auditChain ?? null;
   const auditValidVal = auditChain ? (auditChain.valid === false ? 0 : 1) : 1;

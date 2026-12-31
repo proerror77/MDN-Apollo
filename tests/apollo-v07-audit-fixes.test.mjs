@@ -1,6 +1,7 @@
 import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -281,7 +282,7 @@ test('P1-2 (PostgreSQL Parity): PgFleetRegistry enforces requireSignature, block
   pgReg._initialized = true;
   pgReg.pool = {
     query: queryHandler,
-    connect: async () => ({ query: queryHandler, release() {} }),
+    connect: async () => Object.assign(new EventEmitter(), { query: queryHandler, release() {} }),
     end: async () => {},
   };
 

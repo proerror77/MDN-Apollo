@@ -1,6 +1,7 @@
 import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
@@ -1355,7 +1356,11 @@ test('P0-4 & P1-5 static contracts: Dockerfile.spoke pins Node & kubectl/helm SH
     maxReportsPerInstallation: 10,
   });
   pgReg._initialized = true;
-  pgReg.pool = { query: pgQuery, connect: async () => ({ query: pgQuery, release() {} }), end: async () => {} };
+  pgReg.pool = {
+    query: pgQuery,
+    connect: async () => Object.assign(new EventEmitter(), { query: pgQuery, release() {} }),
+    end: async () => {},
+  };
 
   assert.equal(await pgReg.ping(), true);
 
