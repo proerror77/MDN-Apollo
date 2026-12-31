@@ -3734,6 +3734,13 @@ function markEntitiesSecretDrift(baseEntities, secretDrift) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+class RolloutRecalled extends Error {
+  constructor(decision) {
+    super(`recalled: ${decision.reason}`);
+    this.decision = decision;
+  }
+}
+
 function isRolloutDirective(directive) {
   return ['apply', 'apply_plan', 'rollback'].includes(directive?.action);
 }
@@ -4772,28 +4779,35 @@ export async function reconcileOnce(config) {
     },
   });
 
-  function withdrawal() {
+  function withdrawal(started = false) {
     const answer = config.decisions.latest;
     if (answer?.action !== 'blocked' && answer?.action !== 'recalled') return null;
-    const digest = answer.recalledDigest ?? answer.archiveDigest;
-    return digest && steps.some(step => step.archiveDigest === digest &&
-      (!answer.entityId || !step.entityId || answer.entityId === step.entityId)) ? answer : null;
+    const archiveDigest = answer.recalledDigest ?? answer.archiveDigest;
+    if (!archiveDigest || !steps.some(step => step.archiveDigest === archiveDigest &&
+        (!answer.entityId || !step.entityId || answer.entityId === step.entityId))) return null;
+    const decision = {
+      action: answer.action,
+      reason: truncateChars(answer.reason ?? 'rollout_withdrawn', 480),
+      archiveDigest,
+    };
+    if (!started) return decision;
+    // Start gates cannot leave dependencies half-upgraded. A recall of
+    // any step uses the same reverse rollback as an adapter failure.
+    if (decision.action === 'recalled') throw new RolloutRecalled(decision);
+    return null;
   }
 
-  let lastCheckpoint;
-  async function reportWithdrawal(answer) {
+  async function reportWithdrawal(withdrawn) {
     await stopKeepalive();
-    const active = lastCheckpoint ?? state;
-    const reason = truncateChars(`${answer.action}: ${answer.reason ?? 'rollout_withdrawn'}`, 480);
     const report = buildSpokeReport(config, {
-      ...active, installationId, customer, stage, privateKeyPem, keyId,
-      blockedReason: reason, reportedAt: advanceClock(now().getTime()).toISOString(),
+      ...state, installationId, customer, stage, privateKeyPem, keyId,
+      blockedReason: null, reportedAt: advanceClock(now().getTime()).toISOString(),
       lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-      healthStatus: lastCheckpoint ? 'unknown' : effectiveHealthStatus,
-      checks: withResumeGenerationCheck(lastCheckpoint ? {} : effectiveChecks, reason, state.lastResumeGeneration),
+      healthStatus: effectiveHealthStatus,
+      checks: { ...effectiveChecks, withdrawn },
     });
     await sendBestEffortReport(config, report);
-    return { action: answer.action, reason, directive: answer, postReport: report };
+    return { action: withdrawn.action, reason: withdrawn.reason, directive: withdrawn, postReport: report };
   }
 
   const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-spoke-'));
@@ -4860,6 +4874,8 @@ export async function reconcileOnce(config) {
       }
     } catch (pullErr) {
       await stopKeepalive();
+      const withdrawn = withdrawal();
+      if (withdrawn) return reportWithdrawal(withdrawn);
       if (offline) {
         if (pullErr.code === 'cached_archive_unavailable') return offlineResult('offline_blocked', pullErr.code);
         throw pullErr;
@@ -5045,7 +5061,6 @@ export async function reconcileOnce(config) {
           components: activeComponentsObj,
           lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
-        lastCheckpoint = checkpointState;
         if (!config.receiptFile) return;
         writeSpokeReceipt(
           config,
@@ -5106,7 +5121,7 @@ export async function reconcileOnce(config) {
       }
 
       for (const step of stagedSteps) {
-        const withdrawn = withdrawal();
+        const withdrawn = withdrawal(touchedSteps.length > 0);
         if (withdrawn) return reportWithdrawal(withdrawn);
         const stepKind = step.kind ?? 'solution';
         const mutatesMain = stepMutatesMainSolution(step, directive, state);
@@ -5302,10 +5317,9 @@ export async function reconcileOnce(config) {
 
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
-        const stopped = !foundryRecovery && withdrawal();
-        checkpointReceipt(updatedComponents, liveMain, liveOverlay, stopped ? null : 'rollout_in_progress');
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress');
         if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
-        if (stopped) return reportWithdrawal(stopped);
+        withdrawal(true);
       }
 
       // A co-located product reports its own installation. Only its component
@@ -5402,6 +5416,7 @@ export async function reconcileOnce(config) {
       }
 
       await stopKeepalive();
+      withdrawal(true);
       const postProbe = await runConfiguredProbes(
         config,
         {
@@ -5920,6 +5935,8 @@ export async function reconcileOnce(config) {
             ? 'probe_failed'
             : (fullRollback ? 'full' : (partialRollback ? 'partial' : 'failed')))));
       const rollbackSummary = {
+        // A plan may stop before its root appears among the touched steps.
+        ...(directive.action === 'apply_plan' && { targetArchiveDigest: directive.archiveDigest }),
         enabled: Boolean(!foundryRecovery && rollbackOnFailure && !isRollbackDirective),
         status: rollbackStatus,
         fullRollback,
@@ -5931,9 +5948,13 @@ export async function reconcileOnce(config) {
         steps: rollbackSteps,
       };
 
-      const failStatus = fullRollback ? 'degraded' : 'unhealthy';
+      const restoredWithdrawal = fullRollback && rolloutError instanceof RolloutRecalled;
+      const failStatus = restoredWithdrawal ? (rollbackProbe?.healthStatus ?? effectiveHealthStatus)
+        : fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
-      if (foundryRecovery) {
+      if (restoredWithdrawal) {
+        failBlockedReason = null;
+      } else if (foundryRecovery) {
         failBlockedReason = truncateChars(`foundry_recovery_hold: ${foundryRecovery.reason || rolloutError.message}`, 480);
       } else if (isRollbackDirective) {
         const isProbeErr = Boolean(rolloutError.probeChecks);
@@ -5975,10 +5996,11 @@ export async function reconcileOnce(config) {
         ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
         rollback: rollbackSummary,
+        ...(restoredWithdrawal && { withdrawn: rolloutError.decision }),
         ...(foundryRecovery && { foundryDiagnostics: rolloutDiagnostics(foundryRecovery) }),
         ...(interruptedPreparedSignature && failBlockedReason === preparedRecoveryHold && { interruptedPreparedSignature }),
       };
-      const nextFailedTargetDigest = respectFailedTarget && validSha256(directive.archiveDigest)
+      const nextFailedTargetDigest = !restoredWithdrawal && respectFailedTarget && validSha256(directive.archiveDigest)
         ? directive.archiveDigest
         : undefined;
 
