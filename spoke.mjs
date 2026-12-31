@@ -3676,7 +3676,7 @@ function quarantineFields(config, digest, checks, blockedReason) {
   if (!recalled || blockedReason?.startsWith('foundry_recovery_hold:')) return {};
   return {
     checks: { ...checks, recalled },
-    healthStatus: 'unhealthy',
+    healthStatus: checks?._rolloutInProgress ? 'unknown' : 'unhealthy',
     blockedReason: blockedReason ?? truncateChars(`recalled_quarantined: ${recalled.reason}`, 480),
   };
 }
@@ -3693,7 +3693,7 @@ function writeSpokeReceipt(config, receipt) {
 // A write failure after the adapter runs must not turn a completed step
 // into a rollback or prevent delivery of the outcome.
 function tryWriteSpokeReceipt(config, receipt) {
-  try { writeSpokeReceipt(config, receipt); } catch { /* best effort */ }
+  try { writeSpokeReceipt(config, receipt); return true; } catch { return false; }
 }
 
 function buildSpokeReport(config, options) {
@@ -4033,15 +4033,9 @@ function rolloutSteps(directive) {
   }];
 }
 
-function sameDestination(a, b) {
-  return a.product === b.product && (a.entityId ?? null) === (b.entityId ?? null);
-}
-
-// The receipt identifies work to undo. Only the current order supplies steps to install.
-function coversOpenSteps(progress, steps) {
-  const reversing = progress.phase === 'rollingBack' && progress.undo.findLast(record => !record.reverted);
-  return progress.undo.every(record => record.reverted || (record.applied && record !== reversing) ||
-    steps.some(step => sameDestination(step, record)));
+// An unnamed step covers the whole product, including named entities.
+function overlaps(a, b) {
+  return a.product === b.product && (!a.entityId || !b.entityId || a.entityId === b.entityId);
 }
 
 async function priorDelivery(step, archiveCacheDir, localAirgapDir) {
@@ -4055,16 +4049,22 @@ async function priorDelivery(step, archiveCacheDir, localAirgapDir) {
   return { priorArchive, hasPriorOci, hasPriorArchive, corruptedArchive: Boolean(priorArchive && !hasPriorArchive) };
 }
 
-async function canWithdraw(progress, config) {
-  if (!config.rollbackOnFailure || progress.action === 'rollback') return false;
-  const { quarantines } = config.decisions;
-  if (quarantines.has(progress.targetDigest) || progress.undo.some(step => quarantines.has(step.archiveDigest))) return true;
-  for (const step of progress.undo) {
-    if (!step.reversible || !step.priorArchiveDigest || quarantines.has(step.priorArchiveDigest)) return false;
+async function withdrawalForOpenSteps(config, directive, open) {
+  if (!config.rollbackOnFailure) return null;
+  const digest = directive.recalledDigest ?? directive.archiveDigest;
+  // The Hub can recall the final release of a plan before that step starts.
+  const recalled = directive.action === 'recalled' && open.some(step =>
+    step.archiveDigest === digest || step.targetDigest === digest);
+  if (!recalled && directive.action !== 'noop') return null;
+  for (const step of open) {
+    if (!step.reversible || !step.priorArchiveDigest || config.decisions.quarantines.has(step.priorArchiveDigest)) return null;
     const { hasPriorOci, hasPriorArchive } = await priorDelivery(step, config.archiveCacheDir, config.localAirgapDir);
-    if (!hasPriorOci && !hasPriorArchive) return false;
+    if (!hasPriorOci && !hasPriorArchive) return null;
   }
-  return true;
+  return {
+    action: directive.action, archiveDigest: digest ?? open.at(-1).archiveDigest,
+    reason: truncateChars(directive.reason ?? 'rollout_withdrawn', 480),
+  };
 }
 
 // Resolve the local target and configuration drift. Binary work always goes through
@@ -4198,9 +4198,9 @@ async function selectOfflineRollout(config, {
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
     (effectiveHealthStatus === 'unhealthy' || (effectiveHealthStatus === 'degraded' && Boolean(state.blockedReason))),
   );
-  const needsArchiveAction = !awaitingHub && (hasDigestDrift || needsSelfHeal || Boolean(interrupted));
-  if (interrupted && (!targetDigest || !needsArchiveAction || !coversOpenSteps(interrupted, steps) ||
-      targetDigest === state.failedTargetDigest)) return null;
+  const repairsOpenStep = steps.some(step => interrupted?.open.some(entry => overlaps(entry, step)));
+  const needsArchiveAction = !awaitingHub && (hasDigestDrift || needsSelfHeal || repairsOpenStep);
+  if (interrupted && (!targetDigest || !needsArchiveAction || targetDigest === state.failedTargetDigest)) return null;
 
   // A binary step can be permitted while another product's config is frozen.
   const deferredConfigs = new Map();
@@ -4620,7 +4620,8 @@ export async function reconcileOnce(config) {
     (dirResumeGen !== null && dirResumeGen > currentResumeGen) ||
     (dirClearedFailed && state.failedTargetDigest && dirClearedFailed === state.failedTargetDigest),
   );
-  if (!offline && shouldUnlockCircuitBreaker) {
+  const continuingUndo = interrupted?.phase === 'rollingBack';
+  if (!offline && !continuingUndo && shouldUnlockCircuitBreaker) {
     state.failedTargetDigest = null;
     state.lastResumeGeneration = Math.max(currentResumeGen, dirResumeGen ?? currentResumeGen);
     if (isResumableFailureBlockedReason(state.blockedReason)) {
@@ -4646,22 +4647,15 @@ export async function reconcileOnce(config) {
     }
   }
 
-  // A new grant covering every open step can supersede even a
-  // rollback in progress. A failed target still needs an operator resume.
-  let resumingRollback = false;
-  let interruptedWithdrawal;
-  if (interrupted) {
-    const ordered = isRolloutDirective(directive) && coversOpenSteps(interrupted, rolloutSteps(directive)) &&
-      (!state.failedTargetDigest || directive.archiveDigest !== state.failedTargetDigest || directive.action === 'rollback');
-    if (!ordered && (interrupted.phase === 'rollingBack' || (!offline && await canWithdraw(interrupted, config)))) {
-      resumingRollback = true;
-      interruptedWithdrawal = interrupted.phase === 'rollingBack' ? interrupted.withdrawn : {
-        action: ['blocked', 'noop', 'recalled'].includes(directive.action) ? directive.action : 'blocked',
-        reason: truncateChars(directive.reason ?? 'rollout_withdrawn', 480),
-        archiveDigest: directive.recalledDigest ?? directive.archiveDigest ?? interrupted.targetDigest,
-      };
-      directive = { action: interrupted.action, archiveDigest: interrupted.targetDigest, entityId: interrupted.entityId };
-    }
+  // Finish a saved undo before acting on another order, even an operator resume.
+  const interruptedWithdrawal = continuingUndo ? interrupted.withdrawn
+    : interrupted && !offline ? await withdrawalForOpenSteps(config, directive, interrupted.open) : null;
+  const resumingRollback = continuingUndo || Boolean(interruptedWithdrawal);
+  if (resumingRollback) {
+    directive = {
+      action: continuingUndo ? interrupted.action : 'apply',
+      archiveDigest: interrupted.targetDigest, entityId: interrupted.entityId,
+    };
   }
 
   // Handle Hub-issued `recalled` quarantine directives explicitly (never silently treat as noop).
@@ -4692,7 +4686,7 @@ export async function reconcileOnce(config) {
           active_proposal_id: state.active_proposal_id ?? null,
           active_eval_run_id: state.active_eval_run_id ?? null,
           evolve_provenance: state.evolve_provenance ?? null,
-          healthStatus: 'unhealthy',
+          healthStatus: interrupted ? 'unknown' : 'unhealthy',
           checks: withResumeGenerationCheck({
             ...effectiveChecks,
             recalled: {
@@ -5308,24 +5302,36 @@ export async function reconcileOnce(config) {
         initialReceipt = null;
       }
     }
-    const base = interrupted?.base ?? {
-      healthStatus: effectiveHealthStatus,
+    const base = continuingUndo ? interrupted.base : {
+      healthStatus: interrupted?.base.healthStatus ?? effectiveHealthStatus,
       overlayConfigDigest: state.overlayConfigDigest ?? null,
       ...rolloutIdentity(state, null, null),
     };
     const rollbackState = { ...state, ...base };
-    const priorFailedTarget = state.failedTargetDigest === directive.archiveDigest ? null : state.failedTargetDigest;
-    let touchedSteps = interrupted?.undo.filter(step => resumingRollback || !step.reverted) ?? [];
-    const marker = (phase, undo = touchedSteps) => ({
-      phase, installationId, target, action: directive.action, targetDigest: directive.archiveDigest,
-      ...(directive.entityId && { entityId: directive.entityId }),
-      undo: undo.map(({ receipt, ...step }) => step),
-      base,
-      ...(phase === 'verifying' && {
-        verifiedAt: isRollbackDirective ? null : now().toISOString(),
-        ...(secretDrift.length && { secretDrift }),
-      }),
-    });
+    const priorFailedTarget = !interruptedWithdrawal && state.failedTargetDigest === directive.archiveDigest
+      ? null : state.failedTargetDigest;
+    // Only this order can undo its confirmed steps. A withdrawal takes the open
+    // entries instead. A restart in rollback has both lists on disk already.
+    const touchedSteps = continuingUndo ? interrupted.undo : interruptedWithdrawal ? interrupted.open : [];
+    let open = resumingRollback && !continuingUndo ? [] : interrupted?.open ?? [];
+    let savedProgress = interrupted;
+    const persistedSteps = entries => entries.map(({ receipt, ...step }) => step);
+    const marker = (phase, entries = open) => {
+      const latest = phase === 'applying' ? entries.at(-1) : directive;
+      return {
+        phase, installationId, target, action: latest.action, targetDigest: latest.archiveDigest,
+        ...(latest.entityId && { entityId: latest.entityId }),
+        open: persistedSteps(entries), base,
+        ...(phase === 'rollingBack' && { undo: persistedSteps(touchedSteps) }),
+        ...(phase === 'verifying' && {
+          verifiedAt: isRollbackDirective ? null : now().toISOString(),
+          ...(secretDrift.length && { secretDrift }),
+        }),
+      };
+    };
+    const pendingChecks = () => open.length ? {
+      _rolloutInProgress: { action: open.at(-1).action, targetDigest: open.at(-1).archiveDigest },
+    } : {};
     const hadInitialComponentsMap = isPlainObject(state.components);
     const updatedComponents = hadInitialComponentsMap ? cloneJson(state.components) : {};
     const appliedReceipts = [];
@@ -5504,15 +5510,15 @@ export async function reconcileOnce(config) {
           configDigest: materializedConfigDigest,
           secretDigests: materializedSecretDigests,
           entities: Object.keys(materializedEntitiesMap).length > 0 ? materializedEntitiesMap : null,
-          ...rolloutIdentity(progress.phase === 'rollingBack' ? rollbackState : state, currentLiveMain, currentLiveOverlay),
+          ...rolloutIdentity(progress?.phase === 'rollingBack' ? rollbackState : state, currentLiveMain, currentLiveOverlay),
           components: activeComponentsObj,
           lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
         if (!config.receiptFile) return;
         writeSpokeReceipt(
           config,
-          rolloutReceipt({ ...initialReceipt, rolloutProgress: progress }, instObj, checkpointState, {
-            failedTargetDigest: progress.phase === 'rollingBack' && !progress.withdrawn ? progress.targetDigest : priorFailedTarget,
+          rolloutReceipt({ ...initialReceipt, ...(progress && { rolloutProgress: progress }) }, instObj, checkpointState, {
+            failedTargetDigest: progress?.phase === 'rollingBack' && !progress.withdrawn ? progress.targetDigest : priorFailedTarget,
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
             healthStatus: blockedReason ? 'unhealthy' : 'unknown',
             checks: undefined,
@@ -5520,8 +5526,9 @@ export async function reconcileOnce(config) {
             lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
+        savedProgress = progress;
       } catch (cause) {
-        // Once a command has started we still have to finish undo on a full disk.
+        // A refused write leaves the previous marker in force.
         if (required) throw new Error('Cannot checkpoint rollout progress', { cause });
       }
     };
@@ -5636,7 +5643,10 @@ export async function reconcileOnce(config) {
           archiveDigest: step.archiveDigest,
           ociImage: step.ociImage ?? null,
           evolve_provenance: step.evolve_provenance ?? null,
-          reversible: stepReversible,
+          action: directive.action,
+          targetDigest: directive.archiveDigest,
+          reversible: (stepReversible || step.archiveDigest === priorArchiveDigest) &&
+            !open.some(entry => overlaps(entry, step) && !entry.reversible),
           mutatesMain,
           mutatesOverlay,
           hadPriorComponent,
@@ -5682,22 +5692,13 @@ export async function reconcileOnce(config) {
           entityId: stepEntityId,
           configDigest: stepEntityConfigDigest,
         });
-        // A retry keeps its place. A replacement of an unknown attempt
-        // runs last. Each applied version remains a separate undo step.
-        const undo = touchedSteps.slice();
-        const repeat = undo.findIndex(record => sameDestination(record, step) && record.archiveDigest === step.archiveDigest);
-        const previous = repeat >= 0 ? repeat : undo.findIndex(record => sameDestination(record, step) && !record.applied);
-        if (previous >= 0) {
-          for (const [field, value] of Object.entries(undo[previous])) {
-            if (field.startsWith('prior') || field.startsWith('hadPrior')) stepRecord[field] = value;
-          }
-          if (undo[previous].reversible === false) stepRecord.reversible = false;
-          if (repeat < 0) undo.splice(previous, 1);
-        }
-        if (repeat >= 0) undo[repeat] = stepRecord;
-        else undo.push(stepRecord);
-        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress', marker('applying', undo), true);
-        touchedSteps = undo;
+        // The receipt still holds the last confirmed version. Leave unrelated
+        // entries alone and place this attempt last, even on a retry.
+        const remaining = open.filter(entry => !overlaps(entry, step));
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
+          marker('applying', [...remaining, stepRecord]), true);
+        open = remaining;
+        touchedSteps.push(stepRecord);
         adapterStarted = true;
         const receipt = JSON.parse(await runAdapterAsync(
           adapter, ['apply', target, stepAdapterDigest, step.archivePath], env, adapterTimeoutMs,
@@ -5794,8 +5795,8 @@ export async function reconcileOnce(config) {
 
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
-        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
-          marker(index + 1 === stagedSteps.length ? 'verifying' : 'applying'));
+        const progress = open.length ? marker('applying') : index + 1 === stagedSteps.length ? marker('verifying') : null;
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay, progress && 'rollout_in_progress', progress);
         withdrawal(true);
       }
 
@@ -5839,10 +5840,11 @@ export async function reconcileOnce(config) {
       // Persist the newly applied deployment receipt immediately so local state matches disk
       // even if a subsequent post-rollout health probe fails without rollback.
       if (config.receiptFile && finalReceipt) {
-        tryWriteSpokeReceipt(
+        const progress = marker(open.length ? 'applying' : 'verifying');
+        const saved = tryWriteSpokeReceipt(
           config,
           rolloutReceipt({
-            ...(secondaryOnly && initialReceipt), rolloutProgress: marker('verifying'),
+            ...(secondaryOnly && initialReceipt), rolloutProgress: progress,
           }, finalInst, appliedState, {
             failedTargetDigest: priorFailedTarget,
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -5852,6 +5854,7 @@ export async function reconcileOnce(config) {
             lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
+        if (saved) savedProgress = progress;
       }
 
       await stopKeepalive();
@@ -5877,27 +5880,30 @@ export async function reconcileOnce(config) {
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const postHealthStatus = secretDrift.length ? 'degraded' : (postProbe?.healthStatus ?? 'healthy');
-      const verifiedAtIso = secretDrift.length || (isRollbackDirective && !postProbe)
+      const postHealthStatus = open.length ? 'unknown' : secretDrift.length ? 'degraded' : (postProbe?.healthStatus ?? 'healthy');
+      const verifiedAtIso = open.length || secretDrift.length || (isRollbackDirective && !postProbe)
         ? effectiveLastVerifiedAt ?? null
         : postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
       const verifiedChecks = {
         ...(postProbe?.checks ?? { adapterApplyVerified: true }),
         ...(offline && { offlineReconcile: { source: offline.source, reason: offline.reason, at: postTime.toISOString() } }),
         ...configChecks,
+        ...pendingChecks(),
         ...(secretDrift.length && { secretDrift }),
       };
 
       if (config.receiptFile && finalReceipt) {
         tryWriteSpokeReceipt(
           config,
-          rolloutReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
+          rolloutReceipt({
+            ...(secondaryOnly && initialReceipt), ...(open.length && { rolloutProgress: marker('applying') }),
+          }, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
             checks: verifiedChecks,
             metrics: postMetrics ?? undefined,
             blockedReason: secretDrift.length ? 'offline_secret_drift_requires_hub' : null,
-            failedTargetDigest: null,
+            failedTargetDigest: open.length ? priorFailedTarget : null,
             lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
@@ -5983,7 +5989,17 @@ export async function reconcileOnce(config) {
             status: 'rolled_back', remainingVersion: step.priorVersion, remainingArchiveDigest: step.priorArchiveDigest,
           });
         };
-        saveRollback(Boolean(interrupted && !adapterStarted));
+        const refuse = (step, status) => {
+          unrevertedStepsCount++;
+          addUnique(unrevertedProducts, step.product);
+          unrevertedLabels.push(`${step.product}@${step.toVersion}`);
+          rollbackSteps.push({
+            order: step.order, product: step.product, kind: step.kind, applied: step.applied, status,
+            mutatesMain: step.mutatesMain, fromVersion: step.priorVersion, toVersion: step.toVersion,
+            priorArchiveDigest: step.priorArchiveDigest, targetArchiveDigest: step.archiveDigest,
+          });
+        };
+        saveRollback(resumingRollback);
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
           if (step.reverted) {
@@ -5991,6 +6007,11 @@ export async function reconcileOnce(config) {
             continue;
           }
           const priorDigest = step.priorArchiveDigest;
+          // Never cross a failed or refused reversal of this product.
+          if (touchedSteps.slice(i + 1).some(later => !later.reverted && overlaps(step, later))) {
+            refuse(step, 'later_step_not_reverted');
+            continue;
+          }
 
           // Refuse automatic binary rollback for steps marked `reversible: false` once `apply` has executed.
           if (step.reversible === false) {
@@ -6050,6 +6071,17 @@ export async function reconcileOnce(config) {
               remainingArchiveDigest: step.applied ? step.archiveDigest : priorDigest,
             });
             continue;
+          }
+
+          // A saved rollback covers this whole undo. Otherwise the last
+          // successful checkpoint is the only authority to change a product.
+          if (config.receiptFile && savedProgress?.phase !== 'rollingBack' &&
+              !savedProgress?.open.some(entry => overlaps(entry, step))) {
+            saveRollback();
+            if (savedProgress?.phase !== 'rollingBack') {
+              refuse(step, 'receipt_not_saved');
+              continue;
+            }
           }
 
           try {
@@ -6313,7 +6345,8 @@ export async function reconcileOnce(config) {
         steps: rollbackSteps,
       };
 
-      const restoredWithdrawal = fullRollback && rolloutError instanceof RolloutWithdrawn;
+      const withdrawn = rolloutError instanceof RolloutWithdrawn;
+      const restoredWithdrawal = fullRollback && withdrawn;
       const failStatus = restoredWithdrawal ? (rollbackProbe?.healthStatus ?? base.healthStatus)
         : fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
@@ -6353,7 +6386,7 @@ export async function reconcileOnce(config) {
       }
 
       // Never fabricate failVerifiedAt = failTime without passing post-rollback probes.
-      const failVerifiedAt = foundryRecovery ? null : ((fullRollback && rollbackProbe?.ok)
+      const failVerifiedAt = foundryRecovery ? null : ((!open.length && fullRollback && rollbackProbe?.ok)
         ? rollbackProbe.lastVerifiedAt
         : (effectiveLastVerifiedAt ?? null));
       const failChecks = {
@@ -6361,20 +6394,23 @@ export async function reconcileOnce(config) {
         ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
         rollback: rollbackSummary,
-        ...(restoredWithdrawal && { withdrawn: rolloutError.decision }),
+        ...pendingChecks(),
+        ...(withdrawn && { withdrawn: rolloutError.decision }),
         ...(foundryRecovery && { foundryDiagnostics: rolloutDiagnostics(foundryRecovery) }),
         ...(interruptedPreparedSignature && failBlockedReason === preparedRecoveryHold && { interruptedPreparedSignature }),
       };
-      const nextFailedTargetDigest = !restoredWithdrawal && respectFailedTarget && validSha256(directive.archiveDigest)
+      const nextFailedTargetDigest = !withdrawn && respectFailedTarget && validSha256(directive.archiveDigest)
         ? directive.archiveDigest
         : priorFailedTarget;
 
       const failMetrics = rollbackProbe?.metrics ?? rolloutError.probeMetrics ?? effectiveMetrics ?? null;
-      if (config.receiptFile && (initialReceipt || adapterStarted || foundryRecovery)) {
+      if (config.receiptFile && (adapterStarted || resumingRollback || foundryRecovery || (initialReceipt && !interrupted))) {
         try {
-          const baseReceipt = offline && !foundryRecovery
-            ? { ...initialReceipt, offlineFailurePending: true }
-            : initialReceipt ?? {};
+          const baseReceipt = {
+            ...initialReceipt,
+            ...(offline && !foundryRecovery && { offlineFailurePending: true }),
+            ...(open.length && { rolloutProgress: marker('applying') }),
+          };
           writeSpokeReceipt(
             config,
             rolloutReceipt(baseReceipt, activeAfterFailure.installation, activeAfterFailure, {
@@ -6451,6 +6487,7 @@ export async function reconcileOnce(config) {
 
     const postBody = await sendSpokeReport(config, postReport, { label: 'Post-rollout' });
     const pinnedDigests = collectPinnedArchiveDigests(directive.archiveDigest, state, appliedState);
+    for (const entry of open) pinnedDigests.push(entry.priorArchiveDigest);
     const prunedCacheFiles = archiveCacheDir
       ? pruneArchiveCache(archiveCacheDir, pinnedDigests, maxCachedArchives)
       : [];
