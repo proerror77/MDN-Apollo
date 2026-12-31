@@ -797,6 +797,7 @@ for (const answer of ['block', 'recall', 'lift']) {
     if (answer !== 'lift') {
       assert.deepEqual(s.calls(), []);
       assert.equal(s.reports.at(-1).health.checks._rolloutInProgress.action, 'rollback');
+      if (answer === 'recall') assert.equal(s.reports.at(-1).health.status, 'unhealthy');
       s.live(back(old, app));
       await s.tick(auto);
     }
@@ -822,12 +823,11 @@ for (const outcome of ['withdrawn', 'retry fails', 'replacement fails']) {
 for (const first of ['applied', 'irreversible applied', 'irreversible open', 'repeat', 'irreversible repeat', 'irreversible replacement']) {
   test(`a replacement plan fails after Engine 2, case=${first}`, async t => {
     const { s, old, engine, app, cut, live } = await interruptedPlan(t);
-    const order = plan({ ...engine, reversible: !['irreversible applied', 'irreversible repeat', 'irreversible open'].includes(first) }, app);
-    s.live(order);
-    await cut(first === 'irreversible open' ? 'before Engine' : 'before App');
-    if (first.endsWith('repeat')) {
+    const reversible = !['irreversible applied', 'irreversible repeat', 'irreversible open'].includes(first);
+    const order = plan({ ...engine, reversible }, app);
+    for (const point of first.endsWith('repeat') ? ['before App', 'before Engine'] : [first === 'irreversible open' ? 'before Engine' : 'before App']) {
       s.live(order);
-      await cut('before Engine');
+      await cut(point);
     }
     const engine3 = s.release('Engine', 'online', '3.0.0');
     const app3 = s.release('App', 'online', '3.0.0');
@@ -836,8 +836,8 @@ for (const first of ['applied', 'irreversible applied', 'irreversible open', 're
     failApply(s, app3);
     const count = s.calls().length;
     const result = await s.tick(auto);
-    assert.deepEqual(s.calls().slice(count).map(c => c.digest),
-      [engine3, app3, old, ...refused ? [] : [engine]].map(r => r.archiveDigest));
+    const expected = refused ? [engine3, app3, old] : [engine3, app3, old, engine];
+    assert.deepEqual(s.calls().slice(count).map(c => c.digest), expected.map(r => r.archiveDigest));
     assert.equal(result.action, refused ? 'partial_rollback' : 'rolled_back');
     assert.equal(read(live).Engine.archiveDigest, (refused ? engine3 : engine).archiveDigest);
     assert.equal(s.receipt().components.Engine.archiveDigest, read(live).Engine.archiveDigest);
@@ -850,9 +850,7 @@ for (const outcome of ['offline', 'success', 'failure', 'two cuts']) {
     const prior = read(live).Engine.archiveDigest;
     s.cache(apply(app));
     await cut('before App');
-    const order = engineOnly(engine);
-    if (outcome === 'offline') s.cache(order);
-    else s.live(order);
+    (outcome === 'offline' ? s.cache : s.live)(engineOnly(engine));
     if (outcome === 'failure') failApply(s, engine);
     if (outcome === 'two cuts') {
       await cut('before Engine');
@@ -949,13 +947,13 @@ for (const rollbackOnFailure of [false, true]) {
     const opts = { configDir, rollbackOnFailure, maxCachedArchives: 2 };
     s.live(order('worker-a'));
     await cut('before Engine', opts);
-    s.live(order('worker-b'));
-    await s.tick(opts);
+    // On the second run the old archive is absent from both component snapshots.
+    for (let i = 0; i < 2; i++) {
+      s.live(order('worker-b'));
+      await s.tick(opts);
+      assert.equal(s.receipt().rolloutProgress.open[0].entityId, 'worker-a');
+    }
     assert.deepEqual(read(join(configDir, 'worker-b', 'config.json')), { name: 'worker-b' });
-    assert.equal(s.receipt().rolloutProgress.open[0].entityId, 'worker-a');
-    // The old archive is now absent from both component snapshots used by cache pruning.
-    s.live(order('worker-b'));
-    await s.tick(opts);
     s.live(noop);
     await s.tick(opts);
     assert.deepEqual(s.calls().map(c => [c.entityId, c.digest]),
@@ -1042,11 +1040,14 @@ for (const stage of ['marker', 'secrets', 'read-only receipt']) {
     s.cache(apply(app));
     await cut('before App');
     const before = s.receipt().rolloutProgress;
-    s.live(stage === 'secrets' ? { ...engineOnly(engine), entityId: 'worker', secretRefs: [{ name: 'KEY' }] } : apply(app));
-    const preload = stage === 'marker' ? refuseReceipt(s, "JSON.parse(fs.readFileSync(from)).rolloutProgress?.phase === 'applying'")
+    const order = stage === 'secrets' ? { ...engineOnly(engine), entityId: 'worker', secretRefs: [{ name: 'KEY' }] } : apply(app);
+    s.live(order);
+    const preload = stage === 'marker' ? refuseReceipt(s, "JSON.parse(fs.readFileSync(from)).blockedReason === 'rollout_in_progress'")
       : stage === 'secrets' ? '' : refuseReceipt(s);
     await assert.rejects(runOnce(s, { preload }), /Cannot checkpoint rollout progress|no Spoke decryption key/);
     assert.deepEqual(s.receipt().rolloutProgress, before);
+    assert.equal(s.receipt().failedTargetDigest, stage === 'read-only receipt' ? undefined : order.archiveDigest);
+    if (stage !== 'read-only receipt') assert.match(s.receipt().blockedReason, /^spoke_apply_failed:/);
     assert.deepEqual(s.calls(), []);
   });
 }
@@ -1058,14 +1059,14 @@ for (const phase of ['applying', 'verifying', 'rollingBack']) {
     const undo = phase === 'rollingBack';
     await cut(undo ? 'before rollback' : phase === 'verifying' ? 'verifying' : 'before App',
       undo ? { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) } : auto);
-    const count = s.calls().length;
     const reports = s.reports.length;
+    const calls = s.calls();
     s.live(undo ? block(app) : noop);
     const run = runOnce(s, { extra: auto, preload: refuseReceipt(s) });
     if (phase === 'verifying') await run;
     else await assert.rejects(run, /Cannot checkpoint rollout progress/);
     assert.equal(s.reports.length, reports + 1);
-    assert.equal(s.calls().length, count);
+    assert.deepEqual(s.calls(), calls);
     assert.equal(s.receipt().rolloutProgress.phase, phase);
   });
 }
