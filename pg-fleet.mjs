@@ -90,14 +90,13 @@ const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 // A disconnected site can report a failed rollout after a promotion.
 // Keep its signed report and audit event without failing the new target.
 // Reports without a usable target digest retain the old breaker behavior.
-function supersededRolloutFailure(reason, checks, desiredDigest) {
-  if (!/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return false;
+function failedRolloutDigests(reason, checks) {
+  if (!/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return [];
   const rollback = checks?.rollback;
   const valid = digest => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest);
-  if (valid(rollback?.targetArchiveDigest)) return rollback.targetArchiveDigest !== desiredDigest;
-  if (!Array.isArray(rollback?.steps)) return false;
-  const targets = rollback.steps.map(step => step?.targetArchiveDigest).filter(valid);
-  return targets.length > 0 && !targets.includes(desiredDigest);
+  if (valid(rollback?.targetArchiveDigest)) return [rollback.targetArchiveDigest];
+  if (!Array.isArray(rollback?.steps)) return [];
+  return rollback.steps.map(step => step?.targetArchiveDigest).filter(valid);
 }
 
 // An older Hub can accept a heartbeat without advancing the add-on clock.
@@ -2741,26 +2740,50 @@ export class PgFleetRegistry {
       const rawReportedGen = report.health?.checks?._resumeGeneration;
       const reportedGen = Number.isInteger(rawReportedGen) && rawReportedGen >= 0 ? rawReportedGen : null;
       const isFoundryRecoveryHold = /^foundry_recovery_hold:/.test(blockedStr);
+      const failed = failedRolloutDigests(blockedStr, report.health?.checks);
+      const reportedEntityId = report.health?.checks?.rollback?.targetEntityId;
+      const entityId = typeof reportedEntityId === 'string' && reportedEntityId ? reportedEntityId : null;
+      let failureTarget = inst.desired_archive_digest;
+      let failureInstalled = installed;
+      if (failed.length && !failed.includes(failureTarget)) {
+        // A main or overlay rollout can also carry an entity ID for settings.
+        // Only look for an independent entity target after checking both.
+        const overlay = inst.desired_overlay_digest ?? inst.desired_overlay_config_digest;
+        if (failed.includes(overlay)) {
+          failureTarget = overlay;
+          failureInstalled = inst.desired_overlay_digest ? report.actual.overlayDigest : report.actual.overlayConfigDigest;
+        } else {
+          const { rows: [entity] } = await client.query(
+            `SELECT entity_id, product, desired_digest FROM ${this._t('fleet_entities')}
+              WHERE installation_id=$1 AND desired_digest=ANY($2::text[])
+                AND ($3::text IS NULL OR entity_id=$3) ORDER BY entity_id LIMIT 1`,
+            [report.installationId, failed, entityId],
+          );
+          failureTarget = entity?.desired_digest;
+          failureInstalled = entity && reportedEntityLookup({ actual: report.actual }, report.actual.solution)({
+            entityId: entity.entity_id, product: entity.product,
+          }).archiveDigest;
+        }
+      }
       const isStalePreResumeFailure = Boolean(
         !isFoundryRecoveryHold &&
         reportedGen !== null &&
         reportedGen < Number(inst.resume_generation ?? 0) &&
         !inst.failed_target_digest &&
         inst.cleared_failed_target_digest &&
-        inst.cleared_failed_target_digest === inst.desired_archive_digest,
+        inst.cleared_failed_target_digest === failureTarget,
       );
-      const ignoreFailure = isStalePreResumeFailure ||
-        supersededRolloutFailure(blockedStr, report.health?.checks, inst.desired_archive_digest);
+      const ignoreFailure = isStalePreResumeFailure || (failed.length > 0 && !failureTarget);
       const isRollbackCircuitBreak = !ignoreFailure &&
         /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
         !ignoreFailure &&
-        inst.desired_archive_digest &&
-        installed !== inst.desired_archive_digest &&
+        failureTarget &&
+        failureInstalled !== failureTarget &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
       );
       const nextFailedTargetDigest = isFailedDesiredTarget
-        ? inst.desired_archive_digest
+        ? failureTarget
         : (inst.desired_archive_digest && installed === inst.desired_archive_digest && (report.health.status === 'healthy' || report.health.status === 'degraded') && !report.blockedReason
           ? null
           : (inst.failed_target_digest ?? null));
@@ -4158,7 +4181,8 @@ export class PgFleetRegistry {
         const status = await this.statusOne(t.installation_id, client);
         // A recall of this wave's release is handled above. A replacement
         // can still be rolling while the previous release is under recall.
-        const earlierFailure = supersededRolloutFailure(status.blockedReason, status.healthChecks, w.archive_digest);
+        const failedDigests = failedRolloutDigests(status.blockedReason, status.healthChecks);
+        const earlierFailure = failedDigests.length > 0 && !failedDigests.includes(w.archive_digest);
         const failed = !earlierFailure && (status.healthStatus === 'unhealthy' || Boolean(status.blockedReason));
         if (failed) {
           const reason = `batch_${activeBatch}_failure:${t.installation_id}:${status.blockedReason ?? status.healthStatus}`;

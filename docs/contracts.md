@@ -252,13 +252,19 @@ After it starts, a block allows the plan to finish. A recall of any step,
 including a completed one, sends the touched steps through the ordinary
 reverse rollback. A different target waits for the next poll.
 
+A later decision about another release does not clear a recall. The Spoke
+waits for all required secrets and checks for withdrawal again before it
+publishes the rollout's config or secrets.
+
 A stop before the first step or a complete recovery after recall records
 the action, reason and digest in `health.checks.withdrawn`. Neither sets a
 failure reason. An installed quarantine, a failed recovery or disabled
 rollback still requires attention. A late failure remains in the audit
-trail. Only a failure of the current target can open its circuit breaker
-or pause that rollout. Older reports without a target digest still use the
-current target.
+trail. The Hub compares `health.checks.rollback.targetArchiveDigest` with
+the current target for the main solution, independent overlay or named
+`targetEntityId` before opening the breaker or pausing the site. For older
+reports it checks the target digests in the rollback steps. Reports without
+a target digest retain the main solution's behavior.
 
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across

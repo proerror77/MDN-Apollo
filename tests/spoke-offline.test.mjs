@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
+import { sealSecretEnvelope } from '../secrets-vault.mjs';
 import { loadSpokeRuntimeConfig, readLocalState, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
 import { apply, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write } from './spoke-fixture.mjs';
 
@@ -1480,7 +1481,7 @@ test('an older cache with a blocked last answer cannot revive the preceding appl
 
 // Pause a real download or adapter until the Spoke has sent two keepalives.
 // Seeing the second request proves the first response was consumed.
-function duringRollout(s, target, answer, { adapter = false, failPull = false } = {}) {
+function duringRollout(s, target, answer, { adapter = false, failPull = false, followUp, envelope } = {}) {
   const ready = join(s.config.archiveCacheDir, 'started');
   const resume = join(s.config.archiveCacheDir, 'resume');
   if (adapter) {
@@ -1496,16 +1497,19 @@ const sha =`));
   }
   let held;
   let sent = false;
-  let answered = false;
+  let answered = 0;
   const bytes = url => readFileSync(join(s.config.archiveCacheDir, url.split('/').at(-1) + '.tar.gz'));
   s.reply.status = 200;
   s.reply.handle = (req, res) => {
-    if (req.url.startsWith('/spoke/v1/artifacts/')) {
-      if (adapter) return res.end(bytes(req.url));
+    const resolving = req.url === '/spoke/v1/secrets/resolve';
+    if (resolving || req.url.startsWith('/spoke/v1/artifacts/')) {
+      if (!resolving && (adapter || envelope)) return res.end(bytes(req.url));
       const timeout = setTimeout(() => res.writeHead(504).end(), 5000);
       held = () => {
         clearTimeout(timeout);
-        if (failPull) res.writeHead(404).end();
+        if (resolving && failPull) res.writeHead(403).end();
+        else if (resolving) res.end(JSON.stringify({ envelope }));
+        else if (failPull) res.writeHead(404).end();
         else res.end(bytes(req.url));
       };
       return;
@@ -1517,17 +1521,17 @@ const sha =`));
     req.on('end', () => {
       const report = s.reports.at(-1);
       if (!report.health.checks?._rolloutInProgress) {
-        if (answer.reason === 'withdrawn_by_hub') return res.end(JSON.stringify({ directive: answer }));
+        if (answer.reason === 'withdrawn_by_hub') return res.end(JSON.stringify({ directive: followUp ?? answer }));
         return res.writeHead(503).end();
       }
       if (!answered && !(held || existsSync(ready))) return res.end(JSON.stringify({ directive: target }));
-      if (answered) {
+      if (answered >= (followUp ? 2 : 1)) {
         held?.();
         held = null;
         if (adapter) writeFileSync(resume, '1');
       }
-      answered = true;
-      res.end(JSON.stringify({ directive: answer }));
+      const directive = answered++ && followUp ? followUp : answer;
+      res.end(JSON.stringify({ directive }));
     });
   };
   return { heartbeatKeepaliveMs: 50 };
@@ -1738,3 +1742,57 @@ test('the Hub can clear only the failed target without advancing the resume gene
   assert.equal(s.receipt().failedTargetDigest, undefined);
   assert.equal(s.receipt().lastResumeGeneration, 4);
 });
+
+for (const adapter of [false, true]) {
+  test(`an outstanding recall survives a newer apply during ${adapter ? 'Engine' : 'download'}`, async t => {
+    const s = await site(t);
+    const engine = s.release('Engine', 'online', '2.0.0');
+    const prior = s.release('Engine');
+    const app = s.release('App', 'online', '2.0.0');
+    s.installed(oldDigest, { components: { Engine: { version: '1.0.0', kind: 'engine', archiveDigest: prior.archiveDigest } } });
+    const recall = { action: 'recalled', archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
+    const followUp = apply(s.release('App', 'online', '3.0.0'));
+    const cfg = duringRollout(s, adapter ? plan(engine, app) : apply(app), recall, { adapter, followUp });
+    const result = await s.tick({ ...cfg, rollbackOnFailure: true });
+    assert.equal(result.action, adapter ? 'rolled_back' : 'recalled');
+    assert.deepEqual(s.calls().map(c => c.digest), adapter ? [engine.archiveDigest, prior.archiveDigest] : []);
+    const report = signedReport(s, s.reports.length - 1);
+    assert.deepEqual(report.health.checks.withdrawn, recall);
+    assert.equal(report.blockedReason, null);
+    assert.equal(s.receipt().digest, oldDigest);
+  });
+}
+
+for (const [action, refused] of [['blocked', false], ['recalled', false], ['blocked', true]]) {
+  test(`${action} during secret resolution leaves the previous files in place, refused=${refused}`, async t => {
+    const s = await site(t);
+    const configDir = join(s.config.archiveCacheDir, 'config');
+    const secretsDir = join(s.config.archiveCacheDir, 'secrets');
+    const before = [
+      [configDir, 'App', 'config.json'], [configDir, 'App', '.config-meta.json'],
+      [secretsDir, 'App', 'token'], [secretsDir, 'App', '.secret-digests.json'],
+    ].map(([root, id, file]) => {
+      mkdirSync(join(root, id), { recursive: true });
+      const name = join(root, id, file);
+      writeFileSync(name, 'previous');
+      return name;
+    });
+    const app = s.release('App', 'online', '2.0.0');
+    const secret = { name: 'token', version: 1, value: 'next', digest: createHash('sha256').update('next').digest('hex') };
+    const decryptionKek = 'ab'.repeat(32);
+    const envelope = sealSecretEnvelope({
+      installationId: s.config.installationId, entityId: 'App', secrets: [secret], kek: decryptionKek,
+    });
+    const target = { ...apply(app), configOverrides: { concurrency: 3 }, secretRefs: [{ name: secret.name }],
+      secretDigests: { token: secret.digest } };
+    const stop = { action, archiveDigest: app.archiveDigest, reason: 'withdrawn_by_hub' };
+    const cfg = duringRollout(s, target, stop, { envelope, failPull: refused });
+    const result = await s.tick({ ...cfg, configDir, secretsDir, decryptionKek });
+    assert.equal(result.action, action);
+    assert.deepEqual(s.calls(), []);
+    assert.deepEqual(before.map(file => readFileSync(file, 'utf8')), before.map(() => 'previous'));
+    const report = signedReport(s, s.reports.length - 1);
+    assert.equal(report.blockedReason, null);
+    assert.deepEqual(report.health.checks.withdrawn, stop);
+  });
+}

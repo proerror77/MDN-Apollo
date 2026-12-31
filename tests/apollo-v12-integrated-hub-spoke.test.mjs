@@ -1979,8 +1979,8 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
   });
 }
 
-for (const promote of [false, true, 'wave']) {
-  test(`a late offline rollback is attributed to its failed digest, promoted=${promote}`, async t => {
+for (const [promote, named] of [[false, false], [true, false], ['wave', false], [false, true]]) {
+  test(`a late offline rollback is attributed to its failed digest, promoted=${promote} named=${named}`, async t => {
     const { hub, hubUrl, installationId, main, release, config, node, receipt } = await addonSite(t);
     const { registry } = hub;
     const failed = await release('App', '2.0.0', 'solution');
@@ -1990,6 +1990,9 @@ for (const promote of [false, true, 'wave']) {
       desiredSolution: 'App', desiredSolutionVersion: failed.version, desiredArchiveDigest: failed.archiveDigest,
       autoPauseOnUnhealthy: true,
     });
+    // The Hub can attach the site's one App entity for its settings even
+    // when the desired binary is set only on the installation.
+    if (named) await registry.upsertEntity(installationId, { entityId: 'app', product: 'App', kind: 'solution' });
     const initial = buildFleetReport({
       installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv,
       solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
@@ -2000,6 +2003,7 @@ for (const promote of [false, true, 'wave']) {
     });
     const { directive } = await response.json();
     assert.equal(directive.action, 'apply', directive.reason);
+    if (named) assert.equal(directive.entityId, 'app');
     writeFileSync(config.desiredStateCacheFile, JSON.stringify({ installationId, directive }));
     writeFileSync(join(config.archiveCacheDir, failed.archiveDigest + '.tar.gz'), 'App 2.0.0');
     const probe = `if (require(${JSON.stringify(config.receiptFile)}).digest === '${failed.archiveDigest}') process.exit(1)`;
@@ -2171,4 +2175,75 @@ for (const irreversible of [false, true]) {
       });
     }
   });
+}
+
+for (const owner of ['entity', 'overlay']) {
+  test(`a failed independent ${owner} rollout pauses the site against its own target`, async t => {
+    const s = await addonSite(t);
+    const { registry, installationId, main, next, prior, pack, config } = s;
+    const target = owner === 'entity' ? next : pack;
+    if (owner === 'entity') {
+      await registry.upsertEntity(installationId, {
+        entityId: 'worker-a', product: target.product, kind: target.kind, channel: 'release',
+        desiredVersion: target.version, desiredDigest: target.archiveDigest,
+      });
+      writeFileSync(config.receiptFile, JSON.stringify({ ...s.receipt(), entities: { 'worker-a': prior } }));
+      config.adapter = makeAdapter(s.dir, 'worker.mjs', { logFile: join(s.dir, 'worker.log'),
+        failFlagFile: s.failFlagFile, failDigest: target.archiveDigest });
+    } else {
+      await registry.setDesiredOverlay({ installationId, overlayDigest: target.archiveDigest });
+    }
+    writeFileSync(s.failFlagFile, 'fail');
+    const result = await reconcileOnce(config);
+    assert.equal(result.action, 'rolled_back');
+    const status = await registry.statusOne(installationId);
+    assert.equal(status.actual.archiveDigest, main.archiveDigest);
+    assert.equal(status.paused, true);
+    assert.equal(status.failedTargetDigest, target.archiveDigest);
+    if (owner === 'entity') assert.equal(result.postReport.health.checks.rollback.targetEntityId, 'worker-a');
+  });
+
+  for (const current of [false, true]) {
+    test(`a delayed ${owner} failure checks the current target, current=${current}`, async t => {
+      const { registry, installationId, node, main, next, prior, pack, old, receipt } = await addonSite(t);
+      await registry.registerInstallation({
+        installationId, customer: 'acme', stage: 'production', channel: 'release', publicKeyPem: node.pub,
+        desiredSolution: 'App', desiredSolutionVersion: main.version, desiredArchiveDigest: main.archiveDigest,
+        autoPauseOnUnhealthy: true,
+      });
+      if (owner === 'entity') {
+        for (const entityId of ['worker-a', 'worker-b']) {
+          const target = current || entityId === 'worker-b' ? next : prior;
+          await registry.upsertEntity(installationId, {
+            entityId, product: target.product, kind: target.kind, channel: 'release',
+            desiredVersion: target.version, desiredDigest: target.archiveDigest,
+          });
+        }
+      } else {
+        await registry.setDesiredOverlay({ installationId, overlayDigest: (current ? pack : old).archiveDigest });
+      }
+      const failed = owner === 'entity' ? next : pack;
+      const failure = {
+        installationId, customer: 'acme', stage: 'production', privateKeyPem: node.priv, healthStatus: 'unhealthy',
+        solution: 'App', solutionVersion: main.version, archiveDigest: main.archiveDigest,
+        components: receipt().components, overlayDigest: old.archiveDigest,
+        blockedReason: 'spoke_apply_failed: adapter rejected the target',
+        checks: { rollback: {
+          ...(owner === 'entity' && { targetEntityId: 'worker-a' }),
+          steps: [{ product: failed.product, targetArchiveDigest: failed.archiveDigest }],
+        } },
+      };
+      const { status } = await registry.ingestReport(buildFleetReport(failure), { requireSignature: true });
+      assert.equal(status.paused, current);
+      assert.equal(status.failedTargetDigest, current ? failed.archiveDigest : null);
+      assert.equal(status.actual.archiveDigest, main.archiveDigest);
+      if (current) {
+        await registry.resume(installationId);
+        const stale = buildFleetReport({ ...failure, checks: { ...failure.checks, _resumeGeneration: 0 } });
+        const resumed = await registry.ingestReport(stale, { requireSignature: true });
+        assert.equal(resumed.status.paused, false, 'a stale secondary failure cannot undo resume');
+        assert.equal(resumed.status.failedTargetDigest, null);
+      }
+    });
+  }
 }
