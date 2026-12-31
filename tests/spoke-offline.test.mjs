@@ -307,12 +307,20 @@ for (const [product, kind, field] of [
     assert.equal(receipt.overlayConfigDigest, configDigest);
   });
 
-  for (const order of ['App first', 'App last', ...(kind === 'agent-pack' ? ['rollback'] : [])]) {
-    test(`a sparse ${kind} readback respects step order with ${order}`, async t => {
+  // Which live App, if any, may supply fields omitted by the package?
+  for (const [order, action, source] of [
+    ['App first', 'applied_plan', null],
+    ['App last', 'applied_plan', 2],
+    ['App first', 'partial_rollback', 1],
+    ['App last', 'partial_rollback', 1],
+    ['App first', 'rolled_back', 1],
+    ['App last', 'rolled_back', null],
+  ]) {
+    test(`a sparse ${kind} readback follows the live App with ${order}, ${action}`, async t => {
       const s = await site(t);
-      const rollback = order === 'rollback';
+      const rollback = action !== 'applied_plan';
       const app = s.release('App', 'online', '2.0.0');
-      const hot = packageRelease(s, product, kind);
+      const hot = { ...packageRelease(s, product, kind), reversible: action !== 'partial_rollback' };
       // Observe the on-disk checkpoint after the pair, including in reverse order on rollback.
       const observer = s.release('Observer', 'online', '2.0.0');
       const old = [s.release(), s.release(product), s.release('Observer')];
@@ -330,27 +338,31 @@ for (const [product, kind, field] of [
           kind: r.product === product ? kind : r.kind, version: r.toVersion, archiveDigest: r.archiveDigest,
         }])),
       });
-      const snapshot = {
-        ...previous, overlayConfigDigest: '0'.repeat(64),
-        ...(kind === 'agent-pack' && { packsDir: '/packs/app', packsConfigMap: 'app' }),
-      };
+      const snapshot = n => ({
+        [field]: String(n).repeat(64), overlayConfigDigest: String(n).repeat(64),
+        appliedComponents: [unrelated, { product, kind, version: `${n}.0.0` }],
+        ...(kind === 'agent-pack' && { packsDir: `/packs/app${n}`, packsConfigMap: `app${n}` }),
+      });
       const checkpoint = join(s.config.archiveCacheDir, 'after-pair.json');
       const adapter = readFileSync(s.config.adapter, 'utf8');
       writeFileSync(s.config.adapter, adapter.slice(0, adapter.indexOf('console.log')) + `
 if (product === 'Observer' && (rollback === 'true') === ${rollback}) {
   fs.copyFileSync(${JSON.stringify(s.config.receiptFile)}, ${JSON.stringify(checkpoint)});
 }
-const app = ${JSON.stringify(snapshot)};
+const app = rollback === 'true' ? ${JSON.stringify(snapshot(1))} : ${JSON.stringify(snapshot(2))};
 const installation = { solution: product, solutionVersion: version, digest,
   ...(product === 'App' && { ...app, installation: app }) };
 console.log(JSON.stringify({ target, digest, installation }));
 `);
-      const steps = rollback ? [observer, hot, app] : order === 'App first' ? [app, hot, observer] : [hot, app, observer];
+      const pair = order === 'App first' ? [app, hot] : [hot, app];
+      const steps = rollback ? [observer, ...pair] : [...pair, observer];
       s.live({ ...plan(hot, app), steps: steps.map((r, i) => ({ ...r, order: i + 1 })) });
       const result = await s.tick(rollback ? { rollbackOnFailure: true, healthProbes: failOnDigest(s, app.archiveDigest) } : {});
-      assert.equal(result.action, rollback ? 'rolled_back' : 'applied_plan', result.error);
-      const expectedDigest = rollback ? old[1].archiveDigest : hot.archiveDigest;
-      const laterApp = order === 'App last' ? snapshot : {};
+      assert.equal(result.action, action, result.error);
+      const expectedDigest = action === 'rolled_back' ? old[1].archiveDigest : hot.archiveDigest;
+      const laterApp = source ? snapshot(source) : {};
+      const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+      assert.equal(verifyFleetReportSignature(result.postReport, key), true);
       for (const doc of [read(checkpoint), s.receipt()]) {
         assert.equal(doc.components[product].archiveDigest, expectedDigest);
         for (const fields of [doc, doc.installation]) {
@@ -359,7 +371,7 @@ console.log(JSON.stringify({ target, digest, installation }));
           if (kind !== 'overlay') assert.equal(fields[field], laterApp[field]);
           assert.equal(fields.packsDir, laterApp.packsDir);
           assert.equal(fields.packsConfigMap, laterApp.packsConfigMap);
-          assert.deepEqual(fields.appliedComponents, [unrelated, retained, ...(order === 'App last' ? [oldEntry] : [])]);
+          assert.deepEqual(fields.appliedComponents, [unrelated, retained, ...(source ? [laterApp.appliedComponents[1]] : [])]);
         }
       }
       for (const actual of [result.postReport.actual, await s.reconnect()]) {
