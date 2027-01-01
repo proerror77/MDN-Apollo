@@ -214,15 +214,19 @@ The Hub can repeat the selected main release even after an irreversible
 attempt. It can also repeat a needed dependency if the plan keeps its
 recorded release and the attempt was reversible. A repeat requires the
 recorded `archiveDigest` and a catalog release on an allowed channel with
-no recall. If repeats create a cycle, the Hub uses the ordinary plan.
+no recall. If the solver receives `dependencies` in the product record,
+they must match the catalog exactly. If the field is absent, the solver
+uses the catalog.
 
 A product order reaches the sole registered entity if there is one.
 Otherwise it reaches all registered or reported entities of the product,
 or the product itself if there are none. For a repeat, every copy reached
 must be open, have no target of its own and match the product's recorded
-release. If any copy fails that check, the Hub skips the repeat. It can
-still order a separate entity target. A report alone grants no download
-rights.
+release. An entity with a version needs its own `archiveDigest`. A
+settings-only record can still inherit the product digest. If a repeat
+fails these checks, the ordinary plan runs and the copy waits for an
+operator. The Hub can still order a separate entity target. A report
+alone grants no download rights.
 
 The main release, installed products and planned steps need their direct
 and indirect dependencies. An open product that passes the copy checks
@@ -254,12 +258,14 @@ Hub reports `prepared_unlock_awaiting_healthy_tick` because another copy
 is open, repair that copy by hand.
 
 With automatic pause enabled, a failed download pauses the site even
-if the target has changed. Only the main target can be refused. The
-report must name its exact digest or lack a usable digest. When a copy
-is open, a signed failure naming the main target can block it even if
-the receipt already records it. Overlay and entity downloads retry on
-the next permitted tick. A download failure naming another release does
-not fail the wave.
+if the target has changed. Once `resume` clears a refusal, the Hub ignores
+failures for that target from an earlier resume generation.
+
+Only the main target can be refused. The report must name its exact
+digest or lack a usable digest. When a copy is open, a signed failure
+naming the main target can block it even if the receipt already records
+it. Overlay and entity downloads retry on the next permitted tick.
+A download failure naming another release does not fail the wave.
 
 Automatic rollback can try the same version again after a failed repair.
 Fix the cause and run `resume` to retry a refused target. A site holds

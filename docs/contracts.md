@@ -138,8 +138,7 @@ The solver checks one recorded version per product. It does not check an
 entity at another version, open or closed. The open list leaves the search,
 its step limit and `resolved` unchanged. The solver adds repeats before
 sorting the steps in dependency order. The original releases and migration
-hops stay the same. Their positions can change. If repeats create a cycle,
-the Hub uses the plan without them and checks again on the next tick.
+hops stay the same. Their positions can change.
 
 - The selected main release can repeat even after an irreversible attempt.
 - The selected release, installed products and products with a step
@@ -151,13 +150,20 @@ the Hub uses the plan without them and checks again on the next tick.
   release on an eligible channel with no recall. A version or the old
   `digest` field alone cannot identify a release for a repeat. The
   attempted digest gives no preference in the search.
+- If the solver receives `dependencies` in the product record, the
+  names and version ranges must match the catalog release exactly for
+  a repeat. If the field is absent, the solver uses the catalog dependencies.
 
 A product order goes to the sole registered entity if there is one.
 Otherwise it reaches every registered or reported entity of the product.
 With no entities it reaches the product itself. For a repeat of the main
 release, an overlay or a dependency, every copy reached must be open.
 Each must match the product's recorded release and have no target of its
-own. If any copy fails this check, the Hub skips the whole repeat.
+own. An entity with a version needs its own `archiveDigest`. An entity
+with only settings can still inherit the product digest. If a repeat
+fails these checks, the ordinary plan runs and the copy waits for an
+operator.
+
 An overlay can repeat only when its target matches the product's recorded
 digest. An outdated overlay still follows the normal update rule.
 An entity target can still order its own copy. A product-wide marker
@@ -326,11 +332,14 @@ failure reason. An installed quarantine, a failed recovery or disabled
 rollback still requires attention. A late failure stays in the audit trail.
 
 For `artifact_pull_failed` the Hub reads `health.checks.pullError.targetDigest`.
-Automatic pause applies regardless of the release named. Only the main
-target can be refused, and only for its exact digest or a report without
-a usable digest. The Hub retries an overlay or entity download on the
-next permitted tick. A download failure naming another release does not
-fail the wave.
+Automatic pause applies regardless of the release named. After `resume`
+clears a refusal, the Hub ignores failures for that target from an
+earlier resume generation. Only the main target can be refused, and
+only for its exact digest or a report without a usable digest. A failed
+entity download with the main target's digest counts against the main
+target and can block it until `resume`. The Hub retries overlay and
+entity downloads on the next permitted tick. A download failure naming
+another release does not fail the wave.
 
 For failed updates and automatic rollbacks the Hub checks
 `health.checks.rollback.targetArchiveDigest` against the current main,
