@@ -170,6 +170,21 @@ test('an uncatalogued overlay settings order leaves the App copies alone', async
   for (const id of ['ea', 'eb']) assert.equal(s.receipt().entities[id].archiveDigest, s.digest('App1'));
 });
 
+test('an uncatalogued overlay waits for its customer product freeze', async t => {
+  const s = await rolloutSite(t);
+  const overlayDigest = stageUncatalogued(s, 'Custom2');
+  await s.registry.setDesiredOverlay({ installationId: 'site', overlayDigest });
+  const hold = await s.registry.createFreeze({ scope: 'product:overlay:acme', reason: 'hold overlay' });
+  const refused = await s.tick();
+  assert.equal(refused.action, 'blocked');
+  assert.match(refused.reason, /product:overlay:acme/);
+  assert.deepEqual(s.calls(), []);
+  await s.registry.liftFreeze(hold.id);
+  const { directive } = await s.tick();
+  assert.equal(directive.product, 'overlay:acme');
+  assert.deepEqual(s.calls(), ['Custom2']);
+});
+
 test('Engine 2 waits for App 2, then installs before it', async t => {
   const s = await rolloutSite(t, enginePlan);
   await s.entity('ea', 'Engine2');

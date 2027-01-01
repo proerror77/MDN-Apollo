@@ -17,7 +17,7 @@ function devTarget(s, entityId, name, configOverrides) {
 
 // Wait until a real keepalive response has reached the Spoke. The next
 // heartbeat proves the client consumed the preceding decision.
-async function duringRollout(t, s, change, { adapter, legacy }) {
+async function duringRollout(t, s, change, { adapter, legacy, download = 'Engine2', disconnect } = {}) {
   const resume = join(s.artifactDir, 'resume');
   write(join(s.artifactDir, 'faults.json'), []);
   if (adapter) {
@@ -36,8 +36,9 @@ console.log(`));
   let downloading = false;
   let decision;
   const intercept = t.mock.method(globalThis, 'fetch', async (url, init) => {
-    if (!adapter && url.endsWith('/artifacts/' + s.digest('Engine2'))) {
+    if (!adapter && url.endsWith('/artifacts/' + s.digest(download))) {
       const response = await send(url, init);
+      assert.equal(response.status, 200);
       downloading = true;
       const timeout = setTimeout(hold.resolve, 10000);
       await hold.promise;
@@ -45,6 +46,10 @@ console.log(`));
       return response;
     }
     if (!url.endsWith('/heartbeat')) return send(url, init);
+    if (decision && disconnect) {
+      hold.resolve();
+      throw new Error('Hub disconnected after keepalive');
+    }
     const report = JSON.parse(init.body);
     const progress = report.health.checks?._rolloutInProgress;
     if (!progress?.action || !(adapter ? s.calls().length : downloading)) return send(url, init);
@@ -64,13 +69,88 @@ console.log(`));
     return response;
   });
   try {
-    const result = await reconcileOnce({ ...s.config, heartbeatKeepaliveMs: 60 });
+    const tick = reconcileOnce({ ...s.config, heartbeatKeepaliveMs: 60 });
+    const result = disconnect ? await assert.rejects(tick, /Hub disconnected after keepalive/) : await tick;
     assert.ok(decision, 'the Hub answered a keepalive during the order');
     return { result, decision };
   } finally {
     intercept.mock.restore();
   }
 }
+
+for (const adapter of [false, true]) {
+  test('a deleted entity still sees a shared recall during ' + (adapter ? 'apply' : 'download'), async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1', ec: 'Pack1' } });
+    await s.entity('ea', 'Engine2');
+    await s.entity('eb', 'Engine2');
+    await s.entity('ec', 'Pack2');
+    const { result, decision } = await duringRollout(t, s, async () => {
+      await s.registry.deleteEntity('site', 'ea');
+      await s.recall('Engine2');
+    }, { adapter });
+    assert.equal(result.action, adapter ? 'rolled_back' : 'recalled');
+    assert.equal(decision.entityId, undefined);
+    assert.equal(decision.archiveDigest, s.digest('Engine2'));
+    assert.deepEqual(decision.refusedEntities, ['eb']);
+    assert.deepEqual(s.calls(), adapter ? ['Engine2/ea', 'Engine1/ea back'] : []);
+    assert.equal(s.installed().ea, 'Engine1');
+    await s.tick();
+    assert.deepEqual(s.calls(), ['Pack2/ec']);
+  });
+}
+
+for (const scope of ['product:Engine', 'channel:dev', 'legacy channel:dev', null]) {
+  test('a retarget during download with ' + (scope ?? 'no hold'), async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1', ec: 'Pack1' } });
+    await devTarget(s, 'ea', 'Engine2');
+    await s.entity('ec', 'Pack2');
+    const { result, decision } = await duringRollout(t, s, async () => {
+      await devTarget(s, 'ea', 'Engine3');
+      if (scope) await s.registry.createFreeze({ scope: scope.replace('legacy ', ''), reason: 'wait' });
+    }, { legacy: scope?.startsWith('legacy') });
+    assert.equal(result.action, scope ? 'blocked' : 'applied');
+    assert.deepEqual(s.calls(), scope ? [] : ['Engine2/ea']);
+    if (scope) {
+      assert.equal(decision.entityId, undefined);
+      assert.deepEqual(decision.refusedEntities, ['ea']);
+    }
+    await s.tick();
+    assert.deepEqual(s.calls(), scope ? ['Pack2/ec'] : ['Engine3/ea']);
+  });
+}
+
+test('a reset main target leaves an archive hold in force during download', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1', ec: 'Pack1' } });
+  await s.want('App2');
+  const { result, decision } = await duringRollout(t, s, async () => {
+    await s.want('App1');
+    await devTarget(s, 'ea', 'Engine2');
+    await freeze(s);
+    await s.entity('ec', 'Pack2');
+  }, { download: 'App2' });
+  assert.equal(result.action, 'blocked');
+  assert.equal(decision.entityId, undefined);
+  assert.deepEqual(s.calls(), []);
+});
+
+test('a newly held dependency stops the active copy by its own ID and product', async t => {
+  const s = await rolloutSite(t, {
+    entities: { eb: 'Pack1', ec: 'Engine1' },
+    metadata: { Engine2: { dependencies: { Pack: '2.0.0' } } },
+  });
+  await s.entity('ec', 'Engine2');
+  const { result, decision } = await duringRollout(t, s, async () => {
+    await devTarget(s, 'eb', 'Pack2');
+    await freeze(s);
+  });
+  assert.equal(result.action, 'blocked');
+  assert.deepEqual(s.calls(), []);
+  assert.equal(decision.entityId, 'ec');
+  assert.equal(decision.product, 'Engine');
+  assert.equal(decision.archiveDigest, s.digest('Engine2'));
+  assert.match(decision.reason, /\beb\b/);
+  assert.deepEqual(decision.refusedEntities, ['eb', 'ec']);
+});
 
 for (const [event, expected] of [
   ['freeze during download', 'blocked'],
@@ -174,19 +254,44 @@ test('a held release also holds settings for a related copy', async t => {
   assert.equal(existsSync(join(s.config.configDir, 'eb', 'config.json')), false);
 });
 
-test('a hold follows dependencies through another refused release', async t => {
-  const s = await rolloutSite(t, {
-    entities: { ea: 'Engine1', eb: 'Pack1' },
-    metadata: { ...packNeedsEngine, Extra2: { dependencies: { Pack: '2.0.0' } } },
-  });
-  await devTarget(s, 'ea', 'Engine2');
+const ids = ['ea', 'eb', 'ec'];
+for (const frozen of ['Engine', 'Extra']) {
+  const other = frozen === 'Engine' ? 'Extra' : 'Engine';
+  for (const products of [[frozen, 'Pack', other], [frozen, other, 'Pack'], [other, frozen, 'Pack'], [other, 'Pack', frozen]]) {
+    test('a transitive ' + frozen + ' hold with IDs in order ' + products.join(', '), async t => {
+      const s = await rolloutSite(t, {
+        entities: { [ids[products.indexOf('Engine')]]: 'Engine1', [ids[products.indexOf('Pack')]]: 'Pack1' },
+        metadata: { ...packNeedsEngine, Extra2: { dependencies: { Pack: '2.0.0' } } },
+      });
+      for (const [i, product] of products.entries()) await s.entity(ids[i], product + '2');
+      const hold = await s.registry.createFreeze({ scope: 'product:' + frozen, reason: 'wait' });
+      const refused = await s.tick();
+      assert.equal(refused.action, 'blocked');
+      assert.equal(refused.directive.entityId, ids[products.indexOf(frozen)]);
+      assert.deepEqual(refused.directive.refusedEntities, ids);
+      assert.deepEqual(s.calls(), []);
+      await s.registry.liftFreeze(hold.id);
+      for (const [i, product] of products.entries()) {
+        await s.tick();
+        assert.deepEqual(s.calls(), [product + '2/' + ids[i]]);
+      }
+      assert.equal((await s.tick()).reason, 'in_sync');
+    });
+  }
+}
+
+test('a refusal at the last ID is reported alongside independent work', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Pack1' } });
+  await s.entity('ea', 'Engine2');
   await s.entity('eb', 'Pack2');
-  await s.entity('ec', 'Extra2');
+  await devTarget(s, 'ec', 'Extra2');
   await freeze(s);
-  const refused = await s.tick();
-  assert.equal(refused.action, 'blocked');
-  assert.deepEqual(refused.directive.refusedEntities, ['ea', 'eb', 'ec']);
-  assert.deepEqual(s.calls(), []);
+  for (const call of ['Engine2/ea', 'Pack2/eb']) {
+    const { directive } = await s.tick();
+    assert.deepEqual(s.calls(), [call]);
+    assert.deepEqual(directive.refusedEntities, ['ec']);
+  }
+  assert.equal((await s.tick()).directive.entityId, 'ec');
 });
 
 async function stopAfterCache(s) {
@@ -202,6 +307,26 @@ async function stopAfterCache(s) {
   await assert.rejects(s.tick([], {}, preload), { signal: 'SIGKILL' });
   return read(s.config.desiredStateCacheFile);
 }
+
+test('a keepalive withdraws another entity’s cached settings before going offline', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Pack1' } });
+  const settings = () => devTarget(s, 'ea', 'Engine1', { replicas: 2 });
+  await settings();
+  assert.equal((await stopAfterCache(s)).entities.ea.configAction, 'apply_config');
+  await devTarget(s, 'ea', 'Engine1');
+  await s.entity('eb', 'Pack2');
+  const { decision } = await duringRollout(t, s, async () => {
+    await settings();
+    await freeze(s);
+  }, { download: 'Pack2', disconnect: true });
+  assert.equal(decision.entityId, 'eb');
+  assert.deepEqual(s.calls(), ['Pack2/eb']);
+  const file = join(s.config.configDir, 'ea', 'config.json');
+  assert.equal(existsSync(file), false);
+  assert.equal((await s.tick([], { hubUrl: 'http://127.0.0.1:9' })).offline, true);
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(decision.refusedEntities, ['ea']);
+});
 
 for (const held of [true, false]) {
   test('offline settings after two cached grants, first held=' + held, async t => {
