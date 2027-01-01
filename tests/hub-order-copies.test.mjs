@@ -128,6 +128,18 @@ test('an overlay also constrains an entity dependency', async t => {
   await inSync(s);
 });
 
+test('a recalled overlay no longer constrains a replacement Engine', async t => {
+  const s = await rolloutSite(t, {
+    entities: { ea: 'Engine1' }, metadata: { Pack1: { dependencies: { Engine: '1.0.0' } } },
+  });
+  await s.overlay('Pack1');
+  await s.tick();
+  await s.recall('Pack1');
+  await s.entity('ea', 'Engine2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea']);
+});
+
 test('Engine 2 waits for App 2, then installs before it', async t => {
   const s = await rolloutSite(t, enginePlan);
   await s.entity('ea', 'Engine2');
@@ -178,19 +190,26 @@ for (const frozen of [true, false]) {
     const s = await rolloutSite(t, { entities: { ea: 'App1' } });
     await registerCopy(s, 'App1');
     await inSync(s);
+    await s.registry.registerInstallation({
+      installationId: 'other', customer: 'other', desiredSolution: 'App',
+      desiredSolutionVersion: '1.0.0', desiredArchiveDigest: s.digest('App1'),
+    });
     const options = { solution: 'App', archiveDigest: s.digest('App2') };
-    const wave = await s.registry.createWave(options);
+    const wave = await s.registry.createWave({ ...options, batchSizes: [2] });
     const hold = frozen ? await freeze(s) : await s.entity('ea', 'App1');
     const planned = await s.registry.planWave(options);
-    const { targets: [target] } = await s.registry.tickWave(wave.id);
-    assert.deepEqual(planned.canary, []);
+    const running = await s.registry.tickWave(wave.id);
+    const target = running.targets.find(t => t.installationId === 'site');
+    assert.deepEqual(planned.canary.map(c => c.installationId), ['other']);
+    assert.equal(running.state, 'rolling');
     assert.equal(target.state, frozen ? 'pending' : 'skipped');
     assert.equal(target.detail, planned.skipped[0].reason);
     assert.match(target.detail, frozen ? /frozen: channel:dev.*ea/ : /ea.*1\.0\.0.*2\.0\.0/);
     assert.equal((await s.status()).desired.archiveDigest, s.digest('App1'));
     if (frozen) {
       await s.registry.liftFreeze(hold.id);
-      assert.equal((await s.registry.tickWave(wave.id)).targets[0].state, 'rolling');
+      const resumed = await s.registry.tickWave(wave.id);
+      assert.equal(resumed.targets.find(t => t.installationId === 'site').state, 'rolling');
       await s.tick();
       assert.deepEqual(s.calls(), ['App2/ea']);
       await inSync(s);
@@ -207,6 +226,15 @@ test('an unrelated channel freeze leaves untargeted copies free to move', async 
   await s.tick();
   assert.deepEqual(s.calls(), ['App2']);
   await inSync(s);
+});
+
+test('a freeze reason mentioning a recalled release still blocks the order', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+  await registerCopy(s, 'App1');
+  await s.registry.createFreeze({ scope: 'channel:dev', reason: 'investigate recalled release' });
+  await s.want('App2');
+  assert.equal((await s.tick()).action, 'blocked');
+  assert.deepEqual(s.calls(), []);
 });
 
 test('two independent Engine targets can differ and settings still apply separately', async t => {
