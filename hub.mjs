@@ -1002,11 +1002,32 @@ export function createApolloHubServer({
 
       // Check for drifted co-located entities (archive drift OR config/secret-only drift).
       const readEntity = reportedEntityLookup(entry, entry.desired.solution);
+      const entities = entry.entities ?? [];
+      const needsArchive = (ent, actual) => ent.desiredDigest && (actual.archiveDigest !== ent.desiredDigest || coversEntity(ent));
+      // A keepalive asks about the order already under way. Older Spokes
+      // identify it only by digest, so all matching orders must pass.
+      const progress = entry.signatureVerified && entry.healthChecks?._rolloutInProgress;
+      const active = progress?.action === 'apply' && progress.targetDigest
+        ? entities.filter(ent => ent.desiredDigest === progress.targetDigest &&
+          (!progress.entityId || ent.entityId === progress.entityId) && needsArchive(ent, readEntity(ent)))
+        : [];
+      let legacyGrant;
       let firstRefusal;
-      for (const ent of entry.entities ?? []) {
+      const refusedEntities = [];
+      const reply = directive => refusedEntities.length ? { ...directive, refusedEntities } : directive;
+      const heldProducts = new Set();
+      const heldRequirements = new Set();
+      const related = (product, release) => heldRequirements.has(product) ||
+        Object.keys(release?.dependencies ?? {}).some(name => heldProducts.has(name));
+      function holdArchive(ent, release) {
+        refusedEntities.push(ent.entityId);
+        heldProducts.add(ent.product);
+        for (const name of Object.keys(release?.dependencies ?? {})) heldRequirements.add(name);
+      }
+      for (const ent of active.length ? active : entities) {
         const actualEnt = readEntity(ent);
         const actualEntDigest = actualEnt.archiveDigest;
-        const digestDrifted = Boolean(ent.desiredDigest && (actualEntDigest !== ent.desiredDigest || coversEntity(ent)));
+        const digestDrifted = needsArchive(ent, actualEnt);
         const actualEntConfigDigest = actualEnt.configDigest;
         const actualEntSecretDigests = actualEnt.secretDigests;
         const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
@@ -1034,6 +1055,11 @@ export function createApolloHubServer({
         if (!digestDrifted && configDrifted) {
           const targetDigest = ent.desiredDigest ?? actualEntDigest ?? desiredDigest;
           try {
+            const archive = ent.desiredDigest ?? actualEntDigest;
+            if (heldProducts.size && related(ent.product, archive && await registry.getRelease(archive))) {
+              refusedEntities.push(ent.entityId);
+              continue;
+            }
             await registry.checkEntityConfigGate(installationId, ent.entityId, {
               effectiveConfigDigest: desiredEffectiveDigest,
               configDigest: ent.configDigest,
@@ -1041,7 +1067,7 @@ export function createApolloHubServer({
               channel: ent.channel,
               now,
             });
-            return {
+            return reply({
               action: 'apply_config',
               reason: 'entity_config_update_permitted',
               entityId: ent.entityId,
@@ -1057,8 +1083,9 @@ export function createApolloHubServer({
               secretDigests: ent.secretDigests ?? {},
               effectiveConfigDigest: desiredEffectiveDigest,
               ...((ent.secretRefs?.length ?? 0) > 0 ? { secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
-            };
+            });
           } catch (error) {
+            refusedEntities.push(ent.entityId);
             firstRefusal ??= {
               action: 'blocked',
               reason: error.message,
@@ -1072,8 +1099,13 @@ export function createApolloHubServer({
         }
 
         if (!ent.desiredDigest) continue;
+        let entRel;
         try {
-          const entRel = await registry.getRelease(ent.desiredDigest);
+          entRel = await registry.getRelease(ent.desiredDigest);
+          if (related(ent.product, entRel)) {
+            holdArchive(ent, entRel);
+            continue;
+          }
           const entKind = entRel?.kind ?? ent.kind ?? 'solution';
           const entOciImage = entRel?.ociImage ?? null;
           const entMigMode = entRel?.migration?.mode ?? defaultMigrationMode(entKind);
@@ -1127,7 +1159,11 @@ export function createApolloHubServer({
             reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
             releaseSignature: entRel?.signature ?? null,
           };
-          if (canDeliverEnt) return directive;
+          if (canDeliverEnt) {
+            if (active.length < 2) return reply(directive);
+            legacyGrant ??= directive;
+            continue;
+          }
           firstRefusal ??= directive;
         } catch (error) {
           firstRefusal ??= {
@@ -1140,8 +1176,15 @@ export function createApolloHubServer({
             archiveDigest: ent.desiredDigest,
           };
         }
+        holdArchive(ent, entRel);
+        if (active.length) {
+          // A digest-only withdrawal must reach whichever sibling is installing.
+          if (active.length > 1) delete firstRefusal.entityId;
+          return reply(firstRefusal);
+        }
       }
-      if (firstRefusal) return firstRefusal;
+      if (legacyGrant) return legacyGrant;
+      if (firstRefusal) return reply(firstRefusal);
 
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };

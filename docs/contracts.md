@@ -168,8 +168,15 @@ or give the copy a separate installation.
 The Hub considers individual entities after the main release, its plan
 and the overlay. It sends the first permitted `apply` or `apply_config`.
 If all pending entity orders are refused, the first `blocked` or `recalled`
-answer is returned. An order for one entity grants no permission to
-apply another entity's pending settings offline.
+answer is returned. After an archive refusal, a later order waits if
+either release names the other's product in `dependencies`. Each held
+archive extends this rule to later orders, but a refused settings change
+holds no other entity.
+
+During an entity rollout the signed keepalive includes `entityId` alongside
+`action` and `targetDigest` in `health.checks._rolloutInProgress`. The Hub
+checks this order first and returns any refusal immediately. With no
+`entityId`, all pending orders for that digest must pass.
 
 For a repeat of the main release, an overlay or a dependency, every
 copy reached must be open.
@@ -235,7 +242,8 @@ must be a JSON object.
 - **Recalls**: `recall-release` immediately blocks `set-desired`, `check-gate`, `plan-wave`, `deploy.mjs`, Hub directives, artifact downloads, and Airgap exports, and triggers pre-`in_sync` `rollback`/`recalled` propagation on already-installed Spokes.
 - **Fail-Closed Compatibility Gate**: resolves Foundry version strictly from `plannedVersions.get('mdn-foundry') ?? actual.foundryVersion ?? components['mdn-foundry'].version ?? null` (never from `releaseMeta.foundryVersion`) and fails closed whenever `compatibility.foundry` is declared without a known/planned Foundry version.
 - **Maintenance Windows**: timezone-aware (`timezoneOffsetMinutes`, `daysOfWeek`, `startHour`, `startMinute`, `durationMinutes`, cross-midnight wrap supported).
-- **Freezes** can cover `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`, with optional `startsAt` and `endsAt`. An overlay waits if either the site's main product or the overlay product is frozen, even with no registered copies. An order for one entity checks product freezes only for its own product.
+- **Freezes** can cover `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`, with optional `startsAt` and `endsAt`. An overlay waits if either the site's main product or the overlay product is frozen, even with no registered copies. Without a catalog release the overlay's product is unknown, so only the main product freeze applies. An order for one entity checks product freezes only for its own product.
+- **Controller recovery** can restore an add-on during a freeze of the add-on's product. `deploy.mjs recover` still checks the main product freeze and all other existing recovery gates.
 - **Hardened Change Requests**: server clamps `minApprovals = Math.max(1, installation.min_approvals, input.minApprovals)` and forces `preventSelfApproval = true` whenever `require_approval` is enabled; enforces distinct approvers and TTL expiration.
 - **Autonomous Waves**: multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with configurable `soakSeconds` (measured from `continuous_healthy_since_ms` for the main release and `addon_healthy_since_ms` for a targeted add-on), automatic canary recall on Batch 0 failure, and persisted `previous_desired_version` / `previous_desired_archive_digest` / `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering later manual operator edits.
 
@@ -308,6 +316,13 @@ Keep these files on the target. They hold no fleet data.
 - **Export (`airgap.mjs export`)** uses the PostgreSQL 17 Hub registry (`--database-url` / `--pg-schema`). Before writing the first file, it runs the online plan gate over every step of a solved or explicit plan. Approval can cover the whole plan or each archive. Only an explicit air-gap plan may include an uncatalogued step when publisher signatures are optional. Both plan and single-archive exports check the installation's platform baseline for the main release. An overlay alone skips that check.
 - **Offline Apply (`airgap.mjs apply`)**: verifies both Ed25519 signatures, archive SHA-256, and target `installationId`; invokes the local adapter with `MDN_MIGRATION_MODE`, `MDN_PRODUCT_NAME`, `MDN_PRODUCT_KIND`, and (when present) `MDN_OCI_IMAGE`; executes configured live health probes (`--probes-file` / `--health-url` via `runConfiguredProbes`); and writes a signed `mdn-fleet-report-v1` receipt for sneakernet ingestion into Hub.
 
+The plan gate and signed bundle use `maintenance` if the step or the
+catalog release requires it. A release without a mode uses its kind's
+default, while an uncatalogued step uses its explicit mode or the kind's
+default. For `migration.minFromVersion` the gate takes the last preceding
+step for that product, then the actual main version for the main product,
+then the retained component version, then `fromVersion`.
+
 The Node Spoke can reconcile from its desired-state cache after a connection
 failure or an HTTP 5xx response. A failed TLS handshake counts as a
 connection failure. A heartbeat redirect, a 4xx, invalid JSON on success or
@@ -357,6 +372,9 @@ can repeat the site's archive digest in that reply. An unstaged artifact has
 During a live rollout a version block for an entity applies to a step for
 that entity or a product-wide step for its product.
 
+The Hub includes `refusedEntities` in entity replies when it has held
+orders, even if it grants another one. The Spoke cancels pending offline
+settings for the listed IDs and keeps unrelated settings grants.
 After a block the Spoke can repair a file whose configuration digest is
 already in the entity receipt. An `apply_config` for one entity grants
 permission only for that entity. If the post-config heartbeat fails, the

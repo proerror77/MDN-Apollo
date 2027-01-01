@@ -23,6 +23,14 @@ export class TargetUnavailable extends Error {}
 const KIND_RANK = Object.fromEntries(PRODUCT_KIND_ORDER.map((kind, idx) => [kind, idx]));
 const CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
 
+// An explicit step may tighten a catalog release's migration policy.
+export function stepMigrationMode(step, release) {
+  const fallback = defaultMigrationMode(release?.kind ?? step.kind);
+  if (!release) return step.migrationMode ?? fallback;
+  if (step.migrationMode === 'maintenance') return 'maintenance';
+  return release.migration?.mode ?? fallback;
+}
+
 export function computePlanDigest(steps) {
   return createHash('sha256')
     .update(

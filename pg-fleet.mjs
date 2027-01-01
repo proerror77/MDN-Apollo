@@ -75,7 +75,7 @@ import {
   validateSuppressionWindow,
 } from './governance.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
-import { computePlanDigest, defaultMigrationMode, PRODUCT_KINDS, solveJointEntityPlan, solveUpgradePlan } from './solver.mjs';
+import { computePlanDigest, defaultMigrationMode, PRODUCT_KINDS, solveJointEntityPlan, solveUpgradePlan, stepMigrationMode } from './solver.mjs';
 import {
   checkPlatformBaseline,
   evaluateAcceptanceSubmission,
@@ -3245,8 +3245,8 @@ export class PgFleetRegistry {
         assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, digest);
       }
       const product = releaseMeta?.solution ?? options.entityProduct ?? options.product ?? options.solution ?? entry.desired.solution;
-      // An overlay must clear both the site's product freeze above and its own.
-      if (!options.entityProduct && product !== freezeTarget.product) {
+      // A new overlay must clear both the site's product freeze above and its own.
+      if (!controllerRecovery && !options.entityProduct && product !== freezeTarget.product) {
         const freeze = activeFreezes.find(f => isFreezeActiveFor(f, { ...freezeTarget, product }, now));
         if (freeze) throw new Error(`Promotion blocked: active ${freeze.scope} freeze (${freeze.reason})`);
       }
@@ -3352,7 +3352,8 @@ export class PgFleetRegistry {
         const error = new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) is recalled (${recall.reason})`);
         throw Object.assign(error, { recalled: true });
       }
-      const stepRel = await this.getRelease(step.archiveDigest) ?? (options.explicitAirgap && !this.requireSignature ? {
+      const catalogRelease = await this.getRelease(step.archiveDigest);
+      const stepRel = catalogRelease ?? (options.explicitAirgap && !this.requireSignature ? {
         solution: step.product, solutionVersion: step.toVersion, archiveDigest: step.archiveDigest,
       } : null);
       if (!stepRel) {
@@ -3418,16 +3419,15 @@ export class PgFleetRegistry {
         }
       }
       const currentCompVer = plannedVersions.get(step.product)
-        ?? entry.components?.[step.product]?.version
         ?? (step.product === entry.actual?.solution ? entry.actual?.solutionVersion : null)
+        ?? entry.components?.[step.product]?.version
         ?? step.fromVersion;
       if (stepRel.migration?.minFromVersion && currentCompVer && parseSemver(currentCompVer)) {
         if (compareSemver(currentCompVer, stepRel.migration.minFromVersion) < 0) {
           throw new Error(`Promotion blocked: plan step ${step.product} current version ${currentCompVer} is below migration.minFromVersion ${stepRel.migration.minFromVersion}`);
         }
       }
-      const stepMode = stepRel.migration?.mode ?? step.migrationMode ?? defaultMigrationMode(stepKind);
-      if (stepMode === 'maintenance') anyStepRequiresWindow = true;
+      if (stepMigrationMode(step, catalogRelease) === 'maintenance') anyStepRequiresWindow = true;
       plannedVersions.set(step.product, step.toVersion);
       if (stepKind === 'agent') plannedVersions.set('__kind:agent__', step.toVersion);
     }

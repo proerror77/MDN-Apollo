@@ -29,7 +29,7 @@ import {
 import { rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
-import { computePlanDigest } from './solver.mjs';
+import { computePlanDigest, stepMigrationMode } from './solver.mjs';
 import {
   defaultMigrationMode,
   fileSha256,
@@ -239,7 +239,7 @@ export async function exportAirgapBundle({
           product: release?.solution ?? step.product ?? entry.desired.solution,
           toVersion: release?.solutionVersion ?? step.toVersion ?? entry.desired.solutionVersion,
           channel: release?.channel ?? entry.channel,
-          migrationMode: release?.migration?.mode ?? step.migrationMode ?? defaultMigrationMode(kind),
+          migrationMode: stepMigrationMode(step, release),
           ociImage: release?.ociImage,
           evolve_provenance: release?.evolve_provenance,
         });

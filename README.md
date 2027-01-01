@@ -29,7 +29,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Fail-Closed Compatibility Gates**: Evaluates `compatibility` (`foundry`, `agents`, `node`, `postgres`, `apollo`) strictly against planned or reported installation component versions (never trusting `releaseMeta.foundryVersion` self-attestation) and fails closed whenever a declared constraint lacks a known or planned version.
 - **Bounded Backtracking Dependency Solver**: Topologically solves upgrades across `engine`, `solution`, `agent`, `overlay`, `function`, `agent-pack`, and `bundle` products while honoring channels, skipping recalls, and detecting cycles/conflicts.
 - **Autonomous Waves with Rollback Preservation**: Multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with canary auto-recall on Batch 0 failure. Persists `previous_desired_version`, `previous_desired_archive_digest`, and `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering subsequent manual operator changes.
-- **Maintenance Windows & Scoped Freezes** support local time zones, windows across midnight and separate rules for `online` and `maintenance` migrations. Freezes can be time-bound and scoped to `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`. A product freeze holds an overlay if it covers the site's main product or the overlay's own product.
+- **Maintenance Windows & Scoped Freezes** support local time zones, windows across midnight and separate rules for `online` and `maintenance` migrations. Freezes can be time-bound and scoped to `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`. A product freeze holds an overlay if it covers the site's main product or the overlay's own product. Without a catalog record the overlay's product is unknown, so only the main product freeze applies.
 
 ### 3. Recall, rollback and the Spoke pull agent (`spoke.mjs`)
 - **Node.js pull agent**. `spoke.mjs` makes outbound connections from customer networks. It authenticates with Ed25519 and supports dual-key rotation. Background heartbeats continue during rollout. The Spoke bounds the archive cache, suppresses repeated `noop` messages unless verbose, strips `x-apollo-*` headers on redirects and drains on `SIGTERM` or `SIGINT`.
@@ -117,7 +117,9 @@ Even a formatting change prevents verification and recovery of an old plan.
 2. Settle every row in `applying`, `uncertain` or `verifying`. Use
    `node deploy.mjs verify CONFIG PLAN_ID` to verify the attempted deployment or
    `node deploy.mjs recover CONFIG PLAN_ID` to reconcile the prior state. Recovery
-   may reapply an archive. Keep the old fleet authoritative until this is done.
+   may reapply an archive. An add-on's own product freeze holds a new
+   deployment but allows recovery. A main product freeze still holds
+   recovery. Keep the old fleet authoritative until this is done.
 3. Run `history` again. Stop if any of those rows remain open. **Before editing
    the configuration**, compare the latest verified digest of each stage with
    its predecessor. If you need `status` immediately for every stage, use the
@@ -231,6 +233,17 @@ The Hub checks the main release and its plan first, then the overlay,
 then individual entities. For an entity order, only a product freeze on
 that entity's product applies. The Hub sends the first permitted archive
 or settings change. If none can run, it returns the first refusal.
+When the Hub refuses an archive, later orders wait if either release
+depends on the other's product. This applies down the chain, but a
+refused settings change holds no other entity.
+
+During a rollout the Spoke names the active entity in its keepalive so
+the Hub checks that order first. With an older Spoke that sends only a
+digest, pending copies with that digest wait together.
+
+The Hub lists held entities in `refusedEntities` even when another copy
+gets an order. Upgrade the Spoke to cancel pending offline settings for
+those entities while keeping other grants and repairs of applied settings.
 
 For a repeat, every copy reached must be open, have no target of its
 own and match the product's recorded release. An entity with a version
@@ -374,6 +387,13 @@ Before writing any files, `airgap.mjs export` checks every step of a solved
 or explicit plan for freezes, maintenance windows and approvals. Both
 single-archive and plan exports check the site's platform baseline for
 the main release. An overlay on its own needs no baseline check.
+
+The gate and signed bundle use `maintenance` if either the explicit step
+or the catalog release requires it, including the release kind's default.
+Without a catalog record, the explicit mode wins, then the kind's default.
+For `minFromVersion`, the gate uses the preceding step for that product,
+then the running version for the main product, then the retained component
+version and finally the step's `fromVersion`.
 
 Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
 During automatic offline reconciliation, the Node Spoke gives the cached Hub
