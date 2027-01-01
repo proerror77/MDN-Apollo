@@ -202,13 +202,13 @@ must be a JSON object.
 
 | Setting | Rule |
 | --- | --- |
-| Switches | `requirePublisherSignature`, `rollbackOnFailure`, `allowIrreversibleRollback`, `offlineReconcile`, `verbose` and `daemon` accept `true`, `"true"`, `1` or `"1"` for on in the file. Write `false` or `0` for off. Quoted `"false"` and `"0"` previously meant on and now stop startup. |
+| Switches | `requirePublisherSignature`, `rollbackOnFailure`, `allowIrreversibleRollback`, `offlineReconcile`, `verbose` and `daemon` accept `true`, `"true"`, `1` or `"1"` for on in the file. Write `false` or `0` for off. Quoted `"false"` and `"0"` previously meant on and now stop startup. An explicit `null` also stops startup. |
 | Flags and environment | Use `true` or `1` for on and `false` or `0` for off. Other switch values stop startup. A bare switch is on. Enabled `--once` overrides daemon mode. Environment value `1` now enables `APOLLO_REQUIRE_PUBLISHER_SIGNATURE` and `APOLLO_ROLLBACK_ON_FAILURE` too. |
 | Blank text | Blank environment values and blank file values for `configDir`, `secretsDir` and `metricsUrl` select the next source. A selected blank publisher keyring stops startup. |
 | Probes | In `healthProbes` or `probes`, each of `http`, `commands` and `foundry` is an array of objects. Omit unused groups or set them to `null`. Top-level `metricsTimeoutMs` wins over the probe setting. |
 | Numbers | Use nonnegative whole numbers or strings of decimal digits. Invalid values and timers above 2,147,483,647 ms give a warning and use the default. Polling defaults to 30 seconds and shutdown grace to 10 seconds. Zero `heartbeatKeepaliveMs` selects half the poll interval, bounded to 100–15,000 ms. |
 | Suppressions | An empty `suppressionWindows` list lets `APOLLO_SUPPRESSION_WINDOWS` apply. |
-| Offline work | A cache path or `localAirgapDir` alone enables offline work. With a receipt and no explicit cache path, the first Hub reply creates `<receipt>.desired-cache.json`. Explicit `false` disables offline work. Live replies still refresh an explicit `desiredStateCacheFile`. |
+| Offline work | A cache path or `localAirgapDir` alone enables offline work. With a receipt and no explicit cache path, the first Hub reply creates `<receipt>.desired-cache.json` only when offline work is enabled. Explicit `false` disables offline work. Live replies still refresh an explicit `desiredStateCacheFile`. |
 | Report key ID | `keyId`, `APOLLO_SPOKE_KEY_ID`, then `spoke-default`. |
 | Publisher keys | `publisherPublicKeys`, `publisherPublicKeyFile`, `APOLLO_PUBLISHER_PUBLIC_KEY` (file), then `APOLLO_PUBLISHER_PUBLIC_KEYS` (PEM or JSON). Keys enable signature verification by default. Use a nonempty `keys` map with a key for each entry. Remove blank entries and keep revoked IDs in `revokedKeyIds`. |
 | Decryption | `decryptionPrivateKeyPem`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`, `--decryption-key-file`, `decryptionKeyFile`, `APOLLO_DECRYPTION_KEY_FILE`, then `APOLLO_DECRYPTION_PRIVATE_KEY`. For a KEK use `--decryption-kek`, `decryptionKek`, then `APOLLO_DECRYPTION_KEK`. |
@@ -292,8 +292,11 @@ failure or an HTTP 5xx response. A failed TLS handshake counts as a
 connection failure. A heartbeat redirect, a 4xx, invalid JSON on success or
 a non-HTTP response stops the tick. Set `hubUrl` to the direct HTTP or HTTPS base URL
 without credentials, query or fragment. Invalid URLs stop startup.
-A missing cache allows local bundle selection. If an existing cache cannot
-be read or parsed, or names another installation, the Spoke reports
+An earlier offline failure that the Hub has yet to see takes priority over
+the cache check. The Spoke returns `offline_blocked`, `--once` exits 0 and
+no adapter runs. Otherwise, a missing cache allows local bundle selection.
+If the cache is unreadable, contains invalid UTF-8 or malformed JSON,
+or names another installation, the Spoke reports
 `offline_failed` and `--once` exits 1 without applying a bundle or repairing
 settings. The next live reply replaces that cache using only current data.
 A write failure logs the cache path and the online tick continues.

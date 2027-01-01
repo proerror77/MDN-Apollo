@@ -1124,12 +1124,19 @@ function cachedDelivery(cache) {
 // A live reply can replace it, but cannot inherit anything from it.
 function readDesiredStateCache(cachePath, installationId) {
   if (!cachePath) return {};
-  let cache;
+  let bytes;
   try {
-    cache = JSON.parse(readFileSync(cachePath, 'utf8'));
+    bytes = readFileSync(cachePath);
   } catch (error) {
     if (error.code === 'ENOENT' && !lstatSync(cachePath, { throwIfNoEntry: false })) return {};
-    return { reason: error instanceof SyntaxError ? 'invalid_desired_state_cache' : 'unreadable_desired_state_cache' };
+    return { reason: 'unreadable_desired_state_cache' };
+  }
+  let cache;
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    cache = JSON.parse(text);
+  } catch {
+    return { reason: 'invalid_desired_state_cache' };
   }
   if (!isPlainObject(cache)) return { reason: 'invalid_desired_state_cache' };
   if (cache.installationId !== installationId) return { reason: 'desired_state_cache_installation_mismatch' };
@@ -7098,7 +7105,7 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   if (!isPlainObject(cfg)) throw new Error('Spoke config must be a JSON object');
   const envJson = key => env[key] ? parseSpokeJson(env[key], key) : undefined;
   const enabled = (field, key, flag) => {
-    if (cfg[field] === 'false' || cfg[field] === '0') {
+    if (cfg[field] === null || cfg[field] === 'false' || cfg[field] === '0') {
       throw new Error(`Invalid ${field}. To turn it off, write false without quotes.`);
     }
     return (flag ? spokeSwitch(flags[flag], '--' + flag) : undefined)
