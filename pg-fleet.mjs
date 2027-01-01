@@ -4067,10 +4067,11 @@ export class PgFleetRegistry {
           found += 1;
         }
       }
-      if (found === 0) {
+      if (found === 0 && sinceMs !== null) {
         const rollRes = await client.query(
-          `SELECT latest_metrics_json FROM ${this._t('fleet_digest_metrics')} WHERE installation_id=$1 AND archive_digest=$2`,
-          [t.installation_id, wave.archive_digest],
+          `SELECT latest_metrics_json FROM ${this._t('fleet_digest_metrics')}
+           WHERE installation_id=$1 AND archive_digest=$2 AND last_reported_at >= $3`,
+          [t.installation_id, wave.archive_digest, new Date(sinceMs)],
         );
         const latestM = parseMaybeJson(rollRes.rows[0]?.latest_metrics_json, null);
         if (latestM) canarySamples.push(latestM);
@@ -4296,7 +4297,11 @@ export class PgFleetRegistry {
             { id: waveId, batch: activeBatch, installationId: t.installation_id, reason, restoredTargets },
             'reconciler',
           );
-          if (activeBatch === 0 && w.auto_recall_on_canary_failure) {
+          // A failure on the previous release can halt a wave before the first attempt.
+          const tried = failedDigest === w.archive_digest ||
+            reportedReleases(status.actual).some(release => release.archiveDigest === w.archive_digest) ||
+            reportedOpenCopies(status.healthChecks).some(copy => copy.archiveDigest === w.archive_digest);
+          if (activeBatch === 0 && w.auto_recall_on_canary_failure && tried) {
             await client.query(
               `INSERT INTO ${this._t('fleet_recalls')} (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
                VALUES ($1,$2,$3,$4,NOW(),NULL)
