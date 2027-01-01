@@ -383,3 +383,189 @@ test('installing App with a one-archive cache retains the recorded entity releas
   assert.equal(s.receipt().entities.ea.archiveDigest, s.digest('Engine1.5'));
   assert.equal((await s.status()).healthStatus, 'healthy');
 });
+
+const bothPlans = { ...plan, initialDependency: '>=1.0.0 <2.0.0' };
+
+async function assertWaiting(s, ids) {
+  await s.tick();
+  assert.deepEqual(s.calls(), []);
+  const status = await s.status();
+  assert.equal(status.healthStatus, 'unknown');
+  assert.deepEqual(status.healthChecks._rolloutInProgress.open.map(c => c.entityId).sort(), ids);
+}
+
+test('a frozen sole entity never receives an unwanted Engine after a cut, even after thaw', async t => {
+  const s = await rolloutSite(t, plan);
+  await s.want('App2');
+  await s.cut();
+  await s.want('App1');
+  await s.registry.upsertEntity('site', { entityId: 'ea', product: 'Engine', kind: 'engine', channel: 'dev' });
+  const freeze = await s.registry.createFreeze({ scope: 'channel:dev', reason: 'investigation' });
+  await assertWaiting(s, [undefined]);
+  await s.registry.liftFreeze(freeze.id);
+  await assertWaiting(s, [undefined]);
+});
+
+test('a product checkpoint keeps a first installation open alongside a recorded sibling', async t => {
+  const s = await rolloutSite(t, { ...plan, entities: { eb: 'Engine1' }, irreversible: 'Engine3' });
+  await s.entity('eb', null);
+  await s.entity('ea', 'Engine3');
+  await s.cut();
+  await s.entity('ea', null);
+  await s.want('App2');
+  await s.cut(['cut-before']);
+  assert.deepEqual(s.receipt().rolloutProgress.open.sort((a, b) => a.entityId.localeCompare(b.entityId)), [
+    { product: 'Engine', entityId: 'ea', archiveDigest: s.digest('Engine2'), reversible: false },
+    { product: 'Engine', entityId: 'eb', archiveDigest: s.digest('Engine2') },
+  ]);
+  await s.want('App1');
+  await assertWaiting(s, ['ea', 'eb']);
+  await s.entity('eb', 'Engine1');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine1/eb']);
+  assert.ok(s.reports().every(r => r.health.status === 'unknown'));
+  await assertWaiting(s, ['ea']);
+  assert.equal(s.installed().ea, 'Engine3');
+  await s.entity('ea', 'Engine3');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine3/ea']);
+  assert.equal((await s.status()).healthStatus, 'healthy');
+});
+
+test('a recalled plan with no prior Engine archive cannot fail or pause the desired App', async t => {
+  const s = await rolloutSite(t, { ...bothPlans, autoPause: true });
+  await s.want('App2');
+  await s.cut();
+  rmSync(join(s.config.archiveCacheDir, s.digest('Engine1') + '.tar.gz'));
+  await s.recall('App2');
+  assert.equal((await s.tick()).action, 'recalled');
+  assert.deepEqual(s.calls(), []);
+  const status = await s.status();
+  assert.equal(status.failedTargetDigest, null);
+  assert.equal(status.paused, false);
+  await s.registry.clearRecall(s.digest('App2'));
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2', 'App2']);
+});
+
+for (const product of ['Pack', 'App']) {
+  test(`a removed ${product} entity cannot repeatedly order its only remaining sibling`, async t => {
+    const first = product + '1';
+    const second = product + '2';
+    const s = await rolloutSite(t, { entities: { ea: first, eb: first } });
+    await s.entity('ea', null);
+    await s.entity('eb', null);
+    if (product === 'Pack') {
+      write(s.config.receiptFile, { ...s.initial, overlayDigest: s.digest(first) });
+      await s.overlay(second);
+    } else await s.want(second);
+    await s.cut();
+    await s.registry.deleteEntity('site', 'eb');
+    if (product === 'App') await s.want(first);
+    const desired = product === 'App' ? first : second;
+    await s.tick();
+    assert.deepEqual(s.calls(), [desired + '/ea']);
+    await assertWaiting(s, ['eb']);
+    await s.entity('eb', desired);
+    await s.tick();
+    assert.deepEqual(s.calls(), [desired + '/eb']);
+    assert.equal((await s.status()).healthStatus, 'healthy');
+  });
+}
+
+test('removing a target leaves its known sibling untouched even when the App needs Engine', async t => {
+  const s = await rolloutSite(t, { ...bothPlans, entities: { ea: 'Engine1', eb: 'Engine1.5' } });
+  await s.entity('eb', null);
+  await s.entity('ea', 'Engine1.5');
+  await s.cut();
+  await s.entity('ea', null);
+  await assertWaiting(s, ['ea']);
+  await s.registry.deleteEntity('site', 'ea');
+  await s.registry.deleteEntity('site', 'eb');
+  await assertWaiting(s, ['ea']);
+  assert.equal(s.installed().eb, 'Engine1.5');
+});
+
+test('an old clearance cannot authorize repeated failures of the same open entity target', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1.5' } });
+  s.config.healthProbes = { commands: [{ command: process.execPath, args: ['-v'] }] };
+  await s.entity('ea', 'Engine1');
+  assert.equal((await s.tick(['fail'])).action, 'rolled_back');
+  await s.resume();
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine1/ea']);
+  assert.equal((await s.status()).clearedFailedTargetDigest, s.digest('Engine1'));
+  await s.entity('ea', 'Engine2');
+  await s.cut();
+  await s.entity('ea', 'Engine1');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(s.tick(['fail', 'fail']), /Command failed/);
+    assert.deepEqual(s.calls(), ['Engine1/ea', 'Engine1/ea back']);
+    const status = await s.status();
+    assert.equal(status.failedTargetDigest, s.digest('Engine1'));
+    assert.equal(status.clearedFailedTargetDigest, null);
+    assert.equal((await s.tick()).action, 'blocked');
+    assert.deepEqual(s.calls(), []);
+    await s.resume();
+  }
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine1/ea']);
+});
+
+test('a failed dependency repair holds the installed App until each new resume', async t => {
+  const s = await rolloutSite(t, bothPlans);
+  await s.want('App2');
+  await s.cut();
+  await s.want('App1');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(s.tick(['fail', 'fail']), /Command failed/);
+    assert.deepEqual(s.calls(), ['Engine1', 'Engine1 back']);
+    assert.equal((await s.status()).failedTargetDigest, s.digest('App1'));
+    assert.equal((await s.tick()).action, 'blocked');
+    assert.deepEqual(s.calls(), []);
+    await s.resume();
+  }
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine1']);
+});
+
+test('each receipt of an unrelated App order keeps the open entity retry refusal', async t => {
+  for (let stop = 1; stop <= 4; stop++) {
+    const s = await rolloutSite(t, oneEngine);
+    s.config.rollbackOnFailure = false;
+    await s.entity('ea', 'Engine2');
+    await s.cut();
+    await s.entity('ea', 'Engine1');
+    await assert.rejects(s.tick(['fail']), /Command failed/);
+    assert.equal(s.receipt().failedTargetDigest, s.digest('Engine1'));
+    await s.want('App3');
+    const preload = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const rename = fs.renameSync;
+      let count = 0;
+      fs.renameSync = (from, to) => {
+        rename(from, to);
+        if (to === ${JSON.stringify(s.config.receiptFile)} && ++count === ${stop}) process.kill(process.pid, 'SIGKILL');
+      };
+      syncBuiltinESMExports();`;
+    await assert.rejects(s.tick([], {}, preload), { signal: 'SIGKILL' });
+    assert.equal(s.receipt().failedTargetDigest, s.digest('Engine1'), 'receipt ' + stop);
+    if (stop === 1) await s.tick();
+    assert.equal((await s.tick()).reason, 'circuit_breaker_failed_target_digest');
+    assert.deepEqual(s.calls(), []);
+  }
+});
+
+test('a recalled Engine on an installed App waits for a different desired release', async t => {
+  const s = await rolloutSite(t, bothPlans);
+  await s.want('App2');
+  await s.cut();
+  await s.recall('Engine1');
+  await s.want('App1');
+  assert.equal((await s.tick()).action, 'recalled');
+  assert.deepEqual(s.calls(), []);
+  await s.want('App2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2', 'App2']);
+});

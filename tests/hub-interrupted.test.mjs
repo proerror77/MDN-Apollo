@@ -114,3 +114,47 @@ test('identical waiting heartbeats share an audit event while running keepalives
   assert.equal((await heartbeat(s)).reason, 'in_sync');
   assert.equal(await count(), 5);
 });
+
+test('the signed open copy gives the order and the solve API the same dependency step', async t => {
+  const s = await rolloutSite(t, { initialDependency: '>=1.0.0' });
+  const order = await heartbeat(s, [{ ...engine, archiveDigest: s.digest('Engine2') }]);
+  const res = await fetch(s.config.hubUrl + '/api/v1/solve', {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + 'test'.repeat(10) },
+    body: JSON.stringify({ installationId: 'site', targetDigest: s.digest('App1') }),
+  });
+  assert.equal(res.status, 200);
+  const plan = await res.json();
+  assert.deepEqual(plan.steps.map(step => step.archiveDigest), [s.digest('Engine1')]);
+  assert.equal(order.action, 'apply_plan');
+  assert.equal(order.planDigest, plan.planDigest);
+});
+
+test('a sole registered sibling cannot take the order for a different open copy', async t => {
+  const s = await rolloutSite(t, { initialDependency: '*' });
+  await s.entity('ea', null);
+  const open = [{ ...engine, entityId: 'eb' }];
+  const actual = { entities: { eb: s.releases.Engine1 } };
+  assert.equal((await heartbeat(s, open, actual)).action, 'noop');
+  await s.registry.deleteEntity('site', 'ea');
+  const order = await heartbeat(s, open, actual);
+  assert.equal(order.action, 'apply_plan');
+  assert.equal(order.steps[0].archiveDigest, s.digest('Engine1'));
+});
+
+test('a known sibling prevents a broad repair with no registered entities or several', async t => {
+  const s = await rolloutSite(t, { initialDependency: '*' });
+  const open = [{ ...engine, entityId: 'ea' }];
+  const actual = { entities: { ea: s.releases.Engine1, eb: s.releases['Engine1.5'] } };
+  assert.equal((await heartbeat(s, open, actual)).action, 'noop');
+  await s.entity('ea', null);
+  await s.entity('eb', null);
+  assert.equal((await heartbeat(s, open, actual)).action, 'noop');
+  const both = await heartbeat(s, [...open, { ...engine, entityId: 'eb' }], actual);
+  assert.equal(both.action, 'apply_plan');
+  assert.equal(both.steps[0].entityId, undefined);
+});
+
+test('an unsolvable dependency of an installed App leaves its open copy waiting', async t => {
+  const s = await rolloutSite(t, { initialDependency: '>=9.0.0' });
+  assert.equal((await heartbeat(s, [engine])).reason, 'in_sync');
+});

@@ -10,7 +10,7 @@ import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixtu
 
 // One PostgreSQL schema, a real Hub and a new CLI process for each tick.
 // The adapter logs the installed versions independently of receipt publication.
-export async function rolloutSite(t, { dependency, irreversible, entities = {}, autoPause = false } = {}) {
+export async function rolloutSite(t, { dependency, initialDependency, irreversible, entities = {}, autoPause = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
   const archiveCacheDir = join(dir, 'cache');
   mkdirSync(archiveCacheDir);
@@ -42,6 +42,7 @@ export async function rolloutSite(t, { dependency, irreversible, entities = {}, 
     const signatureEnvelope = signReleaseAttestation({
       solution: product, solutionVersion, archiveDigest, kind, channel: 'release',
       migration: { mode: 'online', reversible: name !== irreversible },
+      ...(name === 'App1' && initialDependency && { dependencies: { Engine: initialDependency } }),
       ...(name === 'App2' && dependency && { dependencies: { Engine: dependency } }),
     }, version === 2 ? second.privateKey : publisher.privateKey, version === 2 ? 'next' : 'ci');
     writeFileSync(join(dir, archiveDigest + '.tar.gz'), name);
@@ -61,7 +62,8 @@ export async function rolloutSite(t, { dependency, irreversible, entities = {}, 
     publicKeyPem: key.publicKey, autoPauseOnUnhealthy: autoPause,
   });
   const entity = (entityId, name, configOverrides) => registry.upsertEntity(installationId, {
-    entityId, product: 'Engine', kind: 'engine', desiredDigest: name ? digest(name) : null,
+    entityId, product: releases[name]?.product ?? initial.entities[entityId]?.product ?? 'Engine',
+    kind: releases[name]?.kind ?? initial.entities[entityId]?.kind ?? 'engine', desiredDigest: name ? digest(name) : null,
     desiredVersion: releases[name]?.version ?? null, configOverrides,
   });
   const lastVerifiedAt = '2026-01-01T00:00:00.000Z';
@@ -76,6 +78,8 @@ export async function rolloutSite(t, { dependency, irreversible, entities = {}, 
   write(config.receiptFile, initial);
   const log = join(dir, 'calls.json');
   const faults = join(dir, 'faults.json');
+  const live = join(dir, 'installed.json');
+  write(live, entities);
   write(log, []);
   writeFileSync(config.adapter, `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -87,19 +91,25 @@ const name = fs.readFileSync(archive, 'utf8');
 calls.push(name + (id && id !== solution ? '/' + id : '') + (undo ? ' back' : ''));
 fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(calls));
 const fault = require(${JSON.stringify(faults)})[calls.length - 1];
+if (fault === 'cut-before') process.kill(process.ppid, 'SIGKILL');
+else {
+  const installed = require(${JSON.stringify(live)});
+  installed[id || solution] = name;
+  fs.writeFileSync(${JSON.stringify(live)}, JSON.stringify(installed));
+}
 if (fault === 'cut') process.kill(process.ppid, 'SIGKILL');
 if (fault === 'fail') process.exit(3);
 console.log(JSON.stringify({ target, digest, installation: { solution, solutionVersion, digest } }));
 `, { mode: 0o755 });
   let offset = 0;
-  async function tick(actions = [], extra = {}) {
+  async function tick(actions = [], extra = {}, preload) {
     offset = read(log).length;
     ingest.resetCalls();
     write(faults, [...Array(offset), ...actions]);
-    return onceInNewProcess({ ...config, ...extra });
+    return onceInNewProcess({ ...config, ...extra }, preload);
   }
   return {
-    config, registry, initial, releases, digest, entity, tick, log,
+    config, registry, initial, releases, digest, entity, tick, log, installed: () => read(live),
     cut: (actions = ['cut']) => assert.rejects(tick(actions), e => e.signal === 'SIGKILL'),
     calls: () => read(log).slice(offset), receipt: () => read(config.receiptFile),
     reports: () => ingest.calls.map(c => c.arguments[0]),

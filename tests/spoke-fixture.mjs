@@ -157,11 +157,12 @@ function plan(engine, app) {
 }
 
 const cli = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
-async function onceInNewProcess(config) {
+async function onceInNewProcess(config, preload) {
   const path = join(config.archiveCacheDir, 'spoke.json');
   write(path, config);
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, [cli, '--once', '--config', path]);
+    const args = preload ? ['--import', `data:text/javascript,${encodeURIComponent(preload)}`] : [];
+    const { stdout } = await promisify(execFile)(process.execPath, [...args, cli, '--once', '--config', path]);
     return { code: 0, ...JSON.parse(stdout) };
   } catch (error) {
     if (!error.stdout) throw error;

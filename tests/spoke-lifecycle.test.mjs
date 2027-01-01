@@ -1301,3 +1301,43 @@ echo "{\\"target\\":\\"$3\\",\\"digest\\":\\"$4\\",\\"installation\\":{\\"digest
     assert.equal(JSON.parse(stdout).action, 'applied');
   });
 }
+
+test('manual removal of rolloutProgress clears stale checks from the next report and settings order', async t => {
+  const s = await site(t);
+  const configDir = join(s.config.archiveCacheDir, 'cfg');
+  const settings = { action: 'apply_config', entityId: 'web', product: 'App', configOverrides: { replicas: 2 } };
+  const rolloutProgress = { open: [{ product: 'Engine', archiveDigest: oldDigest }] };
+  s.installed(oldDigest, { rolloutProgress });
+  s.live(settings);
+  await onceInNewProcess({ ...s.config, configDir });
+  const receipt = s.receipt();
+  assert.deepEqual(receipt.health.checks._rolloutInProgress, rolloutProgress);
+  delete receipt.rolloutProgress;
+  write(s.config.receiptFile, receipt);
+  s.reports.length = 0;
+  s.live({ ...settings, configOverrides: { replicas: 3 } });
+  assert.equal((await onceInNewProcess({ ...s.config, configDir })).action, 'applied_config');
+  assert.equal(s.reports.length, 2);
+  for (const report of s.reports) assert.equal(report.health.checks._rolloutInProgress, undefined);
+  assert.equal(s.receipt().health.checks._rolloutInProgress, undefined);
+});
+
+test('an unreachable Hub exits 1 with an open copy and offline autonomy disabled', async t => {
+  const s = await site(t);
+  s.installed(oldDigest, { rolloutProgress: { open: [{ product: 'App', archiveDigest: oldDigest }] } });
+  await assert.rejects(runOnce(s, {
+    extra: { offlineReconcile: false, desiredStateCacheFile: undefined, localAirgapDir: undefined },
+  }), e => e.code === 1 && /503/.test(e.stderr));
+  assert.deepEqual(s.calls(), []);
+});
+
+test('an explicit healthy setting preserves the verification time during an open call', async t => {
+  const s = await site(t);
+  const lastVerifiedAt = '2025-12-25T00:00:00.000Z';
+  s.installed(oldDigest, { lastVerifiedAt, rolloutProgress: { open: [{ product: 'App', archiveDigest: oldDigest }] } });
+  s.live({ action: 'blocked', reason: 'frozen' });
+  const { report } = await s.tick({ healthStatus: 'healthy' });
+  assert.equal(report.health.status, 'unknown');
+  assert.equal(report.health.lastVerifiedAt, lastVerifiedAt);
+  assert.equal(s.receipt().lastVerifiedAt, lastVerifiedAt);
+});

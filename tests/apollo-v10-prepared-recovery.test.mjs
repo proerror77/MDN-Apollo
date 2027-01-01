@@ -32,7 +32,12 @@ for (const beforeReceipt of [false, true]) {
 
 test('fresh prepared unlock still supports the first named resume', t => testPreparedRecovery(t, false, false));
 
-async function testPreparedRecovery(t, beforeReceipt, reconfirm) {
+for (const otherOpen of [false, true]) {
+  test(`prepared forward closes only the verified copy (another open copy: ${otherOpen})`,
+    t => testPreparedRecovery(t, false, false, otherOpen));
+}
+
+async function testPreparedRecovery(t, beforeReceipt, reconfirm, otherOpen) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-recover-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const publisher = pair();
@@ -92,16 +97,48 @@ async function testPreparedRecovery(t, beforeReceipt, reconfirm) {
   })).status, 201);
   const checks = { foundryDiagnostics: { apply: { phase: 'apply', reason: 'FORGE_PROCESS_FAILED' } } };
   const receiptFile = join(dir, 'receipt.json');
-  writeFileSync(receiptFile, JSON.stringify({
-    solution, solutionVersion: '0.8.1', digest: oldDigest, release: baselineRelease, failedTargetDigest: digest,
-    health: { status: 'unhealthy', checks }, blockedReason: preparedRecoveryHold,
-  }), { mode: 0o600 });
+  const other = { product: 'Engine', archiveDigest: sha('unfinished engine') };
+  if (otherOpen !== undefined) {
+    // Generate the held bytes through a cut and a real recovery_required retry.
+    const attempt = join(dir, 'ordinary');
+    const config = join(dir, 'ordinary.json');
+    writeFileSync(receiptFile, JSON.stringify({
+      solution, solutionVersion: '0.8.1', digest: oldDigest, release: baselineRelease,
+      ...(otherOpen && { rolloutProgress: { open: [other] } }),
+    }), { mode: 0o600 });
+    writeFileSync(config, JSON.stringify({
+      hubUrl, installationId, target, stage, customer, solution, receiptFile, adapter: attempt,
+      privateKeyPem: key.privateKey, publisherPublicKeys: hubConfig.publisherPublicKeys, requirePublisherSignature: true,
+    }), { mode: 0o600 });
+    writeFileSync(attempt, `#!${process.execPath}
+const fs = require('node:fs');
+const mark = __filename + '.started';
+if (!fs.existsSync(mark)) {
+  fs.writeFileSync(mark, 'started');
+  process.kill(process.ppid, 'SIGKILL');
+}
+const [, , op, target, digest] = process.argv;
+console.log(JSON.stringify({ target, digest, protocol: 'mdn-company-rollout-v1', status: 'recovery_required',
+  reason: 'FOUNDRY_RECOVERY_NOT_VERIFIED', diagnostics: ${JSON.stringify(checks.foundryDiagnostics)} }));
+`, { mode: 0o700 });
+    const ordinary = () => run(process.execPath, [spoke, '--once', '--config', config]);
+    await assert.rejects(ordinary(), { signal: 'SIGKILL' });
+    const retry = JSON.parse((await ordinary()).stdout);
+    assert.equal(retry.postReport.blockedReason, preparedRecoveryHold);
+    assert.deepEqual(retry.postReport.health.checks._rolloutInProgress.open,
+      [...(otherOpen ? [other] : []), { product: solution, archiveDigest: digest }]);
+  } else {
+    writeFileSync(receiptFile, JSON.stringify({
+      solution, solutionVersion: '0.8.1', digest: oldDigest, release: baselineRelease, failedTargetDigest: digest,
+      health: { status: 'unhealthy', checks }, blockedReason: preparedRecoveryHold,
+    }), { mode: 0o600 });
+    const held = buildFleetReport({
+      installationId, stage, customer, solution, solutionVersion: '0.8.1', archiveDigest: oldDigest, ontologyRelease: baselineRelease,
+      healthStatus: 'unhealthy', checks, blockedReason: preparedRecoveryHold, privateKeyPem: key.privateKey,
+    });
+    assert.equal((await call('/spoke/v1/heartbeat', 'POST', held)).status, 200);
+  }
   const heldBytes = readFileSync(receiptFile);
-  const held = buildFleetReport({
-    installationId, stage, customer, solution, solutionVersion: '0.8.1', archiveDigest: oldDigest, ontologyRelease: baselineRelease,
-    healthStatus: 'unhealthy', checks, blockedReason: preparedRecoveryHold, privateKeyPem: key.privateKey,
-  });
-  assert.equal((await call('/spoke/v1/heartbeat', 'POST', held)).status, 200);
   const request = {
     requestId: randomUUID(), approvalName: 'Item 157 synthetic forward release', customer, stage, anchorInstallationId, installationId, target, digest, receiptSha256: sha(heldBytes), baselineRelease, prepared, signatureSha256: recoveryFingerprint(signatureEnvelope),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -190,6 +227,35 @@ const prepared = recovery?.prepared ?? ${JSON.stringify(prepared)};
 console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-company-rollout-v1', recovery:prepared,
   installation:{anchorInstallationId:${JSON.stringify(anchorInstallationId)},release:prepared.release,resident:{version:'0.8.3'},workshop:{id:prepared.installationId,bundleDigest:prepared.bundleDigest}}}));
 `, { mode: 0o700 });
+
+  if (otherOpen !== undefined) {
+    saveRequest();
+    writeFileSync(approvalTokenFile, approver, { mode: 0o600 });
+    assert.equal(JSON.parse((await recover()).stdout).heartbeatAccepted, true);
+    const bytes = readFileSync(receiptFile);
+    const recovered = JSON.parse(bytes);
+    const progress = otherOpen ? { open: [other] } : undefined;
+    assert.deepEqual(recovered.rolloutProgress, progress);
+    assert.deepEqual(recovered.health.checks._rolloutInProgress, progress);
+    const { data: reported } = await call(endpoint);
+    assert.equal(reported.signatureVerified, true);
+    assert.deepEqual(reported.healthChecks._rolloutInProgress, progress);
+    const requestId = randomUUID();
+    saveRequest({ ...request, requestId, recoveryId: request.requestId,
+      installationSha256: recovered.health.checks.preparedRecovery.installationSha256, receiptSha256: sha(bytes) });
+    assert.equal(JSON.parse((await unlock()).stdout).action, 'prepared_unlock_verified');
+    assert.equal((await call(endpoint + '/resume-prepared', 'POST', { requestId }, approver)).status, 201);
+    for (let i = 0; i < 2; i++) {
+      const result = await tick();
+      assert.equal(result.reason, otherOpen ? 'prepared_unlock_awaiting_healthy_tick' : 'in_sync');
+      assert.equal(result.report.health.status, otherOpen ? 'unknown' : 'healthy');
+      assert.deepEqual(result.report.health.checks._rolloutInProgress, progress);
+      assert.deepEqual(JSON.parse(readFileSync(receiptFile)).rolloutProgress, progress);
+      assert.equal((await call(endpoint)).data.paused, otherOpen);
+    }
+    assert.equal(readFileSync(calls, 'utf8'), 'apply\nverify\n');
+    return;
+  }
 
   assert.equal((await call(approval, 'POST', request)).status, 403);
   assert.equal((await call(legacyApproval, 'POST', request)).status, 403);
