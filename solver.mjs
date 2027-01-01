@@ -193,6 +193,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  *
  * @param {object} params
  * @param {Record<string, { version: string, archiveDigest?: string }>} params.currentComponents
+ * @param {Map<string, { archiveDigest?: string, reversible?: boolean }>} [params.uncertainProducts]
  * @param {string} params.targetProduct
  * @param {string} [params.targetVersion] - semver or range (defaults to '*')
  * @param {string} [params.targetDigest] - optional exact archiveDigest pin
@@ -203,6 +204,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  */
 export function solveUpgradePlan({
   currentComponents = {},
+  uncertainProducts = new Map(),
   entities = [],
   additionalTargets = [],
   targetProduct,
@@ -315,7 +317,8 @@ export function solveUpgradePlan({
   // All installed sibling products (outside targetProduct) must remain mutually satisfied
   // so upgrading a shared dependency can never break a sibling product in the environment.
   const installedSiblings = Object.keys(effectiveComponents)
-    .filter(p => p !== targetProduct && effectiveComponents[p]?.version && parseSemver(effectiveComponents[p].version))
+    .filter(p => p !== targetProduct && !uncertainProducts.has(p) &&
+      effectiveComponents[p]?.version && parseSemver(effectiveComponents[p].version))
     .sort();
 
   const migrationBlocks = [];
@@ -336,11 +339,10 @@ export function solveUpgradePlan({
     if (upgradePathCache.has(cacheKey)) return upgradePathCache.get(cacheKey);
 
     const current = effectiveComponents[product] ?? null;
-    if (current?.archiveDigest && current.archiveDigest === cand.archiveDigest) {
-      upgradePathCache.set(cacheKey, []);
-      return [];
-    }
-    if (!current?.archiveDigest && current?.version === cand.solutionVersion && !(product === targetProduct && targetDigest === cand.archiveDigest)) {
+    const matches = current?.archiveDigest
+      ? current.archiveDigest === cand.archiveDigest
+      : current?.version === cand.solutionVersion && !(product === targetProduct && targetDigest === cand.archiveDigest);
+    if (matches && !uncertainProducts.has(product)) {
       upgradePathCache.set(cacheKey, []);
       return [];
     }
@@ -517,11 +519,12 @@ export function solveUpgradePlan({
           }
         }
       } else {
+        const attempt = uncertainProducts.get(product);
         const keep = makeKeepCurrentCandidate(product, ranges);
         if (keep) cands.push(keep);
         const eligible = getEligibleCandidates(product, ranges, catalog, minRank, recalls);
         for (const cand of eligible) {
-          if (keep && (
+          if (!attempt && keep && (
             (keep.archiveDigest && cand.archiveDigest === keep.archiveDigest) ||
             (!keep.archiveDigest && cand.solutionVersion === keep.solutionVersion)
           )) {
@@ -530,6 +533,17 @@ export function solveUpgradePlan({
           if (findUpgradePath(product, cand) !== null) {
             cands.push(cand);
           }
+        }
+        if (attempt) {
+          // Keep the no-step alternative for backtracking. Stable sorting preserves
+          // the normal highest-first order among all other eligible releases.
+          const irreversible = attempt.reversible === false;
+          const rank = cand => {
+            if (cand.__keepCurrent) return irreversible ? 1 : 3;
+            if (!irreversible && cand.archiveDigest === keep?.archiveDigest) return 0;
+            return cand.archiveDigest === attempt.archiveDigest ? (irreversible ? 0 : 1) : 2;
+          };
+          cands.sort((a, b) => rank(a) - rank(b));
         }
       }
 

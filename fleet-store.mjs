@@ -379,6 +379,36 @@ export function isSameReportedActual(prevActual, nextActual) {
   return true;
 }
 
+export function reportedOpenCopies(checks) {
+  const open = checks?._rolloutInProgress?.open;
+  return Array.isArray(open) ? open.filter(item => typeof item?.product === 'string') : [];
+}
+
+// A product order goes to the sole registered entity, or to every copy.
+// Only request one if it can reach the open copy without changing a known sibling.
+export function interruptedRollout(entry) {
+  const open = entry.signatureVerified ? reportedOpenCopies(entry.healthChecks) : [];
+  const coversEntity = ({ product, entityId }) => open.some(copy =>
+    copy.product === product && (!copy.entityId || copy.entityId === entityId));
+  const uncertainProducts = new Map();
+  const known = new Set();
+  if (open.length) {
+    for (const [entityId, actual] of Object.entries(entry.actual?.entities ?? {})) {
+      if (actual?.archiveDigest && !coversEntity({ product: actual.product, entityId })) known.add(actual.product);
+    }
+  }
+  for (const copy of open) {
+    const { product, entityId } = copy;
+    const entities = (entry.entities ?? []).filter(ent => ent.product === product);
+    if (entities.some(ent => ent.desiredDigest && (!entityId || ent.entityId === entityId))) continue;
+    if (entities.length === 1) {
+      if (entityId && entityId !== entities[0].entityId) continue;
+    } else if (known.has(product)) continue;
+    if (!uncertainProducts.has(product) || copy.reversible === false) uncertainProducts.set(product, copy);
+  }
+  return { uncertainProducts, coversEntity };
+}
+
 export function isSameControlHealthChecks(prevChecks, nextChecks) {
   const previous = prevChecks?._rolloutInProgress;
   const next = nextChecks?._rolloutInProgress;

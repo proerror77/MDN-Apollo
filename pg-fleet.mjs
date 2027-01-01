@@ -21,6 +21,8 @@ import {
   installedReleaseDigest,
   installedReleaseRecord,
   reportedReleases,
+  interruptedRollout,
+  reportedOpenCopies,
   isSameControlHealthChecks,
   isSameReportedActual,
   DEFAULT_APOLLO_VERSION,
@@ -2778,7 +2780,7 @@ export class PgFleetRegistry {
       const isFailedDesiredTarget = Boolean(
         !ignoreFailure &&
         failureTarget &&
-        failureInstalled !== failureTarget &&
+        (failureInstalled !== failureTarget || (failedDigest && signatureValid && reportedOpenCopies(report.health.checks).length)) &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
       );
       const nextFailedTargetDigest = isFailedDesiredTarget
@@ -3436,6 +3438,7 @@ export class PgFleetRegistry {
     }
     return solveUpgradePlan({
       currentComponents,
+      uncertainProducts: interruptedRollout(entry).uncertainProducts,
       entities: entry.entities ?? [],
       targetProduct: targetProduct ?? entry.desired.solution,
       targetVersion,
