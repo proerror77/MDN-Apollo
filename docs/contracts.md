@@ -190,9 +190,13 @@ During an entity rollout the signed keepalive includes `entityId` alongside
 `action` and `targetDigest` in `health.checks._rolloutInProgress`. The Hub
 answers for that order. A waiting order names its own entity, product
 and digest and identifies the entity it needs to wait for. With no
-`entityId`, all pending archive orders for that digest must pass. If
-the active order is gone, the Hub returns the first archive refusal
-without an entity ID. Without an archive refusal the rollout can continue.
+`entityId`, all pending archive orders for that digest must pass. A
+refusal then omits the ID even if just one copy still matches.
+
+If the active order is gone, the Hub first looks for a refusal of the
+same archive on another copy. Otherwise it returns the first archive
+refusal at the site. Both replies omit the entity ID. Without an archive
+refusal the rollout can continue.
 
 For a repeat of the main release, an overlay or a dependency, every
 copy reached must be open.
@@ -427,8 +431,10 @@ After the first adapter starts, a block allows the plan to finish. A recall of a
 including a completed one, sends the touched steps through the ordinary
 reverse rollback. A different target waits for the next poll.
 The Hub uses recall records for order targets, plan steps and recalled
-candidates named in a solver conflict. A pause, freeze or revoked key
-still returns `blocked` if its reason contains the word `recalled`.
+candidates named in a solver conflict. After validating prepared recovery
+requests, the single-archive gate checks for an active recall before a
+pause or freeze. A pause, freeze or revoked key still returns `blocked`
+if its reason merely contains the word `recalled`.
 
 A `noop` without an archive digest leaves a cached recall in force. A `noop`
 with a digest releases that cache hold. An installed release keeps its own

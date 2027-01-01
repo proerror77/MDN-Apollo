@@ -307,10 +307,11 @@ function selectEntityDirective(orders, progress) {
     const active = orders.filter(({ isArchive, directive }) => isArchive &&
       directive.archiveDigest === progress.targetDigest &&
       (!progress.entityId || directive.entityId === progress.entityId));
-    choice = active.find(refused) ?? active[0] ?? held[0] ?? choice;
-    // A removed order or an ambiguous digest has no single entity to
-    // address. The Spoke must still see the withdrawal during download.
-    if (active.length !== 1 && choice.isArchive && refused(choice)) delete choice.directive.entityId;
+    choice = active.find(refused) ?? active[0] ??
+      held.find(order => order.directive.archiveDigest === progress.targetDigest) ?? held[0] ?? choice;
+    // Even a single remaining match can be a different copy after a retarget.
+    // Address a withdrawal only to a copy named by the Spoke and still active.
+    if ((!progress.entityId || !active.length) && choice.isArchive && refused(choice)) delete choice.directive.entityId;
   }
   return { ...choice.directive, refusedEntities };
 }
@@ -863,7 +864,7 @@ export function createApolloHubServer({
     }
 
     const installed = reportedReleases(entry.actual);
-    const alerts = await registry.releaseAlerts(installed);
+    const alerts = await registry.releaseAlerts(installed, undefined, entry.paused ? [entry.desired.overlayDigest] : []);
     const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
     const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
     const release = desiredDigest && (desiredDigest === actualDigest ? actualRel : await registry.getRelease(desiredDigest));
@@ -978,7 +979,10 @@ export function createApolloHubServer({
       // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
       const overlay = uncertainProducts.size && entry.desired.overlayDigest ? await registry.getRelease(entry.desired.overlayDigest) : null;
       const repeatOverlay = overlay && uncertainProducts.get(overlay.solution)?.recordedDigest === entry.desired.overlayDigest;
-      if ((entry.drift === 'overlay_outdated' || repeatOverlay) &&
+      // A pause masks overlay_outdated in the site's drift status.
+      const pausedOverlayRecall = entry.paused && entry.desired.overlayDigest !== entry.actual?.overlayDigest &&
+        alerts.get(entry.desired.overlayDigest)?.recalled;
+      if ((entry.drift === 'overlay_outdated' || repeatOverlay || pausedOverlayRecall) &&
           (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
         const hasOverlayDigest = Boolean(entry.desired.overlayDigest);
         const targetOvDigest = entry.desired.overlayDigest ?? entry.desired.overlayConfigDigest;
