@@ -111,6 +111,12 @@ step lists every entity with a recorded archive and every already open
 entity of that product. If there are none, it lists the product alone.
 The receipt omits `rolloutProgress` when the list is empty.
 
+The Spoke knows only the entities recorded in the receipt. If a product
+order stops with no entity records, a later order for one entity can
+close the product entry. The site can then report `healthy` while another
+entity still runs the interrupted version. Settle the product order
+before giving one entity its own target.
+
 Ordinary polling reports `unknown` while any copy is open. It skips
 probes and leaves `lastVerifiedAt` unchanged. Current failures, pending
 offline failures and recovery holds can carry their own status and
@@ -123,7 +129,8 @@ open at the start of the order. An unchanged waiting list without `action`
 does not by itself trigger another `report_ingested` event.
 
 The Hub reads the verified report and ignores entries without a string
-`product`. It checks the main plan first, then the overlay and entity
+`product`. It uses the same site status to plan steps and select their
+recipients. It checks the main plan first, then the overlay and entity
 targets. Each uses its normal gates. Settings and secret references come
 from the Hub.
 
@@ -131,17 +138,19 @@ The solver checks one recorded version per product. It does not check an
 entity at another version, open or closed. The open list leaves the search,
 its step limit and `resolved` unchanged. The solver adds repeats before
 sorting the steps in dependency order. The original releases and migration
-hops stay the same. Their positions can change.
+hops stay the same. Their positions can change. If repeats create a cycle,
+the Hub uses the plan without them and checks again on the next tick.
 
 - The selected main release can repeat even after an irreversible attempt.
-- The selected release, closed installed products and products with a step
-  need their direct and indirect dependencies. A waiting copy alone
-  requests no repairs.
+- The selected release, installed products and products with a step
+  need their direct and indirect dependencies.
 - A needed open dependency can repeat only if the plan keeps its recorded
   release. An attempt marked `reversible: false` prevents that repeat.
   An ordinary upgrade step for the product can still run.
-- Repeats require a catalog release on an eligible channel with no recall.
-  An attempted digest gives no preference in the search.
+- Repeats require the recorded `archiveDigest` and a matching catalog
+  release on an eligible channel with no recall. A version or the old
+  `digest` field alone cannot identify a release for a repeat. The
+  attempted digest gives no preference in the search.
 
 A product order goes to the sole registered entity if there is one.
 Otherwise it reaches every registered or reported entity of the product.
@@ -149,8 +158,14 @@ With no entities it reaches the product itself. For a repeat of the main
 release, an overlay or a dependency, every copy reached must be open.
 Each must match the product's recorded release and have no target of its
 own. If any copy fails this check, the Hub skips the whole repeat.
+An overlay can repeat only when its target matches the product's recorded
+digest. An outdated overlay still follows the normal update rule.
 An entity target can still order its own copy. A product-wide marker
 also covers named entities.
+
+An open product that passes the copy checks requests no repairs if
+nothing needs it. If it fails the checks, the solver counts it as
+installed and can still repair its dependencies.
 
 For a step matching the receipt, the Spoke checks the cached archive
 against its SHA-256 first. It can download a missing archive through the
@@ -311,14 +326,21 @@ failure reason. An installed quarantine, a failed recovery or disabled
 rollback still requires attention. A late failure stays in the audit trail.
 
 For `artifact_pull_failed` the Hub reads `health.checks.pullError.targetDigest`.
-For failed updates and automatic rollbacks it reads
-`health.checks.rollback.targetArchiveDigest`. The digest identifies the
-order even if it stopped at a dependency. The Hub checks it against current
-main, overlay and entity targets. A rollback can also name `targetEntityId`.
-If the digest no longer matches any target, that failure does not block
-the new target or pause the site. With no usable target digest the Hub
-falls back to the current main target. During a repair a signed failure
-can block the order even if the receipt already names its digest.
+Automatic pause applies regardless of the release named. Only the main
+target can be refused, and only for its exact digest or a report without
+a usable digest. The Hub retries an overlay or entity download on the
+next permitted tick. A download failure naming another release does not
+fail the wave.
+
+For failed updates and automatic rollbacks the Hub checks
+`health.checks.rollback.targetArchiveDigest` against the current main,
+overlay and entity targets. A rollback can also name `targetEntityId`.
+If the digest matches none of them, the failure neither refuses a target
+nor pauses the site. With no usable digest the Hub uses the main target.
+
+The digest identifies the order even if it stopped at a dependency.
+When a copy is open, a signed failure naming an eligible target can
+refuse it even if the receipt already records that digest.
 
 Local probes cannot lift quarantine. The first accepted heartbeat after an
 offline failure carries the failure reason and rollback checks, even across

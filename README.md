@@ -39,7 +39,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
   - Re-verifies cached rollback archive SHA-256 before passing to the adapter (refuses corrupted cache entries).
   - Refuses automatic binary rollback for steps marked `reversible: false` once `apply` has executed, reporting `irreversible_migration_blocked` for manual/forward remediation.
   - The Node Spoke runs configured probes after a full rollback when no copies remain open. A failed probe reports `unhealthy` and `rollback_probe_failed` without advancing `lastVerifiedAt`.
-- **Retry Circuit-Breaker** — The Hub and the Node Spoke receipt each hold one `failedTargetDigest` per site. A failed download names the order in its signed report. The Hub can refuse that target even when its digest matches the receipt during a repair.
+- **Retry Circuit-Breaker** — The Hub and the Node Spoke receipt each hold one `failedTargetDigest` per site. A failed download can pause the site but can only refuse the main target.
 - **Pinned Spoke Container**: [`deploy/Dockerfile.spoke`](deploy/Dockerfile.spoke) bundles the static Rust `apollo-spoke` binary with pinned `node:22.22.3-bookworm-slim` (for JS/Bash adapters) and SHA-256-verified `kubectl` (`v1.32.2`) / `helm` (`v3.17.1`) when `INSTALL_K8S_TOOLS=true`.
 
 ### 4. First-Class Native Adapters & macOS `launchd` Support (`adapters/`, `kubernetes/`)
@@ -212,10 +212,9 @@ The open list does not change which versions the solver selects.
 
 The Hub can repeat the selected main release even after an irreversible
 attempt. It can also repeat a needed dependency if the plan keeps its
-recorded release and the attempt was reversible. The main release, closed
-installed products and products with planned steps need their direct and
-indirect dependencies. A waiting copy alone requests no repairs. Repeats
-require a catalog release on an allowed channel with no recall.
+recorded release and the attempt was reversible. A repeat requires the
+recorded `archiveDigest` and a catalog release on an allowed channel with
+no recall. If repeats create a cycle, the Hub uses the ordinary plan.
 
 A product order reaches the sole registered entity if there is one.
 Otherwise it reaches all registered or reported entities of the product,
@@ -224,6 +223,11 @@ must be open, have no target of its own and match the product's recorded
 release. If any copy fails that check, the Hub skips the repeat. It can
 still order a separate entity target. A report alone grants no download
 rights.
+
+The main release, installed products and planned steps need their direct
+and indirect dependencies. An open product that passes the copy checks
+above requests no repairs if nothing needs it. If it fails those checks,
+the solver counts it as installed and can still repair its dependencies.
 
 A pause, freeze, maintenance window, missing approval, license restriction
 or missing main target can hold a repair. For a recalled target, select
@@ -248,6 +252,14 @@ site can stay `unknown` until the next order.
 Verified prepared recovery closes only the product it installed. If the
 Hub reports `prepared_unlock_awaiting_healthy_tick` because another copy
 is open, repair that copy by hand.
+
+With automatic pause enabled, a failed download pauses the site even
+if the target has changed. Only the main target can be refused. The
+report must name its exact digest or lack a usable digest. When a copy
+is open, a signed failure naming the main target can block it even if
+the receipt already records it. Overlay and entity downloads retry on
+the next permitted tick. A download failure naming another release does
+not fail the wave.
 
 Automatic rollback can try the same version again after a failed repair.
 Fix the cause and run `resume` to retry a refused target. A site holds
