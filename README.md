@@ -297,12 +297,15 @@ alone does not establish that the installation is healthy.
    For direct `node spoke.mjs` runs, set it before starting Node. Include
    local probe destinations in `NO_PROXY`. For an `http://` Hub, check that the
    proxy permits `CONNECT` to its port. Some allow only port 443.
-5. Run Node once with the same configuration. Check the signed report, actual
-   digest and health in the Hub. Respect any existing hold. Start the daemon
-   only after verifying the result.
-6. To roll back, finish the rollout or recovery and stop Node. Check that the
-   receipt has no pending `rolloutProgress`. Before starting the old image,
-   make each new sealed archive available under its old name. Set
+5. Run the Node Spoke with `--once` and the same configuration while the Hub
+   is reachable. The first Hub reply refreshes the old cache. Until then,
+   the Node Spoke can only repair settings whose digest the receipt records
+   as applied. Check the signed report, actual digest and health in the Hub.
+   Respect any existing hold. Start the daemon only after verifying the result.
+6. To roll back, finish any rollout or recovery, confirm the site is healthy
+   and stop Node. Check that the receipt has no `rolloutProgress` field.
+   Before starting the old image, make each new sealed archive available
+   under its old name. Set
    `APOLLO_ARCHIVE_CACHE` to the cache directory and `digest` to the archive
    SHA-256. Run this for each sealed digest while both Spokes are stopped.
 

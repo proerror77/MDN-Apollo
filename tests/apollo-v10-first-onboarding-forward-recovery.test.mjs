@@ -108,7 +108,7 @@ async function createHubFixture(t, dir) {
 }
 
 // 1. Happy path + Report 2 HTTP health probes + expired unlock reconfirmation + restart + healthy polling
-//    across BOTH Node Spoke & the Spoke launcher, on PostgreSQL 17.
+//    through the Spoke CLI and launcher on PostgreSQL 17.
 describe('PostgreSQL onboarding', () => {
   for (const flavor of ['node', 'launcher', 'node-successor']) {
     test(`first-onboarding paused forward recovery + read-only HTTP health probes + reconfirm + restart (${flavor})`, async t => {
@@ -1413,7 +1413,7 @@ console.log(JSON.stringify({
   writeFileSync(tokenFile, env.approver, { mode: 0o600 });
   const fwdReq = {
     requestId: randomUUID(),
-    approvalName: 'Cross runtime lock test',
+    approvalName: 'Shared receipt lock test',
     customer, stage, anchorInstallationId, installationId, target: installationId,
     digest, receiptSha256: sha(heldBytes), baselineRelease, firstOnboarding: true,
     prepared, signatureSha256: recoveryFingerprint(signatureEnvelope),

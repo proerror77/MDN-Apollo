@@ -97,7 +97,7 @@ async function runLauncherSpokeOnce(cfgPath) {
 }
 
 // =============================================================================
-// Test 1: Merged Hub + Node Spoke + Spoke launcher live E2E for X25519 secrets,
+// Test 1: Live Hub with the Spoke module and launcher for X25519 secrets,
 //         0600 materialization, offline config/secret drift & reconnect self-heal,
 //         cross-tenant 403, and frozen-entity blocked cache non-poisoning
 // =============================================================================
@@ -621,7 +621,7 @@ console.log(JSON.stringify({
   assert.equal(launcherApplied.postReport.health.metrics.errorRate, 0.16);
   assert.equal(launcherApplied.postReport.health.metrics.latencyP99Ms, 480);
 
-  // Tick 2 evaluates live SLO metrics from both Spokes -> MUST halt wave, restore d1, pause canaries, & auto-recall d2!
+  // Tick 2 evaluates live SLO metrics from both canaries -> MUST halt wave, restore d1, pause canaries, & auto-recall d2!
   const tick2 = await apiFetch(hubUrl, operatorToken, `/api/v1/waves/${waveId}/tick`, { method: 'POST', body: {} });
   assert.equal(tick2.status, 200);
   assert.equal(tick2.body.state, 'halted');

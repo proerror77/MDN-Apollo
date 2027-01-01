@@ -214,7 +214,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
     })).status, 201);
   }
 
-  // Seed both spokes on v1.0.0 with v1 archive cached (enables real auto-rollback on dV2 failure)
+  // Seed both installations on v1.0.0 with v1 archive cached (enables real auto-rollback on dV2 failure)
   const nodeReceipt = join(dir, 'node-receipt.json');
   const nodeCache = join(dir, 'node-cache');
   const nodeLog = join(dir, 'node-adapter.log');
@@ -290,7 +290,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
     rollbackOnFailure: true,
   };
 
-  // Step 1: First rollout fails on both Spokes -> both auto-rollback to dV1, set local failedTargetDigest=dV2,
+  // Step 1: First rollout fails at both sites -> both auto-rollback to dV1, set local failedTargetDigest=dV2,
   // and Hub records failedTargetDigest=dV2 + auto-pauses.
   const nodeFail = await reconcileOnce(nodeCfg);
   assert.equal(nodeFail.action, 'rolled_back');
@@ -310,7 +310,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   assert.equal(hubLauncherFailed.body.paused, true);
   assert.equal(hubLauncherFailed.body.resumeGeneration, 0);
 
-  // Step 2: Before Hub resume(), both Spokes stay blocked with local failedTargetDigest intact
+  // Step 2: Before Hub resume(), both sites stay blocked with local failedTargetDigest intact
   const nodePreResume = await reconcileOnce(nodeCfg);
   assert.equal(nodePreResume.action, 'blocked');
   assert.equal(nodePreResume.directive.resumeGeneration, 0);
@@ -322,7 +322,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   assert.equal(JSON.parse(readFileSync(launcherReceipt, 'utf8')).failedTargetDigest, dV2);
 
   // Step 3: First Hub resume() (gen 0 -> 1) while fail flags are STILL present:
-  // Both Spokes MUST unlock from stale gen-0 receipt, retry dV2, fail a SECOND time,
+  // Both sites MUST unlock from stale gen-0 receipt, retry dV2, fail a SECOND time,
   // re-trip Hub circuit breaker, clear stale clearedFailedTargetDigest, and keep local failedTargetDigest locked!
   const resNode1 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-node/resume', { method: 'POST', body: {} });
   assert.equal(resNode1.status, 200);
@@ -850,7 +850,7 @@ test('Integrated (c): Hub stages & serves .mdn-sealed (MDNSB1) bundle with seale
   const hubLauncher = await opApi(hubUrl, operatorToken, '/api/v1/installations/sealed-launcher');
   assert.equal(hubLauncher.body.drift, 'in_sync');
   assert.equal(hubLauncher.body.actual.archiveDigest, sealedSha);
-  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2, 'Both the module and launcher spokes ran adapter with verified plaintext');
+  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2, 'Both entry points ran the adapter with verified plaintext');
 });
 
 // =============================================================================

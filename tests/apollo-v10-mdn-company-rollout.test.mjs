@@ -458,7 +458,7 @@ if (data.status === 'blocked') process.exitCode = 2;
   await assert.rejects(authorized(), /unchanged old publication/);
 });
 
-test('signed Spokes preserve a reported Foundry recovery conflict and the Hub holds the installation', async t => {
+test('signed Spoke reports preserve a Foundry recovery conflict and the Hub holds the installation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-mdn-company-hold-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const keyPair = () => generateKeyPairSync('ed25519', {
