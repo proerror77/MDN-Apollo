@@ -508,6 +508,17 @@ for (const [catalog, explicit, expected] of [
   });
 }
 
+test('an explicit migration uses the step mode or kind default without a catalog record', async t => {
+  const s = await rolloutSite(t);
+  const step = { product: 'App', kind: 'solution', archiveDigest: stageUncatalogued(s, 'App4'), toVersion: '4.0.0' };
+  await s.registry.setMaintenanceWindow('site', {
+    daysOfWeek: [(new Date().getUTCDay() + 3) % 7], startHour: 0, durationMinutes: 60,
+  });
+  await assert.rejects(exportOrder(s, { steps: [step] }), /requires maintenance window/);
+  const bundle = await exportOrder(s, { steps: [{ ...step, migrationMode: 'online' }] });
+  assert.equal(bundle.steps[0].migrationMode, 'online');
+});
+
 test('an explicit migration uses the running App before its retained component', async t => {
   const s = await rolloutSite(t, {
     metadata: { App3: { migration: { mode: 'online', reversible: true, minFromVersion: '2.0.0' } } },

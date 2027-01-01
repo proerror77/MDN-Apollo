@@ -102,11 +102,12 @@ for (const [event, expected] of [
   });
 }
 
-for (const legacy of [false, true]) {
-  test('two copies sharing a digest during a ' + (legacy ? 'legacy' : 'named') + ' heartbeat', async t => {
+for (const [legacy, held] of [[false, 'ea'], [true, 'ea'], [true, 'eb']]) {
+  test('two copies sharing a digest during a ' + (legacy ? 'legacy' : 'named') + ' heartbeat with ' + held + ' held', async t => {
+    const active = held === 'ea' ? 'eb' : 'ea';
     const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1' } });
-    await devTarget(s, 'ea', 'Engine2');
-    await s.entity('eb', 'Engine2');
+    await devTarget(s, held, 'Engine2');
+    await s.entity(active, 'Engine2');
     await freeze(s);
     const { result, decision } = await duringRollout(t, s, async () => {}, { legacy });
     assert.equal(decision.action, legacy ? 'blocked' : 'apply');
@@ -140,9 +141,10 @@ for (const first of ['Engine', 'Pack']) {
 
 test('a settings hold leaves the later dependency chain to its own gates', async t => {
   const s = await rolloutSite(t, {
-    entities: { ea: 'App1', eb: 'Engine1', ec: 'Pack1' }, metadata: packNeedsEngine,
+    entities: { ea: 'Extra2', eb: 'Engine1', ec: 'Pack1' },
+    metadata: { ...packNeedsEngine, Extra2: { dependencies: { Engine: '2.0.0' } } },
   });
-  await devTarget(s, 'ea', 'App1', { replicas: 2 });
+  await devTarget(s, 'ea', 'Extra2', { replicas: 2 });
   await freeze(s);
   await s.entity('eb', 'Engine2');
   await s.entity('ec', 'Pack2');
@@ -157,6 +159,19 @@ test('a settings hold leaves the later dependency chain to its own gates', async
   assert.deepEqual(s.calls(), ['Engine2/eb']);
   await s.tick();
   assert.deepEqual(s.calls(), ['Pack2/ec']);
+});
+
+test('a held release also holds settings for a related copy', async t => {
+  const s = await rolloutSite(t, {
+    entities: { ea: 'Engine1', eb: 'Pack2' }, metadata: packNeedsEngine,
+  });
+  await devTarget(s, 'ea', 'Engine2');
+  await s.entity('eb', 'Pack2', { replicas: 2 });
+  await freeze(s);
+  const refused = await s.tick();
+  assert.equal(refused.action, 'blocked');
+  assert.deepEqual(refused.directive.refusedEntities, ['ea', 'eb']);
+  assert.equal(existsSync(join(s.config.configDir, 'eb', 'config.json')), false);
 });
 
 test('a hold follows dependencies through another refused release', async t => {
