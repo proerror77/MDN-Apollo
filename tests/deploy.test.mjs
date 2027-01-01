@@ -126,6 +126,10 @@ test('recover completes an interrupted first deployment despite a frozen copy', 
   assert.throws(() => cli('apply', first));
   rmSync(path('fail-before'));
   await registry.createFreeze({ scope: 'channel:dev', reason: 'hold copy' });
+  // Ordinary gate options cannot request the controller's recovery exception.
+  await assert.rejects(registry.checkGate('site', {
+    archiveDigest: sha('1.0.0'), controllerRecovery: true,
+  }), /active channel:dev freeze for entity ea/);
   assert.equal(cli('recover', first).digest, sha('1.0.0'));
   assert.equal(readFileSync(path('customer-dev'), 'utf8'), sha('1.0.0'));
   assert.equal(cli('history').at(-1).state, 'recovered');

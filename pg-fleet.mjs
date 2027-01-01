@@ -3167,7 +3167,7 @@ export class PgFleetRegistry {
       `the order ends at ${copy.product}@${target.solutionVersion ?? target.archiveDigest}`);
   }
 
-  async checkGate(installationId, options = {}, client = this.pool, checkedPlan = null) {
+  async checkGate(installationId, options = {}, client = this.pool, { checkedPlan, controllerRecovery } = {}) {
     const now = options.now ?? new Date();
     const entry = await this.statusOne(installationId, client);
     const prepared = options.preparedRecovery ?? options.preparedUnlock ?? options.preparedResume ?? options.preparedCompletion;
@@ -3243,9 +3243,9 @@ export class PgFleetRegistry {
         assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, digest);
       }
       const product = releaseMeta?.solution ?? options.entityProduct ?? options.product ?? options.solution ?? entry.desired.solution;
-      // An air-gap plan has already checked its final targets together before
-      // writing any files. Keep the ordinary release gates on intermediate hops.
-      if (!prepared && !checkedPlan?.has(product)) {
+      // Controller recovery reconciles the journal. Air-gap export already
+      // compared the final targets with copies. Keep both out of request options.
+      if (!prepared && !controllerRecovery && !checkedPlan?.has(product)) {
         const order = catalogRelease ?? {
           solution: product,
           archiveDigest: digest,

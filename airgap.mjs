@@ -227,8 +227,8 @@ export async function exportAirgapBundle({
         solvedPlanDigest = solved.planDigest ?? null;
       }
 
-      // Check every product before writing the first file, including Engine
-      // steps which don't go through the single-release gate below.
+      // Compare each product's final target with its copies before writing
+      // the first file. Other release checks still run per step below.
       const releases = new Map();
       const targets = new Map();
       for (const step of planSteps) {
@@ -271,10 +271,11 @@ export async function exportAirgapBundle({
           const gate = await registry.checkGate(installationId, {
             archiveDigest: stepDigest,
             kind: stepKind,
+            product: stepProduct,
             solution: entry.desired.solution,
             ...(solvedPlanDigest ? { planDigest: solvedPlanDigest } : {}),
             now,
-          }, undefined, targets);
+          }, undefined, { checkedPlan: targets });
           stepGateMigrationMode = gate.migrationMode ?? null;
         }
         const releaseSignature = release?.signature ?? signReleaseAttestation({

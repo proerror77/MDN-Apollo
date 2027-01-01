@@ -224,9 +224,9 @@ or the product itself if there are none. A freeze on any registered
 copy's channel holds the order. Each copy's target digest must match
 the last step for that product. An order for one entity must match the
 site's main and overlay targets for its product and satisfy their
-dependency ranges. Recalled targets and targets signed by revoked keys
-do not constrain other orders. If targets conflict, remove the entity
-target or use a separate installation for that copy.
+dependency ranges. When comparing targets, the Hub ignores recalled
+releases and releases signed by revoked keys. If targets conflict,
+remove the entity target or use a separate installation for that copy.
 
 For a repeat, every copy reached must be open, have no target of its
 own and match the product's recorded release. An entity with a version

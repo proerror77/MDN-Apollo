@@ -212,6 +212,12 @@ Spoke, confirm healthy status and the absence of `rolloutProgress`.
 - **Hardened Change Requests**: server clamps `minApprovals = Math.max(1, installation.min_approvals, input.minApprovals)` and forces `preventSelfApproval = true` whenever `require_approval` is enabled; enforces distinct approvers and TTL expiration.
 - **Autonomous Waves**: multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with configurable `soakSeconds` (measured from `continuous_healthy_since_ms` for the main release and `addon_healthy_since_ms` for a targeted add-on), automatic canary recall on Batch 0 failure, and persisted `previous_desired_version` / `previous_desired_archive_digest` / `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering later manual operator edits.
 
+Wave eligibility checks copies of the wave's own product. The Hub checks
+dependency copies when it issues the plan. If a freeze or conflicting
+target blocks a dependency, the site gets `blocked` and the wave stays
+`rolling`. After a halted wave restores the previous target, a freeze on
+the site or a copy also holds the return to that version until thaw.
+
 ---
 
 ## 5. Observability & Health Contracts (`hub.mjs`, `observability.mjs`)
