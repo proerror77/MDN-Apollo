@@ -10,7 +10,7 @@ import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { sealSecretEnvelope } from '../secrets-vault.mjs';
 import { loadSpokeRuntimeConfig, readLocalState, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
-import { apply, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write } from './spoke-fixture.mjs';
+import { apply, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, reportingHub, site, write } from './spoke-fixture.mjs';
 
 const outside = { daysOfWeek: [1], startHour: 1, durationMinutes: 60 };
 const recall = digest => ({
@@ -1593,6 +1593,60 @@ for (const rollback of [false, true]) {
     });
   }
 }
+
+async function failedDependencyAfterCut(t, offline) {
+  const s = await site(t);
+  s.config.now = () => new Date();
+  const old = s.release('Engine');
+  const engine = s.release('Engine', 'online', '2.0.0');
+  const app = s.release('App', 'online', '2.0.0');
+  const failed = s.release('App', 'online', '1.5.0');
+  const next = s.release('App', 'online', '3.0.0');
+  s.installed(s.release().archiveDigest, { components: { Engine: { archiveDigest: old.archiveDigest, version: '1.0.0' } } });
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8') + `
+if (digest === '${app.archiveDigest}') process.kill(process.ppid, 'SIGKILL');
+if (digest === '${engine.archiveDigest}') process.exit(3);`);
+  s.live(apply(app));
+  await assert.rejects(onceInNewProcess(s.config), err => err.signal === 'SIGKILL');
+  const hub = await reportingHub(t, s, failed);
+  const order = plan(engine, failed);
+  if (offline) {
+    s.cache(order);
+    s.disconnect();
+  } else s.live(order);
+  await s.tick({ rollbackOnFailure: true });
+  assert.deepEqual(s.calls().map(c => c.digest), [app, engine, old].map(r => r.archiveDigest));
+  const receipt = s.receipt();
+  assert.match(receipt.blockedReason, /^auto_rolled_back:/);
+  assert.equal(receipt.health.checks.rollback.targetArchiveDigest, failed.archiveDigest);
+  let resumeGeneration = 0;
+  if (!offline) {
+    const status = await hub.ingest(s.reports.at(-1));
+    assert.deepEqual([status.failedTargetDigest, status.paused], [failed.archiveDigest, true]);
+    resumeGeneration = (await hub.resume()).resumeGeneration;
+  }
+  await hub.desire(next);
+  const index = s.reports.length;
+  s.live({ ...apply(next), resumeGeneration });
+  assert.equal((await s.tick()).action, 'applied');
+  const first = signedReport(s, index);
+  const status = await hub.ingest(first);
+  assert.deepEqual([status.failedTargetDigest, status.paused], [null, false]);
+  assert.equal(first.blockedReason, receipt.blockedReason);
+  assert.deepEqual(first.health.checks.rollback, receipt.health.checks.rollback);
+  assert.equal(first.health.checks._rolloutInProgress.targetDigest, app.archiveDigest);
+  assert.deepEqual([receipt.health.status, first.health.status], ['unhealthy', 'unhealthy']);
+  assert.equal(s.receipt().digest, next.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+}
+
+test('reconnecting with an open App reports the failed offline plan without pausing App 3', async t => {
+  await failedDependencyAfterCut(t, true);
+});
+
+test('resuming an online failure with an open App does not trip the breaker again for App 3', async t => {
+  await failedDependencyAfterCut(t, false);
+});
 
 test('an online failure already accepted by the Hub can clear on the next passing probe', async t => {
   const s = await site(t);
