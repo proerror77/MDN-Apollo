@@ -293,6 +293,30 @@ test('a late failure naming App 2 leaves the App 3 wave rolling', async t => {
   assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, false);
 });
 
+for (const [target, healthy] of [['App2', false], ['App2', true], ['App3', true], [null, false]]) {
+  test(`a recovery hold for ${target ?? 'an unnamed target'} pauses the site, healthy fallback=${healthy}`, async t => {
+    const s = await rolloutSite(t);
+    await s.tick();
+    await s.want('App2');
+    const tick = await launchWave(s);
+    const hold = await s.registry.ingestReport(buildFleetReport({
+      ...s.config, healthStatus: 'unhealthy', blockedReason: 'foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED',
+      checks: { rollback: target ? { targetArchiveDigest: s.digest(target) } : {} },
+    }), { requireSignature: true });
+    assert.equal(hold.autoPaused, true);
+    if (healthy) {
+      await s.registry.ingestReport(buildFleetReport({ ...s.config, healthStatus: 'healthy' }), { requireSignature: true });
+    }
+    const status = await s.status();
+    assert.equal(status.actual.archiveDigest, s.digest('App1'));
+    assert.equal(status.paused, true);
+    const result = await tick();
+    const matches = target !== 'App2';
+    assert.deepEqual([status.failedTargetDigest, result.state, (await s.registry.getRelease(s.digest('App3'))).recalled],
+      [matches ? s.digest('App3') : null, matches ? 'halted' : 'rolling', matches]);
+  });
+}
+
 async function secondSite(s, installationId) {
   const key = keyPair();
   const site = { installationId, customer: 'acme', stage: 'production' };
@@ -354,6 +378,60 @@ for (const name of ['App3', 'App1']) {
 
 const withMetrics = s => ({ healthProbes: { http: [{ url: s.config.hubUrl + '/health' }] } });
 const withoutMetrics = { healthProbes: { commands: [{ command: process.execPath, args: ['-e', 'process.exit(0)'] }] } };
+
+for (const id of ['aaa', 'zzz']) {
+  for (const priorPass of [false, true]) {
+    for (const breach of [true, false]) {
+      test(`an old-release probe failure with canary ${id}, prior pass=${priorPass}, breach=${breach}`, async t => {
+        const s = await onApp2(t);
+        const report = await secondSite(s, id);
+        await report('App2');
+        const tick = await launchWave(s, { maxErrorRate: 0.1 }, 2);
+        if (priorPass) {
+          await report('App3', { metrics: { errorRate: 0 } });
+          assert.equal((await tick()).sloEvaluation.verdict, 'pass');
+        }
+        await report('App3', { metrics: { errorRate: breach ? 0.9 : 0 } });
+        await s.registry.createFreeze({ scope: 'installation:site', reason: 'hold' });
+        await s.tick([], { healthProbes: failOnDigest(s, s.digest('App2')) });
+        assert.equal((await s.status()).healthStatus, 'unhealthy');
+        assert.deepEqual(s.calls(), []);
+        const result = await tick();
+        assert.equal(result.state, 'halted');
+        assert.match(result.haltReason, breach ? /^batch_0_slo_breach:/ : /^batch_0_failure:site:/);
+        assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, breach);
+        assert.equal(result.sloEvaluation.verdict, breach ? 'breach' : 'pass');
+        assert.equal(result.sloEvaluation.canary.sampleCount, priorPass ? 2 : 1);
+      });
+    }
+  }
+}
+
+for (const priorPass of [false, true]) {
+  test(`the live SLO report follows the current App 3 interval between ticks, prior pass=${priorPass}`, async t => {
+    const s = await onApp2(t);
+    const report = await secondSite(s, 'other');
+    await report('App2');
+    const wave = await s.registry.createWave({
+      solution: 'App', archiveDigest: s.digest('App3'), batchSizes: [2], sloPolicy: { maxErrorRate: 0.1 },
+    });
+    await s.registry.tickWave(wave.id);
+    if (priorPass) {
+      await report('App3', { metrics: { errorRate: 0 } });
+      assert.equal((await s.registry.tickWave(wave.id)).sloEvaluation.verdict, 'pass');
+    }
+    const before = await s.registry.getWave(wave.id);
+    await report('App3', { metrics: { errorRate: 0.9 } });
+    const live = await s.registry.getWaveSloReport(wave.id);
+    assert.equal(live.liveEvaluation.verdict, 'breach');
+    await report('App2');
+    const departed = await s.registry.getWaveSloReport(wave.id);
+    assert.equal(departed.liveEvaluation.canary.sampleCount, 0);
+    assert.equal(departed.liveEvaluation.verdict, 'insufficient_data');
+    assert.deepEqual(await s.registry.getWave(wave.id), before);
+    assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, false);
+  });
+}
 
 for (const departed of ['before launch', 'during the wave']) {
   test(`canary samples expire when a site left App 3 ${departed}`, async t => {
