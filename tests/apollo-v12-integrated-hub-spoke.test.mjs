@@ -1350,12 +1350,13 @@ for (const reason of ['revoked key', 'recall']) {
     const status = await s.registry.statusOne(s.installationId);
     assert.equal(status.paused, false);
     assert.equal(status.drift, reason === 'recall' ? 'recalled' : 'outdated');
-    // An untried higher version is not a safe fallback. Keep the existing
-    // quarantine response for the old release when the Spoke next polls.
+    // The wave has explicitly selected the newer release.
     const { directive } = await reconcileOnce(s.config);
-    assert.equal(directive.action, 'recalled');
-    assert.equal(directive.quarantine, true);
-    assert.equal(directive.recalledDigest, s.main.archiveDigest);
+    assert.equal(directive.action, 'apply');
+    assert.equal(directive.archiveDigest, app.archiveDigest);
+    assert.deepEqual(s.calls(), ['App 2.0.0']);
+    assert.equal((await s.registry.tickWave(id)).state, 'soaking');
+    assert.equal((await s.registry.getRelease(app.archiveDigest)).recalled, false);
   });
 }
 
@@ -2002,7 +2003,7 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
   });
 }
 
-test('an older Spoke failing the first dependency halts the App wave on its first rollback report', async t => {
+test('an older Spoke naming only a failed dependency halts the wave without recalling the App', async t => {
   const { hub, hubUrl, installationId, node, main, release } =
     await productSite(t, { mainDependencies: { Engine: '<2.0.0' } });
   const { registry } = hub;
@@ -2034,7 +2035,7 @@ test('an older Spoke failing the first dependency halts the App wave on its firs
   const after = await registry.tickWave(wave.id);
   const target = await registry.getRelease(app.archiveDigest);
   assert.deepEqual([status.paused, status.failedTargetDigest, after.state, target.recalled],
-    [true, app.archiveDigest, 'halted', true]);
+    [true, app.archiveDigest, 'halted', false]);
 });
 
 for (const sibling of [false, true]) {
