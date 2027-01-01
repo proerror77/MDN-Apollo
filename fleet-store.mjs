@@ -379,9 +379,52 @@ export function isSameReportedActual(prevActual, nextActual) {
   return true;
 }
 
+export function reportedOpenCopies(checks) {
+  const open = checks?._rolloutInProgress?.open;
+  return Array.isArray(open) ? open.filter(item => typeof item?.product === 'string') : [];
+}
+
+// A product order goes to the sole registered entity, or to every copy.
+// Repeat a release only when all affected copies share the product checkpoint.
+export function interruptedRollout(entry) {
+  const open = entry.signatureVerified ? reportedOpenCopies(entry.healthChecks) : [];
+  const coversEntity = ({ product, entityId }) => open.some(copy =>
+    copy.product === product && (!copy.entityId || copy.entityId === entityId));
+  const uncertainProducts = new Map();
+  if (!open.length) return { uncertainProducts, coversEntity };
+
+  const readEntity = reportedEntityLookup(entry, entry.actual?.solution);
+  for (const product of new Set(open.map(copy => copy.product))) {
+    const entities = (entry.entities ?? []).filter(ent => ent.product === product);
+    if (entities.some(ent => ent.desiredDigest)) continue;
+    const sole = entities.length === 1 ? entities[0].entityId : null;
+    const copies = open.filter(copy => copy.product === product && (!sole || !copy.entityId || copy.entityId === sole));
+    if (!copies.length) continue;
+    const ids = new Set(entities.map(ent => ent.entityId));
+    if (!sole) {
+      for (const [id, actual] of Object.entries(entry.actual?.entities ?? {})) {
+        if (actual?.product === product) ids.add(id);
+      }
+      for (const copy of copies) if (copy.entityId) ids.add(copy.entityId);
+    }
+    const digest = product === entry.actual?.solution ? entry.actual.archiveDigest : entry.components?.[product]?.archiveDigest;
+    if ([...ids].every(entityId => {
+      const entity = entry.actual?.entities?.[entityId];
+      if (entity?.version && !entity.archiveDigest) return false;
+      return coversEntity({ product, entityId }) && readEntity({ product, entityId }).archiveDigest === digest;
+    })) {
+      uncertainProducts.set(product, { recordedDigest: digest, reversible: !copies.some(copy => copy.reversible === false) });
+    }
+  }
+  return { uncertainProducts, coversEntity };
+}
+
 export function isSameControlHealthChecks(prevChecks, nextChecks) {
-  if (Boolean(prevChecks?._rolloutInProgress) || Boolean(nextChecks?._rolloutInProgress)) {
-    return false;
+  const previous = prevChecks?._rolloutInProgress;
+  const next = nextChecks?._rolloutInProgress;
+  if (previous || next) {
+    if (previous?.action || next?.action || !Array.isArray(previous?.open) || !Array.isArray(next?.open) ||
+        canonicalJson(previous.open) !== canonicalJson(next.open)) return false;
   }
   if ((prevChecks?._resumeGeneration ?? null) !== (nextChecks?._resumeGeneration ?? null)) {
     return false;

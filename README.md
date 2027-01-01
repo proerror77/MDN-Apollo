@@ -38,8 +38,8 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Rollback Verification, Cache Integrity & Irreversible Migration Guard**:
   - Re-verifies cached rollback archive SHA-256 before passing to the adapter (refuses corrupted cache entries).
   - Refuses automatic binary rollback for steps marked `reversible: false` once `apply` has executed, reporting `irreversible_migration_blocked` for manual/forward remediation.
-  - Runs configured live health probes (`runConfiguredProbes`) *after* rollback adapter execution before marking rollback healthy; reports `healthStatus: 'unhealthy'` and `blockedReason: 'rollback_probe_failed'` on failure and never fabricates `lastVerifiedAt`.
-- **Retry Circuit-Breaker**: Persists `failedTargetDigest` on both Hub (`fleet_installations`) and Spoke (`receiptFile`) and auto-pauses on rollback failure regardless of `autoPauseOnUnhealthy` until resumed or promoted to a new digest, preventing infinite upgrade→fail→rollback loops.
+  - The Node Spoke runs configured probes after a full rollback when no copies remain open. A failed probe reports `unhealthy` and `rollback_probe_failed` without advancing `lastVerifiedAt`.
+- **Retry Circuit-Breaker** — The Hub and the Spoke receipt each hold one `failedTargetDigest` per site. A failed download can pause the site but can only refuse the main target.
 - **Pinned Spoke Container**: [`deploy/Dockerfile.spoke`](deploy/Dockerfile.spoke) runs `spoke.mjs` through `/usr/local/bin/apollo-spoke` on `node:22.22.3-bookworm-slim` and SHA-256-verified `kubectl` (`v1.32.2`) / `helm` (`v3.17.1`) when `INSTALL_K8S_TOOLS=true`.
 
 ### 4. First-Class Native Adapters & macOS `launchd` Support (`adapters/`, `kubernetes/`)
@@ -183,30 +183,97 @@ For example, this window allows maintenance every Sunday from 01:00 to 02:00 UTC
 
 ### Stopping and restarting the Node Spoke
 
-Send SIGTERM or SIGINT to stop polling and let the current tick finish. The
-default grace period is 10 seconds. Keep `shutdownGraceMs` below the service
-manager's kill deadline, including the 20-second default for launchd. Leave
-time for the Spoke to stop the adapter's process group and wait for its exit.
-An adapter must keep its children in that group.
+Send SIGTERM or SIGINT to stop polling. The Node Spoke gives the current
+tick 10 seconds by default. Allow time after `shutdownGraceMs` for the
+adapter group to stop, including two seconds between SIGTERM and SIGKILL.
+Keep the total below the service manager's deadline (20 seconds for launchd
+by default).
 
-Keep the receipt and archive cache together across restarts. The Spoke
-keeps the signed delivery and rollback details in the receipt for both
-single steps and plans. It checks the remaining signed steps and skips
-completed steps. A closed window stops a fresh rollout. After the Spoke
-records `applying`, the rollout finishes on restart even if the window has
-closed. A block for settings or an unrelated entity cannot stop a binary
-rollout. A new rollout for a different target replaces the saved plan.
-A recall of any step sends the plan through
-the same reverse rollback as a failure. This includes a Hub rollback that
-names the recalled release in `recalledDigest`.
+**Upgrade the Hub first.** Older Spokes can still report without an open
+list. After an interruption, a new Spoke with an older Hub can wait at
+`unknown` because the Hub cannot see which copies need repair.
 
-After an interrupted adapter call, the Spoke asks the adapter to `verify`
-the requested digest. A matching receipt completes the step. Otherwise
-the Spoke runs `apply` again to repair the installation. A failed retry
-uses the normal rollback policy. A Foundry recovery hold retains its
-diagnostics through restart. After the last successful step the Spoke
-finishes verification. An interrupted automatic rollback keeps the failed
-target blocked until the Hub authorizes a retry.
+Keep the receipt and archive cache across restarts. With a receipt file,
+the Spoke records each product or entity before calling the adapter.
+A copy is open if the result of that call is unknown. Look for it in
+`rolloutProgress.open` in the receipt and
+`healthChecks._rolloutInProgress.open` on the Hub.
+
+While a copy is open, ordinary polling reports `unknown`, skips probes
+and leaves `lastVerifiedAt` unchanged. Failures and recovery holds can
+still report their own status and reason. `--unlock-prepared` runs its
+required probes even with an open copy.
+
+The Hub checks the main plan first, then the overlay and entity targets.
+The solver checks updates against one recorded version per product.
+An entity at a different version is outside that check, open or closed.
+The open list does not change which versions the solver selects.
+
+The Hub can repeat the selected main release even after an irreversible
+attempt. It can also repeat a needed dependency if the plan keeps its
+recorded release and the attempt was reversible. A repeat requires the
+recorded `archiveDigest` and a catalog release on an allowed channel with
+no recall. If the solver receives `dependencies` in the product record,
+they must match the catalog exactly. If the field is absent, the solver
+uses the catalog.
+
+A product order reaches the sole registered entity if there is one.
+Otherwise it reaches all registered or reported entities of the product,
+or the product itself if there are none. For a repeat, every copy reached
+must be open, have no target of its own and match the product's recorded
+release. An entity with a version needs its own `archiveDigest`. A
+settings-only record can still inherit the product digest. If a repeat
+fails these checks, the ordinary plan runs and the copy waits for an
+operator. The Hub can still order a separate entity target. A report
+alone grants no download rights.
+
+The main release, installed products and planned steps need their direct
+and indirect dependencies. An open product that passes the copy checks
+above requests no repairs if nothing needs it. If it fails those checks,
+the solver counts it as installed and can still repair its dependencies.
+
+A pause, freeze, maintenance window, missing approval, license restriction
+or missing main target can hold a repair. For a recalled target, select
+another release or lift the recall. The usual recall fallback can still
+run if both main releases are recalled. A `noop` never starts an adapter.
+While a copy is open, offline work requires an eligible cached order or
+local bundle covering an open copy. Otherwise the Spoke can defer work
+with `interrupted_rollout`. Without offline autonomy an unreachable Hub
+makes `--once` exit with status 1.
+
+To settle a waiting copy, select a release whose plan has a step for the
+product, set a target for the entity or overlay, or repair it by hand.
+Register a removed entity again before setting its target. Check the
+migration before selecting an older release. An explicit selection can
+replace a completed irreversible step.
+
+For manual repair, stop the Spoke and check migration limits. Repair
+the open copies. Verify that every installed version matches the receipt
+before removing `rolloutProgress`. Restart the Spoke. Without probes the
+site can stay `unknown` until the next order.
+
+Verified prepared recovery closes only the product it installed. If the
+Hub reports `prepared_unlock_awaiting_healthy_tick` because another copy
+is open, repair that copy by hand.
+
+With automatic pause enabled, a failed download pauses the site even
+if the target has changed. Once `resume` clears a refusal, the Hub ignores
+failures for that target from an earlier resume generation.
+
+Only the main target can be refused. The report must name its exact
+digest or lack a usable digest. When a copy is open, a signed failure
+naming the main target can block it even if the receipt already records
+it. Overlay and entity downloads retry on the next permitted tick.
+A download failure naming another release does not fail the wave.
+
+Automatic rollback can try the same version again after a failed repair.
+Fix the cause and run `resume` to retry a refused target. A site holds
+one refused digest. A later failure of a different order can replace it
+and let the earlier repair run again.
+
+Before returning to an older Spoke, confirm **both** that the site is
+healthy and that the receipt has no `rolloutProgress`. A missing field
+alone does not establish that the installation is healthy.
 
 ### Move from the Rust Spoke
 
@@ -280,11 +347,16 @@ If the target offers both an archive and an immutable OCI image, the Spoke
 checks the local archive first. It uses the image only when the archive is
 absent. A corrupt archive stops the rollout.
 
-The last Hub decision for a release controls offline installation. If a
-maintenance window closes before the first adapter starts, the Spoke waits
-for fresh permission from the Hub, even after the local window reopens.
-A `noop` can retain the signed delivery details needed to repair the installed
-version. A block or recall for that version also stops automatic repair.
+For a new offline installation, the last Hub reply must request that rollout.
+Any later reply cancels permission for both the version and its pending settings.
+If the Hub closes a maintenance window before the first adapter starts, the
+Spoke waits for fresh permission even after the local window reopens.
+It can still repair an installed release from its signed delivery details
+unless the Hub recalls it or blocks that version. A block for the next
+version leaves repair of the installed release available.
+After an upgrade, the Spoke needs one fresh Hub reply to restore full
+offline installation and repair because older caches may omit which product
+a block or setting belongs to.
 
 Once the first adapter starts, a closed window, a freeze or another
 `blocked` reply lets the full plan finish. A dependency can be incompatible

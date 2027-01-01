@@ -21,6 +21,8 @@ import {
   installedReleaseDigest,
   installedReleaseRecord,
   reportedReleases,
+  interruptedRollout,
+  reportedOpenCopies,
   isSameControlHealthChecks,
   isSameReportedActual,
   DEFAULT_APOLLO_VERSION,
@@ -91,10 +93,11 @@ const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 // Keep its signed report and audit event without failing the new target.
 // Reports without a usable target digest retain the old breaker behavior.
 function failedRolloutDigest(reason, checks) {
-  if (!/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return null;
+  const pull = /^artifact_pull_failed:/.test(reason);
+  if (!pull && !/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return null;
   // Older Spokes list only the steps they attempted. The target may never
   // have been reached, so a step digest cannot identify the failed rollout.
-  const digest = checks?.rollback?.targetArchiveDigest;
+  const digest = pull ? checks?.pullError?.targetDigest : checks?.rollback?.targetArchiveDigest;
   return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) ? digest : null;
 }
 
@@ -2739,12 +2742,14 @@ export class PgFleetRegistry {
       const rawReportedGen = report.health?.checks?._resumeGeneration;
       const reportedGen = Number.isInteger(rawReportedGen) && rawReportedGen >= 0 ? rawReportedGen : null;
       const isFoundryRecoveryHold = /^foundry_recovery_hold:/.test(blockedStr);
+      const pullFailure = blockedStr.startsWith('artifact_pull_failed:');
       const failedDigest = failedRolloutDigest(blockedStr, report.health?.checks);
       const reportedEntityId = report.health?.checks?.rollback?.targetEntityId;
       const entityId = typeof reportedEntityId === 'string' && reportedEntityId ? reportedEntityId : null;
       let failureTarget = inst.desired_archive_digest;
       let failureInstalled = installed;
-      if (failedDigest && failedDigest !== failureTarget) {
+      // A download failure can pause the site regardless of the order, but only refuse the main target.
+      if (!pullFailure && failedDigest && failedDigest !== failureTarget) {
         // A main or overlay rollout can also carry an entity ID for settings.
         // Only look for an independent entity target after checking both.
         const overlay = inst.desired_overlay_digest ?? inst.desired_overlay_config_digest;
@@ -2772,13 +2777,14 @@ export class PgFleetRegistry {
         inst.cleared_failed_target_digest &&
         inst.cleared_failed_target_digest === failureTarget,
       );
-      const ignoreFailure = isStalePreResumeFailure || (failedDigest !== null && !failureTarget);
+      const ignoreFailure = isStalePreResumeFailure || (!pullFailure && failedDigest !== null && !failureTarget);
       const isRollbackCircuitBreak = !ignoreFailure &&
         /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
         !ignoreFailure &&
         failureTarget &&
-        failureInstalled !== failureTarget &&
+        (!failedDigest || failedDigest === failureTarget) &&
+        (failureInstalled !== failureTarget || (failedDigest && signatureValid && reportedOpenCopies(report.health.checks).length)) &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
       );
       const nextFailedTargetDigest = isFailedDesiredTarget
@@ -3422,8 +3428,8 @@ export class PgFleetRegistry {
     return verifyStoredPromotion(gate, record, release, entry.channel, nowMs);
   }
 
-  async solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null, channel = null } = {}) {
-    const entry = await this.statusOne(installationId);
+  async solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null, channel = null } = {}, status) {
+    const entry = status ?? await this.statusOne(installationId);
     const currentComponents = { ...(entry.components ?? {}) };
     if (entry.actual?.solution && entry.actual?.solutionVersion) {
       currentComponents[entry.actual.solution] = {
@@ -3436,6 +3442,7 @@ export class PgFleetRegistry {
     }
     return solveUpgradePlan({
       currentComponents,
+      uncertainProducts: interruptedRollout(entry).uncertainProducts,
       entities: entry.entities ?? [],
       targetProduct: targetProduct ?? entry.desired.solution,
       targetVersion,

@@ -1,6 +1,7 @@
 // Multi-component product dependency graph & bounded backtracking constraint solver for MDN Apollo.
 // Supports engine, solution, agent, overlay, function (WASM), agent-pack, and bundle products.
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { defaultMigrationMode } from './signing.mjs';
@@ -193,6 +194,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  *
  * @param {object} params
  * @param {Record<string, { version: string, archiveDigest?: string }>} params.currentComponents
+ * @param {Map<string, { reversible?: boolean }>} [params.uncertainProducts]
  * @param {string} params.targetProduct
  * @param {string} [params.targetVersion] - semver or range (defaults to '*')
  * @param {string} [params.targetDigest] - optional exact archiveDigest pin
@@ -203,6 +205,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  */
 export function solveUpgradePlan({
   currentComponents = {},
+  uncertainProducts = new Map(),
   entities = [],
   additionalTargets = [],
   targetProduct,
@@ -650,6 +653,30 @@ export function solveUpgradePlan({
     }
   }
 
+  // Repeat only releases whose dependencies the search already checked.
+  const repeats = new Set();
+  if (uncertainProducts.size) {
+    const needed = new Set([targetProduct]);
+    for (const [product, cand] of solvedAssignment) {
+      if (!uncertainProducts.has(product) || findUpgradePath(product, cand).length) needed.add(product);
+    }
+    for (const product of needed) {
+      const cand = solvedAssignment.get(product);
+      for (const dep of Object.keys(cand.dependencies ?? {})) needed.add(dep);
+      const attempt = uncertainProducts.get(product);
+      if (!attempt || (product !== targetProduct && attempt.reversible === false)) continue;
+      if (findUpgradePath(product, cand).length) continue;
+      const current = currentComponents[product];
+      if (!cand.archiveDigest || cand.archiveDigest !== current?.archiveDigest) continue;
+      const recorded = getEligibleCandidates(product, [], catalog, minRank, recalls)
+        .find(r => r.archiveDigest === cand.archiveDigest);
+      if (!recorded) continue;
+      if (current.dependencies !== undefined && !isDeepStrictEqual(current.dependencies, recorded.dependencies ?? {})) continue;
+      chosen.set(product, recorded);
+      repeats.add(product);
+    }
+  }
+
   // Deterministic topological sort (Kahn's algorithm) breaking independent-branch ties strictly by
   // (PRODUCT_KIND_ORDER, productName) so output ordering is 100% input-order-independent.
   const indegree = new Map();
@@ -698,7 +725,7 @@ export function solveUpgradePlan({
   // direct jumps were blocked by migration.minFromVersion.
   const steps = [];
   for (const rel of topoOrder) {
-    const hopPath = findUpgradePath(rel.solution, rel);
+    const hopPath = repeats.has(rel.solution) ? [rel] : findUpgradePath(rel.solution, rel);
     if (!hopPath || hopPath.length === 0) continue;
     let runningFromVer = effectiveComponents[rel.solution]?.version ?? null;
     for (const hop of hopPath) {

@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { reconcileOnce } from '../spoke.mjs';
+import { testRegistry } from './postgres.mjs';
 
 const keyPair = () => generateKeyPairSync('ed25519', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -97,7 +98,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
     return archiveDigest;
   }
   const cache = (directive, extra = {}) => write(config.desiredStateCacheFile, {
-    format: 'mdn-apollo-spoke-desired-cache-v1', installationId, directive, ...extra,
+    format: 'mdn-apollo-spoke-desired-cache-v1', installationId, directive, lastDirectiveAction: directive.action, ...extra,
   });
   async function tick(overrides = {}) {
     requests.length = 0;
@@ -133,17 +134,35 @@ console.log(JSON.stringify({ target, digest, installation: { solution: product, 
 
 const apply = step => ({ action: 'apply', solution: step.product, solutionVersion: step.toVersion, ...step });
 
+// Feed the signed heartbeat captured by the loopback server to the Hub's real breaker.
+export async function reportingHub(t, s, desired) {
+  const registry = await testRegistry(t);
+  const target = step => ({ installationId, desiredSolutionVersion: step.toVersion, desiredArchiveDigest: step.archiveDigest });
+  await registry.registerInstallation({
+    ...target(desired), customer: s.config.customer, stage: s.config.stage, channel: 'release', desiredSolution: 'App',
+    publicKeyPem: createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' }),
+  });
+  return {
+    desire: step => registry.setDesired(target(step)),
+    resume: () => registry.resume(installationId),
+    ingest: async report => (await registry.ingestReport(report, {
+      requireSignature: true, nowMs: Date.parse(report.reportedAt),
+    })).status,
+  };
+}
+
 function plan(engine, app) {
   return { action: 'apply_plan', solution: 'App', solutionVersion: app.toVersion, archiveDigest: app.archiveDigest,
     steps: [{ order: 1, ...engine }, { order: 2, ...app }] };
 }
 
 const cli = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
-async function onceInNewProcess(config) {
+async function onceInNewProcess(config, preload) {
   const path = join(config.archiveCacheDir, 'spoke.json');
   write(path, config);
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, [cli, '--once', '--config', path]);
+    const args = preload ? ['--import', `data:text/javascript,${encodeURIComponent(preload)}`] : [];
+    const { stdout } = await promisify(execFile)(process.execPath, [...args, cli, '--once', '--config', path]);
     return { code: 0, ...JSON.parse(stdout) };
   } catch (error) {
     if (!error.stdout) throw error;
@@ -158,4 +177,4 @@ function failOnDigest(s, digest) {
   }] };
 }
 
-export { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write };
+export { apply, cli, keyPair, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write };
