@@ -943,6 +943,148 @@ test('retrying an interrupted App after Engine 3 reverses App first on failure',
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
+test('a failed probe after restoring App 1 does not turn a recall into a failed rollout', async t => {
+  const { s, old, app, cut } = await interruptedPlan(t);
+  const failed = s.release('App', 'online', '0.9.0');
+  failApply(s, failed);
+  s.live(apply(failed));
+  assert.equal((await s.tick(auto)).action, 'rolled_back');
+  s.live(apply(app));
+  await cut('returned App');
+  const count = s.calls().length;
+  const hub = await reportingHub(t, s, app);
+  const opts = { ...auto, healthProbes: failOnDigest(s, old.archiveDigest) };
+  s.live(recall(app));
+  await s.tick(opts);
+  const waiting = await hub.ingest(s.reports.at(-1));
+  assert.deepEqual([waiting.failedTargetDigest, waiting.paused], [null, false]);
+  assert.equal(s.calls().length, count);
+  await hub.desire(old);
+  s.live({ ...noop, archiveDigest: old.archiveDigest });
+  await s.tick(opts);
+  const report = s.reports.at(-1);
+  const status = await hub.ingest(report);
+  assert.deepEqual([status.failedTargetDigest, status.paused], [null, false]);
+  assert.match(report.blockedReason, /^health_probe_failed:/);
+  assert.equal(s.receipt().failedTargetDigest, failed.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.deepEqual(s.calls().slice(count).map(c => [c.digest, c.rollback]), [[old.archiveDigest, 'true']]);
+});
+
+function failAppRestore(s) {
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  const fail = "rollback && product === 'App'";
+  writeFileSync(s.config.adapter, adapter.replace('current[product] =', `if (!(${fail})) current[product] =`) +
+    `\nif (${fail}) process.exit(3);`);
+  return () => writeFileSync(s.config.adapter, adapter);
+}
+
+test('a failed App restore stays open and unhealthy until resume permits another in_sync', async t => {
+  const { s, old, app, cut, live } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('returned App');
+  const repair = failAppRestore(s);
+  const hub = await reportingHub(t, s, old);
+  s.live({ ...noop, archiveDigest: old.archiveDigest });
+  await s.tick(auto);
+  const report = s.reports.at(-1);
+  const status = await hub.ingest(report);
+  assert.deepEqual([status.failedTargetDigest, status.paused], [null, false]);
+  assert.match(report.blockedReason, /^restore_failed: unreverted=\[App@2\.0\.0/);
+  const failed = s.receipt();
+  assert.equal(failed.blockedReason, report.blockedReason);
+  assert.equal(failed.rolloutProgress.open[0].product, 'App');
+  assert.equal(read(live).App.archiveDigest, app.archiveDigest);
+  assert.deepEqual([failed.health.status, report.health.status], ['unhealthy', 'unhealthy']);
+  repair();
+  const wait = { action: 'noop', reason: 'unhealthy_on_desired_digest' };
+  s.live(wait);
+  await s.tick(auto);
+  assert.equal(s.reports.at(-1).blockedReason, failed.blockedReason);
+  assert.equal(s.reports.at(-1).health.status, 'unhealthy');
+  const { resumeGeneration } = await hub.resume();
+  s.live({ ...wait, resumeGeneration });
+  await s.tick(auto);
+  assert.equal(s.receipt().blockedReason, null);
+  assert.equal(s.calls().length, 2);
+  s.live({ ...noop, resumeGeneration });
+  await s.tick(auto);
+  assert.equal(s.reports.at(-2).health.status, 'unknown');
+  assert.equal(s.reports.at(-2).health.checks.rollback, undefined);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.equal(read(live).App.archiveDigest, old.archiveDigest);
+  assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [old.archiveDigest, old.archiveDigest]);
+});
+
+test('a failed restore does not hold App 2 when it becomes desired again', async t => {
+  const { s, app, old, cut } = await interruptedPlan(t);
+  s.config.now = () => new Date();
+  s.live(apply(app));
+  await cut('returned App');
+  const hub = await reportingHub(t, s, old);
+  failAppRestore(s);
+  s.live(noop);
+  await s.tick(auto);
+  await hub.ingest(s.reports.at(-1));
+  await hub.desire(app);
+  const index = s.reports.length;
+  s.live(apply(app));
+  assert.equal((await s.tick(auto)).action, 'applied');
+  const status = await hub.ingest(s.reports[index]);
+  assert.deepEqual([status.failedTargetDigest, status.paused], [null, false]);
+  assert.equal(s.receipt().digest, app.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
+test('only App remains open when restoring Engine succeeds and restoring App fails', async t => {
+  const { s, app, old, cut, live } = await interruptedPlan(t);
+  const prior = read(live).Engine.archiveDigest;
+  s.live(apply(app));
+  await cut('returned App');
+  const next = s.release('Engine', 'online', '3.0.0');
+  s.live(engineOnly(next));
+  await cut('before Engine');
+  failAppRestore(s);
+  s.live(noop);
+  await s.tick(auto);
+  assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [prior, old.archiveDigest]);
+  assert.deepEqual(s.receipt().rolloutProgress?.open.map(e => e.product), ['App']);
+  assert.equal(s.reports.at(-1).health.checks._rolloutInProgress.targetDigest, app.archiveDigest);
+});
+
+test('an irreversible App retry that fails stays open until the same order succeeds', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  const order = { ...apply(app), reversible: false };
+  s.live(order);
+  await cut('returned App');
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  failApply(s, app);
+  s.live(order);
+  await assert.rejects(s.tick(auto));
+  assert.match(s.receipt().blockedReason, /^irreversible_migration_blocked:/);
+  assert.equal(s.receipt().rolloutProgress?.open[0].archiveDigest, app.archiveDigest);
+  writeFileSync(s.config.adapter, adapter);
+  s.live({ ...order, resumeGeneration: 1 });
+  assert.equal((await s.tick(auto)).action, 'applied');
+  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.equal(s.receipt().digest, app.archiveDigest);
+});
+
+test('a recalled interrupted App waits until the Hub confirms App 1 is in sync', async t => {
+  const { s, app, old, cut } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('returned App');
+  s.live(recall(app));
+  await s.tick(auto);
+  assert.deepEqual(s.calls().map(c => c.digest), [app.archiveDigest]);
+  assert.equal(s.receipt().rolloutProgress.open[0].product, 'App');
+  s.live({ ...noop, archiveDigest: old.archiveDigest });
+  await s.tick(auto);
+  assert.equal(s.calls().at(-1).digest, old.archiveDigest);
+  assert.equal(s.calls().at(-1).rollback, 'true');
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
 for (const answer of ['block', 'recall', 'lift']) {
   test(`an interrupted Hub rollback waits for a retry or a lifted recall, answer=${answer}`, async t => {
     const { s, app, old, cut } = await interruptedPlan(t);
