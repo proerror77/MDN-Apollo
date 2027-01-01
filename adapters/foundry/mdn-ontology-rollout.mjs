@@ -1164,24 +1164,24 @@ export async function verifyCandidateDeliveryConvergence(options = {}) {
     } else if (liveEvolve.active_candidate_digest !== wantCandidateDigest) {
       instReasons.push('candidate_digest_mismatch');
     }
-    if (wantReleaseVersion) {
+    if (wantReleaseVersion != null) {
       const wantVer = String(wantReleaseVersion).trim();
       const matchedVer =
         obsReleaseVersion === wantVer ||
         obsOntologyRelease === wantVer ||
         viewsData.installedSolutionViews.some(v => v && (v.solutionVersion === wantVer || v.version === wantVer || v.ontologyRelease === wantVer)) ||
         viewsData.appliedComponents.some(c => c && (c.version === wantVer || c.solutionVersion === wantVer));
-      if (!matchedVer) {
+      if (!wantVer || !matchedVer) {
         instReasons.push('release_version_mismatch');
       }
     }
-    if (wantProposalId && liveEvolve.active_proposal_id !== String(wantProposalId).trim()) {
+    if (wantProposalId != null && (!liveEvolve.active_proposal_id || liveEvolve.active_proposal_id !== String(wantProposalId).trim())) {
       instReasons.push('proposal_id_mismatch');
     }
-    if (wantEvalRunId && liveEvolve.active_eval_run_id !== String(wantEvalRunId).trim()) {
+    if (wantEvalRunId != null && (!liveEvolve.active_eval_run_id || liveEvolve.active_eval_run_id !== String(wantEvalRunId).trim())) {
       instReasons.push('eval_run_id_mismatch');
     }
-    if (wantArchiveDigest && obsArchiveDigest !== String(wantArchiveDigest).trim()) {
+    if (wantArchiveDigest != null && (!obsArchiveDigest || obsArchiveDigest !== String(wantArchiveDigest).trim())) {
       instReasons.push('archive_digest_mismatch');
     }
 

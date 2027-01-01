@@ -1120,11 +1120,27 @@ function cachedDelivery(cache) {
   return prior;
 }
 
+// A bad cache may hide a Hub decision that rules out a local bundle.
+// A live reply can replace it, but cannot inherit anything from it.
+function readDesiredStateCache(cachePath, installationId) {
+  if (!cachePath) return {};
+  let cache;
+  try {
+    cache = JSON.parse(readFileSync(cachePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT' && !lstatSync(cachePath, { throwIfNoEntry: false })) return {};
+    return { reason: error instanceof SyntaxError ? 'invalid_desired_state_cache' : 'unreadable_desired_state_cache' };
+  }
+  if (!isPlainObject(cache)) return { reason: 'invalid_desired_state_cache' };
+  if (cache.installationId !== installationId) return { reason: 'desired_state_cache_installation_mismatch' };
+  return { cache };
+}
+
 function persistDesiredStateCache(config, { installationId, directive, hbBody = null, cachedAt }) {
   const cachePath = resolveDesiredStateCachePath(config);
   if (!cachePath) return;
   try {
-    const existing = existsSync(cachePath) ? JSON.parse(readFileSync(cachePath, 'utf8')) : {};
+    const { cache: existing = {} } = readDesiredStateCache(cachePath, installationId);
     const maintenanceWindow = directive?.maintenanceWindow
       ?? hbBody?.maintenanceWindow
       ?? config.maintenanceWindow
@@ -1213,8 +1229,8 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       maintenanceWindow,
       suppressionWindows,
     });
-  } catch {
-    // Non-fatal: cache persistence must never interrupt an online tick.
+  } catch (error) {
+    console.warn(`Could not write desired-state cache ${cachePath} (${error.code ?? 'update failed'}).`);
   }
 }
 
@@ -2179,7 +2195,7 @@ function drainableTick(run) {
   };
 }
 
-function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0 } = {}) {
+function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0, probe = false } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const scope = tickCommands.getStore();
     // Only drain waits for a shutdown kill. Never resume a cancelled tick
@@ -2189,7 +2205,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     let timer = null;
     const useProcessGroup = timeoutMs > 0 && process.platform !== 'win32';
     const child = spawn(command, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', probe ? 'ignore' : 'pipe', 'pipe'],
       env,
       detached: useProcessGroup,
     });
@@ -2213,7 +2229,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
         }
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      child.stdout.destroy();
+      child.stdout?.destroy();
       child.stderr.destroy();
     }
     const cancel = (reason = 'Spoke shutdown deadline reached') => {
@@ -2225,7 +2241,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     if (timeoutMs > 0) {
       timer = setTimeout(() => cancel(`Command timed out after ${timeoutMs}ms`), timeoutMs);
     }
-    child.stdout.on('data', chunk => stdoutChunks.push(chunk));
+    child.stdout?.on('data', chunk => stdoutChunks.push(chunk));
     child.stderr.on('data', chunk => stderrChunks.push(chunk));
     child.on('error', err => { stopped ??= err; });
     // A successful adapter may have started a long-lived service.
@@ -2245,7 +2261,10 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
       if (code === 0) {
         resolvePromise({ stdout, stderr });
       } else {
-        const detail = stderr.trim() || stdout.trim() || (signal ? `signal ${signal}` : `exit code ${code}`);
+        const status = signal ? `signal ${signal}` : `exit code ${code}`;
+        const detail = probe
+          ? [status, stderr.trim()].filter(Boolean).join(': ')
+          : stderr.trim() || stdout.trim() || status;
         rejectPromise(new Error(`Command failed (${command}): ${detail}`));
       }
     });
@@ -2254,7 +2273,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
 
 async function runAdapterAsync(adapter, args, env, timeoutMs = DEFAULT_ADAPTER_TIMEOUT_MS) {
   const { stdout } = await execCommandAsync(adapter, args, { env, timeoutMs });
-  return stdout;
+  return parseSpokeJson(stdout, 'adapter receipt');
 }
 
 const CONTROL_CHAR_PROBE_REGEX = /[\x00-\x1f\x7f]/;
@@ -3165,6 +3184,7 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
     const name = c.name ?? `command_${i}`;
     try {
       await execCommandAsync(c.command, Array.isArray(c.args) ? c.args : [], {
+        probe: true,
         timeoutMs: Math.max(100, Number(c.timeoutMs) || 5000),
       });
       results.push({ name, result: { ok: true, kind: 'command' } });
@@ -4036,16 +4056,9 @@ async function selectOfflineRollout(config, {
 }) {
   const { installationId, customer, publisherPublicKeys, requirePublisherSignature, localAirgapDir } = config;
   const cachePath = resolveDesiredStateCachePath(config);
-  let cached = null;
-  if (cachePath && existsSync(cachePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-      if (isPlainObject(parsed) && parsed.installationId === installationId) {
-        cached = parsed;
-      }
-    } catch {
-      cached = null;
-    }
+  const { cache: cached, reason } = readDesiredStateCache(cachePath, installationId);
+  if (reason) {
+    return { action: 'offline_failed', offline: true, reason, cachePath, hubError: hubError.message };
   }
 
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
@@ -4499,6 +4512,7 @@ export async function reconcileOnce(config) {
     offline = await selectOfflineRollout(config, {
       state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
     });
+    if (offline?.action === 'offline_failed') return offline;
     if (interrupted.length && !offline?.directive) {
       return { action: 'offline_deferred', offline: true, reason: 'interrupted_rollout', hubError: hubErr.message };
     }
@@ -5553,7 +5567,7 @@ export async function reconcileOnce(config) {
           ?? null;
         beginAttempt({ ...step, reversible: stepReversible }, step.archiveDigest, updatedComponents, liveMain, liveOverlay);
         touchedSteps.push(stepRecord);
-        const out = await runAdapterAsync(
+        const receipt = await runAdapterAsync(
           adapter,
           ['apply', target, stepAdapterDigest, step.archivePath],
           buildAdapterEnv({
@@ -5571,7 +5585,6 @@ export async function reconcileOnce(config) {
           }),
           adapterTimeoutMs,
         );
-        const receipt = JSON.parse(out);
         if (receipt?.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
@@ -5951,7 +5964,7 @@ export async function reconcileOnce(config) {
               for (; i >= 0; i--) refuse(touchedSteps[i], 'receipt_not_saved');
               break;
             }
-            const rbOut = await runAdapterAsync(
+            const rbReceipt = await runAdapterAsync(
               adapter,
               ['apply', target, rbAdapterDigest, rbArchivePath],
               buildAdapterEnv({
@@ -5966,7 +5979,6 @@ export async function reconcileOnce(config) {
               }),
               adapterTimeoutMs,
             );
-            const rbReceipt = JSON.parse(rbOut);
             const recovery = isFoundryRecoveryReceipt(rbReceipt, step.priorKind);
             if (rbReceipt.target !== target || (rbReceipt.digest !== rbAdapterDigest && rbReceipt.digest !== priorDigest) ||
                 (rbReceipt.protocol === 'mdn-company-rollout-v1' && rbReceipt.status !== 'verified' && !recovery)) {
@@ -6626,9 +6638,9 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         if (forward) {
           if (request.successor) {
             // An older adapter cannot silently ignore the extra approval scope.
-            const proof = JSON.parse(await runAdapterAsync(config.adapter,
+            const proof = await runAdapterAsync(config.adapter,
               ['preflight', target, request.digest, archivePath],
-              { ...env, MDN_PREPARED_FORWARD: JSON.stringify(request) }, resolveAdapterTimeoutMs(config)));
+              { ...env, MDN_PREPARED_FORWARD: JSON.stringify(request) }, resolveAdapterTimeoutMs(config));
             if (proof?.protocol !== 'mdn-company-rollout-v1' || proof.target !== target || proof.digest !== request.digest ||
                 proof.status !== 'ready' || canonicalJson(proof.successor ?? null) !== canonicalJson(request.successor) ||
                 canonicalJson(proof.recovery ?? null) !== canonicalJson(request.prepared)) {
@@ -6645,8 +6657,8 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
           env.MDN_PREPARED_RECOVERY = JSON.stringify(request);
         }
       }
-      const result = JSON.parse(await runAdapterAsync(config.adapter,
-        [readbackOnly ? 'verify' : 'apply', target, request.digest, archivePath], env, resolveAdapterTimeoutMs(config)));
+      const result = await runAdapterAsync(config.adapter,
+        [readbackOnly ? 'verify' : 'apply', target, request.digest, archivePath], env, resolveAdapterTimeoutMs(config));
       const diagnostics = rolloutDiagnostics(result);
       if (result.target !== target || result.digest !== request.digest || result.protocol !== 'mdn-company-rollout-v1' ||
           result.status !== 'verified' || (!readbackOnly && canonicalJson(result.recovery) !== canonicalJson(request.prepared)) ||
@@ -6836,8 +6848,8 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         publisherPublicKeys, requirePublisherSignature: true, workDir, now: () => new Date() });
       const env = buildAdapterEnv({ migrationMode: signature.migration?.mode ?? 'maintenance',
         productName: preparedRecoveryProduct, productVersion: signature.solutionVersion, productKind: 'solution' });
-      const verified = JSON.parse(await runAdapterAsync(config.adapter, ['verify', target, request.digest, archivePath],
-        env, resolveAdapterTimeoutMs(config)));
+      const verified = await runAdapterAsync(config.adapter, ['verify', target, request.digest, archivePath],
+        env, resolveAdapterTimeoutMs(config));
       if (verified.protocol !== 'mdn-company-rollout-v1' || verified.status !== 'verified' ||
           verified.target !== target || verified.digest !== request.digest || !verified.installation?.anchorInstallationId ||
           recoveryFingerprint(verified.installation) !== request.installationSha256) {
@@ -7056,7 +7068,7 @@ function spokeNumber(sources, fallback, { minimum = 100, allowZero = false, maxi
 function validateSpokeProbes(healthProbes, source) {
   if (!isPlainObject(healthProbes)) throw new Error(`${source} must be an object`);
   for (const group of ['http', 'commands', 'foundry']) {
-    if (healthProbes[group] === undefined) continue;
+    if (healthProbes[group] == null) continue;
     if (!Array.isArray(healthProbes[group])) throw new Error(`${source}.${group} must be an array`);
     for (const [i, probe] of healthProbes[group].entries()) {
       const path = `${source}.${group}[${i}]`;
@@ -7085,10 +7097,14 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const cfg = configPath ? parseSpokeJson(readFileSync(configPath, 'utf8'), 'Spoke config') : {};
   if (!isPlainObject(cfg)) throw new Error('Spoke config must be a JSON object');
   const envJson = key => env[key] ? parseSpokeJson(env[key], key) : undefined;
-  const enabled = (field, key, flag) =>
-    (flag ? spokeSwitch(flags[flag], '--' + flag) : undefined)
-    ?? spokeSwitch(cfg[field], field)
-    ?? spokeSwitch(env[key], key);
+  const enabled = (field, key, flag) => {
+    if (cfg[field] === 'false' || cfg[field] === '0') {
+      throw new Error(`Invalid ${field}. To turn it off, write false without quotes.`);
+    }
+    return (flag ? spokeSwitch(flags[flag], '--' + flag) : undefined)
+      ?? spokeSwitch(cfg[field], field)
+      ?? spokeSwitch(env[key], key);
+  };
   const hubUrl = cfg.hubUrl ?? env.APOLLO_HUB_URL ?? null;
   const installationId = cfg.installationId ?? env.APOLLO_INSTALLATION_ID ?? null;
   const customer = cfg.customer ?? env.APOLLO_CUSTOMER ?? null;
@@ -7140,10 +7156,13 @@ export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
   const intervalMs = spokeNumber([
     ['--interval-ms', flags['interval-ms']], ['intervalMs', cfg.intervalMs], ['APOLLO_POLL_INTERVAL_MS', env.APOLLO_POLL_INTERVAL_MS],
   ], 30000, { allowZero: true });
-  const heartbeatKeepaliveMs = spokeNumber([
-    ['--heartbeat-keepalive-ms', flags['heartbeat-keepalive-ms']], ['heartbeatKeepaliveMs', cfg.heartbeatKeepaliveMs],
-    ['APOLLO_HEARTBEAT_KEEPALIVE_MS', env.APOLLO_HEARTBEAT_KEEPALIVE_MS],
-  ], Math.max(100, Math.min(15000, Math.floor(intervalMs / 2))), { minimum: 50, allowZero: true });
+  const heartbeatKeepaliveMs = rolloutKeepaliveMs({
+    intervalMs,
+    heartbeatKeepaliveMs: spokeNumber([
+      ['--heartbeat-keepalive-ms', flags['heartbeat-keepalive-ms']], ['heartbeatKeepaliveMs', cfg.heartbeatKeepaliveMs],
+      ['APOLLO_HEARTBEAT_KEEPALIVE_MS', env.APOLLO_HEARTBEAT_KEEPALIVE_MS],
+    ], 0, { minimum: 0, allowZero: true }),
+  });
   const adapterTimeoutMs = spokeNumber([
     ['--adapter-timeout-ms', flags['adapter-timeout-ms']], ['adapterTimeoutMs', cfg.adapterTimeoutMs],
     ['MDN_ADAPTER_TIMEOUT_MS', env.MDN_ADAPTER_TIMEOUT_MS], ['APOLLO_ADAPTER_TIMEOUT_MS', env.APOLLO_ADAPTER_TIMEOUT_MS],

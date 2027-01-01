@@ -741,31 +741,15 @@ export function verifyCandidateDeliveryConvergence(params = {}) {
       }
     }
 
-    if (expectedReleaseVersion !== null && expectedReleaseVersion !== undefined && String(expectedReleaseVersion).trim() !== '') {
-      const wantVer = String(expectedReleaseVersion).trim();
-      const versionMatches = observedReleaseVersion === wantVer || observedOntologyRelease === wantVer;
-      if (!versionMatches) {
-        reasons.push('release_version_mismatch');
-      }
+    function checkExpected(value, reason, ...observed) {
+      if (value == null) return;
+      const expected = String(value).trim();
+      if (!expected || !observed.includes(expected)) reasons.push(reason);
     }
-
-    if (expectedProposalId !== null && expectedProposalId !== undefined && String(expectedProposalId).trim() !== '') {
-      if (observedProposalId !== String(expectedProposalId).trim()) {
-        reasons.push('proposal_id_mismatch');
-      }
-    }
-
-    if (expectedEvalRunId !== null && expectedEvalRunId !== undefined && String(expectedEvalRunId).trim() !== '') {
-      if (observedEvalRunId !== String(expectedEvalRunId).trim()) {
-        reasons.push('eval_run_id_mismatch');
-      }
-    }
-
-    if (expectedArchiveDigest !== null && expectedArchiveDigest !== undefined && String(expectedArchiveDigest).trim() !== '') {
-      if (observedArchiveDigest !== String(expectedArchiveDigest).trim()) {
-        reasons.push('archive_digest_mismatch');
-      }
-    }
+    checkExpected(expectedReleaseVersion, 'release_version_mismatch', observedReleaseVersion, observedOntologyRelease);
+    checkExpected(expectedProposalId, 'proposal_id_mismatch', observedProposalId);
+    checkExpected(expectedEvalRunId, 'eval_run_id_mismatch', observedEvalRunId);
+    checkExpected(expectedArchiveDigest, 'archive_digest_mismatch', observedArchiveDigest);
   }
 
   return {
