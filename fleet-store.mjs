@@ -408,8 +408,11 @@ export function interruptedRollout(entry) {
       for (const copy of copies) if (copy.entityId) ids.add(copy.entityId);
     }
     const digest = product === entry.actual?.solution ? entry.actual.archiveDigest : entry.components?.[product]?.archiveDigest;
-    if ([...ids].every(entityId => coversEntity({ product, entityId }) &&
-        readEntity({ product, entityId }).archiveDigest === digest)) {
+    if ([...ids].every(entityId => {
+      const entity = entry.actual?.entities?.[entityId];
+      if (entity?.version && !entity.archiveDigest) return false;
+      return coversEntity({ product, entityId }) && readEntity({ product, entityId }).archiveDigest === digest;
+    })) {
       uncertainProducts.set(product, { recordedDigest: digest, reversible: !copies.some(copy => copy.reversible === false) });
     }
   }

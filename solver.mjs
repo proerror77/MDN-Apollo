@@ -1,6 +1,7 @@
 // Multi-component product dependency graph & bounded backtracking constraint solver for MDN Apollo.
 // Supports engine, solution, agent, overlay, function (WASM), agent-pack, and bundle products.
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson } from './fleet-report.mjs';
 import { compareSemver, parseSemver, satisfiesRange } from './semver.mjs';
 import { defaultMigrationMode } from './signing.mjs';
@@ -645,15 +646,15 @@ export function solveUpgradePlan({
   }
 
   // Extract only catalog-backed releases (kept current components require no upgrade step).
-  let chosen = new Map();
+  const chosen = new Map();
   for (const [product, cand] of solvedAssignment.entries()) {
     if (!cand.__keepCurrent) {
       chosen.set(product, cand);
     }
   }
 
-  // Repeats may add dependency edges, but never change the search or its solution.
-  const repeats = new Map();
+  // Repeat only releases whose dependencies the search already checked.
+  const repeats = new Set();
   if (uncertainProducts.size) {
     const needed = new Set([targetProduct]);
     for (const [product, cand] of solvedAssignment) {
@@ -665,16 +666,14 @@ export function solveUpgradePlan({
       const attempt = uncertainProducts.get(product);
       if (!attempt || (product !== targetProduct && attempt.reversible === false)) continue;
       if (findUpgradePath(product, cand).length) continue;
-      if (!cand.archiveDigest || cand.archiveDigest !== currentComponents[product]?.archiveDigest) continue;
+      const current = currentComponents[product];
+      if (!cand.archiveDigest || cand.archiveDigest !== current?.archiveDigest) continue;
       const recorded = getEligibleCandidates(product, [], catalog, minRank, recalls)
         .find(r => r.archiveDigest === cand.archiveDigest);
-      if (recorded) repeats.set(product, recorded);
-    }
-    if (repeats.size) {
-      // A repeat can bring back catalog edges absent from the reported dependencies.
-      const withRepeats = new Map([...chosen, ...repeats]);
-      if (detectAssignmentCycle(withRepeats, targetProduct)) repeats.clear();
-      else chosen = withRepeats;
+      if (!recorded) continue;
+      if (current.dependencies !== undefined && !isDeepStrictEqual(current.dependencies, recorded.dependencies ?? {})) continue;
+      chosen.set(product, recorded);
+      repeats.add(product);
     }
   }
 
