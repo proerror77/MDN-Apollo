@@ -867,12 +867,12 @@ const back = (step, recalled, reversible = true) => ({
 
 test('a site-wide restore waits when Engine entities have different prior versions', async t => {
   const { s, engine, cut } = await interruptedPlan(t);
-  const bridge = s.release('Engine', 'online', '1.5.0');
-  const next = s.release('Engine', 'online', '3.0.0');
   s.live({ ...engineOnly(engine), entityId: 'ea', reversible: false });
   await s.tick(auto);
+  const bridge = s.release('Engine', 'online', '1.5.0');
   s.live({ ...engineOnly(bridge), entityId: 'eb' });
   await s.tick(auto);
+  const next = s.release('Engine', 'online', '3.0.0');
   s.live(engineOnly(next));
   await cut('before Engine');
   s.live(noop);
