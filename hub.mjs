@@ -837,13 +837,15 @@ export function createApolloHubServer({
     if (actualDigest) {
       const compromisedReason = alerts.get(actualDigest)?.reason;
       if (compromisedReason) {
-        // Only a permitted forward order can take priority over recall recovery.
+        // Prefer a permitted upgrade. During that upgrade the Spoke must also
+        // see a withdrawal before the next poll can start recall recovery.
         const current = parseSemver(actualRel?.solutionVersion ?? entry.actual.solutionVersion);
         const target = parseSemver(release?.solutionVersion);
         if (current && target && compareSemver(target, current) > 0 &&
             release.solution === (actualRel?.solution ?? entry.actual.solution) && !ADDON_PRODUCT_KINDS.has(release.kind)) {
           const order = await evaluateDesiredDirective(entry, now, release, affected, alerts);
-          if (order.action === 'apply' || order.action === 'apply_plan') return order;
+          if (order.action === 'apply' || order.action === 'apply_plan' ||
+              entry.healthChecks?._rolloutInProgress?.targetDigest === desiredDigest) return order;
         }
         const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
           excludeDigest: actualDigest,
