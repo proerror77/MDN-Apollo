@@ -203,7 +203,7 @@ fs.renameSync = (from, to) => {
   else if (receipt.digest === digest) {
     stage = receipt.blockedReason ? 'App' : receipt.health.status === 'unknown' ? 'applied' : 'verified';
   } else if (receipt.components?.Engine?.archiveDigest === engine) stage = 'Engine';
-  if (point === 'returned ' + stage) stop();
+  if (point === 'returned ' + stage || point === 'returned ' + receipt.components?.Engine?.archiveDigest) stop();
   renameSync(from, to);
   if (point === 'saved ' + stage || (point === 'first App receipt' && receipt.digest === digest)
       || (point === 'verifying' && receipt.rolloutProgress?.phase === 'verifying')) stop();
@@ -1043,7 +1043,8 @@ test('only App remains open when restoring Engine succeeds and restoring App fai
   await cut('returned App');
   const next = s.release('Engine', 'online', '3.0.0');
   s.live(engineOnly(next));
-  await cut('before Engine');
+  await cut('returned ' + next.archiveDigest);
+  assert.equal(read(live).Engine.archiveDigest, next.archiveDigest);
   failAppRestore(s);
   s.live(noop);
   await s.tick(auto);
@@ -1179,15 +1180,15 @@ for (const outcome of ['offline', 'success', 'failure', 'two cuts']) {
 
 for (const withdraw of [false, true]) {
   test(`an older failed target stays blocked after a ${withdraw ? 'withdrawal' : 'cut'}`, async t => {
-    const { s, app, engine, cut } = await interruptedPlan(t);
+    const { s, app, old, engine, cut } = await interruptedPlan(t);
     const failed = s.release('App', 'online', '0.9.0');
     write(s.config.receiptFile, { ...s.receipt(), failedTargetDigest: failed.archiveDigest });
     s.live(plan({ ...engine, reversible: false }, app));
     await cut('before App');
     if (withdraw) {
-      s.live(noop);
+      s.live({ ...noop, archiveDigest: old.archiveDigest });
       await s.tick(auto);
-      assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, { ...noop, archiveDigest: app.archiveDigest });
+      assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, { ...noop, archiveDigest: old.archiveDigest });
       assert.equal(s.receipt().rolloutProgress, undefined);
     }
     assert.equal(s.receipt().failedTargetDigest, failed.archiveDigest);
