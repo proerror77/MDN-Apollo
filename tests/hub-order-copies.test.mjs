@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { applyAirgapBundle, exportAirgapBundle } from '../airgap.mjs';
@@ -293,6 +293,128 @@ test('a recall rollback still runs through a copy freeze and a conflicting targe
   assert.deepEqual(s.calls(), ['App0.9 back']);
 });
 
+const independent = { ea: 'Engine1', eb: 'Pack1' };
+
+async function holdEngine(s, settings = false) {
+  await s.registry.upsertEntity('site', {
+    entityId: 'ea', product: 'Engine', kind: 'engine', channel: 'dev',
+    desiredDigest: s.digest(settings ? 'Engine1' : 'Engine2'),
+    ...(settings && { configOverrides: { replicas: 2 } }),
+  });
+  await freeze(s);
+}
+
+for (const [hold, reason] of [
+  ['frozen channel', /channel:dev/],
+  ['recalled target', /is recalled/],
+  ['missing archive', /entity_artifact_not_staged/],
+  ['frozen settings', /channel:dev/],
+  ['dependency conflict', /App@1\.0\.0 requires Engine/],
+]) {
+  test('a permitted copy can move past a ' + hold + ' on ea', async t => {
+    const s = await rolloutSite(t, {
+      entities: independent, initialDependency: hold === 'dependency conflict' ? '1.0.0' : undefined,
+    });
+    if (hold.startsWith('frozen')) await holdEngine(s, hold === 'frozen settings');
+    else await s.entity('ea', 'Engine2');
+    if (hold === 'missing archive') rmSync(join(s.artifactDir, s.digest('Engine2') + '.tar.gz'));
+    if (hold === 'recalled target') {
+      await s.recall('Engine2');
+      await s.recall('Pack1');
+    }
+    await s.entity('eb', 'Pack2');
+    const order = await s.tick();
+    assert.deepEqual(s.calls(), ['Pack2/eb'], order.reason);
+    assert.equal(order.directive.entityId, 'eb');
+    if (hold === 'frozen settings') {
+      assert.equal((await s.tick([], { hubUrl: 'http://127.0.0.1:9' })).offline, true);
+      assert.equal(existsSync(join(s.config.configDir, 'ea', 'config.json')), false);
+    }
+    const refused = await s.tick();
+    assert.equal(refused.action, hold === 'recalled target' ? 'recalled' : 'blocked');
+    assert.equal(refused.directive.entityId, 'ea');
+    assert.match(refused.reason, reason);
+    assert.deepEqual(s.calls(), []);
+    await s.entity('eb', 'Pack2', { replicas: 3 });
+    assert.equal((await s.tick()).action, 'applied_config');
+    assert.deepEqual(read(join(s.config.configDir, 'eb', 'config.json')), { replicas: 3 });
+    assert.equal((await s.tick()).reason, refused.reason);
+  });
+}
+
+test('a permitted copy failure still trips the site circuit breaker', async t => {
+  const s = await rolloutSite(t, { entities: independent, autoPause: true });
+  await holdEngine(s);
+  await s.entity('eb', 'Pack2');
+  const result = await s.tick(['fail']);
+  assert.equal(result.action, 'rolled_back');
+  assert.deepEqual(s.calls(), ['Pack2/eb', 'Pack1/eb back']);
+  const status = await s.status();
+  assert.equal(status.paused, true);
+  assert.equal(status.failedTargetDigest, s.digest('Pack2'));
+});
+
+function singleArchive(s, name) {
+  const archiveDigest = s.digest(name);
+  return { archiveDigest, archivePath: join(s.artifactDir, archiveDigest + '.tar.gz') };
+}
+
+for (const registered of [false, true]) {
+  test('overlay product freezes apply with ' + (registered ? 'one copy' : 'no copies'), async t => {
+    const s = await rolloutSite(t, { entities: registered ? { ea: 'Pack1' } : {} });
+    if (registered) await s.entity('ea', null);
+    await s.overlay('Pack2');
+    for (const product of ['App', 'Pack']) {
+      const hold = await s.registry.createFreeze({ scope: 'product:' + product, reason: 'hold' });
+      const result = await s.tick();
+      assert.equal(result.action, 'blocked');
+      assert.ok(result.reason.includes(hold.scope), result.reason);
+      assert.deepEqual(s.calls(), []);
+      await assert.rejects(exportOrder(s, singleArchive(s, 'Pack2')), new RegExp(hold.scope));
+      await s.registry.liftFreeze(hold.id);
+    }
+    await s.registry.createFreeze({ scope: 'product:Engine', reason: 'unrelated' });
+    await s.tick();
+    assert.deepEqual(s.calls(), [registered ? 'Pack2/ea' : 'Pack2']);
+    assert.equal((await exportOrder(s, singleArchive(s, 'Pack2'))).productName, 'Pack');
+  });
+}
+
+test('a freeze of the main product leaves an independent entity order alone', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1' } });
+  await s.registry.createFreeze({ scope: 'product:App', reason: 'hold App' });
+  await s.entity('ea', 'Engine2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea']);
+});
+
+for (const target of ['App2', 'Pack2', 'Engine2']) {
+  test('a hold mentioning a recall differs from a real recall for ' + target, async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1' } });
+    if (target === 'App2') await s.want(target);
+    if (target === 'Pack2') await s.overlay(target);
+    if (target === 'Engine2') await s.entity('ea', target);
+    const hold = await s.registry.createFreeze({ scope: 'global', reason: 'investigate recalled release' });
+    const held = await s.tick();
+    assert.equal(held.action, 'blocked');
+    assert.match(held.reason, /investigate recalled release/);
+    await s.registry.liftFreeze(hold.id);
+    await s.recall(target);
+    assert.equal((await s.tick()).action, 'recalled');
+    assert.deepEqual(s.calls(), []);
+  });
+}
+
+test('a key revocation mentioning a recall remains blocked', async t => {
+  const s = await rolloutSite(t);
+  await s.want('App2');
+  await s.registry.addPublisherKey({ keyId: 'next', publicKeyPem: s.config.publisherPublicKeys.next });
+  await s.registry.revokePublisherKey('next', { reason: 'investigate recalled release' });
+  const held = await s.tick();
+  assert.equal(held.action, 'blocked');
+  assert.match(held.reason, /revoked publisher key/);
+});
+
 for (const alert of ['recalled', 'revoked']) {
   test('App 3 can replace a ' + alert + ' App 2 target on both copies', async t => {
     const s = await rolloutSite(t, { entities: twoApps });
@@ -315,6 +437,85 @@ function exportOrder(s, options) {
     publisherPrivateKeyPem: publisher.privateKey, ...options,
   });
 }
+
+function planExport(s, mode) {
+  if (mode === 'solved') return { includePlan: true, targetDigest: s.digest('App2') };
+  // Explicit steps may carry only the digest. The catalog identifies the product.
+  return { steps: ['Engine2', 'App2'].map(name => ({ archiveDigest: s.digest(name) })) };
+}
+
+for (const mode of ['solved', 'explicit']) {
+  for (const [gate, message] of [
+    ['Engine freeze', /product:Engine/],
+    ['Engine window', /maintenance window/],
+    ['Engine approval', /approved change request.*Engine/],
+    ['site freeze', /channel:release/],
+  ]) {
+    test('air-gap preflight checks ' + gate + ' before writing a ' + mode + ' plan', async t => {
+      const s = await rolloutSite(t, {
+        dependency: '2.0.0', requireApproval: gate === 'Engine approval',
+        metadata: { Engine2: { migration: { mode: 'maintenance', reversible: true } } },
+      });
+      await inSync(s);
+      if (gate === 'Engine window') {
+        await s.registry.setMaintenanceWindow('site', {
+          daysOfWeek: [(new Date().getUTCDay() + 3) % 7], startHour: 0, durationMinutes: 60,
+        });
+      } else if (gate === 'Engine approval') {
+        const request = await s.registry.createChangeRequest({
+          installationId: 'site', archiveDigest: s.digest('App2'), reason: 'App only', requestedBy: 'operator',
+        });
+        await s.registry.approveChangeRequest(request.id, { approver: 'reviewer' });
+      } else {
+        await s.registry.createFreeze({ scope: gate === 'site freeze' ? 'channel:release' : 'product:Engine', reason: 'hold' });
+      }
+      await s.want('App2');
+      const online = await s.tick();
+      assert.equal(online.action, 'blocked');
+      assert.match(online.reason, message);
+      await assert.rejects(exportOrder(s, planExport(s, mode)), message);
+      assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+    });
+  }
+}
+
+const businessGate = {
+  baselineId: 'unaccepted', baselineDigest: 'a'.repeat(64), scope: 'isolated',
+  requiredServices: ['apollo'], maxAgeSeconds: 600, maxP95Ratio: 1.25,
+};
+
+for (const mode of ['single', 'solved', 'explicit']) {
+  test('a missing platform baseline holds the ' + mode + ' App export', async t => {
+    const s = await rolloutSite(t, { dependency: mode === 'single' ? undefined : '2.0.0' });
+    await s.registry.setBusinessGate('site', businessGate);
+    await s.want('App2');
+    const online = await s.tick();
+    assert.equal(online.action, 'blocked');
+    assert.match(online.reason, /platform_baseline_gate_blocked: Missing baseline/);
+    const order = mode === 'single' ? singleArchive(s, 'App2') : planExport(s, mode);
+    await assert.rejects(exportOrder(s, order), /Missing baseline or business acceptance/);
+    assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+  });
+}
+
+test('a missing platform baseline leaves an overlay alone online and in both exports', async t => {
+  const s = await rolloutSite(t);
+  await s.registry.setBusinessGate('site', businessGate);
+  await s.overlay('Pack2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Pack2']);
+  const pack = singleArchive(s, 'Pack2');
+  assert.equal((await exportOrder(s, pack)).productName, 'Pack');
+  assert.equal((await exportOrder(s, { steps: [pack] })).productName, 'Pack');
+});
+
+test('an uncatalogued step stays unavailable online and when signatures are required', async t => {
+  const s = await rolloutSite(t);
+  const step = { product: 'Pack', kind: 'agent-pack', archiveDigest: stageUncatalogued(s, 'Pack4'), toVersion: '4.0.0' };
+  await assert.rejects(s.registry.checkPlanGate('site', { steps: [step] }), /not registered in catalog/);
+  s.registry.requireSignature = true;
+  await assert.rejects(exportOrder(s, { steps: [step] }), /not registered in catalog|lacks required publisher signature/);
+});
 
 function exportPack4(s) {
   const archiveDigest = stageUncatalogued(s, 'Pack4');

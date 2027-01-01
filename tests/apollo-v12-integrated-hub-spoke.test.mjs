@@ -2187,6 +2187,12 @@ console.log(JSON.stringify({`));
       });
     } else if (gate === 'freeze') {
       freeze = await registry.createFreeze({ scope: 'global', reason: 'pause new starts' });
+    } else if (gate === 'freeze mentioning recall') {
+      await registry.createFreeze({ scope: 'global', reason: 'investigating a recalled version' });
+    } else if (gate === 'pause mentioning recall') {
+      await registry.pause(installationId, 'investigating a recalled version');
+    } else if (gate === 'dependency recall') {
+      await registry.recallRelease({ archiveDigest: engine.archiveDigest, reason: 'withdraw Engine' });
     } else {
       await registry.recallRelease({ archiveDigest: app.archiveDigest, reason: 'withdraw App' });
     }
@@ -2233,11 +2239,23 @@ for (const gate of ['window', 'freeze']) {
   }
 }
 
-for (const irreversible of [false, true]) {
-  test(`a canary recall after Engine starts restores or reports the remaining step, irreversible=${irreversible}`, async t => {
-    const s = await gatePlan(t, irreversible ? 'irreversible' : 'recall', false);
+for (const gate of ['freeze mentioning recall', 'pause mentioning recall']) {
+  test('a ' + gate + ' allows an active plan to finish', async t => {
+    const s = await gatePlan(t, gate, false);
+    assert.equal(s.decision.action, 'blocked', s.decision.reason);
+    assert.match(s.decision.reason, /recalled version/);
+    assert.equal(s.result.action, 'applied_plan');
+    assert.deepEqual(s.calls(), ['Engine 2.0.0', 'App 2.0.0']);
+  });
+}
+
+for (const gate of ['recall', 'irreversible', 'dependency recall']) {
+  test('a canary recall after Engine starts restores or reports the remaining step, ' + gate, async t => {
+    const irreversible = gate === 'irreversible';
+    const s = await gatePlan(t, gate, false);
     const current = await s.status();
     assert.equal(s.decision.action, 'recalled', s.decision.reason);
+    if (gate === 'dependency recall') assert.match(s.decision.reason, /Engine@2\.0\.0 \(recalled\)/);
     assert.equal(current.actual.archiveDigest, s.main.archiveDigest);
     assert.equal(current.actual.components.Engine.archiveDigest, (irreversible ? s.engine : s.old).archiveDigest);
     if (irreversible) {

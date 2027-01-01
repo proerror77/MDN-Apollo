@@ -12,6 +12,7 @@ import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixtu
 // The adapter logs the installed versions independently of receipt publication.
 export async function rolloutSite(t, {
   dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false, metadata = {},
+  requireApproval = false,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
   const archiveCacheDir = join(dir, 'cache');
@@ -69,7 +70,7 @@ export async function rolloutSite(t, {
   const target = name => ({ installationId, desiredSolutionVersion: releases[name].version, desiredArchiveDigest: digest(name) });
   await registry.registerInstallation({
     ...target('App1'), customer: 'acme', stage: config.stage, channel: 'release', desiredSolution: 'App',
-    publicKeyPem: key.publicKey, autoPauseOnUnhealthy: autoPause,
+    publicKeyPem: key.publicKey, autoPauseOnUnhealthy: autoPause, requireApproval,
   });
   const entity = (entityId, name, configOverrides) => registry.upsertEntity(installationId, {
     entityId, product: releases[name]?.product ?? initial.entities[entityId]?.product ?? 'Engine',
