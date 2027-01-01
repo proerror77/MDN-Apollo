@@ -190,19 +190,33 @@ adapter group to stop, including two seconds between SIGTERM and SIGKILL.
 Keep the total below the service manager's deadline (20 seconds for launchd
 by default).
 
-Keep the receipt and archive cache across restarts. The receipt names each
-product whose last step was interrupted. A completed step stays installed.
-The Spoke cannot report the site as healthy while a step is open. An undo
-already under way finishes first, even offline.
+Keep the receipt and archive cache across restarts. An open step means the
+installed version of that product is uncertain. While any step is open,
+the Spoke reports `unknown` after a restart and at the end of an order,
+or `unhealthy` after a failure. During a normal rollout, keepalives still
+carry the health from before the order.
 
-A new Hub order runs from the beginning. Each successful step closes the
-matching open entries. A block waits. A `noop` or a recall of an open
-release or its plan restores only open products, newest first. This needs
-automatic rollback and a safe way back for all of them. Otherwise the
-Spoke waits. Offline it can run an eligible cached order or local bundle.
+A new Hub order runs from the beginning. A successful step closes the
+matching open entries. A recall or block leaves them open. After a recall,
+choose another desired release. Offline, the Spoke can run an eligible
+cached order or local bundle. An undo already under way finishes first,
+even offline.
+
+When the Hub answers `noop` with `in_sync`, the Spoke restores open products
+to their previous versions, newest first. This requires automatic rollback,
+reversible releases and the previous archives or images. A product-wide
+restore also needs one common previous version across its entities. If any
+of these conditions is missing, the site waits as `unknown`. Pausing a site
+holds new releases but still allows this restore.
+
+If a restore fails, the Spoke reports `unhealthy` with `restore_failed`.
+Repair the cause and run `resume` to retry, or choose another desired
+release. After a manual repair, check the installed versions and stop the
+Spoke. Remove `rolloutProgress` only if the receipt lists exactly those
+versions.
 
 Without a writable receipt, the Spoke changes no further product. It can
-still undo a step already marked open during the current order.
+still undo a step that the receipt on disk names as open.
 
 Before returning to an older Spoke, finish recovery and confirm that the
 receipt has no `rolloutProgress` field.
