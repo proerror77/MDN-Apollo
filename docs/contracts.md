@@ -247,20 +247,24 @@ must be a JSON object.
 The Hub treats a matching `failedTargetDigest` as a failure of the wave
 release even after a healthy fallback. Before the wave halts, `resume`
 clears that record and allows a retry. A late failure report naming a
-different release does not by itself halt the wave.
+different release does not by itself halt the wave. A Foundry recovery
+hold always pauses the site. It applies to the named digest or, if
+unnamed, to the desired release.
 
-The Hub prefers the first failing site whose failure record, reported
-target of a failed rollout, installed releases or open copies name the
-wave digest. If none do, the first failing site still halts the wave.
-With `autoRecallOnCanaryFailure` enabled (the default), a first-batch
-failure triggers recall only with that evidence. A first-batch SLO
-breach also triggers recall.
+The Hub halts on the first failing site whose failure record, reported
+failure target, installed releases or open copies name the wave digest.
+Otherwise it checks the other sites' metrics. An SLO breach halts
+the wave and takes priority over a failure on an old release. Without
+a breach, the first remaining failure still halts the wave. With
+`autoRecallOnCanaryFailure` enabled (the default), only a failure tied
+to the wave release or an SLO breach triggers recall in the first batch.
 
 A target without a current healthy interval contributes no canary samples.
 The Hub counts reports only from the start of that interval. After
 report pruning, it uses the latest sample for the same site and digest
 only if its `last_reported_at` meets that cutoff. Without enough current
-samples the verdict is `insufficient_data`. Baseline selection is unchanged.
+samples the verdict is `insufficient_data`. The read-only live SLO report
+uses the site's current interval between ticks. Baseline selection is unchanged.
 
 Wave eligibility checks copies of the wave's own product. The Hub checks
 dependency copies when it issues the plan. If a freeze or conflicting
