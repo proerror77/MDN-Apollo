@@ -772,8 +772,7 @@ export function createApolloHubServer({
   }
 
   function blockedAction(error) {
-    // Entity names and freeze reasons can themselves contain "recalled".
-    return error.code !== 'ORDER_BLOCKED' && /recalled/i.test(error.message) ? 'recalled' : 'blocked';
+    return error.recalled ? 'recalled' : 'blocked';
   }
 
   async function evaluateSpokeDirective(installationId, now) {
@@ -1003,6 +1002,7 @@ export function createApolloHubServer({
 
       // Check for drifted co-located entities (archive drift OR config/secret-only drift).
       const readEntity = reportedEntityLookup(entry, entry.desired.solution);
+      let firstRefusal;
       for (const ent of entry.entities ?? []) {
         const actualEnt = readEntity(ent);
         const actualEntDigest = actualEnt.archiveDigest;
@@ -1059,7 +1059,7 @@ export function createApolloHubServer({
               ...((ent.secretRefs?.length ?? 0) > 0 ? { secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
             };
           } catch (error) {
-            return {
+            firstRefusal ??= {
               action: 'blocked',
               reason: error.message,
               entityId: ent.entityId,
@@ -1067,6 +1067,7 @@ export function createApolloHubServer({
               archiveDigest: targetDigest,
               effectiveConfigDigest: desiredEffectiveDigest,
             };
+            continue;
           }
         }
 
@@ -1102,7 +1103,7 @@ export function createApolloHubServer({
           }
           const hasEntArtifact = hasDeliverableArtifact(ent.desiredDigest);
           const canDeliverEnt = hasEntArtifact || Boolean(entOciImage);
-          return {
+          const directive = {
             action: canDeliverEnt ? 'apply' : 'blocked',
             reason: canDeliverEnt ? 'entity_rollout_permitted' : 'entity_artifact_not_staged_on_hub',
             entityId: ent.entityId,
@@ -1126,8 +1127,10 @@ export function createApolloHubServer({
             reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
             releaseSignature: entRel?.signature ?? null,
           };
+          if (canDeliverEnt) return directive;
+          firstRefusal ??= directive;
         } catch (error) {
-          return {
+          firstRefusal ??= {
             action: blockedAction(error),
             reason: error instanceof PromotionBlocked
               ? `platform_baseline_gate_blocked: ${error.message}`
@@ -1138,6 +1141,7 @@ export function createApolloHubServer({
           };
         }
       }
+      if (firstRefusal) return firstRefusal;
 
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };

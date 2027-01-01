@@ -311,7 +311,7 @@ for (const [hold, reason] of [
   ['frozen settings', /channel:dev/],
   ['dependency conflict', /App@1\.0\.0 requires Engine/],
 ]) {
-  test('a permitted copy can move past a ' + hold + ' on ea', async t => {
+  test('a permitted copy can move while ea waits for ' + hold, async t => {
     const s = await rolloutSite(t, {
       entities: independent, initialDependency: hold === 'dependency conflict' ? '1.0.0' : undefined,
     });
@@ -489,7 +489,7 @@ for (const mode of ['solved', 'explicit']) {
     ['Engine approval', /approved change request.*Engine/],
     ['site freeze', /channel:release/],
   ]) {
-    test('air-gap preflight checks ' + gate + ' before writing a ' + mode + ' plan', async t => {
+    test('air-gap preflight checks ' + gate + ' before writing the ' + mode + ' plan', async t => {
       const s = await rolloutSite(t, {
         dependency: '2.0.0', requireApproval: gate === 'Engine approval',
         metadata: { Engine2: { migration: { mode: 'maintenance', reversible: true } } },

@@ -29,6 +29,7 @@ import {
 import { rejectLegacyFleetSettings } from './fleet-store.mjs';
 import { buildFleetReport, canonicalJson } from './fleet-report.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
+import { computePlanDigest } from './solver.mjs';
 import {
   defaultMigrationMode,
   fileSha256,
@@ -203,17 +204,16 @@ export async function exportAirgapBundle({
   try {
     if (ownsRegistry) await registry.initialize();
     const entry = await registry.statusOne(installationId);
-    const isPlanMode = Boolean(includePlan || (Array.isArray(explicitSteps) && explicitSteps.length > 0));
-
-    if (isPlanMode) {
-      let planSteps;
-      let solvedPlanDigest = null;
-      if (Array.isArray(explicitSteps) && explicitSteps.length > 0) {
+    const explicitAirgap = Array.isArray(explicitSteps) && explicitSteps.length > 0;
+    if (includePlan || explicitAirgap) {
+      let rawSteps;
+      let solved;
+      if (explicitAirgap) {
         // Apply executes explicit steps by order, regardless of file order.
-        planSteps = explicitSteps.map((s, idx) => ({ ...s, order: Number.isInteger(s.order) ? s.order : idx + 1 }))
+        rawSteps = explicitSteps.map((s, idx) => ({ ...s, order: Number.isInteger(s.order) ? s.order : idx + 1 }))
           .sort((a, b) => a.order - b.order);
       } else {
-        const solved = await registry.solvePlan(installationId, {
+        solved = await registry.solvePlan(installationId, {
           targetProduct: targetProduct ?? entry.desired.solution,
           targetVersion,
           targetDigest: targetDigest ?? archiveDigest ?? entry.desired.archiveDigest ?? null,
@@ -223,24 +223,38 @@ export async function exportAirgapBundle({
             `Cannot export multi-step airgap plan: ${solved?.upToDate ? 'installation already up to date' : 'no executable upgrade steps solved'}`,
           );
         }
-        planSteps = solved.steps;
-        solvedPlanDigest = solved.planDigest ?? null;
+        rawSteps = solved.steps;
       }
 
-      // Compare each product's final target with its copies before writing
-      // the first file. Other release checks still run per step below.
-      const releases = new Map();
-      const targets = new Map();
-      for (const step of planSteps) {
+      // Explicit steps can contain just a digest. Gate the same products,
+      // versions and migration modes that the signed bundle will install.
+      const planSteps = [];
+      for (const step of rawSteps) {
         const archiveDigest = validSha256(step.archiveDigest);
         if (!archiveDigest) throw new Error(`Airgap plan step ${step.order} missing valid archiveDigest`);
         const release = await registry.getRelease(archiveDigest);
-        releases.set(archiveDigest, release);
-        const solution = release?.solution ?? step.product ?? entry.desired.solution;
-        targets.set(solution, release ?? { solution, archiveDigest, solutionVersion: step.toVersion });
+        const kind = release?.kind ?? step.kind ?? 'solution';
+        planSteps.push({
+          ...step, release, kind,
+          product: release?.solution ?? step.product ?? entry.desired.solution,
+          toVersion: release?.solutionVersion ?? step.toVersion ?? entry.desired.solutionVersion,
+          channel: release?.channel ?? entry.channel,
+          migrationMode: release?.migration?.mode ?? step.migrationMode ?? defaultMigrationMode(kind),
+          ociImage: release?.ociImage,
+          evolve_provenance: release?.evolve_provenance,
+        });
       }
-      const blocker = await registry.orderBlocker(entry, targets, { activeFreezes: await registry.listFreezes(), now });
-      if (blocker) throw blocker;
+      if (entry.businessGate) {
+        const main = planSteps.findLast(step => step.product === entry.desired.solution);
+        if (main) await registry.verifyInstallationBusinessGate(installationId, main.release, { now });
+        else if (solved?.target?.product === entry.desired.solution) {
+          const target = await registry.getRelease(solved.target.archiveDigest);
+          await registry.verifyInstallationBusinessGate(installationId, target, { now });
+        }
+      }
+      await registry.checkPlanGate(installationId, {
+        steps: planSteps, planDigest: solved?.planDigest ?? computePlanDigest(planSteps),
+      }, { now, explicitAirgap });
 
       const stepsDir = join(outputDir, 'steps');
       mkdirSync(stepsDir, { recursive: true });
@@ -259,25 +273,7 @@ export async function exportAirgapBundle({
             `Airgap plan step ${stepOrder} archive SHA-256 mismatch: expected ${stepDigest}, got ${actualSha}`,
           );
         }
-        const release = releases.get(stepDigest);
-        if (release?.recalled) {
-          throw new Error(`Cannot export multi-step airgap plan: step ${stepOrder} (${stepDigest}) is recalled`);
-        }
-        const stepKind = step.kind ?? release?.kind ?? 'solution';
-        const stepProduct = release?.solution ?? step.product ?? entry.desired.solution;
-        const stepVersion = step.toVersion ?? release?.solutionVersion ?? entry.desired.solutionVersion;
-        let stepGateMigrationMode = null;
-        if (stepProduct === entry.desired.solution || isHotSmallPackageKind(stepKind)) {
-          const gate = await registry.checkGate(installationId, {
-            archiveDigest: stepDigest,
-            kind: stepKind,
-            product: stepProduct,
-            solution: entry.desired.solution,
-            ...(solvedPlanDigest ? { planDigest: solvedPlanDigest } : {}),
-            now,
-          }, undefined, { checkedPlan: targets });
-          stepGateMigrationMode = gate.migrationMode ?? null;
-        }
+        const { release, kind: stepKind, product: stepProduct, toVersion: stepVersion } = step;
         const releaseSignature = release?.signature ?? signReleaseAttestation({
           solution: stepProduct,
           solutionVersion: stepVersion,
@@ -317,7 +313,7 @@ export async function exportAirgapBundle({
           ...(stepPlaintextSha ? { plaintextSha256: stepPlaintextSha } : {}),
           ...(release?.ociImage ? { ociImage: release.ociImage } : {}),
           ...(release?.evolve_provenance ? { evolve_provenance: release.evolve_provenance } : {}),
-          migrationMode: step.migrationMode ?? stepGateMigrationMode ?? release?.migration?.mode ?? defaultMigrationMode(stepKind),
+          migrationMode: step.migrationMode,
         });
       }
 
@@ -366,6 +362,9 @@ export async function exportAirgapBundle({
     const release = await registry.getRelease(archiveDigest);
     const productKind = release?.kind ?? 'solution';
     const productName = release?.solution ?? entry.desired.solution;
+    if (entry.businessGate && productName === entry.desired.solution) {
+      await registry.verifyInstallationBusinessGate(installationId, release, { now });
+    }
     const gate = await registry.checkGate(installationId, {
       archiveDigest,
       kind: productKind,

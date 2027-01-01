@@ -29,7 +29,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Fail-Closed Compatibility Gates**: Evaluates `compatibility` (`foundry`, `agents`, `node`, `postgres`, `apollo`) strictly against planned or reported installation component versions (never trusting `releaseMeta.foundryVersion` self-attestation) and fails closed whenever a declared constraint lacks a known or planned version.
 - **Bounded Backtracking Dependency Solver**: Topologically solves upgrades across `engine`, `solution`, `agent`, `overlay`, `function`, `agent-pack`, and `bundle` products while honoring channels, skipping recalls, and detecting cycles/conflicts.
 - **Autonomous Waves with Rollback Preservation**: Multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with canary auto-recall on Batch 0 failure. Persists `previous_desired_version`, `previous_desired_archive_digest`, and `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering subsequent manual operator changes.
-- **Maintenance Windows & Scoped Freezes**: Timezone-aware maintenance windows (including cross-midnight wrap and `online` vs `maintenance` migration differentiation) and time-bounded freezes (`global`, `customer:<id>`, `installation:<id>`).
+- **Maintenance Windows & Scoped Freezes** support local time zones, windows across midnight and separate rules for `online` and `maintenance` migrations. Freezes can be time-bound and scoped to `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`. A product freeze holds an overlay if it covers the site's main product or the overlay's own product.
 
 ### 3. Recall, rollback and the Spoke pull agent (`spoke.mjs`)
 - **Node.js pull agent**. `spoke.mjs` makes outbound connections from customer networks. It authenticates with Ed25519 and supports dual-key rotation. Background heartbeats continue during rollout. The Spoke bounds the archive cache, suppresses repeated `noop` messages unless verbose, strips `x-apollo-*` headers on redirects and drains on `SIGTERM` or `SIGINT`.
@@ -227,6 +227,11 @@ dependency ranges. When comparing targets, the Hub ignores recalled
 releases and releases signed by revoked keys. If targets conflict,
 remove the entity target or use a separate installation for that copy.
 
+The Hub checks the main release and its plan first, then the overlay,
+then individual entities. For an entity order, only a product freeze on
+that entity's product applies. The Hub sends the first permitted archive
+or settings change. If none can run, it returns the first refusal.
+
 For a repeat, every copy reached must be open, have no target of its
 own and match the product's recorded release. An entity with a version
 needs its own `archiveDigest`. A settings-only record can still inherit
@@ -365,6 +370,11 @@ node adapters/foundry/mdn-ontology-rollout.mjs apply local-mac "$ARCHIVE_SHA256"
 
 ### Air-gapped transfer
 
+Before writing any files, `airgap.mjs export` checks every step of a solved
+or explicit plan for freezes, maintenance windows and approvals. Both
+single-archive and plan exports check the site's platform baseline for
+the main release. An overlay on its own needs no baseline check.
+
 Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
 During automatic offline reconciliation, the Node Spoke gives the cached Hub
 target priority, even when it is already installed. A local bundle is a fallback
@@ -385,7 +395,8 @@ offline installation and repair because older caches may omit which product
 a block or setting belongs to.
 
 Once the first adapter starts, a closed window, a freeze or another
-`blocked` reply lets the full plan finish. A dependency can be incompatible
+`blocked` reply lets the full plan finish. Mentioning a recall in a pause
+or freeze reason does not trigger rollback. A dependency can be incompatible
 with the old application until its next step runs. A `recalled` reply for
 any step stops further installs and requests rollback in reverse order.
 Entity settings stay at the values requested by the Hub.
