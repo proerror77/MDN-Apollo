@@ -482,6 +482,51 @@ function planExport(s, mode) {
   return { steps: ['Engine2', 'App2'].map(name => ({ archiveDigest: s.digest(name) })) };
 }
 
+for (const [catalog, explicit, expected] of [
+  [null, 'online', 'maintenance'],
+  ['online', 'maintenance', 'maintenance'],
+  ['online', 'online', 'online'],
+]) {
+  test('explicit migration uses the stricter mode for ' + catalog + ' and ' + explicit, async t => {
+    const s = await rolloutSite(t, {
+      metadata: { App2: { migration: catalog && { mode: catalog, reversible: true } } },
+    });
+    const order = { steps: [{ archiveDigest: s.digest('App2'), migrationMode: explicit }] };
+    await s.registry.setMaintenanceWindow('site', {
+      daysOfWeek: [(new Date().getUTCDay() + 3) % 7], startHour: 0, durationMinutes: 60,
+    });
+    if (expected === 'maintenance') {
+      await assert.rejects(exportOrder(s, order), /requires maintenance window/);
+      assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+      await s.registry.setMaintenanceWindow('site', {
+        daysOfWeek: [0, 1, 2, 3, 4, 5, 6], startHour: 0, durationMinutes: 1440,
+      });
+    }
+    const bundle = await exportOrder(s, order);
+    assert.equal(bundle.migrationMode, expected);
+    assert.equal(bundle.steps[0].migrationMode, expected);
+  });
+}
+
+test('an explicit migration uses the running App before its retained component', async t => {
+  const s = await rolloutSite(t, {
+    metadata: { App3: { migration: { mode: 'online', reversible: true, minFromVersion: '2.0.0' } } },
+  });
+  await s.want('App2');
+  await s.tick();
+  await s.want('App1');
+  write(s.config.receiptFile, { ...s.initial, components: { Engine: s.releases.Engine1 } });
+  await inSync(s);
+  const status = await s.status();
+  assert.equal(status.actual.solutionVersion, '1.0.0');
+  assert.equal(status.components.App.version, '2.0.0');
+  const step = name => ({ archiveDigest: s.digest(name) });
+  await assert.rejects(exportOrder(s, { steps: [step('App3')] }), /current version 1\.0\.0 is below migration.minFromVersion 2\.0\.0/);
+  assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+  const bundle = await exportOrder(s, { steps: [step('App2'), step('App3')] });
+  assert.deepEqual(bundle.steps.map(item => item.toVersion), ['2.0.0', '3.0.0']);
+});
+
 for (const mode of ['solved', 'explicit']) {
   for (const [gate, message] of [
     ['Engine freeze', /product:Engine/],
