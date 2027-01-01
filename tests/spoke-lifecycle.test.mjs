@@ -586,33 +586,28 @@ test('a directory sync error after publishing verifying cannot authorize a rever
   await failDirectorySync(t, true);
 });
 
-test('a refused first undo save is retried before either confirmed product changes', async t => {
-  const { s, app, old, directive, live } = await interruptedPlan(t);
-  const prior = read(live).Engine.archiveDigest;
+test('a refused first undo save stops the entire undo, even if the next save would succeed', async t => {
+  const { s, app, engine, directive, live } = await interruptedPlan(t);
   const preload = instrument(`
-import cp from 'node:child_process';
-const file = ${JSON.stringify(s.config.receiptFile)};
 let refused = false;
 fs.renameSync = (from, to) => {
-  if (!refused && to === file && JSON.parse(fs.readFileSync(from)).rolloutProgress?.phase === 'rollingBack') {
-    refused = true;
-    throw new Error('first undo write refused');
+  if (!refused && to === ${JSON.stringify(s.config.receiptFile)}) {
+    const r = JSON.parse(fs.readFileSync(from));
+    if (r.digest === '${app.archiveDigest}' && (r.rolloutProgress?.open.length || r.rolloutProgress?.undo)) {
+      refused = true;
+      throw new Error('first undo write refused');
+    }
   }
   return renameSync(from, to);
-};
-const { spawn } = cp;
-cp.spawn = (cmd, args, opts) => {
-  if (opts.env?.MDN_ROLLBACK === 'true') {
-    const progress = JSON.parse(fs.readFileSync(file)).rolloutProgress;
-    if (!refused || !progress?.undo?.some(step => step.priorArchiveDigest === args[2] && !step.reverted))
-      throw new Error('reversed before saving undo');
-  }
-  return spawn(cmd, args, opts);
 };`);
   s.live(directive);
-  await runOnce(s, { preload, extra: { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) } });
-  assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [old.archiveDigest, prior]);
-  assert.equal(s.receipt().rolloutProgress, undefined);
+  await assert.rejects(runOnce(s, { preload, extra: { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) } }),
+    /health_probe_failed/);
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest]);
+  assert.deepEqual(s.reports.at(-1).health.checks.rollback.steps.map(step => step.status),
+    ['receipt_not_saved', 'receipt_not_saved']);
+  assert.equal(s.receipt().digest, read(live).App.archiveDigest);
+  assert.equal(s.receipt().components.Engine.archiveDigest, read(live).Engine.archiveDigest);
 });
 
 for (const stage of ['first marker', 'second marker', 'retry marker', 'completed step', 'rollback', 'probe failure']) {

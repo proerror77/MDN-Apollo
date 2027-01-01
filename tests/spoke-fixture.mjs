@@ -176,4 +176,4 @@ function failOnDigest(s, digest) {
   }] };
 }
 
-export { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write };
+export { apply, cli, keyPair, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write };

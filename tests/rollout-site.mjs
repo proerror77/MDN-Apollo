@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createApolloHubServer } from '../hub.mjs';
+import { signReleaseAttestation } from '../signing.mjs';
+import { testDatabase } from './postgres.mjs';
+import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixture.mjs';
+
+// One PostgreSQL schema, a real Hub and a new CLI process for each tick.
+// The adapter logs the installed versions independently of receipt publication.
+export async function rolloutSite(t, { dependency, irreversible, entities = {}, autoPause = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
+  const archiveCacheDir = join(dir, 'cache');
+  mkdirSync(archiveCacheDir);
+  const key = keyPair();
+  const second = keyPair();
+  const publisherPublicKeys = { ci: publisher.publicKey, next: second.publicKey };
+  const hub = createApolloHubServer({
+    ...testDatabase(t), artifactDir: dir, operatorToken: 'test'.repeat(10), publisherPublicKeys, requireSignature: true,
+  });
+  const { port } = await hub.start(0, '127.0.0.1');
+  t.after(async () => {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { registry } = hub;
+  const ingest = t.mock.method(registry, 'ingestReport').mock;
+  const installationId = 'site';
+  const config = {
+    installationId, customer: 'acme', stage: 'production', solution: 'App', privateKeyPem: key.privateKey,
+    hubUrl: `http://127.0.0.1:${port}`, publisherPublicKeys, requirePublisherSignature: true,
+    archiveCacheDir, receiptFile: join(dir, 'receipt.json'), desiredStateCacheFile: join(dir, 'desired.json'),
+    adapter: join(dir, 'adapter.cjs'), configDir: join(dir, 'config'), rollbackOnFailure: true, offlineReconcile: true,
+  };
+  const releases = {};
+  async function release(product, version, kind) {
+    const name = product + version;
+    const archiveDigest = createHash('sha256').update(name).digest('hex');
+    const solutionVersion = version.toString().split('.').concat('0', '0').slice(0, 3).join('.');
+    const signatureEnvelope = signReleaseAttestation({
+      solution: product, solutionVersion, archiveDigest, kind, channel: 'release',
+      migration: { mode: 'online', reversible: name !== irreversible },
+      ...(name === 'App2' && dependency && { dependencies: { Engine: dependency } }),
+    }, version === 2 ? second.privateKey : publisher.privateKey, version === 2 ? 'next' : 'ci');
+    writeFileSync(join(dir, archiveDigest + '.tar.gz'), name);
+    if (version < 2) writeFileSync(join(archiveCacheDir, archiveDigest + '.tar.gz'), name);
+    await registry.registerRelease({ signatureEnvelope });
+    releases[name] = { product, version: solutionVersion, archiveDigest, kind };
+  }
+  for (const v of [0.9, 1, 2, 3]) await release('App', v, 'solution');
+  for (const v of [1, 1.5, 2, 3]) await release('Engine', v, 'engine');
+  await release('Pack', 1, 'agent-pack');
+  await release('Pack', 2, 'agent-pack');
+  await release('Extra', 2, 'agent-pack');
+  const digest = name => releases[name].archiveDigest;
+  const target = name => ({ installationId, desiredSolutionVersion: releases[name].version, desiredArchiveDigest: digest(name) });
+  await registry.registerInstallation({
+    ...target('App1'), customer: 'acme', stage: config.stage, channel: 'release', desiredSolution: 'App',
+    publicKeyPem: key.publicKey, autoPauseOnUnhealthy: autoPause,
+  });
+  const entity = (entityId, name, configOverrides) => registry.upsertEntity(installationId, {
+    entityId, product: 'Engine', kind: 'engine', desiredDigest: name ? digest(name) : null,
+    desiredVersion: releases[name]?.version ?? null, configOverrides,
+  });
+  const lastVerifiedAt = '2026-01-01T00:00:00.000Z';
+  const initial = { solution: 'App', solutionVersion: '1.0.0', digest: digest('App1'),
+    components: { App: releases.App1, Engine: releases.Engine1 }, entities: {},
+    lastVerifiedAt, health: { status: 'healthy', lastVerifiedAt } };
+  for (const [id, name] of Object.entries(entities)) {
+    initial.entities[id] = { ...releases[name], status: 'converged' };
+    await entity(id, name);
+    writeFileSync(join(archiveCacheDir, digest(name) + '.tar.gz'), name);
+  }
+  write(config.receiptFile, initial);
+  const log = join(dir, 'calls.json');
+  const faults = join(dir, 'faults.json');
+  write(log, []);
+  writeFileSync(config.adapter, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [, , op, target, digest, archive] = process.argv;
+const { MDN_PRODUCT_NAME: solution, MDN_PRODUCT_VERSION: solutionVersion, MDN_ENTITY_ID: id, MDN_ROLLBACK: undo } = process.env;
+if (op !== 'apply') process.exit(2);
+const calls = require(${JSON.stringify(log)});
+const name = fs.readFileSync(archive, 'utf8');
+calls.push(name + (id && id !== solution ? '/' + id : '') + (undo ? ' back' : ''));
+fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(calls));
+const fault = require(${JSON.stringify(faults)})[calls.length - 1];
+if (fault === 'cut') process.kill(process.ppid, 'SIGKILL');
+if (fault === 'fail') process.exit(3);
+console.log(JSON.stringify({ target, digest, installation: { solution, solutionVersion, digest } }));
+`, { mode: 0o755 });
+  let offset = 0;
+  async function tick(actions = [], extra = {}) {
+    offset = read(log).length;
+    ingest.resetCalls();
+    write(faults, [...Array(offset), ...actions]);
+    return onceInNewProcess({ ...config, ...extra });
+  }
+  return {
+    config, registry, initial, releases, digest, entity, tick, log,
+    cut: (actions = ['cut']) => assert.rejects(tick(actions), e => e.signal === 'SIGKILL'),
+    calls: () => read(log).slice(offset), receipt: () => read(config.receiptFile),
+    reports: () => ingest.calls.map(c => c.arguments[0]),
+    want: name => registry.setDesired(target(name)), status: () => registry.statusOne(installationId),
+    overlay: name => registry.setDesiredOverlay({ installationId, overlayDigest: name ? digest(name) : null }),
+    recall: name => registry.recallRelease({ archiveDigest: digest(name), reason: 'withdrawn' }),
+    resume: () => registry.resume(installationId),
+  };
+}

@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { sign } from 'node:crypto';
+import test from 'node:test';
+import { buildFleetReport } from '../fleet-report.mjs';
+import { rolloutSite } from './rollout-site.mjs';
+
+async function heartbeat(s, open, actual = {}, progress = {}) {
+  const report = buildFleetReport({
+    ...s.config, components: s.initial.components, ...actual,
+    checks: open ? { _rolloutInProgress: { open, ...progress } } : {},
+  });
+  const response = await fetch(s.config.hubUrl + '/spoke/v1/heartbeat', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report),
+  });
+  assert.equal(response.status, 200);
+  return (await response.json()).directive;
+}
+
+const engine = { product: 'Engine', archiveDigest: 'f'.repeat(64) };
+const restore = 'interrupted_step_restore_permitted';
+
+test('only the copy identity comes from the report and the restore grants no download right', async t => {
+  const s = await rolloutSite(t);
+  const digest = s.digest('Engine1');
+  async function download() {
+    const timestamp = new Date().toISOString();
+    const signature = sign(null, Buffer.from(`site\n${timestamp}\n${digest}`), s.config.privateKeyPem);
+    const res = await fetch(s.config.hubUrl + '/spoke/v1/artifacts/' + digest, { headers: {
+      'x-apollo-installation': 'site', 'x-apollo-timestamp': timestamp, 'x-apollo-signature': signature.toString('base64'),
+    } });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).code, 'artifact_forbidden');
+  }
+  await download();
+  const order = await heartbeat(s, [null, 'wrong', { product: 7 }, {
+    ...engine, configOverrides: { ports: 3 }, secretRefs: ['wrong'], channel: 'dev', desiredDigest: s.digest('Engine3'),
+  }]);
+  await download();
+  assert.equal(order.reason, restore);
+  assert.equal(order.archiveDigest, digest);
+  assert.equal(order.configOverrides, undefined);
+  assert.equal(order.secretRefs, undefined);
+  assert.equal(order.channel, undefined);
+});
+
+test('an unknown entity needs an exact signed entity checkpoint', async t => {
+  const s = await rolloutSite(t);
+  const open = [{ ...engine, entityId: 'ghost' }];
+  assert.equal((await heartbeat(s, open)).action, 'noop');
+  const order = await heartbeat(s, open, { entities: { ghost: s.releases.Engine1 } });
+  assert.equal(order.reason, restore);
+  assert.equal(order.entityId, 'ghost');
+  assert.equal(order.archiveDigest, s.digest('Engine1'));
+});
+
+test('the open sibling alone needs its desired digest reissued with its own settings', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1' } });
+  await s.entity('eb', 'Engine1', { replicas: 3 });
+  const order = await heartbeat(s, [{ ...engine, entityId: 'eb', configOverrides: { replicas: 99 } }]);
+  assert.equal(order.reason, 'entity_rollout_permitted');
+  assert.equal(order.entityId, 'eb');
+  assert.deepEqual(order.configOverrides, { replicas: 3 });
+  const broad = await heartbeat(s, [engine]);
+  assert.equal(broad.reason, 'entity_rollout_permitted');
+  assert.equal(broad.entityId, 'ea');
+});
+
+test('revocation vetoes a desired release and a recorded release signed by that key', async t => {
+  const s = await rolloutSite(t);
+  await s.want('App2');
+  await s.registry.addPublisherKey({ keyId: 'next', publicKeyPem: s.config.publisherPublicKeys.next });
+  await s.registry.revokePublisherKey('next');
+  const order = await heartbeat(s, [{ product: 'App', archiveDigest: s.digest('App2') }]);
+  assert.equal(order.reason, restore);
+  assert.equal(order.archiveDigest, s.digest('App1'));
+  await s.want('App1');
+  const held = await heartbeat(s, [engine], { components: { Engine: s.releases.Engine2 } });
+  assert.equal(held.action, 'recalled');
+});
+
+test('the product freeze also gates restoring a recorded component', async t => {
+  const s = await rolloutSite(t);
+  await s.registry.createFreeze({ scope: 'product:Engine', reason: 'investigation' });
+  const order = await heartbeat(s, [engine]);
+  assert.equal(order.action, 'blocked');
+  assert.match(order.reason, /product:Engine freeze/);
+});
+
+test('irreversibility allows a restore only to the same digest and only with a desired main release', async t => {
+  const s = await rolloutSite(t);
+  const copy = { ...engine, reversible: false };
+  assert.equal((await heartbeat(s, [copy])).action, 'noop');
+  copy.archiveDigest = s.digest('Engine1');
+  assert.equal((await heartbeat(s, [copy])).reason, restore);
+  await s.registry.setDesired({ installationId: 'site', desiredSolutionVersion: '1.0.0', desiredArchiveDigest: null });
+  assert.equal((await heartbeat(s, [copy])).reason, 'no_desired_archive_digest');
+});
+
+test('identical waiting heartbeats share an audit event while running keepalives still emit events', async t => {
+  const s = await rolloutSite(t);
+  const count = async () => (await s.registry.listEvents({ installationId: 'site' }))
+    .filter(event => event.kind === 'report_ingested').length;
+  const open = [{ ...engine, reversible: false }];
+  await heartbeat(s, open);
+  await heartbeat(s, open);
+  assert.equal(await count(), 1);
+  open[0].archiveDigest = s.digest('Engine2');
+  await heartbeat(s, open);
+  assert.equal(await count(), 2);
+  const running = { action: 'apply', targetDigest: s.digest('App2') };
+  await heartbeat(s, open, {}, running);
+  await heartbeat(s, open, {}, running);
+  assert.equal(await count(), 4);
+  assert.equal((await heartbeat(s)).reason, 'in_sync');
+  assert.equal(await count(), 5);
+});
