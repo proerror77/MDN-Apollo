@@ -354,6 +354,21 @@ test('a permitted copy failure still trips the site circuit breaker', async t =>
   assert.equal(status.failedTargetDigest, s.digest('Pack2'));
 });
 
+test('the first refusal survives another refusal and a new target for the second copy', async t => {
+  const s = await rolloutSite(t, { entities: independent });
+  await holdEngine(s);
+  await s.entity('eb', 'Pack2');
+  await s.recall('Pack2');
+  const first = await s.tick();
+  assert.equal(first.directive.entityId, 'ea');
+  assert.equal(first.action, 'blocked');
+  await s.release('Pack', 3, 'agent-pack');
+  await s.entity('eb', 'Pack3');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Pack3/eb']);
+  assert.equal((await s.tick()).reason, first.reason);
+});
+
 function singleArchive(s, name) {
   const archiveDigest = s.digest(name);
   return { archiveDigest, archivePath: join(s.artifactDir, archiveDigest + '.tar.gz') };
@@ -413,6 +428,29 @@ test('a key revocation mentioning a recall remains blocked', async t => {
   const held = await s.tick();
   assert.equal(held.action, 'blocked');
   assert.match(held.reason, /revoked publisher key/);
+});
+
+test('a dependency named recalled-tool does not make a solver conflict a recall', async t => {
+  const s = await rolloutSite(t, { metadata: { App2: { dependencies: { 'recalled-tool': '1.0.0' } } } });
+  await s.want('App2');
+  const held = await s.tick();
+  assert.equal(held.action, 'blocked');
+  assert.match(held.reason, /dependency conflict for recalled-tool/);
+});
+
+test('a dependency recalled after solving still withdraws the plan at its gate', async t => {
+  const s = await rolloutSite(t, { dependency: '2.0.0' });
+  await s.want('App2');
+  const solve = s.registry.solvePlan.bind(s.registry);
+  t.mock.method(s.registry, 'solvePlan', async (...args) => {
+    const plan = await solve(...args);
+    await s.recall('Engine2');
+    return plan;
+  }, { times: 1 });
+  const held = await s.tick();
+  assert.equal(held.action, 'recalled');
+  assert.match(held.reason, /plan step Engine@2\.0\.0.*is recalled/);
+  assert.deepEqual(s.calls(), []);
 });
 
 for (const alert of ['recalled', 'revoked']) {
@@ -475,6 +513,15 @@ for (const mode of ['solved', 'explicit']) {
       assert.match(online.reason, message);
       await assert.rejects(exportOrder(s, planExport(s, mode)), message);
       assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+      if (gate === 'Engine approval') {
+        const { planDigest } = await s.registry.solvePlan('site', { targetDigest: s.digest('App2') });
+        const request = await s.registry.createChangeRequest({
+          installationId: 'site', planDigest, reason: 'full plan', requestedBy: 'operator',
+        });
+        await s.registry.approveChangeRequest(request.id, { approver: 'reviewer' });
+        const manifest = await exportOrder(s, planExport(s, mode));
+        assert.deepEqual(manifest.steps.map(step => step.product), ['Engine', 'App']);
+      }
     });
   }
 }
