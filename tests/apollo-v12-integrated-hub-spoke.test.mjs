@@ -1350,12 +1350,13 @@ for (const reason of ['revoked key', 'recall']) {
     const status = await s.registry.statusOne(s.installationId);
     assert.equal(status.paused, false);
     assert.equal(status.drift, reason === 'recall' ? 'recalled' : 'outdated');
-    // An untried higher version is not a safe fallback. Keep the existing
-    // quarantine response for the old release when the Spoke next polls.
+    // The wave has explicitly selected the newer release.
     const { directive } = await reconcileOnce(s.config);
-    assert.equal(directive.action, 'recalled');
-    assert.equal(directive.quarantine, true);
-    assert.equal(directive.recalledDigest, s.main.archiveDigest);
+    assert.equal(directive.action, 'apply');
+    assert.equal(directive.archiveDigest, app.archiveDigest);
+    assert.deepEqual(s.calls(), ['App 2.0.0']);
+    assert.equal((await s.registry.tickWave(id)).state, 'soaking');
+    assert.equal((await s.registry.getRelease(app.archiveDigest)).recalled, false);
   });
 }
 

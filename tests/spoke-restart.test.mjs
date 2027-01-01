@@ -555,7 +555,11 @@ test('lifting a quarantine with App open takes one resume', async t => {
   await s.cut();
   await s.recall('App0.9');
   await s.recall('App1');
+  // Leave no permitted forward order while checking quarantine.
+  await s.recall('App2');
   assert.equal((await s.tick()).action, 'recalled');
+  assert.equal((await s.status()).paused, true);
+  assert.deepEqual(s.calls(), []);
   await s.registry.clearRecall(s.digest('App1'));
   await s.want('App3');
   await s.resume();
