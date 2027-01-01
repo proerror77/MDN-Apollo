@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { signReleaseAttestation } from '../signing.mjs';
 import { loadSpokeRuntimeConfig } from '../spoke.mjs';
-import { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, site, write } from './spoke-fixture.mjs';
+import { apply, cli, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, reportingHub, site, write } from './spoke-fixture.mjs';
 
 function configFile(s, extra = {}) {
   const file = join(s.config.archiveCacheDir, 'site config.json');
@@ -478,15 +478,15 @@ test('a failed retry restores the versions confirmed before this order', async t
 
 for (const point of ['before Engine', 'returned Engine', 'saved Engine', 'before App']) {
   for (const action of ['blocked', 'noop', 'recalled']) {
-    test(`after ${point}, ${action} can restore only an open step`, async t => {
+    const result = action === 'noop' ? 'in_sync restores only an open step' : `${action} waits`;
+    test(`after ${point}, ${result}`, async t => {
       const { s, old, engine, app, cut, live } = await interruptedPlan(t);
       const prior = read(live).Engine.archiveDigest;
       await cut(point);
-      const decision = { action, archiveDigest: app.archiveDigest, reason: 'Hub decision' };
-      // A plan recall names App even when only Engine started. App's archive is unnecessary.
-      if (point === 'returned Engine' && action === 'recalled') rmSync(join(s.config.archiveCacheDir, app.archiveDigest + '.tar.gz'));
+      const decision = action === 'noop' ? { ...noop, archiveDigest: old.archiveDigest }
+        : action === 'recalled' ? recall(app) : block(app);
       const open = point !== 'saved Engine';
-      const restore = open && action !== 'blocked';
+      const restore = open && action === 'noop';
       const count = s.calls().length;
       s.live(decision);
       await s.tick(auto);
@@ -504,6 +504,20 @@ for (const point of ['before Engine', 'returned Engine', 'saved Engine', 'before
     });
   }
 }
+
+test('a noop before the Hub has checked releases waits, including a cached in_sync', async t => {
+  const { s, app, cut } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('returned App');
+  const progress = s.receipt().rolloutProgress;
+  s.live({ action: 'noop', reason: 'prepared_resume_permitted' });
+  await s.tick(auto);
+  s.cache(noop);
+  s.disconnect();
+  await s.tick(auto);
+  assert.deepEqual(s.calls().map(c => c.digest), [app.archiveDigest]);
+  assert.deepEqual(s.receipt().rolloutProgress, progress);
+});
 
 test('a cut after Engine waits offline when the last answer closed the window', async t => {
   const { s, app, engine, cut } = await interruptedPlan(t);
@@ -535,6 +549,71 @@ for (const point of ['before App', 'returned App']) {
     });
   }
 }
+
+async function failDirectorySync(t, verifying) {
+  const { s, app, engine, directive, live } = await interruptedPlan(t);
+  const preload = instrument(`
+let renamed = false;
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(s.config.receiptFile)}) {
+    if (renamed) throw new Error('receipt volume read-only');
+    const r = JSON.parse(fs.readFileSync(from));
+    renamed = r.components?.Engine?.version === '2.0.0' &&
+      (${verifying} ? r.rolloutProgress?.phase === 'verifying' : !r.rolloutProgress);
+  }
+  return renameSync(from, to);
+};
+fs.fsyncSync = fd => {
+  if (renamed && fs.fstatSync(fd).isDirectory()) throw new Error('directory sync failed');
+  return fsyncSync(fd);
+};`);
+  s.live(directive);
+  const extra = { ...auto, ...(verifying && { healthProbes: failOnDigest(s, app.archiveDigest) }) };
+  const error = await runOnce(s, { preload, extra }).catch(err => err);
+  assert.deepEqual(s.calls().map(c => c.digest), verifying ? [engine.archiveDigest, app.archiveDigest] : [engine.archiveDigest]);
+  assert.match(error.message, verifying ? /health_probe_failed/ : /Cannot checkpoint rollout progress/);
+  assert.equal(s.receipt().rolloutProgress?.phase, verifying ? 'verifying' : undefined);
+  assert.equal(s.receipt().components.Engine.archiveDigest, read(live).Engine.archiveDigest);
+  assert.equal(s.receipt().digest, read(live).App.archiveDigest);
+  assert.equal(s.reports.at(-1).health.checks.rollback.steps.at(-1).status, 'receipt_not_saved');
+}
+
+test('a directory sync error after confirming Engine cannot authorize a reversal', async t => {
+  await failDirectorySync(t, false);
+});
+
+test('a directory sync error after publishing verifying cannot authorize a reversal on probe failure', async t => {
+  await failDirectorySync(t, true);
+});
+
+test('a refused first undo save is retried before either confirmed product changes', async t => {
+  const { s, app, old, directive, live } = await interruptedPlan(t);
+  const prior = read(live).Engine.archiveDigest;
+  const preload = instrument(`
+import cp from 'node:child_process';
+const file = ${JSON.stringify(s.config.receiptFile)};
+let refused = false;
+fs.renameSync = (from, to) => {
+  if (!refused && to === file && JSON.parse(fs.readFileSync(from)).rolloutProgress?.phase === 'rollingBack') {
+    refused = true;
+    throw new Error('first undo write refused');
+  }
+  return renameSync(from, to);
+};
+const { spawn } = cp;
+cp.spawn = (cmd, args, opts) => {
+  if (opts.env?.MDN_ROLLBACK === 'true') {
+    const progress = JSON.parse(fs.readFileSync(file)).rolloutProgress;
+    if (!refused || !progress?.undo?.some(step => step.priorArchiveDigest === args[2] && !step.reverted))
+      throw new Error('reversed before saving undo');
+  }
+  return spawn(cmd, args, opts);
+};`);
+  s.live(directive);
+  await runOnce(s, { preload, extra: { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) } });
+  assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [old.archiveDigest, prior]);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
 
 for (const stage of ['first marker', 'second marker', 'retry marker', 'completed step', 'rollback', 'probe failure']) {
   test(`a receipt write error at ${stage} permits changes only to products already open on disk`, async t => {
@@ -786,6 +865,84 @@ const back = (step, recalled, reversible = true) => ({
   ...apply(step), action: 'rollback', reversible, recalledDigest: recalled.archiveDigest, reason: 'release_recalled',
 });
 
+test('a site-wide restore waits when Engine entities have different prior versions', async t => {
+  const { s, engine, cut } = await interruptedPlan(t);
+  const bridge = s.release('Engine', 'online', '1.5.0');
+  const next = s.release('Engine', 'online', '3.0.0');
+  s.live({ ...engineOnly(engine), entityId: 'ea', reversible: false });
+  await s.tick(auto);
+  s.live({ ...engineOnly(bridge), entityId: 'eb' });
+  await s.tick(auto);
+  s.live(engineOnly(next));
+  await cut('before Engine');
+  s.live(noop);
+  await s.tick(auto);
+  assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, bridge.archiveDigest]);
+  const { entities, rolloutProgress } = s.receipt();
+  assert.deepEqual([entities.ea.archiveDigest, entities.eb.archiveDigest], [engine.archiveDigest, bridge.archiveDigest]);
+  assert.equal(rolloutProgress.open[0].product, 'Engine');
+  assert.equal(s.reports.at(-1).health.status, 'unknown');
+  s.live(engineOnly(next));
+  await s.tick(auto);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+  assert.deepEqual(Object.values(s.receipt().entities).map(e => e.archiveDigest), [next.archiveDigest, next.archiveDigest]);
+});
+
+test('a recalled prior Engine stays untouched through no desired release and an App recall', async t => {
+  const { s, app, engine, cut, live, old } = await interruptedPlan(t);
+  const prior = read(live).Engine.archiveDigest;
+  await cut('returned Engine');
+  for (const answer of [recall({ archiveDigest: prior }), { action: 'noop', reason: 'no_desired_archive_digest' }, recall(app)]) {
+    s.live(answer);
+    await s.tick(auto);
+    assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest]);
+    assert.equal(s.receipt().rolloutProgress.open[0].product, 'Engine');
+  }
+  s.live({ ...noop, archiveDigest: old.archiveDigest });
+  await s.tick(auto);
+  assert.equal(s.calls().at(-1).digest, prior);
+  assert.equal(s.calls().at(-1).rollback, 'true');
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
+test('recalling a running Engine order leaves an open App unknown even with passing probes', async t => {
+  const { s, app, engine, cut, live } = await interruptedPlan(t);
+  const prior = read(live).Engine.archiveDigest;
+  s.live(apply(app));
+  await cut('returned App');
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8') + '\nif (!rollback) setTimeout(() => {}, 350);');
+  s.live(engineOnly(engine));
+  const deliver = s.reply.handle;
+  s.reply.handle = (req, res) => {
+    if (req.url.endsWith('/heartbeat') && read(live).Engine.archiveDigest === engine.archiveDigest)
+      return res.end(JSON.stringify({ directive: recall(engine) }));
+    return deliver(req, res);
+  };
+  await s.tick({ ...auto, heartbeatKeepaliveMs: 50, healthProbes: failOnDigest(s, 'never') });
+  assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [prior]);
+  assert.equal(s.receipt().rolloutProgress.open[0].product, 'App');
+  const last = s.reports.at(-1);
+  assert.equal(last.health.checks.withdrawn.action, 'recalled');
+  assert.deepEqual([s.receipt().health.status, last.health.status], ['unknown', 'unknown']);
+  s.live(block(app));
+  const { report } = await s.tick(auto);
+  assert.equal(report.blockedReason, null);
+  assert.deepEqual(Object.keys(report.health.checks), ['_rolloutInProgress']);
+});
+
+test('retrying an interrupted App after Engine 3 reverses App first on failure', async t => {
+  const { s, old, app, cut, live } = await interruptedPlan(t);
+  const prior = read(live).Engine.archiveDigest;
+  s.live(apply(app));
+  await cut('before App');
+  const next = s.release('Engine', 'online', '3.0.0');
+  s.live(plan(next, app));
+  failApply(s, app);
+  assert.equal((await s.tick(auto)).action, 'rolled_back');
+  assert.deepEqual(s.calls().map(c => c.digest), [next.archiveDigest, app.archiveDigest, old.archiveDigest, prior]);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+});
+
 for (const answer of ['block', 'recall', 'lift']) {
   test(`an interrupted Hub rollback waits for a retry or a lifted recall, answer=${answer}`, async t => {
     const { s, app, old, cut } = await interruptedPlan(t);
@@ -886,9 +1043,9 @@ for (const withdraw of [false, true]) {
     s.live(plan({ ...engine, reversible: false }, app));
     await cut('before App');
     if (withdraw) {
-      s.live(recall(app));
+      s.live(noop);
       await s.tick(auto);
-      assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, recall(app));
+      assert.deepEqual(s.reports.at(-1).health.checks.withdrawn, { ...noop, archiveDigest: app.archiveDigest });
       assert.equal(s.receipt().rolloutProgress, undefined);
     }
     assert.equal(s.receipt().failedTargetDigest, failed.archiveDigest);
@@ -987,8 +1144,8 @@ for (const next of ['operator resume', 'safe rollback', 'App only']) {
 }
 
 for (const recall of [false, true]) {
-  test(`a cut after the cache rename honors the new ${recall ? 'recall and block' : 'offline order'}`, async t => {
-    const { s, old, app, cut } = await interruptedPlan(t);
+  test(`a cut after the cache rename ${recall ? 'waits on both block and recall' : 'honors the new offline order'}`, async t => {
+    const { s, app, cut } = await interruptedPlan(t);
     s.live(apply(app));
     await cut('before App');
     const next = s.release('App', 'online', '3.0.0');
@@ -1002,8 +1159,11 @@ for (const recall of [false, true]) {
     }
     else s.disconnect();
     await onceInNewProcess({ ...s.config, ...auto });
-    assert.deepEqual(s.calls().map(c => c.digest), [recall ? old.archiveDigest : next.archiveDigest]);
-    if (recall) assert.equal(s.reports.at(-1).health.checks.withdrawn.action, 'recalled');
+    assert.deepEqual(s.calls().map(c => c.digest), recall ? [] : [next.archiveDigest]);
+    if (recall) {
+      assert.equal(s.reports.at(-1).health.status, 'unknown');
+      assert.equal(s.receipt().rolloutProgress.open[0].archiveDigest, app.archiveDigest);
+    }
   });
 }
 
