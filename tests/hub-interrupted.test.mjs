@@ -18,6 +18,18 @@ async function heartbeat(s, open, actual = {}, progress = {}) {
 
 const engine = { product: 'Engine', archiveDigest: 'f'.repeat(64) };
 
+test('a download failure without a usable digest still counts against the main target', async t => {
+  const s = await rolloutSite(t, { autoPause: true });
+  await s.want('App2');
+  await s.registry.ingestReport(buildFleetReport({
+    ...s.config, blockedReason: 'artifact_pull_failed: missing archive',
+    checks: { pullError: { targetDigest: 'invalid' } },
+  }));
+  const status = await s.status();
+  assert.equal(status.paused, true);
+  assert.equal(status.failedTargetDigest, s.digest('App2'));
+});
+
 test('a reported copy outside the desired plan grants no order or download right', async t => {
   const s = await rolloutSite(t);
   const digest = s.digest('Engine1');
@@ -130,7 +142,8 @@ test('the signed open copy gives the order and the solve API the same dependency
   const order = await heartbeat(s, [{ ...engine, archiveDigest: s.digest('Engine2') }]);
   const res = await fetch(s.config.hubUrl + '/api/v1/solve', {
     method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + 'test'.repeat(10) },
-    body: JSON.stringify({ installationId: 'site', targetDigest: s.digest('App1') }),
+    // A caller cannot replace the signed status used by the Hub.
+    body: JSON.stringify({ installationId: 'site', targetDigest: s.digest('App1'), entry: { components: {} } }),
   });
   assert.equal(res.status, 200);
   const plan = await res.json();

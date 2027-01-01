@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { rolloutSite } from './rollout-site.mjs';
@@ -256,6 +256,32 @@ test('a different overlay cannot authorize a missing, recalled Pack checkpoint',
   assert.equal((await s.status()).healthStatus, 'unknown');
 });
 
+test('an overlay repeat cannot give ea the Pack release recorded for eb', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Pack1' } });
+  await s.release('Pack', 3, 'agent-pack');
+  s.initial.components.Pack = s.releases.Pack1;
+  s.initial.entities.eb = { ...s.releases.Pack3, status: 'converged' };
+  write(s.config.receiptFile, s.initial);
+  write(s.live, { ea: 'Pack1', eb: 'Pack3' });
+  await s.entity('ea', null);
+  await s.entity('eb', null);
+  const adapter = readFileSync(s.config.adapter, 'utf8');
+  writeFileSync(s.config.adapter, adapter.replace('installation: {', `installation: { overlayDigest: '${s.digest('Pack3')}',`));
+  await s.want('App2');
+  await s.tick();
+  assert.equal(s.receipt().overlayDigest, s.digest('Pack3'));
+  await s.overlay('Pack3');
+  await s.tick();
+  assert.deepEqual(s.calls(), []);
+  await s.registry.deleteEntity('site', 'eb');
+  await s.overlay('Pack2');
+  await s.cut(['cut-before']);
+  await s.overlay('Pack3');
+  await assertWaiting(s, ['ea']);
+  assert.equal(s.installed().ea, 'Pack1');
+  assert.equal(s.receipt().entities.ea.archiveDigest, s.digest('Pack1'));
+});
+
 test('an open overlay repeats the selected Pack and waits when the selection is withdrawn', async t => {
   const s = await rolloutSite(t);
   await s.overlay('Pack1');
@@ -329,15 +355,25 @@ test('a missing Engine archive downloads as a dependency step of the installed A
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
+for (const record of [{ version: '1.0.0', digest: 'a'.repeat(64) }, { version: '1.0.0' }]) {
+  test(`an open Engine with only ${Object.keys(record).join(' and ')} waits for an exact build`, async t => {
+    const s = await rolloutSite(t, { ...plan, initialDependency: '*' });
+    s.initial.components.Engine = record;
+    write(s.config.receiptFile, s.initial);
+    await s.want('App2');
+    await s.cut(['cut-before']);
+    await s.want('App1');
+    await assertWaiting(s, [undefined]);
+    assert.deepEqual(s.receipt().components.Engine, record);
+  });
+}
+
 async function failDownload(t, { repair, changeTarget, autoPause }) {
   const s = await rolloutSite(t, { ...bothPlans, autoPause });
   await s.want('App2');
-  const name = repair ? 'Engine1' : 'Engine2';
-  const file = s.digest(name) + '.tar.gz';
   if (repair) {
     await s.cut(['cut-before']);
     await s.want('App1');
-    rmSync(join(s.config.archiveCacheDir, file));
   }
   if (changeTarget) {
     const ingest = s.registry.ingestReport.bind(s.registry);
@@ -346,15 +382,70 @@ async function failDownload(t, { repair, changeTarget, autoPause }) {
       return ingest(report, options);
     };
   }
+  await corruptDownload(s, repair ? 'Engine1' : 'Engine2', repair ? 'App1' : 'App2');
+  return s;
+}
+
+async function corruptDownload(s, name, target = name) {
+  const file = s.digest(name) + '.tar.gz';
+  rmSync(join(s.config.archiveCacheDir, file), { force: true });
   const staged = join(s.artifactDir, file);
   writeFileSync(staged, 'corrupt');
   await assert.rejects(s.tick(), /Artifact pull failed \(500\)/);
   assert.deepEqual(s.calls(), []);
   const failure = s.reports().at(-1);
   assert.match(failure.blockedReason, /^artifact_pull_failed:/);
-  assert.equal(failure.health.checks.pullError.targetDigest, s.digest(repair ? 'App1' : 'App2'));
+  assert.equal(failure.health.checks.pullError.targetDigest, s.digest(target));
   writeFileSync(staged, name);
-  return s;
+  return failure.health.checks;
+}
+
+test('an earlier rollback on ea cannot suppress automatic pause for a failed download on eb', async t => {
+  const s = await rolloutSite(t, { entities: twoEngines, autoPause: true });
+  await s.entity('ea', 'Engine2');
+  assert.equal((await s.tick(['fail-before'])).action, 'rolled_back');
+  await s.entity('ea', 'Engine1');
+  await s.resume();
+  await s.tick();
+  await s.tick();
+  await s.entity('eb', 'Engine3');
+  const checks = await corruptDownload(s, 'Engine3');
+  assert.equal(checks.rollback.targetEntityId, 'ea');
+  const status = await s.status();
+  assert.equal(status.paused, true);
+  assert.equal(status.failedTargetDigest, null);
+});
+
+test('a failed download of the recall fallback pauses the site without refusing the main target', async t => {
+  const s = await rolloutSite(t, { autoPause: true });
+  await s.want('App2');
+  await s.tick();
+  await s.recall('App2');
+  await corruptDownload(s, 'App1');
+  const status = await s.status();
+  assert.equal(status.paused, true);
+  assert.equal(status.failedTargetDigest, null);
+});
+
+for (const overlay of [true, false]) {
+  test(`a failed ${overlay ? 'overlay' : 'entity'} download retries on the next tick without a refusal`, async t => {
+    const s = await rolloutSite(t, overlay ? {} : oneEngine);
+    const select = name => overlay ? s.overlay(name) : s.entity('ea', name);
+    const product = overlay ? 'Pack' : 'Engine';
+    if (overlay) {
+      await select('Pack1');
+      await s.tick();
+    }
+    await select(product + '2');
+    await s.cut(['cut-before']);
+    await select(product + '1');
+    await corruptDownload(s, product + '1');
+    assert.equal((await s.status()).failedTargetDigest, null);
+    await s.tick();
+    assert.deepEqual(s.calls(), [overlay ? 'Pack1' : 'Engine1/ea']);
+    assert.equal(s.installed()[overlay ? 'Pack' : 'ea'], product + '1');
+    assert.equal(s.receipt().rolloutProgress, undefined);
+  });
 }
 
 test('a failed repair download holds the installed App even after restaging until resume', async t => {
@@ -369,12 +460,13 @@ test('a failed repair download holds the installed App even after restaging unti
 });
 
 for (const [repair, autoPause] of [[true, false], [true, true], [false, true]]) {
-  test(`a late ${repair ? 'repair' : 'ordinary'} download failure leaves the new App free (auto pause: ${autoPause})`, async t => {
+  test(`a late ${repair ? 'repair' : 'ordinary'} download failure does not refuse the new App (auto pause: ${autoPause})`, async t => {
     const s = await failDownload(t, { repair, changeTarget: true, autoPause });
     const status = await s.status();
     assert.equal(status.desired.archiveDigest, s.digest('App3'));
     assert.equal(status.failedTargetDigest, null);
-    assert.equal(status.paused, false);
+    assert.equal(status.paused, autoPause);
+    if (autoPause) await s.resume();
     await s.tick();
     assert.deepEqual(s.calls(), ['App3']);
     assert.equal(s.receipt().digest, s.digest('App3'));
@@ -474,6 +566,30 @@ test('lifting a quarantine with App open takes one resume', async t => {
 });
 
 const twoEngines = { ea: 'Engine1', eb: 'Engine1' };
+
+for (const duringSolve of [true, false]) {
+  test(`removing eb ${duringSolve ? 'during solve' : 'before the tick'} keeps its own Engine release`, async t => {
+    const s = await rolloutSite(t, { dependency: '*', entities: { ea: 'Engine1', eb: 'Engine2' } });
+    await s.entity('ea', 'Engine3');
+    await s.cut(['cut-before']);
+    await s.entity('ea', null);
+    await s.entity('eb', null);
+    await s.want('App2');
+    const remove = () => s.registry.deleteEntity('site', 'eb');
+    if (duringSolve) {
+      const solve = s.registry.solvePlan.bind(s.registry);
+      t.mock.method(s.registry, 'solvePlan', async (...args) => {
+        await remove();
+        return solve(...args);
+      }, { times: 1 });
+    } else await remove();
+    await s.tick();
+    assert.deepEqual(s.calls(), duringSolve ? ['App2'] : ['Engine1/ea', 'App2']);
+    assert.equal(s.installed().App, 'App2');
+    assert.equal(s.installed().eb, 'Engine2');
+    assert.equal(s.receipt().entities.eb.archiveDigest, s.digest('Engine2'));
+  });
+}
 
 for (const minimum of [false, true]) {
   test(`a sole open entity cannot take its sibling's checkpoint (migration minimum: ${minimum})`, async t => {

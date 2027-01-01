@@ -17,9 +17,9 @@ const solve = (range, options = {}) => solveUpgradePlan({
 });
 const digests = plan => plan.steps.map(s => s.archiveDigest);
 
-test('uncertain roots and dependencies are steps even when the digest or version matches', () => {
+test('repeats require a recorded archive digest even when the version matches', () => {
   assert.deepEqual(digests(solve('*', { uncertainProducts: new Map([['App', {}], ...uncertain()]) })), ['e1', 'app']);
-  assert.deepEqual(digests(solve('*', { currentComponents: { ...currentComponents, Engine: { version: '1.0.0' } } })), ['e1']);
+  assert.deepEqual(digests(solve('*', { currentComponents: { ...currentComponents, Engine: { version: '1.0.0' } } })), []);
 });
 
 test('a needed open dependency repeats the recorded release or takes the ordinary upgrade', () => {
@@ -79,6 +79,22 @@ const engine2 = release('Engine', 2);
 const tool1 = release('Tool', 1, { Engine: '^1.0.0' });
 const app2 = release('App', 2, { Engine: '^2.0.0' });
 const installed = [app, engine1, tool1];
+
+test('a cycle introduced by a repeat leaves the ordinary plan and digest intact', () => {
+  const engine = release('Engine', 1, { App: '*' });
+  const options = scenario([app, engine], release('App', 2, { Engine: '*' }), [], [engine2]);
+  options.currentComponents.Engine.dependencies = {};
+  const ordinary = solveUpgradePlan({ ...options, uncertainProducts: undefined });
+  assert.deepEqual(digests(ordinary), ['App2']);
+  assert.deepEqual(solveUpgradePlan(options), ordinary);
+});
+
+test('a cycle in the ordinary plan remains an error with an open Engine', () => {
+  const engine = release('Engine', 1, { App: '*' });
+  const options = scenario([app, engine], release('App', 2, { Engine: '*' }), [], [engine2]);
+  assert.throws(() => solveUpgradePlan({ ...options, uncertainProducts: undefined }), { code: 'SOLVER_CYCLE' });
+  assert.throws(() => solveUpgradePlan(options), { code: 'SOLVER_CYCLE' });
+});
 
 test('an Engine upgrade moves an open Tool that requires the old Engine', () => {
   const tool2 = release('Tool', 2, { Engine: '^2.0.0' });
