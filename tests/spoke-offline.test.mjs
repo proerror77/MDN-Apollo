@@ -658,6 +658,87 @@ test('the current cached Hub target takes priority over a matching signed older 
   assert.equal(s.receipt().digest, step.archiveDigest);
 });
 
+function invalidUtf8Cache(s) {
+  const configOverrides = { threads: 2 };
+  const configDigest = createHash('sha256').update(canonicalJson(configOverrides)).digest('hex');
+  const worker = { entityId: 'worker', product: 'Worker', configOverrides, configDigest };
+  s.installed(oldDigest, { entities: { worker: { configDigest } } });
+  s.cache({ action: 'noop', reason: 'in_sync' }, { entities: { worker } });
+  // A replacement character in this string would leave the JSON parseable.
+  const bytes = readFileSync(s.config.desiredStateCacheFile);
+  bytes[bytes.indexOf('in_sync')] = 0xff;
+  writeFileSync(s.config.desiredStateCacheFile, bytes);
+}
+
+test('invalid UTF-8 in the cache prevents offline repair of previously applied settings', async t => {
+  const s = await site(t);
+  invalidUtf8Cache(s);
+  const configDir = join(s.config.archiveCacheDir, 'config');
+  const before = s.receipt();
+  const result = await onceInNewProcess({ ...s.config, configDir });
+  assert.equal(existsSync(join(configDir, 'worker', 'config.json')), false);
+  assert.equal(result.code, 1);
+  assert.equal(result.reason, 'invalid_desired_state_cache');
+  assert.deepEqual(s.receipt(), before);
+  assert.deepEqual(s.calls(), []);
+});
+
+for (const [kind, reason] of [
+  ['malformed', 'invalid_desired_state_cache'],
+  ['invalid UTF-8', 'invalid_desired_state_cache'],
+  ['foreign', 'desired_state_cache_installation_mismatch'],
+  ['unreadable', 'unreadable_desired_state_cache'],
+]) {
+  function badCache(s) {
+    const file = s.config.desiredStateCacheFile;
+    if (kind === 'malformed') writeFileSync(file, '{broken');
+    else if (kind === 'invalid UTF-8') invalidUtf8Cache(s);
+    else if (kind === 'unreadable') mkdirSync(file);
+    else s.cache(apply(s.release()), {
+      installationId: 'other', entities: { private: { configOverrides: { other: true } } },
+      suppressionWindows: [{ active: true }], lastArchiveDigest: 'b'.repeat(64),
+    });
+  }
+
+  test(`offline work stops with a valid local bundle and a cache that is ${kind}`, async t => {
+    const s = await site(t);
+    badCache(s);
+    const archiveDigest = s.bundle(oldDigest);
+    if (kind === 'unreadable') s.installed(oldDigest, { rolloutProgress: { open: [{ product: 'App', archiveDigest }] } });
+    const before = s.receipt();
+    const result = await onceInNewProcess(s.config);
+    assert.equal(result.code, 1);
+    assert.equal(result.action, 'offline_failed');
+    assert.equal(result.reason, reason);
+    assert.deepEqual(s.calls(), []);
+    assert.deepEqual(s.receipt(), before);
+  });
+
+  test(`the next Hub answer ignores a desired-state cache that is ${kind}`, async t => {
+    const s = await site(t);
+    badCache(s);
+    s.live({ action: 'noop', reason: 'in_sync', archiveDigest: oldDigest });
+    const warnings = [];
+    t.mock.method(console, 'warn', text => warnings.push(text));
+    assert.equal((await s.tick()).action, 'noop');
+    const file = s.config.desiredStateCacheFile;
+    if (kind === 'unreadable') {
+      assert.ok(warnings.some(text => text.includes(file) && /writ/i.test(text)));
+      return;
+    }
+    const renewed = read(file);
+    assert.equal(renewed.installationId, s.config.installationId);
+    assert.equal(renewed.lastDirectiveAction, 'noop');
+    assert.deepEqual(renewed.directive, { action: 'noop', archiveDigest: oldDigest });
+    assert.equal(renewed.entities, undefined);
+    assert.deepEqual(renewed.suppressionWindows, []);
+    s.disconnect();
+    s.bundle(oldDigest);
+    assert.equal((await s.tick()).action, 'offline_noop');
+    assert.deepEqual(s.calls(), []);
+  });
+}
+
 test('without a cached target the offline tick checks the signed bundle predecessor before applying it', async t => {
   const s = await site(t);
   s.bundle('b'.repeat(64));
@@ -2424,6 +2505,22 @@ test('a revoked download and matching recall before apply report the withdrawal'
   const report = signedReport(s, s.reports.length - 1);
   assert.equal(report.blockedReason, null);
   assert.deepEqual(report.health.checks.withdrawn, decision);
+});
+
+test('the Hub can clear only the failed target without advancing the resume generation', async t => {
+  const s = await site(t);
+  const step = s.release('App', 'online', '2.0.0');
+  s.installed(oldDigest, { failedTargetDigest: step.archiveDigest, lastResumeGeneration: 4 });
+  const directive = { ...apply(step), resumeGeneration: 4 };
+  s.live({ ...directive, clearedFailedTargetDigest: oldDigest });
+  await s.tick();
+  assert.equal(s.receipt().failedTargetDigest, step.archiveDigest);
+  assert.deepEqual(s.calls(), []);
+  s.live({ ...directive, clearedFailedTargetDigest: step.archiveDigest });
+  assert.equal((await s.tick()).action, 'applied');
+  assert.deepEqual(s.calls().map(c => c.digest), [step.archiveDigest]);
+  assert.equal(s.receipt().failedTargetDigest, undefined);
+  assert.equal(s.receipt().lastResumeGeneration, 4);
 });
 
 for (const adapter of [false, true]) {

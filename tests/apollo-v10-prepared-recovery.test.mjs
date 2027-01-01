@@ -17,7 +17,7 @@ import { signReleaseAttestation } from '../signing.mjs';
 
 const run = promisify(execFile);
 const spoke = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
-const rustSpoke = process.env.APOLLO_TEST_RUST_SPOKE ?? fileURLToPath(new URL('../spoke-rs/target/debug/apollo-spoke', import.meta.url));
+const spokeLauncher = fileURLToPath(new URL('../deploy/apollo-spoke', import.meta.url));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const pair = () => generateKeyPairSync('ed25519', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -205,8 +205,8 @@ globalThis.fetch = async (url, options) => {
   const tick = async fault => JSON.parse((await run(process.execPath, ['--import', preload, spoke, '--once', '--config', configFile], {
     env: { ...probeEnvironment, ...(fault && { [fault]: '1' }) },
   })).stdout);
-  const rustTick = existsSync(rustSpoke) && (async () =>
-    JSON.parse((await run(rustSpoke, ['--once', '--config', configFile], { env: probeEnvironment })).stdout));
+  const launcherTick = async () =>
+    JSON.parse((await run(spokeLauncher, ['--once', '--config', configFile], { env: probeEnvironment })).stdout);
   writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
   writeFileSync(adapter, `#!${process.execPath}
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
@@ -418,7 +418,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   assert.deepEqual(unlocked, { action: 'prepared_unlock_verified', hubResumeRequired: true });
   assert.equal(JSON.parse(readFileSync(receiptFile)).blockedReason, 'foundry_recovery_hold: PREPARED_UNLOCK_AWAITING_TICK');
   assert.equal(JSON.parse((await unlock()).stdout).action, 'already_prepared_unlock_verified');
-  assert.equal((await ((beforeReceipt && rustTick) || tick)()).action, 'blocked');
+  assert.equal((await (beforeReceipt ? launcherTick : tick)()).action, 'blocked');
   assert.equal((await call(endpoint)).data.paused, true);
   const resume = endpoint + '/resume-prepared';
   const resumeBody = { requestId: unlockRequest.requestId };
@@ -464,7 +464,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
   await hub.close();
   hub = createApolloHubServer(hubConfig);
   await hub.start(port, '127.0.0.1');
-  const restartedTick = (beforeReceipt && rustTick) || tick;
+  const restartedTick = beforeReceipt ? launcherTick : tick;
   const healthyTick = await restartedTick();
   assert.equal(healthyTick.action, 'noop');
   assert.equal(healthyTick.reason, 'in_sync');

@@ -32,7 +32,9 @@ import {
   validatePackTargetDir,
   validateVerifyEndpoint,
 } from '../adapters/agents-descriptor.mjs';
+import { preparedRecoveryHold, preparedRecoveryProduct, recoveryFingerprint } from '../prepared-recovery.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
+import { verifyFleetReportSignature } from '../fleet-report.mjs';
 import { readLocalState, reconcileOnce } from '../spoke.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -40,7 +42,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
 const rolloutAdapter = join(repoRoot, 'adapters/vm/mdn-rollout');
 const k8sAdapter = join(repoRoot, 'kubernetes/mdn-kubernetes');
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 function sha256(bufOrStr) {
   return createHash('sha256').update(bufOrStr).digest('hex');
@@ -425,9 +427,9 @@ test('P1-1: prepareK8sOverlay patches target container regardless of field order
 });
 
 // =============================================================================
-// [P1-2, P1-3, P1-5, P2-2] Node vs Rust Parity & Rollback Invariants
+// [P1-2, P1-3, P1-5, P2-2] Module and launcher coverage & Rollback Invariants
 // =============================================================================
-test('P1-2: Multi-step same-product mutatesMain bridge rollback maintains digest invariant & disjoint product sets in BOTH Node and Rust', async t => {
+test('P1-2: Multi-step same-product mutatesMain bridge rollback maintains digest invariant & disjoint product sets through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p1-2-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -471,7 +473,7 @@ test('P1-2: Multi-step same-product mutatesMain bridge rollback maintains digest
     ],
   };
 
-  const runtimes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  const runtimes = ['node', 'launcher'];
   for (const rt of runtimes) {
     const hub = await startMockHub(directive, artifacts);
     t.after(() => hub.close());
@@ -533,7 +535,7 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s"}}\\n' "$TAR
         requirePublisherSignature: true,
         rollbackOnFailure: true,
       }));
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
       res = JSON.parse(stdout);
     }
 
@@ -562,7 +564,7 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s"}}\\n' "$TAR
   }
 });
 
-test('P1-3: OCI-only auto-rollback succeeds without archiveCacheDir in BOTH Node and Rust', async t => {
+test('P1-3: OCI-only auto-rollback succeeds without archiveCacheDir through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p1-3-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -594,7 +596,7 @@ test('P1-3: OCI-only auto-rollback succeeds without archiveCacheDir in BOTH Node
     }),
   };
 
-  const runtimes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  const runtimes = ['node', 'launcher'];
   for (const rt of runtimes) {
     const hub = await startMockHub(directive, new Map());
     t.after(() => hub.close());
@@ -667,7 +669,7 @@ echo "post_probe_unhealthy" >&2; exit 1
         rollbackOnFailure: true,
         healthProbes,
       }));
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
       res = JSON.parse(stdout);
     }
 
@@ -685,15 +687,15 @@ echo "post_probe_unhealthy" >&2; exit 1
   }
 });
 
-test('P1-5: Node vs Rust parity on rollback keepalive stop, empty apply_plan.steps rejection, mid-plan SIGKILL receipt truth, and adapter timeout', async t => {
+test('P1-5: Module and launcher agree on rollback keepalive stop, empty apply_plan.steps rejection, mid-plan SIGKILL receipt truth, and adapter timeout', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p1-5-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const pubKey = makeEd25519();
   const spokeKey = makeEd25519();
-  const runtimes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  const runtimes = ['node', 'launcher'];
 
-  // (A) Empty apply_plan.steps rejected identically in Node and Rust.
+  // (A) Empty apply_plan.steps rejected identically in the module and launcher.
   {
     const emptyPlanDir = {
       action: 'apply_plan',
@@ -721,7 +723,7 @@ test('P1-5: Node vs Rust parity on rollback keepalive stop, empty apply_plan.ste
           /empty steps array/i,
         );
       } else {
-        const cfgPath = join(dir, 'empty-rs.json');
+        const cfgPath = join(dir, 'empty-cli.json');
         writeFileSync(cfgPath, JSON.stringify({
           hubUrl: hub.url,
           installationId: `empty-${rt}`,
@@ -731,14 +733,14 @@ test('P1-5: Node vs Rust parity on rollback keepalive stop, empty apply_plan.ste
           privateKeyPem: spokeKey.priv,
         }));
         await assert.rejects(
-          () => execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' }),
+          () => execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' }),
           /empty steps array/i,
         );
       }
     }
   }
 
-  // (B) Keepalive stops immediately on failure: ZERO healthy keepalive heartbeats during slow rollback in BOTH Node and Rust!
+  // (B) Keepalive stops immediately on failure: ZERO healthy keepalive heartbeats during slow rollback through the module and launcher!
   {
     const b1 = Buffer.from('ka-rb-v1');
     const b2 = Buffer.from('ka-rb-v2');
@@ -816,7 +818,7 @@ exit 1
           rollbackOnFailure: true,
           heartbeatKeepaliveMs: 60,
         }));
-        await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
+        await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
       }
 
       const healthyKeepalives = hub.heartbeats.filter(
@@ -831,7 +833,7 @@ exit 1
     }
   }
 
-  // (C) Mid-plan SIGKILL crash: receiptFile atomically reflects Step 1 truth with 0600 permissions in BOTH Node and Rust!
+  // (C) Mid-plan SIGKILL crash: receiptFile atomically reflects Step 1 truth with 0600 permissions through the module and launcher!
   {
     const bEng2 = Buffer.from('sigkill-foundry-2.0');
     const bApp2 = Buffer.from('sigkill-eigos-2.0');
@@ -916,7 +918,7 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
 
       const child = rt === 'node'
         ? spawn(process.execPath, [join(repoRoot, 'spoke.mjs'), `--config=${cfgPath}`, '--once'], { stdio: 'ignore' })
-        : spawn(rustSpokeBin, ['--config', cfgPath, '--once'], { stdio: 'ignore' });
+        : spawn(spokeLauncher, ['--config', cfgPath, '--once'], { stdio: 'ignore' });
 
       const deadline = Date.now() + 10_000;
       while (!existsSync(step2Marker) && Date.now() < deadline) {
@@ -932,16 +934,16 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
       assert.equal(crashedReceipt.foundryVersion, '2.0.0', `${rt}: receipt must reflect Step 1 mdn-foundry upgrade`);
       assert.equal(crashedReceipt.components['mdn-foundry'].version, '2.0.0');
       assert.equal(crashedReceipt.components['mdn-foundry'].archiveDigest, dEng2);
-      const expectedStatus = rt === 'node' ? 'unknown' : 'unhealthy';
-      assert.equal(crashedReceipt.health.status, expectedStatus, `${rt}: mid-plan receipt must never lie as healthy`);
-      assert.equal(crashedReceipt.blockedReason, rt === 'node' ? null : 'rollout_in_progress');
+      assert.equal(crashedReceipt.health.status, 'unknown', `${rt}: the interrupted step has no result`);
+      assert.equal(crashedReceipt.blockedReason, null);
       const reloaded = readLocalState({ receiptFile, solution: 'eigos' });
       assert.equal(reloaded.foundryVersion, '2.0.0');
-      assert.equal(reloaded.healthStatus, expectedStatus);
+      assert.equal(reloaded.healthStatus, 'unknown');
+      assert.equal(reloaded.blockedReason, null);
     }
   }
 
-  // (D) Adapter timeout kills hung adapter in BOTH Node and Rust.
+  // (D) Adapter timeout kills hung adapter through the module and launcher.
   {
     const bHang = Buffer.from('hung-release');
     const dHang = sha256(bHang);
@@ -958,7 +960,15 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
       releaseSignature: signTestRelease({ solution: 'eigos', solutionVersion: '2.0.0', kind: 'solution', archiveDigest: dHang, priv: pubKey.priv }),
     };
     const hangAdapter = join(dir, 'hang-adapter.sh');
-    writeFileSync(hangAdapter, '#!/bin/sh\nsleep 30\n', { mode: 0o755 });
+    // Give a cold shell time to spawn its child before the timeout.
+    const adapterTimeoutMs = 4000;
+    const childSleepSeconds = 6;
+    const survived = join(dir, 'orphaned-adapter-child');
+    writeFileSync(hangAdapter, `#!/bin/sh
+set -eu
+( : > ${JSON.stringify(dir)}/"$2.started"; sleep ${childSleepSeconds}; : > ${JSON.stringify(survived)} ) &
+wait
+`, { mode: 0o755 });
 
     for (const rt of runtimes) {
       const hub = await startMockHub(directive, artifacts);
@@ -975,12 +985,12 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
             privateKeyPem: spokeKey.priv,
             publisherPublicKeys: pubKey.pub,
             requirePublisherSignature: true,
-            adapterTimeoutMs: 250,
+            adapterTimeoutMs,
           }),
           /timed out/i,
         );
       } else {
-        const cfgPath = join(dir, 'to-rs.json');
+        const cfgPath = join(dir, 'to-cli.json');
         writeFileSync(cfgPath, JSON.stringify({
           hubUrl: hub.url,
           installationId: `to-${rt}`,
@@ -991,22 +1001,25 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
           privateKeyPem: spokeKey.priv,
           publisherPublicKeys: pubKey.pub,
           requirePublisherSignature: true,
-          adapterTimeoutMs: 250,
+          adapterTimeoutMs,
         }));
         await assert.rejects(
-          () => execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' }),
+          () => execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' }),
           /timed out/i,
         );
       }
       assert.equal(hub.heartbeats[hub.heartbeats.length - 1].health.status, 'unhealthy');
+      assert.ok(existsSync(join(dir, `to-${rt}.started`)), 'adapter child started');
     }
+    await new Promise(resolve => setTimeout(resolve, childSleepSeconds * 1000 + 100));
+    assert.equal(existsSync(survived), false, 'adapter timeout must also stop its child');
   }
 });
 
 // =============================================================================
-// [P2-2] Pin ALL active component digests in pruneArchiveCache (Node + Rust)
+// [P2-2] Pin ALL active component digests in pruneArchiveCache (module and launcher)
 // =============================================================================
-test('P2-2: pruneArchiveCache pins active non-main component archives (mdn-foundry) in BOTH Node and Rust', async t => {
+test('P2-2: pruneArchiveCache pins active non-main component archives (mdn-foundry) through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p2-2-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -1032,7 +1045,7 @@ test('P2-2: pruneArchiveCache pins active non-main component archives (mdn-found
   const okAdapter = join(dir, 'ok-adapter.sh');
   writeFileSync(okAdapter, '#!/bin/sh\nprintf \'{"target":"%s","digest":"%s","installation":{"instance":"%s"}}\\n\' "$2" "$3" "$2"\n', { mode: 0o755 });
 
-  const runtimes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  const runtimes = ['node', 'launcher'];
   for (const rt of runtimes) {
     const hub = await startMockHub(directive, artifacts);
     t.after(() => hub.close());
@@ -1090,7 +1103,7 @@ test('P2-2: pruneArchiveCache pins active non-main component archives (mdn-found
         publisherPublicKeys: pubKey.pub,
         requirePublisherSignature: true,
       }));
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
       assert.equal(JSON.parse(stdout).action, 'applied');
     }
 
@@ -1792,7 +1805,7 @@ test('P1-1-R1: prepareK8sOverlay ignores metadata.labels.name and cleanly strips
 // =============================================================================
 // [P1-2-R1] mergeComponentsFromReceipt shallow-merge preserves version/ociImage
 // =============================================================================
-test('P1-2-R1: partial rollback preserves 1.5.0 solutionVersion & ociImage when step receipts omit version in BOTH Node and Rust', async t => {
+test('P1-2-R1: partial rollback preserves 1.5.0 solutionVersion & ociImage when step receipts omit version through the module and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p1-2-r1-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -1854,7 +1867,7 @@ test('P1-2-R1: partial rollback preserves 1.5.0 solutionVersion & ociImage when 
     ],
   };
 
-  const runtimes = existsSync(rustSpokeBin) ? ['node', 'rust'] : ['node'];
+  const runtimes = ['node', 'launcher'];
   for (const rt of runtimes) {
     const hub = await startMockHub(directive, artifacts);
     t.after(() => hub.close());
@@ -1891,7 +1904,7 @@ if [ ! -f ${JSON.stringify(probeFlag)} ]; then touch ${JSON.stringify(probeFlag)
 echo "ready:HTTP_500" >&2
 exit 1
 `, { mode: 0o755 });
-    const healthProbes = { commands: [{ name: 'ready', command: probeScript, timeoutMs: 2000 }] };
+    const healthProbes = { commands: [{ name: 'ready', command: probeScript, timeoutMs: 10_000 }] };
 
     let res;
     if (rt === 'node') {
@@ -1927,7 +1940,7 @@ exit 1
         rollbackOnFailure: true,
         healthProbes,
       }));
-      const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
+      const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], { encoding: 'utf8' });
       res = JSON.parse(stdout);
     }
 
@@ -2149,5 +2162,209 @@ test('P1-R3: validatePackTargetDir and installPackVm reject outside leaf symlink
       validatePackTargetDir('/private/var/lib/mdn-agents/nested/packs', { env: {} }),
       '/private/var/lib/mdn-agents/nested/packs',
     );
+  }
+});
+
+for (const rollback of [true, false]) {
+  const scenario = rollback ? 'rolls back an unhealthy pack' : 'applies an agent and pack in one plan';
+  test(`the launcher ${scenario} and reports the correct overlay`, async t => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-pack-')));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const publisher = makeEd25519();
+    const oldAgent = sha256('agent-v1');
+    const oldPack = sha256('pack-v1');
+    const artifacts = new Map();
+    function step(order, product, kind) {
+      const bytes = Buffer.from(product + '-v2');
+      const archiveDigest = sha256(bytes);
+      artifacts.set(archiveDigest, bytes);
+      return {
+        order, product, kind, toVersion: '0.2.0', archiveDigest,
+        artifactPath: '/spoke/v1/artifacts/' + archiveDigest, migrationMode: 'online',
+        releaseSignature: signTestRelease({ solution: product, solutionVersion: '0.2.0', kind, archiveDigest, priv: publisher.priv }),
+      };
+    }
+    const agent = step(1, 'mdn-agents', 'agent');
+    const pack = step(2, 'mdn-agents-packs', 'agent-pack');
+    const directive = rollback
+      ? { ...pack, action: 'apply', reason: 'overlay_hot_update_permitted', productVersion: '0.2.0',
+        solution: agent.product, solutionVersion: '0.1.0' }
+      : { action: 'apply_plan', reason: 'multi_step_rollout_permitted', solution: agent.product,
+        solutionVersion: '0.2.0', archiveDigest: agent.archiveDigest, steps: [agent, pack] };
+    const hub = await startMockHub(directive, artifacts);
+    t.after(() => hub.close());
+    const receiptFile = join(dir, 'receipt.json');
+    const archiveCacheDir = join(dir, 'cache');
+    mkdirSync(archiveCacheDir);
+    writeFileSync(join(archiveCacheDir, oldPack + '.tar.gz'), 'pack-v1');
+    writeFileSync(receiptFile, JSON.stringify({
+      solution: agent.product, solutionVersion: '0.1.0', digest: oldAgent, agentPackDigest: oldPack,
+      components: {
+        [agent.product]: { version: '0.1.0', archiveDigest: oldAgent, kind: agent.kind },
+        [pack.product]: { version: '0.1.0', archiveDigest: oldPack, kind: pack.kind },
+      },
+      health: { status: 'healthy', lastVerifiedAt: new Date().toISOString() },
+    }));
+    const active = join(dir, 'active');
+    writeFileSync(active, oldPack);
+    const adapter = join(dir, 'adapter');
+    const expectedAgent = rollback ? oldAgent : agent.archiveDigest;
+    writeFileSync(adapter, `#!/usr/bin/env node
+const [target, digest] = process.argv.slice(3);
+const installation = { solution: 'mdn-agents', solutionVersion: '${rollback ? '0.1.0' : '0.2.0'}', digest: '${expectedAgent}' };
+if (process.env.MDN_PRODUCT_KIND === 'agent-pack') {
+  require('node:fs').writeFileSync(${JSON.stringify(active)}, digest);
+  installation.agentPackDigest = digest;
+}
+console.log(JSON.stringify({ target, digest, installation }));
+`, { mode: 0o700 });
+    const probe = join(dir, 'probe');
+    writeFileSync(probe, `#!/bin/sh\ntest "$(cat '${active}')" = '${oldPack}'\n`, { mode: 0o700 });
+    const config = join(dir, 'config.json');
+    writeFileSync(config, JSON.stringify({
+      installationId: 'pack-site', customer: 'test', solution: agent.product, hubUrl: hub.url, adapter,
+      receiptFile, archiveCacheDir, privateKeyPem: makeEd25519().priv, publisherPublicKeys: publisher.pub,
+      rollbackOnFailure: true, ...(rollback && { healthProbes: { commands: [{ command: probe }] } }),
+    }), { mode: 0o600 });
+    const { stdout } = await execFileAsync(spokeLauncher, ['--config', config, '--once']);
+    const result = JSON.parse(stdout);
+    const expectedPack = rollback ? oldPack : pack.archiveDigest;
+    assert.equal(result.action, rollback ? 'rolled_back' : 'applied_plan');
+    if (rollback) {
+      assert.equal(result.rollback.fullRollback, true);
+      assert.equal(result.postReport.health.status, 'degraded');
+    }
+    const actual = hub.heartbeats.at(-1).actual;
+    assert.equal(actual.archiveDigest, expectedAgent);
+    assert.equal(actual.overlayDigest, expectedPack);
+    assert.equal(actual.components[pack.product].archiveDigest, expectedPack);
+    assert.equal(readFileSync(active, 'utf8'), expectedPack);
+    const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+    assert.equal(receipt.overlayDigest, expectedPack);
+    assert.equal(receipt.agentPackDigest, expectedPack);
+  });
+}
+
+test('one offline pass restores both the signed archive and missing entity configuration', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-offline-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const publisher = makeEd25519();
+  const hub = createServer((_req, res) => {
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(resolve => hub.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hub.close(resolve)));
+  const installationId = 'offline-both';
+  const receiptFile = join(dir, 'receipt.json');
+  const desiredStateCacheFile = join(dir, 'desired.json');
+  const configDir = join(dir, 'config');
+  const archiveCacheDir = join(dir, 'cache');
+  mkdirSync(archiveCacheDir);
+  const bytes = Buffer.from('signed-release-v3');
+  const archiveDigest = sha256(bytes);
+  writeFileSync(join(archiveCacheDir, archiveDigest + '.tar.gz'), bytes);
+  const configOverrides = { mode: 'strict', replicas: 3 };
+  const configDigest = sha256(JSON.stringify(configOverrides));
+  const release = { solution: 'eigos', solutionVersion: '3.0.0', kind: 'solution', archiveDigest };
+  writeFileSync(receiptFile, JSON.stringify({ solution: release.solution, solutionVersion: '2.0.0', digest: sha256('prior') }));
+  writeFileSync(desiredStateCacheFile, JSON.stringify({
+    cachedAt: new Date().toISOString(), installationId,
+    lastDirectiveAction: 'apply',
+    directive: {
+      ...release, action: 'apply', product: release.solution, productVersion: release.solutionVersion,
+      migrationMode: 'online', releaseSignature: signTestRelease({ ...release, priv: publisher.priv }),
+    },
+    entities: {
+      eigos: { entityId: 'eigos', product: 'eigos', kind: 'solution', archiveDigest, configOverrides, configDigest, migrationMode: 'online' },
+    },
+  }));
+  const adapter = join(dir, 'adapter');
+  writeFileSync(adapter, `#!/bin/sh
+set -eu
+test "$MDN_ENTITY_ID" = eigos
+test "$MDN_CONFIG_DIGEST" = '${configDigest}'
+test -f "$MDN_CONFIG_DIR/eigos/config.json"
+printf '{"target":"%s","digest":"%s","installation":{"solution":"eigos","solutionVersion":"3.0.0","digest":"%s"}}\\n' "$2" "$3" "$3"
+`, { mode: 0o700 });
+  const result = await reconcileOnce({
+    hubUrl: `http://127.0.0.1:${hub.address().port}`, installationId, customer: 'test', target: installationId,
+    solution: release.solution, adapter, receiptFile, archiveCacheDir, configDir, desiredStateCacheFile,
+    privateKeyPem: makeEd25519().priv, publisherPublicKeys: publisher.pub, requirePublisherSignature: true,
+    offlineReconcile: true,
+  });
+  assert.equal(result.action, 'offline_applied');
+  assert.equal(result.offline, true);
+  assert.deepEqual(result.healedEntities, ['eigos']);
+  const restored = join(configDir, 'eigos', 'config.json');
+  assert.equal(sha256(readFileSync(restored)), configDigest);
+  assert.equal(statSync(restored).mode & 0o777, 0o600);
+  const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.digest, archiveDigest);
+  assert.equal(receipt.configDigest, configDigest);
+  assert.equal(receipt.entities.eigos.configDigest, configDigest);
+});
+
+test('the launcher reports each unavailable Foundry domain in a signed unhealthy heartbeat', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-domain-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hub = await startMockHub({ action: 'noop', reason: 'in_sync' });
+  t.after(() => hub.close());
+  const key = makeEd25519();
+  const config = join(dir, 'spoke.json');
+  const domains = ['first', 'second'];
+  writeFileSync(config, JSON.stringify({
+    hubUrl: hub.url, customer: 'test', installationId: 'domains', solution: 'workshop',
+    privateKeyPem: key.priv,
+    healthProbes: { foundry: domains.map(name => ({ name, url: hub.url })) },
+  }), { mode: 0o600 });
+  await execFileAsync(spokeLauncher, ['--once', '--config', config]);
+  assert.equal(hub.heartbeats.length, 1);
+  const [report] = hub.heartbeats;
+  assert.equal(verifyFleetReportSignature(report, key.pub), true);
+  assert.equal(report.health.status, 'unhealthy');
+  for (const name of domains) {
+    assert.equal(report.health.checks[name].ok, false);
+    assert.ok(report.blockedReason.includes(name));
+  }
+});
+
+test('interrupted Foundry recovery records the approved signature fingerprint in the receipt and signed heartbeat', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-interrupted-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const publisher = makeEd25519();
+  const key = makeEd25519();
+  const archive = Buffer.from('workshop');
+  const archiveDigest = sha256(archive);
+  const release = {
+    solution: preparedRecoveryProduct, solutionVersion: '1.0.0', kind: 'solution',
+    archiveDigest, migrationMode: 'maintenance',
+  };
+  const releaseSignature = signTestRelease({ ...release, priv: publisher.priv });
+  const hub = await startMockHub({
+    ...release, action: 'apply', releaseSignature, artifactPath: `/spoke/v1/artifacts/${archiveDigest}`,
+  }, new Map([[archiveDigest, archive]]));
+  t.after(() => hub.close());
+  const adapter = join(dir, 'hold.sh');
+  writeFileSync(adapter, `#!/bin/sh
+printf '{"protocol":"mdn-company-rollout-v1","target":"%s","digest":"%s","status":"recovery_required","reason":"FOUNDRY_RECOVERY_NOT_VERIFIED","installation":{}}\\n' "$2" "$3"
+`, { mode: 0o755 });
+  const receiptFile = join(dir, 'receipt.json');
+  writeFileSync(receiptFile, JSON.stringify({ solution: preparedRecoveryProduct, solutionVersion: '0.0.0', digest: null }));
+  const config = join(dir, 'spoke.json');
+  writeFileSync(config, JSON.stringify({
+    hubUrl: hub.url, installationId: 'interrupted', customer: 'test', target: 'interrupted',
+    solution: preparedRecoveryProduct, adapter, receiptFile, privateKeyPem: key.priv,
+    publisherPublicKeys: publisher.pub, requirePublisherSignature: true,
+  }), { mode: 0o600 });
+  const { stdout } = await execFileAsync(spokeLauncher, ['--once', '--config', config]);
+  const result = JSON.parse(stdout);
+  assert.equal(result.action, 'blocked');
+  assert.equal(result.reason, preparedRecoveryHold);
+  const report = hub.heartbeats.at(-1);
+  assert.equal(verifyFleetReportSignature(report, key.pub), true);
+  for (const record of [report, JSON.parse(readFileSync(receiptFile, 'utf8'))]) {
+    assert.equal(record.blockedReason, preparedRecoveryHold);
+    assert.equal(record.health.checks.interruptedPreparedSignature, recoveryFingerprint(releaseSignature));
   }
 });

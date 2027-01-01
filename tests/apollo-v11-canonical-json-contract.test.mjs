@@ -33,3 +33,13 @@ test('agent-pack content digest hashes the JCS form of the sorted file map', () 
   const fileDigests = { 'b/10.yaml': 'b'.repeat(64), 'a/9.yaml': 'a'.repeat(64), 'a/10.yaml': 'c'.repeat(64) };
   assert.equal(computeContentDigest(fileDigests), sha256(canonicalJson({ files: fileDigests })));
 });
+
+test('canonical JSON orders nested keys, escapes strings and preserves ECMAScript number boundaries', () => {
+  const value = {
+    z: 1,
+    nums: [0, -0, 1, 0.000001, 0.0000001, 1e20, 1e21, 123.45],
+    a: { d: true, b: null, c: [3, 'hello\n"world"'] },
+  };
+  assert.equal(canonicalJson(value),
+    String.raw`{"a":{"b":null,"c":[3,"hello\n\"world\""],"d":true},"nums":[0,0,1,0.000001,1e-7,100000000000000000000,1e+21,123.45],"z":1}`);
+});

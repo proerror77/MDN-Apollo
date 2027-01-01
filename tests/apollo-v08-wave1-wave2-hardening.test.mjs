@@ -2,7 +2,7 @@ import { testDatabase, testRegistry } from './postgres.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
   existsSync,
@@ -11,7 +11,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -20,7 +19,7 @@ import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-import { buildFleetReport } from '../fleet-report.mjs';
+import { buildFleetReport, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { evaluateCompatibility } from '../fleet-store.mjs';
 import { classifyHubError, createApolloHubServer } from '../hub.mjs';
 import { PgFleetRegistry } from '../pg-fleet.mjs';
@@ -31,25 +30,7 @@ import { readLocalState, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
-const spokeManifest = join(repoRoot, 'spoke-rs/Cargo.toml');
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
-const rustSources = [
-  spokeManifest,
-  join(repoRoot, 'spoke-rs/Cargo.lock'),
-  join(repoRoot, 'spoke-rs/src/lib.rs'),
-  join(repoRoot, 'spoke-rs/src/main.rs'),
-  join(repoRoot, 'spoke-rs/src/config.rs'),
-  join(repoRoot, 'spoke-rs/src/crypto.rs'),
-  join(repoRoot, 'spoke-rs/src/probes.rs'),
-  join(repoRoot, 'spoke-rs/src/reconcile.rs'),
-];
-const binMtime = existsSync(rustSpokeBin) ? statSync(rustSpokeBin).mtimeMs : 0;
-if (!binMtime || rustSources.some(src => statSync(src).mtimeMs > binMtime)) {
-  execFileSync('cargo', ['build', '--manifest-path', spokeManifest, '--locked'], {
-    cwd: repoRoot,
-    stdio: 'inherit',
-  });
-}
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 
@@ -77,7 +58,7 @@ function closeServer(srv) {
 }
 
 async function runSpoke({
-  isRust,
+  useLauncher,
   dir,
   hubUrl,
   installationId,
@@ -91,7 +72,7 @@ async function runSpoke({
   healthProbes = null,
   now = undefined,
 }) {
-  if (isRust) {
+  if (useLauncher) {
     const kp = join(dir, `${installationId}-${Math.random().toString(36).slice(2)}.pem`);
     const cp = join(dir, `${installationId}-${Math.random().toString(36).slice(2)}-cfg.json`);
     writeFileSync(kp, spokeKey.priv, { mode: 0o600 });
@@ -116,7 +97,7 @@ async function runSpoke({
       rollbackOnFailure,
       ...(healthProbes ? { healthProbes } : {}),
     }, null, 2));
-    const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cp, '--once']);
+    const { stdout } = await execFileAsync(spokeLauncher, ['--config', cp, '--once']);
     return JSON.parse(stdout);
   }
   return reconcileOnce({
@@ -383,7 +364,7 @@ test('P0-3: Foundry compatibility gate never self-checks releaseMeta.foundryVers
 // P0-2: Recall Propagation (Rollback & Quarantine), Revoked Key, Cache SHA-256,
 //       Irreversible Rollback Refusal, Post-Rollback Probe Truth & Circuit Breaker
 // =============================================================================
-test('P0-2a: Active recall & revoked key propagate BEFORE in_sync noop -> rollback when safe fallback exists, quarantine when none (BOTH spoke.mjs & spoke-rs)', async t => {
+test('P0-2a: Active recall & revoked key propagate BEFORE in_sync noop -> rollback when safe fallback exists, quarantine when none (module and launcher)', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p02-recall-')));
   let hub;
   let probeSrv;
@@ -457,10 +438,10 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
 
   const keyring = { 'key-a': pubA.pub, 'key-b': pubB.pub };
 
-  // Recall dBad while BOTH spokes are `in_sync` on dBad -> Hub MUST NOT return noop; MUST issue `rollback` to dSafe!
+  // Recall dBad while both entry points are `in_sync` on dBad -> Hub MUST NOT return noop; MUST issue `rollback` to dSafe!
   await opFetch('/api/v1/recalls', { method: 'POST', body: JSON.stringify({ archiveDigest: dBad, reason: 'critical_cve' }) });
 
-  for (const [id, isRust] of [['recall-rb-js', false], ['recall-rb-rs', true]]) {
+  for (const [id, useLauncher] of [['recall-rb-js', false], ['recall-rb-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -478,7 +459,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     const receiptFile = join(dir, `${id}-receipt.json`);
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '2.0.0', digest: dBad }));
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -498,7 +479,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
 
   // Revoke key-b while spoke is `in_sync` on dRevoked -> Hub MUST issue rollback to dSafe (signed by key-a)!
   await opFetch('/api/v1/publisher-keys/key-b/revoke', { method: 'POST', body: JSON.stringify({ reason: 'key_leaked' }) });
-  for (const [id, isRust] of [['revoked-js', false], ['revoked-rs', true]]) {
+  for (const [id, useLauncher] of [['revoked-js', false], ['revoked-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -516,7 +497,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     const receiptFile = join(dir, `${id}-receipt.json`);
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '3.0.0', digest: dRevoked }));
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -535,7 +516,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
 
   // Now ALSO recall dSafe so NO safe fallback exists -> Hub MUST issue `recalled` quarantine & pause!
   await opFetch('/api/v1/recalls', { method: 'POST', body: JSON.stringify({ archiveDigest: dSafe, reason: 'no_safe_fallback' }) });
-  for (const [id, isRust] of [['quar-js', false], ['quar-rs', true]]) {
+  for (const [id, useLauncher] of [['quar-js', false], ['quar-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -553,7 +534,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     const receiptFile = join(dir, `${id}-receipt.json`);
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '1.0.0', digest: dSafe }));
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -574,7 +555,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
   }
 });
 
-test('P0-2b: Corrupted cached rollback archive refused, reversible:false refused, post-rollback probe failure reported, and 15s rollback loop broken (BOTH spoke.mjs & spoke-rs)', async t => {
+test('P0-2b: Corrupted cached rollback archive refused, reversible:false refused, post-rollback probe failure reported, and 15s rollback loop broken (module and launcher)', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-p02-truth-')));
   let hub;
   let probeSrv;
@@ -664,7 +645,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
   const probePort = await listenServer(probeSrv);
 
   // 1. Corrupted cached rollback archive SHA-256 -> refused BEFORE rollback adapter runs!
-  for (const [id, isRust] of [['corrupt-js', false], ['corrupt-rs', true]]) {
+  for (const [id, useLauncher] of [['corrupt-js', false], ['corrupt-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -687,7 +668,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '1.0.0', digest: d1 }));
 
     await assert.rejects(() => runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -708,7 +689,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
   }
 
   // 2. Irreversible step (`reversible: false`) -> automatic binary rollback refused!
-  for (const [id, isRust] of [['irrev-js', false], ['irrev-rs', true]]) {
+  for (const [id, useLauncher] of [['irrev-js', false], ['irrev-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -731,7 +712,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '1.0.0', digest: d1 }));
 
     await assert.rejects(() => runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -752,7 +733,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
   }
 
   // 3. Post-rollback probes fail -> MUST report healthStatus='unhealthy' & blockedReason='rollback_probe_failed' (never fabricate lastVerifiedAt)!
-  for (const [id, isRust] of [['probe-fail-js', false], ['probe-fail-rs', true]]) {
+  for (const [id, useLauncher] of [['probe-fail-js', false], ['probe-fail-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -775,7 +756,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '1.0.0', digest: d1 }));
 
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -795,7 +776,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
   }
 
   // 4. Break 15s infinite upgrade->fail->rollback loop even with autoPauseOnUnhealthy=false!
-  for (const [id, isRust] of [['loop-js', false], ['loop-rs', true]]) {
+  for (const [id, useLauncher] of [['loop-js', false], ['loop-cli', true]]) {
     const sk = makeEd25519();
     await opFetch('/api/v1/installations', {
       method: 'POST',
@@ -820,7 +801,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
 
     // Tick 1: tries d2Rev -> probe fails -> rolls back to d1 -> post-rollback probe passes
     const tick1 = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -843,7 +824,7 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target, r
 
     // Tick 2: MUST NOT re-apply d2Rev!
     const tick2 = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl,
       installationId: id,
@@ -1090,11 +1071,17 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
 
   assert.equal(classifyHubError(new Error('Invalid installationId')).statusCode, 400);
 
-  // 2. 307 redirect strips x-apollo-* headers on external CDN target in BOTH spoke.mjs and spoke-rs!
+  // 2. 307 redirect strips x-apollo-* headers on external CDN target through the module and launcher!
   const cdnBytes = Buffer.from('redirected-archive-payload');
   const dCdn = sha(cdnBytes);
+  const cdnPath = `/cdn/${dCdn}.tar.gz`;
   const cdnReceivedHeaders = [];
   cdnSrv = createServer((req, res) => {
+    if (req.url !== cdnPath) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     cdnReceivedHeaders.push({ ...req.headers });
     res.writeHead(200, { 'content-type': 'application/gzip' });
     res.end(cdnBytes);
@@ -1139,7 +1126,7 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
           res.end('BAD-SHA256-BYTES');
           return;
         }
-        res.writeHead(307, { location: `http://127.0.0.1:${cdnPort}/cdn/${dCdn}.tar.gz` });
+        res.writeHead(307, { location: `http://127.0.0.1:${cdnPort}${cdnPath}` });
         res.end();
         return;
       }
@@ -1156,12 +1143,12 @@ const [op, target, digest] = process.argv.slice(2);
 console.log(JSON.stringify({ target, digest, installation: { instance: target } }));
 `, { mode: 0o755 });
 
-  for (const [id, isRust] of [['redir-js', false], ['redir-rs', true]]) {
+  for (const [id, useLauncher] of [['redir-js', false], ['redir-cli', true]]) {
     const rKey = makeEd25519();
     const receiptFile = join(dir, `${id}-receipt.json`);
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '0.1.0', digest: d1 }));
     const res = await runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl: redirectHubUrl,
       installationId: id,
@@ -1178,14 +1165,14 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target } 
     assert.equal(hdrs['x-apollo-signature'], undefined, '307 redirect MUST strip x-apollo-signature');
   }
 
-  // 3. Pull SHA-256 failure MUST be reported back to Hub via signed blockedReason heartbeat in BOTH spokes!
+  // 3. Pull SHA-256 failure MUST be reported back to Hub via signed blockedReason heartbeat in both entry points!
   serveCorrupt = true;
-  for (const [id, isRust] of [['pullerr-js', false], ['pullerr-rs', true]]) {
+  for (const [id, useLauncher] of [['pullerr-js', false], ['pullerr-cli', true]]) {
     const rKey = makeEd25519();
     const receiptFile = join(dir, `${id}-receipt.json`);
     writeFileSync(receiptFile, JSON.stringify({ solution: 'eigos', solutionVersion: '0.1.0', digest: d1 }));
     await assert.rejects(() => runSpoke({
-      isRust,
+      useLauncher,
       dir,
       hubUrl: redirectHubUrl,
       installationId: id,
@@ -1193,11 +1180,14 @@ console.log(JSON.stringify({ target, digest, installation: { instance: target } 
       receiptFile,
       spokeKey: rKey,
     }));
+    const failures = hubReceivedPullErrors.filter(report => report.installationId === id);
+    assert.ok(failures.length > 0);
+    for (const report of failures) assert.ok(verifyFleetReportSignature(report, rKey.pub));
   }
   assert.ok(hubReceivedPullErrors.some(r => r.installationId === 'pullerr-js' && /artifact_pull_failed:.*SHA-256 mismatch/i.test(r.blockedReason)));
-  assert.ok(hubReceivedPullErrors.some(r => r.installationId === 'pullerr-rs' && /artifact_pull_failed:.*SHA-256 mismatch/i.test(r.blockedReason)));
+  assert.ok(hubReceivedPullErrors.some(r => r.installationId === 'pullerr-cli' && /artifact_pull_failed:.*SHA-256 mismatch/i.test(r.blockedReason)));
 
-  // 4. Graceful SIGTERM drain: active slow rollout finishes cleanly on SIGTERM in BOTH Node & Rust daemons!
+  // 4. Graceful SIGTERM drain: active slow rollout finishes cleanly on SIGTERM in BOTH module and launcher daemons!
   serveCorrupt = false;
   const slowMarker = join(dir, 'slow-done');
   const slowAdapter = join(dir, 'slow-adapter.cjs');
@@ -1211,7 +1201,7 @@ setTimeout(() => {
 }, 350);
 `, { mode: 0o755 });
 
-  for (const [id, isRust] of [['drain-js', false], ['drain-rs', true]]) {
+  for (const [id, useLauncher] of [['drain-js', false], ['drain-cli', true]]) {
     const rKey = makeEd25519();
     const keyFile = join(dir, `${id}.pem`);
     writeFileSync(keyFile, rKey.priv, { mode: 0o600 });
@@ -1232,8 +1222,8 @@ setTimeout(() => {
       shutdownGraceMs: 5000,
       daemon: true,
     }));
-    const child = isRust
-      ? spawn(rustSpokeBin, ['--config', cfgFile, '--daemon'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = useLauncher
+      ? spawn(spokeLauncher, ['--config', cfgFile, '--daemon'], { stdio: ['ignore', 'pipe', 'pipe'] })
       : spawn(process.execPath, [join(repoRoot, 'spoke.mjs'), `--config=${cfgFile}`, '--daemon'], { stdio: ['ignore', 'pipe', 'pipe'] });
     // Wait until slow adapter actually starts, then send SIGTERM!
     const startedPath = `${slowMarker}-${id}.started`;

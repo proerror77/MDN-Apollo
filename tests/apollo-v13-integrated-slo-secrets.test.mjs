@@ -29,7 +29,7 @@ import { computeConfigDigest, reconcileOnce } from '../spoke.mjs';
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(__dirname);
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -89,20 +89,19 @@ function signSpokeBodyHeaders(installationId, rawBody, privateKeyPem, timestamp 
   };
 }
 
-async function runRustSpokeOnce(cfgPath) {
-  const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], {
+async function runLauncherSpokeOnce(cfgPath) {
+  const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], {
     encoding: 'utf8',
   });
   return JSON.parse(stdout);
 }
 
 // =============================================================================
-// Test 1: Merged Hub + Node Spoke + Rust Spoke live E2E for X25519 secrets,
+// Test 1: Live Hub with the Spoke module and launcher for X25519 secrets,
 //         0600 materialization, offline config/secret drift & reconnect self-heal,
 //         cross-tenant 403, and frozen-entity blocked cache non-poisoning
 // =============================================================================
-test('W2 Integrated (1): Live Hub + Node & Rust Spokes — X25519 secret resolve, 0600 files, offline drift/reconnect heal with live /health, & blocked non-poisoning', async (t) => {
-  assert.equal(existsSync(rustSpokeBin), true, `Expected compiled Rust binary at ${rustSpokeBin}`);
+test('W2 Integrated (1): Live Hub + the module and launcher — X25519 secret resolve, 0600 files, offline drift/reconnect heal with live /health, & blocked non-poisoning', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-int-sec-')));
   const operatorToken = 'op-w2-int-sec-12345678';
   const vaultKek = randomBytes(32).toString('hex');
@@ -170,7 +169,7 @@ test('W2 Integrated (1): Live Hub + Node & Rust Spokes — X25519 secret resolve
     encryptionPublicKeyPem: otherX.publicKeyPem,
   });
 
-  for (const mode of ['node', 'rust']) {
+  for (const mode of ['node', 'launcher']) {
     const modeDir = join(dir, mode);
     mkdirSync(modeDir, { recursive: true });
     const instId = `inst-w2-${mode}`;
@@ -293,7 +292,7 @@ test('W2 Integrated (1): Live Hub + Node & Rust Spokes — X25519 secret resolve
         ...(withHealth ? { healthUrl } : {}),
         metricsUrl,
       }), { mode: 0o600 });
-      return runRustSpokeOnce(cfgPath);
+      return runLauncherSpokeOnce(cfgPath);
     };
 
     // Tick 1 (online apply_config): X25519 resolve + 0600 materialization + live Prometheus telemetry
@@ -392,11 +391,10 @@ test('W2 Integrated (1): Live Hub + Node & Rust Spokes — X25519 secret resolve
 });
 
 // =============================================================================
-// Test 2: Live Prometheus SLO telemetry scraped by BOTH Node & Rust Spokes ->
+// Test 2: Live Prometheus SLO telemetry scraped by BOTH the module and launcher ->
 //         Hub Canary Wave SLO breach auto-halt, desired restore, pause & auto-recall
 // =============================================================================
-test('W2 Integrated (2): Live Prometheus SLO breach scraped by Node & Rust Spokes auto-halts wave, restores desired digest, pauses canaries, and auto-recalls', async (t) => {
-  assert.equal(existsSync(rustSpokeBin), true, `Expected compiled Rust binary at ${rustSpokeBin}`);
+test('W2 Integrated (2): Live Prometheus SLO breach scraped by the module and launcher auto-halts wave, restores desired digest, pauses canaries, and auto-recalls', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v13-int-slo-')));
   const operatorToken = 'op-w2-int-slo-12345678';
   const pubKey = makeEd25519();
@@ -495,14 +493,14 @@ console.log(JSON.stringify({
 
   const kBase = makeEd25519();
   const kNode = makeEd25519();
-  const kRust = makeEd25519();
+  const kLauncher = makeEd25519();
   const kNext = makeEd25519();
 
-  // Named alphabetically so batch 0 picks 'canary-a-node' & 'canary-b-rust', batch 1 holds 'prod-z-batch1'
+  // Named alphabetically so batch 0 picks 'canary-a-node' & 'canary-b-launcher', batch 1 holds 'prod-z-batch1'
   for (const [id, pub] of [
     ['baseline-hold', kBase.pub],
     ['canary-a-node', kNode.pub],
-    ['canary-b-rust', kRust.pub],
+    ['canary-b-launcher', kLauncher.pub],
     ['prod-z-batch1', kNext.pub],
   ]) {
     assert.equal((await apiFetch(hubUrl, operatorToken, '/api/v1/installations', {
@@ -522,8 +520,8 @@ console.log(JSON.stringify({
 
   const baseReceipt = join(dir, 'base-receipt.json');
   const nodeReceipt = join(dir, 'node-receipt.json');
-  const rustReceipt = join(dir, 'rust-receipt.json');
-  for (const f of [baseReceipt, nodeReceipt, rustReceipt]) {
+  const launcherReceipt = join(dir, 'launcher-receipt.json');
+  for (const f of [baseReceipt, nodeReceipt, launcherReceipt]) {
     writeFileSync(f, JSON.stringify({
       solution: 'payments',
       solutionVersion: '1.0.0',
@@ -532,21 +530,21 @@ console.log(JSON.stringify({
     }));
   }
 
-  const rustPrivFile = join(dir, 'rust-slo.pem');
+  const launcherPrivFile = join(dir, 'launcher-slo.pem');
   const pubJsonFile = join(dir, 'pub-slo.json');
-  const rustCfgFile = join(dir, 'rust-slo.json');
-  writeFileSync(rustPrivFile, kRust.priv, { mode: 0o600 });
+  const launcherCfgFile = join(dir, 'launcher-slo.json');
+  writeFileSync(launcherPrivFile, kLauncher.priv, { mode: 0o600 });
   writeFileSync(pubJsonFile, JSON.stringify({ 'pub-slo': pubKey.pub }));
-  writeFileSync(rustCfgFile, JSON.stringify({
+  writeFileSync(launcherCfgFile, JSON.stringify({
     hubUrl,
-    installationId: 'canary-b-rust',
-    customer: 'canary-b-rust',
+    installationId: 'canary-b-launcher',
+    customer: 'canary-b-launcher',
     stage: 'production',
     solution: 'payments',
     adapter: adapterPath,
-    receiptFile: rustReceipt,
-    archiveCacheDir: join(dir, 'rust-cache'),
-    privateKeyFile: rustPrivFile,
+    receiptFile: launcherReceipt,
+    archiveCacheDir: join(dir, 'launcher-cache'),
+    privateKeyFile: launcherPrivFile,
     publisherPublicKeyFile: pubJsonFile,
     requirePublisherSignature: true,
     healthUrl,
@@ -582,7 +580,7 @@ console.log(JSON.stringify({
     metricsUrl,
   });
   await reconcileOnce(nodeCfg);
-  await runRustSpokeOnce(rustCfgFile);
+  await runLauncherSpokeOnce(launcherCfgFile);
   await hub.registry.pause('baseline-hold', 'keep_as_v1_baseline');
 
   // Create canary wave with SLO policy & autoRecallOnHalt
@@ -605,25 +603,25 @@ console.log(JSON.stringify({
   assert.equal(waveRes.status, 201);
   const waveId = waveRes.body.id;
 
-  // Tick 1 launches batch 0 -> canary-a-node & canary-b-rust desired becomes d2
+  // Tick 1 launches batch 0 -> canary-a-node & canary-b-launcher desired becomes d2
   const tick1 = await apiFetch(hubUrl, operatorToken, `/api/v1/waves/${waveId}/tick`, { method: 'POST', body: {} });
   assert.equal(tick1.status, 200);
   assert.equal(tick1.body.state, 'rolling');
 
   // Flip live Prometheus /metrics to breached state AFTER apply so post-rollout heartbeats report SLO breach!
-  // Both Node Spoke & Rust Spoke apply d2 and scrape live breached Prometheus metrics in post-rollout heartbeat!
+  // Both the module and launcher apply d2 and scrape live breached Prometheus metrics in post-rollout heartbeat!
   breached = true;
   const nodeApplied = await reconcileOnce(nodeCfg);
   assert.equal(nodeApplied.action, 'applied');
   assert.equal(nodeApplied.postReport.health.metrics.errorRate, 0.16);
   assert.equal(nodeApplied.postReport.health.metrics.latencyP99Ms, 480);
 
-  const rustApplied = await runRustSpokeOnce(rustCfgFile);
-  assert.equal(rustApplied.action, 'applied');
-  assert.equal(rustApplied.postReport.health.metrics.errorRate, 0.16);
-  assert.equal(rustApplied.postReport.health.metrics.latencyP99Ms, 480);
+  const launcherApplied = await runLauncherSpokeOnce(launcherCfgFile);
+  assert.equal(launcherApplied.action, 'applied');
+  assert.equal(launcherApplied.postReport.health.metrics.errorRate, 0.16);
+  assert.equal(launcherApplied.postReport.health.metrics.latencyP99Ms, 480);
 
-  // Tick 2 evaluates live SLO metrics from both Spokes -> MUST halt wave, restore d1, pause canaries, & auto-recall d2!
+  // Tick 2 evaluates live SLO metrics from both canaries -> MUST halt wave, restore d1, pause canaries, & auto-recall d2!
   const tick2 = await apiFetch(hubUrl, operatorToken, `/api/v1/waves/${waveId}/tick`, { method: 'POST', body: {} });
   assert.equal(tick2.status, 200);
   assert.equal(tick2.body.state, 'halted');
@@ -632,12 +630,12 @@ console.log(JSON.stringify({
 
   // Verify both breached canaries were restored to prior desired d1 and paused, batch1 untouched, and d2 recalled
   const stNode = await apiFetch(hubUrl, operatorToken, '/api/v1/installations/canary-a-node');
-  const stRust = await apiFetch(hubUrl, operatorToken, '/api/v1/installations/canary-b-rust');
+  const stLauncher = await apiFetch(hubUrl, operatorToken, '/api/v1/installations/canary-b-launcher');
   const stNext = await apiFetch(hubUrl, operatorToken, '/api/v1/installations/prod-z-batch1');
   assert.equal(stNode.body.desired.archiveDigest, d1, 'canary-a-node desired must restore to d1');
   assert.equal(stNode.body.paused, true, 'canary-a-node must be paused after SLO breach');
-  assert.equal(stRust.body.desired.archiveDigest, d1, 'canary-b-rust desired must restore to d1');
-  assert.equal(stRust.body.paused, true, 'canary-b-rust must be paused after SLO breach');
+  assert.equal(stLauncher.body.desired.archiveDigest, d1, 'canary-b-launcher desired must restore to d1');
+  assert.equal(stLauncher.body.paused, true, 'canary-b-launcher must be paused after SLO breach');
   assert.equal(stNext.body.desired.archiveDigest, d1, 'batch 1 must never advance to breached d2');
 
   const recallsRes = await apiFetch(hubUrl, operatorToken, '/api/v1/recalls');

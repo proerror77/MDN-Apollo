@@ -33,7 +33,7 @@ import { readLocalState, reconcileOnce } from '../spoke.mjs';
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(__dirname);
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -134,24 +134,23 @@ console.log(JSON.stringify({
   return adapterPath;
 }
 
-async function runRustSpokeOnce(cfgPath) {
-  const { stdout } = await execFileAsync(rustSpokeBin, ['--config', cfgPath, '--once'], {
+async function runLauncherSpokeOnce(cfgPath) {
+  const { stdout } = await execFileAsync(spokeLauncher, ['--config', cfgPath, '--once'], {
     encoding: 'utf8',
   });
   return JSON.parse(stdout);
 }
 
 // =============================================================================
-// (a) Hub resume() -> resumeGeneration unlocking BOTH Node Spoke & Rust Spoke
+// (a) Hub resume() -> resumeGeneration unlocking the module and launcher
 //     failedTargetDigest circuit breaker
 // =============================================================================
-test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedTargetDigest circuit breaker on BOTH Node Spoke and Rust Spoke', async (t) => {
-  assert.equal(existsSync(rustSpokeBin), true, `Expected compiled Rust spoke binary at ${rustSpokeBin}`);
+test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedTargetDigest circuit breaker on the module and launcher', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v12-int-a-')));
   const operatorToken = 'op-int-a-token-12345678';
   const pubKey = makeEd25519();
   const nodeKey = makeEd25519();
-  const rustKey = makeEd25519();
+  const launcherKey = makeEd25519();
 
   const hub = createApolloHubServer({
     ...testDatabase(t),
@@ -199,7 +198,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   assert.equal((await opApi(hubUrl, operatorToken, '/api/v1/releases', { method: 'POST', body: { signatureEnvelope: sigV1 } })).status, 201);
   assert.equal((await opApi(hubUrl, operatorToken, '/api/v1/releases', { method: 'POST', body: { signatureEnvelope: sigV2 } })).status, 201);
 
-  for (const [instId, pub] of [['int-cb-node', nodeKey.pub], ['int-cb-rust', rustKey.pub]]) {
+  for (const [instId, pub] of [['int-cb-node', nodeKey.pub], ['int-cb-launcher', launcherKey.pub]]) {
     assert.equal((await opApi(hubUrl, operatorToken, '/api/v1/installations', {
       method: 'POST',
       body: {
@@ -215,7 +214,7 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
     })).status, 201);
   }
 
-  // Seed both spokes on v1.0.0 with v1 archive cached (enables real auto-rollback on dV2 failure)
+  // Seed both installations on v1.0.0 with v1 archive cached (enables real auto-rollback on dV2 failure)
   const nodeReceipt = join(dir, 'node-receipt.json');
   const nodeCache = join(dir, 'node-cache');
   const nodeLog = join(dir, 'node-adapter.log');
@@ -236,42 +235,42 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
     failDigest: dV2,
   });
 
-  const rustReceipt = join(dir, 'rust-receipt.json');
-  const rustCache = join(dir, 'rust-cache');
-  const rustLog = join(dir, 'rust-adapter.log');
-  const rustFailFlag = join(dir, 'rust-fail.flag');
-  mkdirSync(rustCache, { recursive: true });
-  writeFileSync(join(rustCache, `${dV1}.tar.gz`), readFileSync(tarV1));
-  writeFileSync(rustFailFlag, 'fail-once\n');
-  writeFileSync(rustReceipt, JSON.stringify({
+  const launcherReceipt = join(dir, 'launcher-receipt.json');
+  const launcherCache = join(dir, 'launcher-cache');
+  const launcherLog = join(dir, 'launcher-adapter.log');
+  const launcherFailFlag = join(dir, 'launcher-fail.flag');
+  mkdirSync(launcherCache, { recursive: true });
+  writeFileSync(join(launcherCache, `${dV1}.tar.gz`), readFileSync(tarV1));
+  writeFileSync(launcherFailFlag, 'fail-once\n');
+  writeFileSync(launcherReceipt, JSON.stringify({
     solution: 'eigos',
     solutionVersion: '1.0.0',
     digest: dV1,
     lastResumeGeneration: 0,
     health: { status: 'healthy', lastVerifiedAt: '2026-12-20T00:00:00.000Z' },
   }));
-  const rustAdapter = makeAdapter(dir, 'rust-adapter.mjs', {
-    logFile: rustLog,
-    failFlagFile: rustFailFlag,
+  const launcherAdapter = makeAdapter(dir, 'launcher-adapter.mjs', {
+    logFile: launcherLog,
+    failFlagFile: launcherFailFlag,
     failDigest: dV2,
   });
 
-  const rustPrivFile = join(dir, 'rust.pem');
-  const rustPubFile = join(dir, 'pub.json');
-  const rustCfgFile = join(dir, 'rust-cb.json');
-  writeFileSync(rustPrivFile, rustKey.priv, { mode: 0o600 });
-  writeFileSync(rustPubFile, JSON.stringify({ 'pub-int': pubKey.pub }));
-  writeFileSync(rustCfgFile, JSON.stringify({
+  const launcherPrivFile = join(dir, 'launcher.pem');
+  const launcherPubFile = join(dir, 'pub.json');
+  const launcherCfgFile = join(dir, 'launcher-cb.json');
+  writeFileSync(launcherPrivFile, launcherKey.priv, { mode: 0o600 });
+  writeFileSync(launcherPubFile, JSON.stringify({ 'pub-int': pubKey.pub }));
+  writeFileSync(launcherCfgFile, JSON.stringify({
     hubUrl,
-    installationId: 'int-cb-rust',
+    installationId: 'int-cb-launcher',
     customer: 'acme',
     stage: 'production',
     solution: 'eigos',
-    adapter: rustAdapter,
-    receiptFile: rustReceipt,
-    archiveCacheDir: rustCache,
-    privateKeyFile: rustPrivFile,
-    publisherPublicKeyFile: rustPubFile,
+    adapter: launcherAdapter,
+    receiptFile: launcherReceipt,
+    archiveCacheDir: launcherCache,
+    privateKeyFile: launcherPrivFile,
+    publisherPublicKeyFile: launcherPubFile,
     requirePublisherSignature: true,
     rollbackOnFailure: true,
   }));
@@ -291,39 +290,39 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
     rollbackOnFailure: true,
   };
 
-  // Step 1: First rollout fails on both Spokes -> both auto-rollback to dV1, set local failedTargetDigest=dV2,
+  // Step 1: First rollout fails at both sites -> both auto-rollback to dV1, set local failedTargetDigest=dV2,
   // and Hub records failedTargetDigest=dV2 + auto-pauses.
   const nodeFail = await reconcileOnce(nodeCfg);
   assert.equal(nodeFail.action, 'rolled_back');
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).failedTargetDigest, dV2);
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).lastResumeGeneration, 0);
 
-  const rustFail = await runRustSpokeOnce(rustCfgFile);
-  assert.equal(rustFail.action, 'rolled_back');
-  assert.equal(JSON.parse(readFileSync(rustReceipt, 'utf8')).failedTargetDigest, dV2);
+  const launcherFail = await runLauncherSpokeOnce(launcherCfgFile);
+  assert.equal(launcherFail.action, 'rolled_back');
+  assert.equal(JSON.parse(readFileSync(launcherReceipt, 'utf8')).failedTargetDigest, dV2);
 
   const hubNodeFailed = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-node');
-  const hubRustFailed = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-rust');
+  const hubLauncherFailed = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-launcher');
   assert.equal(hubNodeFailed.body.failedTargetDigest, dV2);
   assert.equal(hubNodeFailed.body.paused, true);
   assert.equal(hubNodeFailed.body.resumeGeneration, 0);
-  assert.equal(hubRustFailed.body.failedTargetDigest, dV2);
-  assert.equal(hubRustFailed.body.paused, true);
-  assert.equal(hubRustFailed.body.resumeGeneration, 0);
+  assert.equal(hubLauncherFailed.body.failedTargetDigest, dV2);
+  assert.equal(hubLauncherFailed.body.paused, true);
+  assert.equal(hubLauncherFailed.body.resumeGeneration, 0);
 
-  // Step 2: Before Hub resume(), both Spokes stay blocked with local failedTargetDigest intact
+  // Step 2: Before Hub resume(), both sites stay blocked with local failedTargetDigest intact
   const nodePreResume = await reconcileOnce(nodeCfg);
   assert.equal(nodePreResume.action, 'blocked');
   assert.equal(nodePreResume.directive.resumeGeneration, 0);
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).failedTargetDigest, dV2);
 
-  const rustPreResume = await runRustSpokeOnce(rustCfgFile);
-  assert.equal(rustPreResume.action, 'blocked');
-  assert.equal(rustPreResume.directive.resumeGeneration, 0);
-  assert.equal(JSON.parse(readFileSync(rustReceipt, 'utf8')).failedTargetDigest, dV2);
+  const launcherPreResume = await runLauncherSpokeOnce(launcherCfgFile);
+  assert.equal(launcherPreResume.action, 'blocked');
+  assert.equal(launcherPreResume.directive.resumeGeneration, 0);
+  assert.equal(JSON.parse(readFileSync(launcherReceipt, 'utf8')).failedTargetDigest, dV2);
 
   // Step 3: First Hub resume() (gen 0 -> 1) while fail flags are STILL present:
-  // Both Spokes MUST unlock from stale gen-0 receipt, retry dV2, fail a SECOND time,
+  // Both sites MUST unlock from stale gen-0 receipt, retry dV2, fail a SECOND time,
   // re-trip Hub circuit breaker, clear stale clearedFailedTargetDigest, and keep local failedTargetDigest locked!
   const resNode1 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-node/resume', { method: 'POST', body: {} });
   assert.equal(resNode1.status, 200);
@@ -331,36 +330,36 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   assert.equal(resNode1.body.clearedFailedTargetDigest, dV2);
   assert.equal(resNode1.body.failedTargetDigest, null);
 
-  const resRust1 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-rust/resume', { method: 'POST', body: {} });
-  assert.equal(resRust1.status, 200);
-  assert.equal(resRust1.body.resumeGeneration, 1);
-  assert.equal(resRust1.body.clearedFailedTargetDigest, dV2);
-  assert.equal(resRust1.body.failedTargetDigest, null);
+  const resLauncher1 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-launcher/resume', { method: 'POST', body: {} });
+  assert.equal(resLauncher1.status, 200);
+  assert.equal(resLauncher1.body.resumeGeneration, 1);
+  assert.equal(resLauncher1.body.clearedFailedTargetDigest, dV2);
+  assert.equal(resLauncher1.body.failedTargetDigest, null);
 
   const nodeFail2 = await reconcileOnce(nodeCfg);
   assert.equal(nodeFail2.action, 'rolled_back');
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).failedTargetDigest, dV2);
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).lastResumeGeneration, 1);
 
-  const rustFail2 = await runRustSpokeOnce(rustCfgFile);
-  assert.equal(rustFail2.action, 'rolled_back');
-  assert.equal(JSON.parse(readFileSync(rustReceipt, 'utf8')).failedTargetDigest, dV2);
-  assert.equal(JSON.parse(readFileSync(rustReceipt, 'utf8')).lastResumeGeneration, 1);
+  const launcherFail2 = await runLauncherSpokeOnce(launcherCfgFile);
+  assert.equal(launcherFail2.action, 'rolled_back');
+  assert.equal(JSON.parse(readFileSync(launcherReceipt, 'utf8')).failedTargetDigest, dV2);
+  assert.equal(JSON.parse(readFileSync(launcherReceipt, 'utf8')).lastResumeGeneration, 1);
 
   // Verify Hub cleared stale clearedFailedTargetDigest on second failure and re-paused both installations
   const hubNodeFailed2 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-node');
-  const hubRustFailed2 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-rust');
+  const hubLauncherFailed2 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-launcher');
   assert.equal(hubNodeFailed2.body.failedTargetDigest, dV2);
   assert.equal(hubNodeFailed2.body.clearedFailedTargetDigest, null);
   assert.equal(hubNodeFailed2.body.paused, true);
-  assert.equal(hubRustFailed2.body.failedTargetDigest, dV2);
-  assert.equal(hubRustFailed2.body.clearedFailedTargetDigest, null);
-  assert.equal(hubRustFailed2.body.paused, true);
+  assert.equal(hubLauncherFailed2.body.failedTargetDigest, dV2);
+  assert.equal(hubLauncherFailed2.body.clearedFailedTargetDigest, null);
+  assert.equal(hubLauncherFailed2.body.paused, true);
 
   // Clear simulated failure flags now, then verify a tick BEFORE second resume() stays blocked
   // and does NOT wipe local failedTargetDigest!
   unlinkSync(nodeFailFlag);
-  unlinkSync(rustFailFlag);
+  unlinkSync(launcherFailFlag);
 
   const nodePreResume2 = await reconcileOnce(nodeCfg);
   assert.equal(nodePreResume2.action, 'blocked');
@@ -368,24 +367,24 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   assert.equal(nodePreResume2.directive.clearedFailedTargetDigest, undefined);
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).failedTargetDigest, dV2);
 
-  const rustPreResume2 = await runRustSpokeOnce(rustCfgFile);
-  assert.equal(rustPreResume2.action, 'blocked');
-  assert.equal(rustPreResume2.directive.resumeGeneration, 1);
-  assert.equal(rustPreResume2.directive.clearedFailedTargetDigest, undefined);
-  assert.equal(JSON.parse(readFileSync(rustReceipt, 'utf8')).failedTargetDigest, dV2);
+  const launcherPreResume2 = await runLauncherSpokeOnce(launcherCfgFile);
+  assert.equal(launcherPreResume2.action, 'blocked');
+  assert.equal(launcherPreResume2.directive.resumeGeneration, 1);
+  assert.equal(launcherPreResume2.directive.clearedFailedTargetDigest, undefined);
+  assert.equal(JSON.parse(readFileSync(launcherReceipt, 'utf8')).failedTargetDigest, dV2);
 
-  // Step 4: Second Hub resume() (gen 1 -> 2) unlocks BOTH Node Spoke and Rust Spoke and converges to in_sync!
+  // Step 4: Second Hub resume() (gen 1 -> 2) unlocks the module and launcher and converges to in_sync!
   const resNode2 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-node/resume', { method: 'POST', body: {} });
   assert.equal(resNode2.status, 200);
   assert.equal(resNode2.body.resumeGeneration, 2);
   assert.equal(resNode2.body.clearedFailedTargetDigest, dV2);
   assert.equal(resNode2.body.failedTargetDigest, null);
 
-  const resRust2 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-rust/resume', { method: 'POST', body: {} });
-  assert.equal(resRust2.status, 200);
-  assert.equal(resRust2.body.resumeGeneration, 2);
-  assert.equal(resRust2.body.clearedFailedTargetDigest, dV2);
-  assert.equal(resRust2.body.failedTargetDigest, null);
+  const resLauncher2 = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-launcher/resume', { method: 'POST', body: {} });
+  assert.equal(resLauncher2.status, 200);
+  assert.equal(resLauncher2.body.resumeGeneration, 2);
+  assert.equal(resLauncher2.body.clearedFailedTargetDigest, dV2);
+  assert.equal(resLauncher2.body.failedTargetDigest, null);
 
   const nodeApplied = await reconcileOnce(nodeCfg);
   assert.equal(nodeApplied.action, 'applied');
@@ -395,32 +394,31 @@ test('Integrated (a): Hub resume() advances resumeGeneration and unlocks failedT
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).lastResumeGeneration, 2);
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).archiveDigest, dV2);
 
-  const rustApplied = await runRustSpokeOnce(rustCfgFile);
-  assert.equal(rustApplied.action, 'applied');
-  assert.equal(rustApplied.directive.resumeGeneration, 2);
-  assert.equal(rustApplied.directive.clearedFailedTargetDigest, dV2);
-  const rustReceiptAfter = JSON.parse(readFileSync(rustReceipt, 'utf8'));
-  assert.equal(rustReceiptAfter.failedTargetDigest ?? null, null);
-  assert.equal(rustReceiptAfter.lastResumeGeneration, 2);
-  assert.equal(rustReceiptAfter.digest, dV2);
+  const launcherApplied = await runLauncherSpokeOnce(launcherCfgFile);
+  assert.equal(launcherApplied.action, 'applied');
+  assert.equal(launcherApplied.directive.resumeGeneration, 2);
+  assert.equal(launcherApplied.directive.clearedFailedTargetDigest, dV2);
+  const launcherReceiptAfter = JSON.parse(readFileSync(launcherReceipt, 'utf8'));
+  assert.equal(launcherReceiptAfter.failedTargetDigest ?? null, null);
+  assert.equal(launcherReceiptAfter.lastResumeGeneration, 2);
+  assert.equal(launcherReceiptAfter.digest, dV2);
 
   const hubNodeDone = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-node');
-  const hubRustDone = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-rust');
+  const hubLauncherDone = await opApi(hubUrl, operatorToken, '/api/v1/installations/int-cb-launcher');
   assert.equal(hubNodeDone.body.drift, 'in_sync');
   assert.equal(hubNodeDone.body.actual.archiveDigest, dV2);
-  assert.equal(hubRustDone.body.drift, 'in_sync');
-  assert.equal(hubRustDone.body.actual.archiveDigest, dV2);
+  assert.equal(hubLauncherDone.body.drift, 'in_sync');
+  assert.equal(hubLauncherDone.body.actual.archiveDigest, dV2);
 });
 
 // =============================================================================
 // (b) Hub recall rollback:
-//     (b1) actualRel.migration.reversible: false -> Node & Rust Spoke block
+//     (b1) actualRel.migration.reversible: false -> module and launcher block
 //          (`irreversible_migration_blocked`)
 //     (b2) actualRel.migration.reversible: true with safeTarget.migration.reversible: false
-//          -> Node & Rust Spoke succeed (`rolled_back`)
+//          -> module and launcher succeed (`rolled_back`)
 // =============================================================================
-test('Integrated (b): Hub recall rollback enforces actualRel.migration.reversible across Node Spoke and Rust Spoke', async (t) => {
-  assert.equal(existsSync(rustSpokeBin), true, `Expected compiled Rust spoke binary at ${rustSpokeBin}`);
+test('Integrated (b): Hub recall rollback enforces actualRel.migration.reversible across the module and launcher', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v12-int-b-')));
   const operatorToken = 'op-int-b-token-12345678';
   const pubKey = makeEd25519();
@@ -477,10 +475,10 @@ test('Integrated (b): Hub recall rollback enforces actualRel.migration.reversibl
   const pubJsonFile = join(dir, 'pub-recall.json');
   writeFileSync(pubJsonFile, JSON.stringify({ 'pub-recall': pubKey.pub }));
 
-  // --- (b1) actualRel.migration.reversible: false -> BOTH Node & Rust Spoke MUST block! ---
+  // --- (b1) actualRel.migration.reversible: false -> BOTH module and launcher MUST block! ---
   const b1NodeKey = makeEd25519();
-  const b1RustKey = makeEd25519();
-  for (const [id, pub] of [['b1-node', b1NodeKey.pub], ['b1-rust', b1RustKey.pub]]) {
+  const b1LauncherKey = makeEd25519();
+  for (const [id, pub] of [['b1-node', b1NodeKey.pub], ['b1-launcher', b1LauncherKey.pub]]) {
     assert.equal((await opApi(hubUrl, operatorToken, '/api/v1/installations', {
       method: 'POST',
       body: {
@@ -528,46 +526,46 @@ test('Integrated (b): Hub recall rollback enforces actualRel.migration.reversibl
   const b1NodeHub = await opApi(hubUrl, operatorToken, '/api/v1/installations/b1-node');
   assert.match(b1NodeHub.body.blockedReason, /^irreversible_migration_blocked:/);
 
-  const b1RustLog = join(dir, 'b1-rust.log');
-  const b1RustAdapter = makeAdapter(dir, 'b1-rust-adapter.mjs', { logFile: b1RustLog });
-  const b1RustReceipt = join(dir, 'b1-rust-receipt.json');
-  const b1RustPriv = join(dir, 'b1-rust.pem');
-  const b1RustCfg = join(dir, 'b1-rust.json');
-  writeFileSync(b1RustPriv, b1RustKey.priv, { mode: 0o600 });
-  writeFileSync(b1RustReceipt, JSON.stringify({
+  const b1LauncherLog = join(dir, 'b1-launcher.log');
+  const b1LauncherAdapter = makeAdapter(dir, 'b1-launcher-adapter.mjs', { logFile: b1LauncherLog });
+  const b1LauncherReceipt = join(dir, 'b1-launcher-receipt.json');
+  const b1LauncherPriv = join(dir, 'b1-launcher.pem');
+  const b1LauncherCfg = join(dir, 'b1-launcher.json');
+  writeFileSync(b1LauncherPriv, b1LauncherKey.priv, { mode: 0o600 });
+  writeFileSync(b1LauncherReceipt, JSON.stringify({
     solution: 'irrev-app',
     solutionVersion: '2.0.0',
     digest: b1Recalled.digest,
     health: { status: 'healthy', lastVerifiedAt: '2026-12-20T00:00:00.000Z' },
   }));
-  writeFileSync(b1RustCfg, JSON.stringify({
+  writeFileSync(b1LauncherCfg, JSON.stringify({
     hubUrl,
-    installationId: 'b1-rust',
+    installationId: 'b1-launcher',
     customer: 'acme',
     stage: 'production',
     solution: 'irrev-app',
-    adapter: b1RustAdapter,
-    receiptFile: b1RustReceipt,
-    archiveCacheDir: join(dir, 'b1-rust-cache'),
-    privateKeyFile: b1RustPriv,
+    adapter: b1LauncherAdapter,
+    receiptFile: b1LauncherReceipt,
+    archiveCacheDir: join(dir, 'b1-launcher-cache'),
+    privateKeyFile: b1LauncherPriv,
     publisherPublicKeyFile: pubJsonFile,
     requirePublisherSignature: true,
   }));
 
-  const b1RustRes = await runRustSpokeOnce(b1RustCfg);
-  assert.equal(b1RustRes.directive.action, 'rollback');
-  assert.equal(b1RustRes.directive.archiveDigest, b1Safe.digest);
-  assert.equal(b1RustRes.directive.reversible, false);
-  assert.equal(b1RustRes.action, 'blocked');
-  assert.equal(b1RustRes.reason, 'irreversible_migration_blocked');
-  assert.equal(existsSync(b1RustLog), false, 'Rust Spoke adapter MUST NOT execute when rollback is irreversible');
-  const b1RustHub = await opApi(hubUrl, operatorToken, '/api/v1/installations/b1-rust');
-  assert.match(b1RustHub.body.blockedReason, /^irreversible_migration_blocked:/);
+  const b1LauncherRes = await runLauncherSpokeOnce(b1LauncherCfg);
+  assert.equal(b1LauncherRes.directive.action, 'rollback');
+  assert.equal(b1LauncherRes.directive.archiveDigest, b1Safe.digest);
+  assert.equal(b1LauncherRes.directive.reversible, false);
+  assert.equal(b1LauncherRes.action, 'blocked');
+  assert.equal(b1LauncherRes.reason, 'irreversible_migration_blocked');
+  assert.equal(existsSync(b1LauncherLog), false, 'Spoke launcher adapter MUST NOT execute when rollback is irreversible');
+  const b1LauncherHub = await opApi(hubUrl, operatorToken, '/api/v1/installations/b1-launcher');
+  assert.match(b1LauncherHub.body.blockedReason, /^irreversible_migration_blocked:/);
 
   // --- (b2) actualRel.migration.reversible: true + safeTarget.migration.reversible: false -> BOTH succeed! ---
   const b2NodeKey = makeEd25519();
-  const b2RustKey = makeEd25519();
-  for (const [id, pub] of [['b2-node', b2NodeKey.pub], ['b2-rust', b2RustKey.pub]]) {
+  const b2LauncherKey = makeEd25519();
+  for (const [id, pub] of [['b2-node', b2NodeKey.pub], ['b2-launcher', b2LauncherKey.pub]]) {
     assert.equal((await opApi(hubUrl, operatorToken, '/api/v1/installations', {
       method: 'POST',
       body: {
@@ -615,55 +613,54 @@ test('Integrated (b): Hub recall rollback enforces actualRel.migration.reversibl
   const b2NodeHub = await opApi(hubUrl, operatorToken, '/api/v1/installations/b2-node');
   assert.equal(b2NodeHub.body.actual.archiveDigest, b2Safe.digest);
 
-  const b2RustLog = join(dir, 'b2-rust.log');
-  const b2RustAdapter = makeAdapter(dir, 'b2-rust-adapter.mjs', { logFile: b2RustLog });
-  const b2RustReceipt = join(dir, 'b2-rust-receipt.json');
-  const b2RustPriv = join(dir, 'b2-rust.pem');
-  const b2RustCfg = join(dir, 'b2-rust.json');
-  writeFileSync(b2RustPriv, b2RustKey.priv, { mode: 0o600 });
-  writeFileSync(b2RustReceipt, JSON.stringify({
+  const b2LauncherLog = join(dir, 'b2-launcher.log');
+  const b2LauncherAdapter = makeAdapter(dir, 'b2-launcher-adapter.mjs', { logFile: b2LauncherLog });
+  const b2LauncherReceipt = join(dir, 'b2-launcher-receipt.json');
+  const b2LauncherPriv = join(dir, 'b2-launcher.pem');
+  const b2LauncherCfg = join(dir, 'b2-launcher.json');
+  writeFileSync(b2LauncherPriv, b2LauncherKey.priv, { mode: 0o600 });
+  writeFileSync(b2LauncherReceipt, JSON.stringify({
     solution: 'rev-app',
     solutionVersion: '2.0.0',
     digest: b2Recalled.digest,
     health: { status: 'healthy', lastVerifiedAt: '2026-12-20T00:00:00.000Z' },
   }));
-  writeFileSync(b2RustCfg, JSON.stringify({
+  writeFileSync(b2LauncherCfg, JSON.stringify({
     hubUrl,
-    installationId: 'b2-rust',
+    installationId: 'b2-launcher',
     customer: 'acme',
     stage: 'production',
     solution: 'rev-app',
-    adapter: b2RustAdapter,
-    receiptFile: b2RustReceipt,
-    archiveCacheDir: join(dir, 'b2-rust-cache'),
-    privateKeyFile: b2RustPriv,
+    adapter: b2LauncherAdapter,
+    receiptFile: b2LauncherReceipt,
+    archiveCacheDir: join(dir, 'b2-launcher-cache'),
+    privateKeyFile: b2LauncherPriv,
     publisherPublicKeyFile: pubJsonFile,
     requirePublisherSignature: true,
   }));
 
-  const b2RustRes = await runRustSpokeOnce(b2RustCfg);
-  assert.equal(b2RustRes.directive.action, 'rollback');
-  assert.equal(b2RustRes.directive.archiveDigest, b2Safe.digest);
-  assert.equal(b2RustRes.directive.reversible, true);
-  assert.equal(b2RustRes.directive.releaseSignature.migration.reversible, false);
-  assert.equal(b2RustRes.action, 'rolled_back');
-  assert.equal(JSON.parse(readFileSync(b2RustReceipt, 'utf8')).digest, b2Safe.digest);
-  const b2RustHub = await opApi(hubUrl, operatorToken, '/api/v1/installations/b2-rust');
-  assert.equal(b2RustHub.body.actual.archiveDigest, b2Safe.digest);
+  const b2LauncherRes = await runLauncherSpokeOnce(b2LauncherCfg);
+  assert.equal(b2LauncherRes.directive.action, 'rollback');
+  assert.equal(b2LauncherRes.directive.archiveDigest, b2Safe.digest);
+  assert.equal(b2LauncherRes.directive.reversible, true);
+  assert.equal(b2LauncherRes.directive.releaseSignature.migration.reversible, false);
+  assert.equal(b2LauncherRes.action, 'rolled_back');
+  assert.equal(JSON.parse(readFileSync(b2LauncherReceipt, 'utf8')).digest, b2Safe.digest);
+  const b2LauncherHub = await opApi(hubUrl, operatorToken, '/api/v1/installations/b2-launcher');
+  assert.equal(b2LauncherHub.body.actual.archiveDigest, b2Safe.digest);
 });
 
 // =============================================================================
-// (c) Hub serving .mdn-sealed bundle (MDNSB1\x00\x01) -> Node Spoke & Rust Spoke
+// (c) Hub serving .mdn-sealed bundle (MDNSB1\x00\x01) -> the module and launcher
 //     unseal and converge to in_sync (fail-closed without key)
 // =============================================================================
-test('Integrated (c): Hub stages & serves .mdn-sealed (MDNSB1) bundle with sealed metadata/headers; Node Spoke & Rust Spoke unseal and converge to in_sync', async (t) => {
-  assert.equal(existsSync(rustSpokeBin), true, `Expected compiled Rust spoke binary at ${rustSpokeBin}`);
+test('Integrated (c): Hub stages & serves .mdn-sealed (MDNSB1) bundle with sealed metadata/headers; the module and launcher unseal and converge to in_sync', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v12-int-c-')));
   const artifactDir = join(dir, 'artifacts');
   const operatorToken = 'op-int-c-token-12345678';
   const pubKey = makeEd25519();
   const nodeKey = makeEd25519();
-  const rustKey = makeEd25519();
+  const launcherKey = makeEd25519();
   const recipientKey = generateRecipientKeyPair();
 
   const hub = createApolloHubServer({
@@ -726,7 +723,7 @@ test('Integrated (c): Hub stages & serves .mdn-sealed (MDNSB1) bundle with seale
   assert.equal(relRes.body.sealed, true);
   assert.equal(relRes.body.sealedMetadata.plaintextSha256, plainSha);
 
-  for (const [id, pub] of [['sealed-node', nodeKey.pub], ['sealed-rust', rustKey.pub]]) {
+  for (const [id, pub] of [['sealed-node', nodeKey.pub], ['sealed-launcher', launcherKey.pub]]) {
     assert.equal((await opApi(hubUrl, operatorToken, '/api/v1/installations', {
       method: 'POST',
       body: {
@@ -802,58 +799,58 @@ test('Integrated (c): Hub stages & serves .mdn-sealed (MDNSB1) bundle with seale
   assert.equal(hubNode.body.drift, 'in_sync');
   assert.equal(hubNode.body.actual.archiveDigest, sealedSha);
 
-  // Rust Spoke: fail-closed without decryption key, then resume & unseal to in_sync
-  const rustPrivFile = join(dir, 'sealed-rust.pem');
-  const rustPubFile = join(dir, 'sealed-pub.json');
-  const rustDecFile = join(dir, 'sealed-dec.pem');
-  const rustReceipt = join(dir, 'sealed-rust-receipt.json');
-  const rustCache = join(dir, 'sealed-rust-cache');
-  writeFileSync(rustPrivFile, rustKey.priv, { mode: 0o600 });
-  writeFileSync(rustPubFile, JSON.stringify({ 'pub-sealed': pubKey.pub }));
-  writeFileSync(rustDecFile, recipientKey.privateKeyPem, { mode: 0o600 });
+  // Spoke launcher: fail-closed without decryption key, then resume & unseal to in_sync
+  const launcherPrivFile = join(dir, 'sealed-launcher.pem');
+  const launcherPubFile = join(dir, 'sealed-pub.json');
+  const launcherDecFile = join(dir, 'sealed-dec.pem');
+  const launcherReceipt = join(dir, 'sealed-launcher-receipt.json');
+  const launcherCache = join(dir, 'sealed-launcher-cache');
+  writeFileSync(launcherPrivFile, launcherKey.priv, { mode: 0o600 });
+  writeFileSync(launcherPubFile, JSON.stringify({ 'pub-sealed': pubKey.pub }));
+  writeFileSync(launcherDecFile, recipientKey.privateKeyPem, { mode: 0o600 });
 
-  const rustNoKeyCfg = join(dir, 'sealed-rust-nokey.json');
-  writeFileSync(rustNoKeyCfg, JSON.stringify({
+  const launcherNoKeyCfg = join(dir, 'sealed-launcher-nokey.json');
+  writeFileSync(launcherNoKeyCfg, JSON.stringify({
     hubUrl,
-    installationId: 'sealed-rust',
+    installationId: 'sealed-launcher',
     customer: 'acme',
     stage: 'production',
     solution: 'eigos',
     adapter,
-    receiptFile: rustReceipt,
-    archiveCacheDir: rustCache,
-    privateKeyFile: rustPrivFile,
-    publisherPublicKeyFile: rustPubFile,
+    receiptFile: launcherReceipt,
+    archiveCacheDir: launcherCache,
+    privateKeyFile: launcherPrivFile,
+    publisherPublicKeyFile: launcherPubFile,
     requirePublisherSignature: true,
   }));
-  await assert.rejects(() => runRustSpokeOnce(rustNoKeyCfg));
+  await assert.rejects(() => runLauncherSpokeOnce(launcherNoKeyCfg));
 
-  await opApi(hubUrl, operatorToken, '/api/v1/installations/sealed-rust/resume', { method: 'POST', body: {} });
-  const rustWithKeyCfg = join(dir, 'sealed-rust-withkey.json');
-  writeFileSync(rustWithKeyCfg, JSON.stringify({
+  await opApi(hubUrl, operatorToken, '/api/v1/installations/sealed-launcher/resume', { method: 'POST', body: {} });
+  const launcherWithKeyCfg = join(dir, 'sealed-launcher-withkey.json');
+  writeFileSync(launcherWithKeyCfg, JSON.stringify({
     hubUrl,
-    installationId: 'sealed-rust',
+    installationId: 'sealed-launcher',
     customer: 'acme',
     stage: 'production',
     solution: 'eigos',
     adapter,
-    receiptFile: rustReceipt,
-    archiveCacheDir: rustCache,
-    privateKeyFile: rustPrivFile,
-    publisherPublicKeyFile: rustPubFile,
+    receiptFile: launcherReceipt,
+    archiveCacheDir: launcherCache,
+    privateKeyFile: launcherPrivFile,
+    publisherPublicKeyFile: launcherPubFile,
     requirePublisherSignature: true,
-    decryptionKeyFile: rustDecFile,
+    decryptionKeyFile: launcherDecFile,
     decryptionRecipientId: 'acme-edge-1',
   }));
-  const rustApplied = await runRustSpokeOnce(rustWithKeyCfg);
-  assert.equal(rustApplied.action, 'applied');
-  assert.equal(rustApplied.directive.sealed, true);
-  assert.equal(rustApplied.directive.plaintextSha256, plainSha);
-  assert.equal(rustApplied.postReport.actual.archiveDigest, sealedSha);
-  const hubRust = await opApi(hubUrl, operatorToken, '/api/v1/installations/sealed-rust');
-  assert.equal(hubRust.body.drift, 'in_sync');
-  assert.equal(hubRust.body.actual.archiveDigest, sealedSha);
-  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2, 'Both Node and Rust spokes ran adapter with verified plaintext');
+  const launcherApplied = await runLauncherSpokeOnce(launcherWithKeyCfg);
+  assert.equal(launcherApplied.action, 'applied');
+  assert.equal(launcherApplied.directive.sealed, true);
+  assert.equal(launcherApplied.directive.plaintextSha256, plainSha);
+  assert.equal(launcherApplied.postReport.actual.archiveDigest, sealedSha);
+  const hubLauncher = await opApi(hubUrl, operatorToken, '/api/v1/installations/sealed-launcher');
+  assert.equal(hubLauncher.body.drift, 'in_sync');
+  assert.equal(hubLauncher.body.actual.archiveDigest, sealedSha);
+  assert.equal(readFileSync(adapterLog, 'utf8').trim().split('\n').length, 2, 'Both entry points ran the adapter with verified plaintext');
 });
 
 // =============================================================================

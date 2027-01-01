@@ -704,7 +704,7 @@ test('bundle-crypto CLI: keygen (0600), seal, inspect, verify, and in-memory / s
 });
 
 // ============================================================================
-// 3. Commercial Stripped Packaging & Rust Hardening
+// 3. Commercial packaging
 // ============================================================================
 
 for (const commercial of [false, true]) {
@@ -829,15 +829,4 @@ test('commercial pack: strips tests, .d.ts, .map, and dev docs, and supports opt
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test('spoke-rs release profile enforces symbol stripping, LTO, single codegen unit, and panic=abort', () => {
-  const cargoToml = readFileSync(join(REPO_ROOT, 'spoke-rs/Cargo.toml'), 'utf8');
-  const releaseIdx = cargoToml.indexOf('[profile.release]');
-  assert.ok(releaseIdx >= 0, 'Missing [profile.release] section in spoke-rs/Cargo.toml');
-  const releaseSection = cargoToml.slice(releaseIdx);
-  assert.match(releaseSection, /strip\s*=\s*true/);
-  assert.match(releaseSection, /lto\s*=\s*true/);
-  assert.match(releaseSection, /codegen-units\s*=\s*1/);
-  assert.match(releaseSection, /panic\s*=\s*"abort"/);
 });

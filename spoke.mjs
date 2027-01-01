@@ -994,23 +994,21 @@ function localSuppression(raw) {
   return freeze;
 }
 
-function validateLocalWindows(cfg, env) {
+function validateLocalWindows(cfg, envJson) {
   function checked(field, fn) {
     try { return fn(); } catch (error) {
       throw new Error(`Invalid ${field}: ${error.message}`, { cause: error });
     }
   }
-  const fromEnv = value => value?.trim() ? JSON.parse(value) : undefined;
-  const maintenanceWindow = checked('maintenanceWindow', () => {
-    const raw = cfg.maintenanceWindow ?? fromEnv(env.APOLLO_MAINTENANCE_WINDOW);
-    return raw === undefined ? undefined : validateMaintenanceWindow(raw);
-  });
-  const windows = checked('suppressionWindows', () => {
-    const raw = cfg.suppressionWindows ?? fromEnv(env.APOLLO_SUPPRESSION_WINDOWS);
-    if (raw !== undefined && !Array.isArray(raw)) throw new Error('expected an array');
-    return raw;
-  });
-  const suppressionWindows = windows?.map((sw, i) => checked(`suppressionWindows[${i}]`, () => localSuppression(sw)));
+  const rawMaintenance = cfg.maintenanceWindow ?? envJson('APOLLO_MAINTENANCE_WINDOW');
+  const maintenanceWindow = rawMaintenance === undefined ? undefined
+    : checked('maintenanceWindow', () => validateMaintenanceWindow(rawMaintenance));
+  const fromFile = cfg.suppressionWindows;
+  const useEnv = fromFile == null || (Array.isArray(fromFile) && fromFile.length === 0);
+  const windows = useEnv ? envJson('APOLLO_SUPPRESSION_WINDOWS') : fromFile;
+  const source = useEnv ? 'APOLLO_SUPPRESSION_WINDOWS' : 'suppressionWindows';
+  if (windows !== undefined && !Array.isArray(windows)) throw new Error(`Invalid ${source}: expected an array`);
+  const suppressionWindows = (windows ?? fromFile)?.map((sw, i) => checked(`${source}[${i}]`, () => localSuppression(sw)));
   return { maintenanceWindow, suppressionWindows };
 }
 
@@ -1122,11 +1120,34 @@ function cachedDelivery(cache) {
   return prior;
 }
 
+// A bad cache may hide a Hub decision that rules out a local bundle.
+// A live reply can replace it, but cannot inherit anything from it.
+function readDesiredStateCache(cachePath, installationId) {
+  if (!cachePath) return {};
+  let bytes;
+  try {
+    bytes = readFileSync(cachePath);
+  } catch (error) {
+    if (error.code === 'ENOENT' && !lstatSync(cachePath, { throwIfNoEntry: false })) return {};
+    return { reason: 'unreadable_desired_state_cache' };
+  }
+  let cache;
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    cache = JSON.parse(text);
+  } catch {
+    return { reason: 'invalid_desired_state_cache' };
+  }
+  if (!isPlainObject(cache)) return { reason: 'invalid_desired_state_cache' };
+  if (cache.installationId !== installationId) return { reason: 'desired_state_cache_installation_mismatch' };
+  return { cache };
+}
+
 function persistDesiredStateCache(config, { installationId, directive, hbBody = null, cachedAt }) {
   const cachePath = resolveDesiredStateCachePath(config);
   if (!cachePath) return;
   try {
-    const existing = existsSync(cachePath) ? JSON.parse(readFileSync(cachePath, 'utf8')) : {};
+    const { cache: existing = {} } = readDesiredStateCache(cachePath, installationId);
     const maintenanceWindow = directive?.maintenanceWindow
       ?? hbBody?.maintenanceWindow
       ?? config.maintenanceWindow
@@ -1215,8 +1236,8 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
       maintenanceWindow,
       suppressionWindows,
     });
-  } catch {
-    // Non-fatal: cache persistence must never interrupt an online tick.
+  } catch (error) {
+    console.warn(`Could not write desired-state cache ${cachePath} (${error.code ?? 'update failed'}).`);
   }
 }
 
@@ -1800,9 +1821,10 @@ export function readLocalState(config) {
     overlayConfigDigest: nonEmptyString(receipt.overlayConfigDigest)
       ?? nonEmptyString(receipt.installation?.overlayConfigDigest)
       ?? null,
-    configDigest: validSha256(receipt.configDigest) ?? null,
-    secretDigests: sanitizeSecretDigestsMap(receipt.secretDigests),
-    entities: sanitizeEntitiesMapForPersistence(receipt.entities),
+    pipelineDigests: isPlainObject(receipt.pipelineDigests) ? receipt.pipelineDigests : {},
+    configDigest: validSha256(receipt.configDigest ?? receipt.installation?.configDigest),
+    secretDigests: sanitizeSecretDigestsMap(receipt.secretDigests ?? receipt.installation?.secretDigests),
+    entities: sanitizeEntitiesMapForPersistence(receipt.entities ?? receipt.installation?.entities),
     plaintextSha256: validSha256(receipt.plaintextSha256),
     components: receipt.components ?? null,
     active_candidate_digest: receipt.active_candidate_digest
@@ -1893,7 +1915,8 @@ function httpGetProbeOnce(rawUrl, timeoutMs, accept = 'application/json') {
       parsedUrl,
       {
         method: 'GET',
-        agent: false,
+        // Use the environment-aware global agent when the launcher enables it.
+        agent: process.env.NODE_USE_ENV_PROXY === '1' ? undefined : false,
         headers: {
           accept,
           connection: 'close',
@@ -2134,7 +2157,8 @@ function mergeSloMetrics(probeTelemetry, endpointMetrics) {
 }
 
 function spokeChildEnv() {
-  const { MDN_PREPARED_RECOVERY, MDN_PREPARED_FORWARD, ...env } = process.env;
+  const { MDN_PREPARED_RECOVERY, MDN_PREPARED_FORWARD, _APOLLO_DEFAULTED_PROXY, ...env } = process.env;
+  if (_APOLLO_DEFAULTED_PROXY === '1') delete env.NODE_USE_ENV_PROXY;
   return env;
 }
 
@@ -2178,7 +2202,7 @@ function drainableTick(run) {
   };
 }
 
-function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0 } = {}) {
+function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0, probe = false } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const scope = tickCommands.getStore();
     // Only drain waits for a shutdown kill. Never resume a cancelled tick
@@ -2188,7 +2212,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     let timer = null;
     const useProcessGroup = timeoutMs > 0 && process.platform !== 'win32';
     const child = spawn(command, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', probe ? 'ignore' : 'pipe', 'pipe'],
       env,
       detached: useProcessGroup,
     });
@@ -2212,7 +2236,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
         }
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      child.stdout.destroy();
+      child.stdout?.destroy();
       child.stderr.destroy();
     }
     const cancel = (reason = 'Spoke shutdown deadline reached') => {
@@ -2224,7 +2248,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     if (timeoutMs > 0) {
       timer = setTimeout(() => cancel(`Command timed out after ${timeoutMs}ms`), timeoutMs);
     }
-    child.stdout.on('data', chunk => stdoutChunks.push(chunk));
+    child.stdout?.on('data', chunk => stdoutChunks.push(chunk));
     child.stderr.on('data', chunk => stderrChunks.push(chunk));
     child.on('error', err => { stopped ??= err; });
     // A successful adapter may have started a long-lived service.
@@ -2244,7 +2268,10 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
       if (code === 0) {
         resolvePromise({ stdout, stderr });
       } else {
-        const detail = stderr.trim() || stdout.trim() || (signal ? `signal ${signal}` : `exit code ${code}`);
+        const status = signal ? `signal ${signal}` : `exit code ${code}`;
+        const detail = probe
+          ? [status, stderr.trim()].filter(Boolean).join(': ')
+          : stderr.trim() || stdout.trim() || status;
         rejectPromise(new Error(`Command failed (${command}): ${detail}`));
       }
     });
@@ -2253,7 +2280,7 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
 
 async function runAdapterAsync(adapter, args, env, timeoutMs = DEFAULT_ADAPTER_TIMEOUT_MS) {
   const { stdout } = await execCommandAsync(adapter, args, { env, timeoutMs });
-  return stdout;
+  return parseSpokeJson(stdout, 'adapter receipt');
 }
 
 const CONTROL_CHAR_PROBE_REGEX = /[\x00-\x1f\x7f]/;
@@ -3164,6 +3191,7 @@ export async function runConfiguredProbes(config, state, now = () => new Date())
     const name = c.name ?? `command_${i}`;
     try {
       await execCommandAsync(c.command, Array.isArray(c.args) ? c.args : [], {
+        probe: true,
         timeoutMs: Math.max(100, Number(c.timeoutMs) || 5000),
       });
       results.push({ name, result: { ok: true, kind: 'command' } });
@@ -3683,6 +3711,7 @@ function tryWriteSpokeReceipt(config, receipt) {
 
 function buildSpokeReport(config, options) {
   return buildFleetReport({
+    pipelineDigests: config.pipelineDigests,
     ...options,
     ...quarantineFields(config, options.archiveDigest, options.checks, options.blockedReason),
   });
@@ -4034,16 +4063,9 @@ async function selectOfflineRollout(config, {
 }) {
   const { installationId, customer, publisherPublicKeys, requirePublisherSignature, localAirgapDir } = config;
   const cachePath = resolveDesiredStateCachePath(config);
-  let cached = null;
-  if (cachePath && existsSync(cachePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-      if (isPlainObject(parsed) && parsed.installationId === installationId) {
-        cached = parsed;
-      }
-    } catch {
-      cached = null;
-    }
+  const { cache: cached, reason } = readDesiredStateCache(cachePath, installationId);
+  if (reason) {
+    return { action: 'offline_failed', offline: true, reason, cachePath, hubError: hubError.message };
   }
 
   const cachedEntities = isPlainObject(cached?.entities) ? cached.entities : null;
@@ -4381,7 +4403,7 @@ export async function reconcileOnce(config) {
       quarantined: true, recalledDigest: state.archiveDigest, reason: state.blockedReason.slice('recalled_quarantined:'.length).trim(),
     });
   }
-  config = { ...config, decisions: { latest: null, quarantines } };
+  config = { ...config, pipelineDigests: state.pipelineDigests, decisions: { latest: null, quarantines } };
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
@@ -4483,11 +4505,7 @@ export async function reconcileOnce(config) {
     keyId,
   });
 
-  const offlineAutonomyEnabled = Boolean(
-    config.offlineReconcile === true ||
-    config.desiredStateCacheFile ||
-    config.localAirgapDir,
-  );
+  const offlineAutonomyEnabled = config.offlineReconcile ?? Boolean(config.desiredStateCacheFile || config.localAirgapDir);
   let hbBody;
   let offline;
   try {
@@ -4501,6 +4519,7 @@ export async function reconcileOnce(config) {
     offline = await selectOfflineRollout(config, {
       state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
     });
+    if (offline?.action === 'offline_failed') return offline;
     if (interrupted.length && !offline?.directive) {
       return { action: 'offline_deferred', offline: true, reason: 'interrupted_rollout', hubError: hubErr.message };
     }
@@ -5555,7 +5574,7 @@ export async function reconcileOnce(config) {
           ?? null;
         beginAttempt({ ...step, reversible: stepReversible }, step.archiveDigest, updatedComponents, liveMain, liveOverlay);
         touchedSteps.push(stepRecord);
-        const out = await runAdapterAsync(
+        const receipt = await runAdapterAsync(
           adapter,
           ['apply', target, stepAdapterDigest, step.archivePath],
           buildAdapterEnv({
@@ -5573,7 +5592,6 @@ export async function reconcileOnce(config) {
           }),
           adapterTimeoutMs,
         );
-        const receipt = JSON.parse(out);
         if (receipt?.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
@@ -5810,7 +5828,7 @@ export async function reconcileOnce(config) {
         keyId,
       });
     } catch (rolloutError) {
-      // Stop `health: healthy` keepalives immediately on rollout failure before running rollback (matches spoke-rs).
+      // Stop `health: healthy` keepalives immediately on rollout failure before running rollback.
       await stopKeepalive();
 
       const postFailureComponents = cloneJson(updatedComponents);
@@ -5953,7 +5971,7 @@ export async function reconcileOnce(config) {
               for (; i >= 0; i--) refuse(touchedSteps[i], 'receipt_not_saved');
               break;
             }
-            const rbOut = await runAdapterAsync(
+            const rbReceipt = await runAdapterAsync(
               adapter,
               ['apply', target, rbAdapterDigest, rbArchivePath],
               buildAdapterEnv({
@@ -5968,7 +5986,6 @@ export async function reconcileOnce(config) {
               }),
               adapterTimeoutMs,
             );
-            const rbReceipt = JSON.parse(rbOut);
             const recovery = isFoundryRecoveryReceipt(rbReceipt, step.priorKind);
             if (rbReceipt.target !== target || (rbReceipt.digest !== rbAdapterDigest && rbReceipt.digest !== priorDigest) ||
                 (rbReceipt.protocol === 'mdn-company-rollout-v1' && rbReceipt.status !== 'verified' && !recovery)) {
@@ -6628,9 +6645,9 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         if (forward) {
           if (request.successor) {
             // An older adapter cannot silently ignore the extra approval scope.
-            const proof = JSON.parse(await runAdapterAsync(config.adapter,
+            const proof = await runAdapterAsync(config.adapter,
               ['preflight', target, request.digest, archivePath],
-              { ...env, MDN_PREPARED_FORWARD: JSON.stringify(request) }, resolveAdapterTimeoutMs(config)));
+              { ...env, MDN_PREPARED_FORWARD: JSON.stringify(request) }, resolveAdapterTimeoutMs(config));
             if (proof?.protocol !== 'mdn-company-rollout-v1' || proof.target !== target || proof.digest !== request.digest ||
                 proof.status !== 'ready' || canonicalJson(proof.successor ?? null) !== canonicalJson(request.successor) ||
                 canonicalJson(proof.recovery ?? null) !== canonicalJson(request.prepared)) {
@@ -6647,8 +6664,8 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
           env.MDN_PREPARED_RECOVERY = JSON.stringify(request);
         }
       }
-      const result = JSON.parse(await runAdapterAsync(config.adapter,
-        [readbackOnly ? 'verify' : 'apply', target, request.digest, archivePath], env, resolveAdapterTimeoutMs(config)));
+      const result = await runAdapterAsync(config.adapter,
+        [readbackOnly ? 'verify' : 'apply', target, request.digest, archivePath], env, resolveAdapterTimeoutMs(config));
       const diagnostics = rolloutDiagnostics(result);
       if (result.target !== target || result.digest !== request.digest || result.protocol !== 'mdn-company-rollout-v1' ||
           result.status !== 'verified' || (!readbackOnly && canonicalJson(result.recovery) !== canonicalJson(request.prepared)) ||
@@ -6838,8 +6855,8 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         publisherPublicKeys, requirePublisherSignature: true, workDir, now: () => new Date() });
       const env = buildAdapterEnv({ migrationMode: signature.migration?.mode ?? 'maintenance',
         productName: preparedRecoveryProduct, productVersion: signature.solutionVersion, productKind: 'solution' });
-      const verified = JSON.parse(await runAdapterAsync(config.adapter, ['verify', target, request.digest, archivePath],
-        env, resolveAdapterTimeoutMs(config)));
+      const verified = await runAdapterAsync(config.adapter, ['verify', target, request.digest, archivePath],
+        env, resolveAdapterTimeoutMs(config));
       if (verified.protocol !== 'mdn-company-rollout-v1' || verified.status !== 'verified' ||
           verified.target !== target || verified.digest !== request.digest || !verified.installation?.anchorInstallationId ||
           recoveryFingerprint(verified.installation) !== request.installationSha256) {
@@ -7001,92 +7018,169 @@ function parseFlags(argv) {
     if (!arg.startsWith('--')) continue;
     const eq = arg.indexOf('=');
     if (eq > 0) out[arg.slice(2, eq)] = arg.slice(eq + 1);
-    else if (argv[i + 1] && !argv[i + 1].startsWith('--')) out[arg.slice(2)] = argv[++i];
+    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) out[arg.slice(2)] = argv[++i];
     else out[arg.slice(2)] = true;
   }
   return out;
 }
 
-export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
-  const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG ?? null;
-  const cfg = configPath ? JSON.parse(readFileSync(configPath, 'utf8')) : {};
+function parseSpokeJson(text, name) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // SyntaxError may include part of a credential or private key.
+    throw new Error(`Invalid ${name} JSON`);
+  }
+}
+
+function parsePublisherKeys(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
+    if (!raw.trimStart().startsWith('{')) return raw;
+    raw = parseSpokeJson(raw, 'publisher keyring');
+  }
+  const keys = isPlainObject(raw.keys) ? raw.keys : raw;
+  if (isPlainObject(keys) && !Object.keys(keys).length) {
+    throw new Error('Empty publisher keyring. Set publisherPublicKeys or APOLLO_PUBLISHER_PUBLIC_KEY.');
+  }
+  const revoked = raw.revokedKeyIds;
+  if (!isPlainObject(keys) || !Object.values(keys).every(nonEmptyString) ||
+      (revoked !== undefined && (!Array.isArray(revoked) || !revoked.every(nonEmptyString)))) {
+    throw new Error('Invalid publisher keyring. Check keys and revokedKeyIds.');
+  }
+  return raw;
+}
+
+function spokeSwitch(value, name) {
+  if (value == null) return undefined;
+  if (value === true || value === 'true' || value === '1' || value === 1) return true;
+  if (value === false || value === 'false' || value === '0' || value === 0) return false;
+  throw new Error(`Invalid ${name}. Expected true, false, 1 or 0.`);
+}
+
+function spokeNumber(sources, fallback, { minimum = 100, allowZero = false, maximum = 2_147_483_647 } = {}) {
+  const source = sources.find(([, value]) => value != null);
+  if (!source) return fallback;
+  const [name, raw] = source;
+  const value = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+  // Node timers turn out-of-range delays into a one-millisecond loop.
+  if (!Number.isSafeInteger(value) || value < 0 || (!allowZero && value === 0) || value > maximum) {
+    console.warn(`Invalid ${name}. Using the default.`);
+    return fallback;
+  }
+  return Math.max(minimum, value);
+}
+
+function validateSpokeProbes(healthProbes, source) {
+  if (!isPlainObject(healthProbes)) throw new Error(`${source} must be an object`);
+  for (const group of ['http', 'commands', 'foundry']) {
+    if (healthProbes[group] == null) continue;
+    if (!Array.isArray(healthProbes[group])) throw new Error(`${source}.${group} must be an array`);
+    for (const [i, probe] of healthProbes[group].entries()) {
+      const path = `${source}.${group}[${i}]`;
+      if (!isPlainObject(probe)) throw new Error(`${path} must be an object`);
+      if (probe.timeoutMs != null) probe.timeoutMs = spokeNumber([[`${path}.timeoutMs`, probe.timeoutMs]], 5000);
+    }
+  }
+}
+
+export function loadSpokeRuntimeConfig(flags = {}, environment = process.env) {
+  const env = {};
+  for (const [key, raw] of Object.entries(environment)) {
+    if (!key.startsWith('APOLLO_') && key !== 'MDN_ADAPTER_TIMEOUT_MS') continue;
+    const value = raw?.trim();
+    // An explicitly empty keyring must not turn signature verification off.
+    if (value || key === 'APOLLO_PUBLISHER_PUBLIC_KEYS') env[key] = value;
+  }
+  for (const flag of [
+    'config', 'desired-state-cache', 'local-airgap-dir', 'decryption-key-file', 'decryption-kek',
+    'decryption-recipient-id', 'metrics-url', 'secrets-dir', 'config-dir', 'recover-prepared',
+    'forward-prepared', 'unlock-prepared', 'approval-token-file',
+  ]) {
+    if (flags[flag] !== undefined && !nonEmptyString(flags[flag])) throw new Error(`--${flag} requires a value`);
+  }
+  const configPath = flags.config ?? env.APOLLO_SPOKE_CONFIG;
+  const cfg = configPath ? parseSpokeJson(readFileSync(configPath, 'utf8'), 'Spoke config') : {};
+  if (!isPlainObject(cfg)) throw new Error('Spoke config must be a JSON object');
+  const envJson = key => env[key] ? parseSpokeJson(env[key], key) : undefined;
+  const enabled = (field, key, flag) => {
+    if (cfg[field] === null || cfg[field] === 'false' || cfg[field] === '0') {
+      throw new Error(`Invalid ${field}. To turn it off, write false without quotes.`);
+    }
+    return (flag ? spokeSwitch(flags[flag], '--' + flag) : undefined)
+      ?? spokeSwitch(cfg[field], field)
+      ?? spokeSwitch(env[key], key);
+  };
   const hubUrl = cfg.hubUrl ?? env.APOLLO_HUB_URL ?? null;
   const installationId = cfg.installationId ?? env.APOLLO_INSTALLATION_ID ?? null;
   const customer = cfg.customer ?? env.APOLLO_CUSTOMER ?? null;
   const stage = cfg.stage ?? env.APOLLO_STAGE ?? 'production';
   const target = cfg.target ?? env.APOLLO_TARGET ?? installationId;
-  const solution = cfg.solution ?? env.APOLLO_SOLUTION ?? undefined;
-  const adapter = cfg.adapter ?? env.APOLLO_ADAPTER ?? undefined;
-  const receiptFile = cfg.receiptFile ?? env.APOLLO_RECEIPT_FILE ?? undefined;
-  const releaseFile = cfg.releaseFile ?? env.APOLLO_RELEASE_FILE ?? undefined;
+  const solution = cfg.solution ?? env.APOLLO_SOLUTION;
+  const adapter = cfg.adapter ?? env.APOLLO_ADAPTER;
+  const receiptFile = cfg.receiptFile ?? env.APOLLO_RECEIPT_FILE;
+  const releaseFile = cfg.releaseFile ?? env.APOLLO_RELEASE_FILE;
   const archiveCacheDir = cfg.archiveCacheDir ?? env.APOLLO_ARCHIVE_CACHE ?? null;
-  const maxCachedArchives = cfg.maxCachedArchives ?? (env.APOLLO_MAX_CACHED_ARCHIVES ? Number(env.APOLLO_MAX_CACHED_ARCHIVES) : 5);
-  const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY ?? null;
+  const maxCachedArchives = spokeNumber([
+    ['maxCachedArchives', cfg.maxCachedArchives], ['APOLLO_MAX_CACHED_ARCHIVES', env.APOLLO_MAX_CACHED_ARCHIVES],
+  ], 5, { minimum: 0, allowZero: true, maximum: Number.MAX_SAFE_INTEGER });
+  const privateKeyFile = cfg.privateKeyFile ?? env.APOLLO_SPOKE_PRIVATE_KEY;
   const privateKeyPem = cfg.privateKeyPem ?? (privateKeyFile ? readFileSync(privateKeyFile, 'utf8') : null);
-  const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY ?? null;
-  const rawPubFromFile = publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : null;
-  const publisherPublicKeys = cfg.publisherPublicKeys
-    ?? (rawPubFromFile
-      ? (rawPubFromFile.trim().startsWith('{') ? JSON.parse(rawPubFromFile) : rawPubFromFile)
-      : null);
-  const requirePublisherSignature = cfg.requirePublisherSignature !== undefined
-    ? Boolean(cfg.requirePublisherSignature)
-    : (env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE !== undefined
-      ? env.APOLLO_REQUIRE_PUBLISHER_SIGNATURE === 'true'
-      : Boolean(publisherPublicKeys));
-  const rollbackOnFailure = cfg.rollbackOnFailure !== undefined
-    ? Boolean(cfg.rollbackOnFailure)
-    : env.APOLLO_ROLLBACK_ON_FAILURE === 'true';
-  const allowIrreversibleRollback = flags['allow-irreversible-rollback'] !== undefined
-    ? Boolean(flags['allow-irreversible-rollback'])
-    : (cfg.allowIrreversibleRollback !== undefined
-      ? Boolean(cfg.allowIrreversibleRollback)
-      : (env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === 'true' || env.APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK === '1'));
-  const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE ?? null;
+  const publisherPublicKeyFile = cfg.publisherPublicKeyFile ?? env.APOLLO_PUBLISHER_PUBLIC_KEY;
+  const keyId = cfg.keyId ?? env.APOLLO_SPOKE_KEY_ID ?? 'spoke-default';
+  const publisherPublicKeys = parsePublisherKeys(cfg.publisherPublicKeys ?? (
+    publisherPublicKeyFile ? readFileSync(publisherPublicKeyFile, 'utf8') : env.APOLLO_PUBLISHER_PUBLIC_KEYS
+  ));
+  const requirePublisherSignature = enabled('requirePublisherSignature', 'APOLLO_REQUIRE_PUBLISHER_SIGNATURE')
+    ?? Boolean(publisherPublicKeys);
+  const rollbackOnFailure = enabled('rollbackOnFailure', 'APOLLO_ROLLBACK_ON_FAILURE') ?? false;
+  const allowIrreversibleRollback = enabled('allowIrreversibleRollback', 'APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK', 'allow-irreversible-rollback') ?? false;
+  const decryptionKeyFile = flags['decryption-key-file'] ?? cfg.decryptionKeyFile ?? env.APOLLO_DECRYPTION_KEY_FILE;
   const decryptionPrivateKeyPem = cfg.decryptionPrivateKeyPem
-    ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : (env.APOLLO_DECRYPTION_PRIVATE_KEY ?? null));
-  const decryptionKek = cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK ?? null;
-  const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID ?? null;
-  const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE ?? undefined;
-  const offlineReconcile = flags['offline-reconcile'] !== undefined
-    ? Boolean(flags['offline-reconcile'])
-    : (cfg.offlineReconcile !== undefined
-      ? Boolean(cfg.offlineReconcile)
-      : (env.APOLLO_OFFLINE_RECONCILE === 'true' || env.APOLLO_OFFLINE_RECONCILE === '1'));
-  const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR ?? undefined;
-  const { maintenanceWindow, suppressionWindows } = validateLocalWindows(cfg, env);
-  const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL ?? null;
-  const healthProbes = cfg.healthProbes ?? cfg.probes ?? (env.APOLLO_HEALTH_PROBES ? JSON.parse(env.APOLLO_HEALTH_PROBES) : undefined);
-  const metricsUrl = flags['metrics-url'] ?? cfg.metricsUrl ?? env.APOLLO_METRICS_URL ?? undefined;
-  const rawMetricsTimeout = flags['metrics-timeout-ms'] ?? cfg.metricsTimeoutMs ?? env.APOLLO_METRICS_TIMEOUT_MS;
-  const metricsTimeoutMs = rawMetricsTimeout !== undefined && rawMetricsTimeout !== null && rawMetricsTimeout !== ''
-    && Number.isFinite(Number(rawMetricsTimeout)) && Number(rawMetricsTimeout) > 0
-    ? Math.max(100, Math.floor(Number(rawMetricsTimeout)))
-    : undefined;
-  const probeMetrics = cfg.probeMetrics ?? undefined;
-  const secretsDir = flags['secrets-dir'] ?? cfg.secretsDir ?? env.APOLLO_SECRETS_DIR ?? undefined;
-  const configDir = flags['config-dir'] ?? cfg.configDir ?? env.APOLLO_CONFIG_DIR ?? undefined;
-  const intervalMs = Math.max(100, Number(flags['interval-ms'] ?? cfg.intervalMs ?? env.APOLLO_POLL_INTERVAL_MS ?? 30000));
-  const heartbeatKeepaliveMs = Number(
-    flags['heartbeat-keepalive-ms']
-    ?? cfg.heartbeatKeepaliveMs
-    ?? env.APOLLO_HEARTBEAT_KEEPALIVE_MS
-    ?? Math.max(100, Math.min(15000, Math.floor(intervalMs / 2))),
-  );
-  const adapterTimeoutMs = resolveAdapterTimeoutMs(
-    {
-      adapterTimeoutMs: flags['adapter-timeout-ms'] ?? cfg.adapterTimeoutMs,
-    },
-    env,
-  );
-  const rawGrace = flags['shutdown-grace-ms'] ?? cfg.shutdownGraceMs ?? env.APOLLO_SHUTDOWN_GRACE_MS;
-  const shutdownGraceMs = rawGrace !== undefined && rawGrace !== null && rawGrace !== '' && Number.isFinite(Number(rawGrace)) && Number(rawGrace) > 0
-    ? Math.max(100, Math.floor(Number(rawGrace)))
-    : DEFAULT_SHUTDOWN_GRACE_MS;
-  const verbose = Boolean(flags.verbose || cfg.verbose || env.APOLLO_VERBOSE === 'true');
-  const daemon = flags.once
-    ? false
-    : Boolean(flags.daemon || cfg.daemon || env.APOLLO_DAEMON === 'true');
+    ?? env.APOLLO_DECRYPTION_PRIVATE_KEY_PEM
+    ?? (decryptionKeyFile ? readFileSync(decryptionKeyFile, 'utf8') : env.APOLLO_DECRYPTION_PRIVATE_KEY);
+  const decryptionKek = flags['decryption-kek'] ?? cfg.decryptionKek ?? env.APOLLO_DECRYPTION_KEK;
+  const decryptionRecipientId = flags['decryption-recipient-id'] ?? cfg.decryptionRecipientId ?? env.APOLLO_DECRYPTION_RECIPIENT_ID;
+  const desiredStateCacheFile = flags['desired-state-cache'] ?? cfg.desiredStateCacheFile ?? env.APOLLO_DESIRED_STATE_CACHE;
+  const localAirgapDir = flags['local-airgap-dir'] ?? cfg.localAirgapDir ?? env.APOLLO_LOCAL_AIRGAP_DIR;
+  const offlineReconcile = enabled('offlineReconcile', 'APOLLO_OFFLINE_RECONCILE', 'offline-reconcile')
+    ?? Boolean(desiredStateCacheFile || localAirgapDir);
+  const { maintenanceWindow, suppressionWindows } = validateLocalWindows(cfg, envJson);
+  const healthUrl = cfg.healthUrl ?? env.APOLLO_HEALTH_URL;
+  const fileProbes = cfg.healthProbes ?? cfg.probes;
+  const healthProbes = fileProbes ?? envJson('APOLLO_HEALTH_PROBES');
+  if (healthProbes != null) validateSpokeProbes(healthProbes, fileProbes != null ? 'healthProbes' : 'APOLLO_HEALTH_PROBES');
+  const metricsUrl = nonEmptyString(flags['metrics-url'])?.trim() ?? nonEmptyString(cfg.metricsUrl)?.trim() ?? env.APOLLO_METRICS_URL;
+  const probeMetrics = cfg.probeMetrics;
+  const metricsTimeoutMs = spokeNumber([
+    ['--metrics-timeout-ms', flags['metrics-timeout-ms']], ['metricsTimeoutMs', cfg.metricsTimeoutMs],
+    ['APOLLO_METRICS_TIMEOUT_MS', env.APOLLO_METRICS_TIMEOUT_MS],
+    ['probeMetrics.timeoutMs', probeMetrics?.timeoutMs], ['healthProbes.metricsTimeoutMs', healthProbes?.metricsTimeoutMs],
+  ], 5000);
+  const secretsDir = nonEmptyString(flags['secrets-dir'])?.trim() ?? nonEmptyString(cfg.secretsDir)?.trim() ?? env.APOLLO_SECRETS_DIR;
+  const configDir = nonEmptyString(flags['config-dir'])?.trim() ?? nonEmptyString(cfg.configDir)?.trim() ?? env.APOLLO_CONFIG_DIR;
+  const intervalMs = spokeNumber([
+    ['--interval-ms', flags['interval-ms']], ['intervalMs', cfg.intervalMs], ['APOLLO_POLL_INTERVAL_MS', env.APOLLO_POLL_INTERVAL_MS],
+  ], 30000, { allowZero: true });
+  const heartbeatKeepaliveMs = rolloutKeepaliveMs({
+    intervalMs,
+    heartbeatKeepaliveMs: spokeNumber([
+      ['--heartbeat-keepalive-ms', flags['heartbeat-keepalive-ms']], ['heartbeatKeepaliveMs', cfg.heartbeatKeepaliveMs],
+      ['APOLLO_HEARTBEAT_KEEPALIVE_MS', env.APOLLO_HEARTBEAT_KEEPALIVE_MS],
+    ], 0, { minimum: 0, allowZero: true }),
+  });
+  const adapterTimeoutMs = spokeNumber([
+    ['--adapter-timeout-ms', flags['adapter-timeout-ms']], ['adapterTimeoutMs', cfg.adapterTimeoutMs],
+    ['MDN_ADAPTER_TIMEOUT_MS', env.MDN_ADAPTER_TIMEOUT_MS], ['APOLLO_ADAPTER_TIMEOUT_MS', env.APOLLO_ADAPTER_TIMEOUT_MS],
+  ], DEFAULT_ADAPTER_TIMEOUT_MS);
+  const shutdownGraceMs = spokeNumber([
+    ['--shutdown-grace-ms', flags['shutdown-grace-ms']], ['shutdownGraceMs', cfg.shutdownGraceMs],
+    ['APOLLO_SHUTDOWN_GRACE_MS', env.APOLLO_SHUTDOWN_GRACE_MS],
+  ], DEFAULT_SHUTDOWN_GRACE_MS);
+  const verbose = enabled('verbose', 'APOLLO_VERBOSE', 'verbose') ?? false;
+  const daemonRequested = enabled('daemon', 'APOLLO_DAEMON', 'daemon') ?? false;
+  const daemon = spokeSwitch(flags.once, '--once') ? false : daemonRequested;
 
   if (!hubUrl || !installationId || !customer || !privateKeyPem) {
     throw new Error(
@@ -7109,6 +7203,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     archiveCacheDir,
     maxCachedArchives,
     privateKeyPem,
+    keyId,
     publisherPublicKeys,
     requirePublisherSignature,
     rollbackOnFailure,
@@ -7124,7 +7219,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
     ...(healthUrl ? { healthUrl } : {}),
     ...(healthProbes !== undefined ? { healthProbes } : {}),
     ...(metricsUrl !== undefined ? { metricsUrl } : {}),
-    ...(metricsTimeoutMs !== undefined ? { metricsTimeoutMs } : {}),
+    metricsTimeoutMs,
     ...(probeMetrics !== undefined ? { probeMetrics } : {}),
     ...(secretsDir !== undefined ? { secretsDir } : {}),
     ...(configDir !== undefined ? { configDir } : {}),
@@ -7138,13 +7233,14 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
 }
 
 async function runSingleCommand(flags, runtimeCfg) {
+  const onceOnly = spokeSwitch(flags.once, '--once') && !spokeSwitch(flags.daemon, '--daemon');
   if (flags['unlock-prepared']) {
-    if (flags.once !== true || flags.daemon || flags['recover-prepared'] || flags['forward-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
+    if (!onceOnly || flags['recover-prepared'] || flags['forward-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
     console.log(JSON.stringify(await unlockPreparedOnce(runtimeCfg, {
       requestFile: flags['unlock-prepared'], approvalTokenFile: flags['approval-token-file'],
     }), null, 2));
   } else if (flags['recover-prepared'] || flags['forward-prepared']) {
-    if (flags.once !== true || flags.daemon || (flags['recover-prepared'] && flags['forward-prepared'])) throw new Error('Prepared recovery requires --once');
+    if (!onceOnly || (flags['recover-prepared'] && flags['forward-prepared'])) throw new Error('Prepared recovery requires --once');
     console.log(JSON.stringify(await recoverPreparedOnce(runtimeCfg, {
       requestFile: flags['forward-prepared'] ?? flags['recover-prepared'], approvalTokenFile: flags['approval-token-file'],
       forward: Boolean(flags['forward-prepared']),

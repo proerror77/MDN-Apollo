@@ -24,7 +24,7 @@ import { signReleaseAttestation } from '../signing.mjs';
 
 const run = promisify(execFile);
 const spoke = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
-const rustSpoke = process.env.APOLLO_TEST_RUST_SPOKE ?? fileURLToPath(new URL('../spoke-rs/target/debug/apollo-spoke', import.meta.url));
+const spokeLauncher = fileURLToPath(new URL('../deploy/apollo-spoke', import.meta.url));
 const vmAdapter = fileURLToPath(new URL('../adapters/vm/mdn-rollout', import.meta.url));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const pair = () => generateKeyPairSync('ed25519', {
@@ -33,8 +33,8 @@ const pair = () => generateKeyPairSync('ed25519', {
 });
 
 function spokeRunner(flavor) {
-  const bin = flavor === 'rust' ? rustSpoke : process.execPath;
-  const prefix = flavor === 'rust' ? [] : [spoke];
+  const bin = flavor === 'launcher' ? spokeLauncher : process.execPath;
+  const prefix = flavor === 'launcher' ? [] : [spoke];
   return (args, env) => run(bin, [...prefix, ...args], { env });
 }
 
@@ -108,12 +108,10 @@ async function createHubFixture(t, dir) {
 }
 
 // 1. Happy path + Report 2 HTTP health probes + expired unlock reconfirmation + restart + healthy polling
-//    across BOTH Node Spoke & compiled Rust Spoke, on PostgreSQL 17.
+//    through the Spoke CLI and launcher on PostgreSQL 17.
 describe('PostgreSQL onboarding', () => {
-  for (const flavor of ['node', 'rust', 'node-successor']) {
-    test(`first-onboarding paused forward recovery + read-only HTTP health probes + reconfirm + restart (${flavor})`, {
-      skip: (flavor === 'rust' && !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found'),
-    }, async t => {
+  for (const flavor of ['node', 'launcher', 'node-successor']) {
+    test(`first-onboarding paused forward recovery + read-only HTTP health probes + reconfirm + restart (${flavor})`, async t => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-fo-${flavor}-`)));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
       const env = await createHubFixture(t, dir);
@@ -467,8 +465,8 @@ console.log(JSON.stringify({
   }
 });
 
-// 2. Comprehensive fail-closed negative cases with ZERO writes on Hub & Spoke (Node + Rust)
-test('first-onboarding fail-closed negative cases reject with zero writes on Hub, Node Spoke, and Rust Spoke', async t => {
+// 2. Comprehensive fail-closed negative cases with ZERO writes on Hub & Spoke (module and launcher)
+test('first-onboarding fail-closed negative cases reject with zero writes on Hub, direct CLI, and launcher', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-fo-neg-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const env = await createHubFixture(t, dir);
@@ -500,7 +498,7 @@ process.exit(1);
   writeFileSync(tokenFile, env.approver, { mode: 0o600 });
 
   const checks = { foundryDiagnostics: { apply: { phase: 'apply', reason: 'FOUNDRY_PREPARE_TRANSPORT_ERROR' } } };
-  const flavors = existsSync(rustSpoke) ? ['node', 'rust'] : ['node'];
+  const flavors = ['node', 'launcher'];
 
   async function setupCase(name, hubActual, localReceiptDoc) {
     const installationId = `neg-${name}`;
@@ -653,7 +651,7 @@ process.exit(1);
   assert.equal((await env.call('/api/v1/audit/verify')).data.valid, true);
 });
 
-// 3. Real adapters/foundry/mdn-company-rollout.mjs + Blocker 2/3 sanitized rejection audit (Node + Rust, PostgreSQL 17)
+// 3. Real adapters/foundry/mdn-company-rollout.mjs + Blocker 2/3 sanitized rejection audit (module and launcher, PostgreSQL 17)
 describe('PostgreSQL adapter recovery', () => {
   test(`real MDNCompany adapter verifies live baseline/anchor/storageId and preserves Blocker 2/3 sanitized rejection in Spoke & Hub audit`, async t => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-fo-adapter-`)));
@@ -917,9 +915,9 @@ if (data.status === 'blocked') process.exitCode = 2;
     maintenanceStorageId = expectedStorageId;
     assert.equal(forgePhases.length, phasesBeforeNeg, 'All pre-preflight adapter negative checks MUST NOT invoke Forge');
 
-    // Part B: Blocker 2/3 preflight & apply rejection audit preservation on BOTH Node Spoke and Rust Spoke!
+    // Part B: Blocker 2/3 preflight & apply rejection audit preservation on the module and launcher!
     const tokenFile = save('approver-token', env.approver);
-    const flavors = existsSync(rustSpoke) ? ['node', 'rust'] : ['node'];
+    const flavors = ['node', 'launcher'];
     for (const flavor of flavors) {
       active = historical;
       forgePreflightReject = null;
@@ -1164,11 +1162,9 @@ exec ${JSON.stringify(vmAdapter)} "$@"
 });
 
 // 4. Finding 1 regression: signed irreversible release (migration.reversible: false)
-//    succeeds identically on Node & Rust --forward-prepared and --unlock-prepared (including cross-runtime unlock).
-for (const [recoverFlavor, unlockFlavor] of [['rust', 'rust'], ['node', 'rust'], ['rust', 'node']]) {
-  test(`signed irreversible release (migration.reversible: false) succeeds across --forward-prepared (${recoverFlavor}) and --unlock-prepared (${unlockFlavor})`, {
-    skip: !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found',
-  }, async t => {
+//    succeeds identically on module and launcher --forward-prepared and --unlock-prepared (including unlock from a different process).
+for (const [recoverFlavor, unlockFlavor] of [['launcher', 'launcher'], ['node', 'launcher'], ['launcher', 'node']]) {
+  test(`signed irreversible release (migration.reversible: false) succeeds across --forward-prepared (${recoverFlavor}) and --unlock-prepared (${unlockFlavor})`, async t => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `apollo-irrev-${recoverFlavor}-${unlockFlavor}-`)));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const env = await createHubFixture(t, dir);
@@ -1308,20 +1304,18 @@ console.log(JSON.stringify({
   });
 }
 
-// 5. Finding 2 regression: unified cross-runtime lock on <receipt>.prepared-recovery.sqlite
-//    (a) Node SQLite lock blocks Rust --forward-prepared & poll_prepared_unlock;
-//    (b) Rust fcntl lock blocks Node --forward-prepared & pollPreparedUnlock (and second Rust);
-//    (c) Releasing the lock allows clean completion on both runtimes.
-test('unified prepared-recovery lock prevents Node<->Rust concurrent overlap across forward, unlock, and poll_prepared_unlock', {
-  skip: !existsSync(rustSpoke) && 'compiled apollo-spoke binary not found',
-}, async t => {
+// 5. Finding 2 regression: shared receipt lock on <receipt>.prepared-recovery.sqlite
+//    (a) Node SQLite lock blocks Launcher --forward-prepared & pollPreparedUnlock;
+//    (b) Launcher SQLite lock blocks Node --forward-prepared & pollPreparedUnlock (and second Launcher);
+//    (c) Releasing the lock allows clean completion on both entry points.
+test('unified prepared-recovery lock prevents overlapping Spoke processes across forward, unlock, and pollPreparedUnlock', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-cross-lock-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const env = await createHubFixture(t, dir);
   const runNode = spokeRunner('node');
-  const runRust = spokeRunner('rust');
+  const runLauncher = spokeRunner('launcher');
 
-  const bytes = Buffer.from('cross-runtime-lock-archive');
+  const bytes = Buffer.from('shared-lock-archive');
   const digest = sha(bytes);
   const baselineRelease = sha('lock-baseline-0.8.1');
   const candidateRelease = sha('lock-candidate-0.8.3');
@@ -1419,7 +1413,7 @@ console.log(JSON.stringify({
   writeFileSync(tokenFile, env.approver, { mode: 0o600 });
   const fwdReq = {
     requestId: randomUUID(),
-    approvalName: 'Cross runtime lock test',
+    approvalName: 'Shared receipt lock test',
     customer, stage, anchorInstallationId, installationId, target: installationId,
     digest, receiptSha256: sha(heldBytes), baselineRelease, firstOnboarding: true,
     prepared, signatureSha256: recoveryFingerprint(signatureEnvelope),
@@ -1429,15 +1423,15 @@ console.log(JSON.stringify({
   writeFileSync(fwdReqFile, JSON.stringify(fwdReq), { mode: 0o600 });
   const ledgerPath = `${receiptFile}.prepared-recovery.sqlite`;
 
-  // (a) Node holding SQLite BEGIN IMMEDIATE on <receipt>.prepared-recovery.sqlite MUST block Rust --forward-prepared!
+  // (a) Node holding SQLite BEGIN IMMEDIATE on <receipt>.prepared-recovery.sqlite MUST block Launcher --forward-prepared!
   writeFileSync(ledgerPath, '', { mode: 0o600 });
   const nodeLock = new DatabaseSync(ledgerPath);
   nodeLock.exec('BEGIN IMMEDIATE');
   const eventsBeforeNodeLock = (await env.call(`/api/v1/events?installationId=${installationId}`)).data.length;
   try {
     await assert.rejects(
-      runRust(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
-      /Prepared recovery lock is busy/,
+      runLauncher(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
+      /database is locked/,
     );
     assert.equal(existsSync(callsFile), false);
     assert.equal((await env.call(`/api/v1/events?installationId=${installationId}`)).data.length, eventsBeforeNodeLock);
@@ -1447,22 +1441,22 @@ console.log(JSON.stringify({
     nodeLock.close();
   }
 
-  // (b) Rust holding fcntl lock during --forward-prepared MUST block concurrent Node & Rust --forward-prepared!
-  const rustChild = spawn(rustSpoke, [
+  // (b) Launcher holding SQLite lock during --forward-prepared MUST block concurrent module and launcher --forward-prepared!
+  const launcherChild = spawn(spokeLauncher, [
     '--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile,
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let rustStdout = '';
-  rustChild.stdout.on('data', chunk => { rustStdout += chunk.toString('utf8'); });
-  const rustExit = new Promise((resolve, reject) => {
-    rustChild.on('error', reject);
-    rustChild.on('close', code => resolve(code));
+  let launcherStdout = '';
+  launcherChild.stdout.on('data', chunk => { launcherStdout += chunk.toString('utf8'); });
+  const launcherExit = new Promise((resolve, reject) => {
+    launcherChild.on('error', reject);
+    launcherChild.on('close', code => resolve(code));
   });
-  // Wait until Rust entered adapter apply (guaranteed holding .prepared-recovery.sqlite fcntl lock!)
+  // Wait until Launcher entered adapter apply (guaranteed holding .prepared-recovery.sqlite SQLite lock!)
   const waitStart = Date.now();
   while (!existsSync(startedFlag) && Date.now() - waitStart < 10_000) {
     await new Promise(r => setTimeout(r, 20));
   }
-  assert.equal(existsSync(startedFlag), true, 'Rust forward recovery should have entered adapter apply');
+  assert.equal(existsSync(startedFlag), true, 'Launcher forward recovery should have entered adapter apply');
 
   try {
     await assert.rejects(
@@ -1470,17 +1464,17 @@ console.log(JSON.stringify({
       /database is locked/,
     );
     await assert.rejects(
-      runRust(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
-      /Prepared recovery lock is busy/,
+      runLauncher(['--once', '--config', configFile, '--forward-prepared', fwdReqFile, '--approval-token-file', tokenFile]),
+      /database is locked/,
     );
   } finally {
     writeFileSync(releaseFlag, '1');
   }
-  assert.equal(await rustExit, 0);
-  assert.equal(JSON.parse(rustStdout).action, 'recovered_prepared');
+  assert.equal(await launcherExit, 0);
+  assert.equal(JSON.parse(launcherStdout).action, 'recovered_prepared');
   assert.deepEqual(readFileSync(callsFile, 'utf8').trim().split('\n'), ['apply']);
 
-  // Advance to PREPARED_UNLOCK_FENCE to test cross-runtime lock contention on poll_prepared_unlock / pollPreparedUnlock!
+  // Advance to PREPARED_UNLOCK_FENCE to test cross-process lock contention on pollPreparedUnlock / pollPreparedUnlock!
   const verifiedBytes = readFileSync(receiptFile);
   const verifiedReceipt = JSON.parse(verifiedBytes);
   const unlockReq = {
@@ -1493,43 +1487,43 @@ console.log(JSON.stringify({
   };
   const unlockReqFile = join(dir, 'unlock-req.json');
   writeFileSync(unlockReqFile, JSON.stringify(unlockReq), { mode: 0o600 });
-  assert.deepEqual(JSON.parse((await runRust([
+  assert.deepEqual(JSON.parse((await runLauncher([
     '--once', '--config', configFile, '--unlock-prepared', unlockReqFile, '--approval-token-file', tokenFile,
   ])).stdout), { action: 'prepared_unlock_verified', hubResumeRequired: true });
 
-  // (a2) Node holding SQLite BEGIN IMMEDIATE MUST block Rust poll_prepared_unlock!
+  // (a2) Node holding SQLite BEGIN IMMEDIATE MUST block Launcher pollPreparedUnlock!
   const nodePollLock = new DatabaseSync(ledgerPath);
   nodePollLock.exec('BEGIN IMMEDIATE');
   try {
     await assert.rejects(
-      runRust(['--once', '--config', configFile]),
-      /Prepared recovery lock is busy/,
+      runLauncher(['--once', '--config', configFile]),
+      /database is locked/,
     );
   } finally {
     nodePollLock.exec('ROLLBACK');
     nodePollLock.close();
   }
 
-  // (b2) Rust holding fcntl lock inside poll_prepared_unlock MUST block Node pollPreparedUnlock & second Rust poll!
+  // (b2) Launcher holding SQLite lock inside pollPreparedUnlock MUST block Node pollPreparedUnlock & second Launcher poll!
   holdHealthProbe = true;
   const enteredPromise = new Promise(resolve => { healthProbeEntered = resolve; });
-  const rustPollChild = spawn(rustSpoke, ['--once', '--config', configFile], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let rustPollStdout = '';
-  rustPollChild.stdout.on('data', chunk => { rustPollStdout += chunk.toString('utf8'); });
-  const rustPollExit = new Promise((resolve, reject) => {
-    rustPollChild.on('error', reject);
-    rustPollChild.on('close', code => resolve(code));
+  const launcherPollChild = spawn(spokeLauncher, ['--once', '--config', configFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let launcherPollStdout = '';
+  launcherPollChild.stdout.on('data', chunk => { launcherPollStdout += chunk.toString('utf8'); });
+  const launcherPollExit = new Promise((resolve, reject) => {
+    launcherPollChild.on('error', reject);
+    launcherPollChild.on('close', code => resolve(code));
   });
   await enteredPromise;
   try {
     await assert.rejects(runNode(['--once', '--config', configFile]), /database is locked/);
-    await assert.rejects(runRust(['--once', '--config', configFile]), /Prepared recovery lock is busy/);
+    await assert.rejects(runLauncher(['--once', '--config', configFile]), /database is locked/);
   } finally {
     holdHealthProbe = false;
     releaseHealthProbe?.();
   }
-  assert.equal(await rustPollExit, 0);
-  assert.equal(JSON.parse(rustPollStdout).action, 'blocked');
+  assert.equal(await launcherPollExit, 0);
+  assert.equal(JSON.parse(launcherPollStdout).action, 'blocked');
 
   // (c) After release, named resume + Node pollPreparedUnlock completes cleanly!
   assert.equal((await env.call(endpoint + '/resume-prepared', 'POST', { requestId: unlockReq.requestId }, env.approver)).status, 201);

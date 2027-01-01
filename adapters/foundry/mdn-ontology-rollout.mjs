@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
+import { verifyCandidateDeliveryConvergence as verifyReportedDelivery } from '../../evolve-provenance.mjs';
 import { resolveSafeRelativePath } from '../agents-descriptor.mjs';
 import {
   extractFoundryEvolveProvenance,
@@ -1067,25 +1068,6 @@ export async function runFoundryOntologyRollout({
   }
 }
 
-// This image ships the adapters without the root convergence module.
-// Read an add-on's identity from its own component, including legacy reports.
-function hubStatusComponent(actual, product) {
-  const record = actual?.components?.[product];
-  const digest = value => typeof value === 'string' && SHA256_REGEX.test(value) ? value : null;
-  const id = value => typeof value === 'string' && value.trim() ? value.trim() : null;
-  const archiveDigest = digest(record?.archiveDigest ?? record?.digest);
-  if (!archiveDigest) return null;
-  const provenance = isPlainObject(record.evolve_provenance) ? record.evolve_provenance : null;
-  return {
-    ...record,
-    archiveDigest,
-    solutionVersion: record.version ?? record.solutionVersion ?? null,
-    active_candidate_digest: digest(record.active_candidate_digest) ?? digest(provenance?.candidate_digest) ?? record.active_candidate_digest,
-    active_proposal_id: id(record.active_proposal_id) ?? id(provenance?.proposal_id) ?? record.active_proposal_id,
-    active_eval_run_id: id(record.active_eval_run_id) ?? id(provenance?.eval_run_id) ?? record.active_eval_run_id,
-  };
-}
-
 /**
  * Verifies live candidate delivery convergence against either:
  * 1. A supplied Hub installation status / Spoke report / Foundry rollout receipt object, OR
@@ -1095,26 +1077,18 @@ function hubStatusComponent(actual, product) {
  * Returns `{ matched: true, ... }` ONLY when live runtime readback proves the running, healthy
  * release matches the exact evaluated & approved candidate (and `expectedReleaseVersion` if given).
  */
-export async function verifyCandidateDeliveryConvergence({
-  expectedCandidateDigest = null,
-  expected_candidate_digest = null,
-  expectedReleaseVersion = null,
-  expected_release_version = null,
-  expectedProposalId = null,
-  expected_proposal_id = null,
-  expectedEvalRunId = null,
-  expected_eval_run_id = null,
-  expectedArchiveDigest = null,
-  expected_archive_digest = null,
-  installationStatus = null,
-  status = null,
-  receipt = null,
-  report = null,
-  target = null,
-  targetInstance = null,
-  configPath = null,
-  env = process.env,
-} = {}) {
+export async function verifyCandidateDeliveryConvergence(options = {}) {
+  const source = options.installationStatus ?? options.status ?? options.report ?? options.receipt;
+  if (source != null) return verifyReportedDelivery(options);
+
+  const {
+    expectedCandidateDigest, expected_candidate_digest,
+    expectedReleaseVersion, expected_release_version,
+    expectedProposalId, expected_proposal_id,
+    expectedEvalRunId, expected_eval_run_id,
+    expectedArchiveDigest, expected_archive_digest,
+    target = null, targetInstance = null, configPath = null, env = process.env,
+  } = options;
   const wantCandidateDigest = expectedCandidateDigest ?? expected_candidate_digest ?? null;
   const wantReleaseVersion = expectedReleaseVersion ?? expected_release_version ?? null;
   const wantProposalId = expectedProposalId ?? expected_proposal_id ?? null;
@@ -1135,122 +1109,6 @@ export async function verifyCandidateDeliveryConvergence({
       reasons: ['invalid_expected_candidate_digest'],
       expected,
       observed: null,
-    };
-  }
-
-  const providedSource = installationStatus ?? status ?? report ?? receipt ?? null;
-  if (providedSource !== null) {
-    const reasons = [];
-    if (!isPlainObject(providedSource)) {
-      return { matched: false, reasons: ['missing_live_readback'], expected, observed: null };
-    }
-
-    let actual = null;
-    let healthStatus = 'unknown';
-    let blockedReason = null;
-    let lastVerifiedAt = null;
-    let drift = null;
-    let paused = false;
-    let isHubStatus = false;
-    let activeCandidateDigest = null;
-    let activeProposalId = null;
-    let activeEvalRunId = null;
-    let releaseVersion = null;
-    let ontologyRelease = null;
-    let archiveDigest = null;
-
-    if (isPlainObject(providedSource.installation)) {
-      const inst = providedSource.installation;
-      actual = inst;
-      activeCandidateDigest = inst.active_candidate_digest ?? inst.evolve_provenance?.candidate_digest ?? null;
-      activeProposalId = inst.active_proposal_id ?? inst.evolve_provenance?.proposal_id ?? null;
-      activeEvalRunId = inst.active_eval_run_id ?? inst.evolve_provenance?.eval_run_id ?? null;
-      releaseVersion = inst.solutionVersion ?? null;
-      ontologyRelease = inst.ontologyRelease ?? inst.release ?? null;
-      archiveDigest = inst.digest ?? providedSource.digest ?? null;
-      healthStatus = inst.health?.status ?? 'unknown';
-      lastVerifiedAt = inst.health?.lastVerifiedAt ?? inst.lastVerifiedAt ?? null;
-      blockedReason = inst.blockedReason ?? null;
-    } else if (Object.prototype.hasOwnProperty.call(providedSource, 'drift') || Object.prototype.hasOwnProperty.call(providedSource, 'desired')) {
-      isHubStatus = true;
-      const product = providedSource.active_product;
-      const component = product && product !== providedSource.actual?.solution;
-      actual = component ? hubStatusComponent(providedSource.actual, product)
-        : (isPlainObject(providedSource.actual) ? providedSource.actual : null);
-      const active = component ? null : providedSource;
-      drift = providedSource.drift ?? null;
-      paused = Boolean(providedSource.paused);
-      healthStatus = providedSource.healthStatus ?? 'unknown';
-      lastVerifiedAt = providedSource.lastVerifiedAt ?? providedSource.lastSuccessfulProbeAt ?? null;
-      blockedReason = providedSource.blockedReason ?? null;
-      activeCandidateDigest = active?.active_candidate_digest ?? actual?.active_candidate_digest ?? actual?.evolve_provenance?.candidate_digest ?? null;
-      activeProposalId = active?.active_proposal_id ?? actual?.active_proposal_id ?? actual?.evolve_provenance?.proposal_id ?? null;
-      activeEvalRunId = active?.active_eval_run_id ?? actual?.active_eval_run_id ?? actual?.evolve_provenance?.eval_run_id ?? null;
-      releaseVersion = actual?.solutionVersion ?? null;
-      ontologyRelease = actual?.ontologyRelease ?? null;
-      archiveDigest = actual?.archiveDigest ?? null;
-    } else if (providedSource.format === 'mdn-fleet-report-v1' && isPlainObject(providedSource.actual)) {
-      actual = providedSource.actual;
-      healthStatus = providedSource.health?.status ?? 'unknown';
-      lastVerifiedAt = providedSource.health?.lastVerifiedAt ?? null;
-      blockedReason = providedSource.blockedReason ?? null;
-      activeCandidateDigest = actual.active_candidate_digest ?? actual.evolve_provenance?.candidate_digest ?? null;
-      activeProposalId = actual.active_proposal_id ?? actual.evolve_provenance?.proposal_id ?? null;
-      activeEvalRunId = actual.active_eval_run_id ?? actual.evolve_provenance?.eval_run_id ?? null;
-      releaseVersion = actual.solutionVersion ?? null;
-      ontologyRelease = actual.ontologyRelease ?? null;
-      archiveDigest = actual.archiveDigest ?? null;
-    } else {
-      actual = providedSource;
-      activeCandidateDigest = providedSource.active_candidate_digest ?? providedSource.evolve_provenance?.candidate_digest ?? null;
-      activeProposalId = providedSource.active_proposal_id ?? providedSource.evolve_provenance?.proposal_id ?? null;
-      activeEvalRunId = providedSource.active_eval_run_id ?? providedSource.evolve_provenance?.eval_run_id ?? null;
-      releaseVersion = providedSource.solutionVersion ?? null;
-      ontologyRelease = providedSource.ontologyRelease ?? providedSource.release ?? null;
-      archiveDigest = providedSource.digest ?? providedSource.archiveDigest ?? null;
-      healthStatus = providedSource.health?.status ?? providedSource.healthStatus ?? 'unknown';
-      lastVerifiedAt = providedSource.health?.lastVerifiedAt ?? providedSource.lastVerifiedAt ?? null;
-      blockedReason = providedSource.blockedReason ?? null;
-    }
-
-    if (!actual) reasons.push('no_live_report');
-    if (paused) reasons.push('installation_paused');
-    if (drift === 'recalled') reasons.push('release_recalled');
-    if (isHubStatus && drift && drift !== 'in_sync') reasons.push(`drift_not_in_sync:${drift}`);
-    if (healthStatus !== 'healthy') reasons.push(`health_not_healthy:${healthStatus}`);
-    if (blockedReason) reasons.push(`installation_blocked:${blockedReason}`);
-    if (!lastVerifiedAt) reasons.push('not_verified');
-    if (!activeCandidateDigest) reasons.push('missing_active_candidate_digest');
-    else if (activeCandidateDigest !== wantCandidateDigest) reasons.push('candidate_digest_mismatch');
-    if (wantReleaseVersion && releaseVersion !== String(wantReleaseVersion).trim() && ontologyRelease !== String(wantReleaseVersion).trim()) {
-      reasons.push('release_version_mismatch');
-    }
-    if (wantProposalId && activeProposalId !== String(wantProposalId).trim()) {
-      reasons.push('proposal_id_mismatch');
-    }
-    if (wantEvalRunId && activeEvalRunId !== String(wantEvalRunId).trim()) {
-      reasons.push('eval_run_id_mismatch');
-    }
-    if (wantArchiveDigest && archiveDigest !== String(wantArchiveDigest).trim()) {
-      reasons.push('archive_digest_mismatch');
-    }
-
-    return {
-      matched: reasons.length === 0,
-      reasons,
-      expected,
-      observed: {
-        active_candidate_digest: activeCandidateDigest,
-        active_proposal_id: activeProposalId,
-        active_eval_run_id: activeEvalRunId,
-        release_version: releaseVersion,
-        ontology_release: ontologyRelease,
-        archive_digest: archiveDigest,
-        health_status: healthStatus,
-        drift,
-        blocked_reason: blockedReason,
-        last_verified_at: lastVerifiedAt,
-      },
     };
   }
 
@@ -1306,24 +1164,24 @@ export async function verifyCandidateDeliveryConvergence({
     } else if (liveEvolve.active_candidate_digest !== wantCandidateDigest) {
       instReasons.push('candidate_digest_mismatch');
     }
-    if (wantReleaseVersion) {
+    if (wantReleaseVersion != null) {
       const wantVer = String(wantReleaseVersion).trim();
       const matchedVer =
         obsReleaseVersion === wantVer ||
         obsOntologyRelease === wantVer ||
         viewsData.installedSolutionViews.some(v => v && (v.solutionVersion === wantVer || v.version === wantVer || v.ontologyRelease === wantVer)) ||
         viewsData.appliedComponents.some(c => c && (c.version === wantVer || c.solutionVersion === wantVer));
-      if (!matchedVer) {
+      if (!wantVer || !matchedVer) {
         instReasons.push('release_version_mismatch');
       }
     }
-    if (wantProposalId && liveEvolve.active_proposal_id !== String(wantProposalId).trim()) {
+    if (wantProposalId != null && (!liveEvolve.active_proposal_id || liveEvolve.active_proposal_id !== String(wantProposalId).trim())) {
       instReasons.push('proposal_id_mismatch');
     }
-    if (wantEvalRunId && liveEvolve.active_eval_run_id !== String(wantEvalRunId).trim()) {
+    if (wantEvalRunId != null && (!liveEvolve.active_eval_run_id || liveEvolve.active_eval_run_id !== String(wantEvalRunId).trim())) {
       instReasons.push('eval_run_id_mismatch');
     }
-    if (wantArchiveDigest && obsArchiveDigest !== String(wantArchiveDigest).trim()) {
+    if (wantArchiveDigest != null && (!obsArchiveDigest || obsArchiveDigest !== String(wantArchiveDigest).trim())) {
       instReasons.push('archive_digest_mismatch');
     }
 

@@ -1,0 +1,21 @@
+{
+  "cachedAt": "2026-12-31T07:15:45.426Z",
+  "directive": {
+    "action": "noop",
+    "reason": "in_sync"
+  },
+  "entities": {
+    "worker": {
+      "configDigest": "424881957cf100af969b370e75ea54ca7498d1a7b5d4a25d047f0df484cad09e",
+      "configOverrides": {
+        "concurrency": 3
+      },
+      "effectiveConfigDigest": "a8216735a133c38864cd8b051be395ad80067bfa6a7061d980cf943aba619351",
+      "entityId": "worker",
+      "kind": "agent-pack",
+      "migrationMode": "online",
+      "product": "worker"
+    }
+  },
+  "installationId": "runtime"
+}

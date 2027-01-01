@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+# Resolve the installed symlink before locating the entry point.
+launcher=$(realpath "$0")
+# Only the Spoke should inherit a proxy default added by this launcher.
+unset _APOLLO_DEFAULTED_PROXY
+if [ "${NODE_USE_ENV_PROXY+x}" != x ]; then
+  export NODE_USE_ENV_PROXY=1 _APOLLO_DEFAULTED_PROXY=1
+fi
+exec node "$(dirname "$launcher")/../spoke.mjs" "$@"

@@ -11,6 +11,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -53,7 +54,7 @@ import {
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(__dirname);
-const rustSpokeBin = join(repoRoot, 'spoke-rs/target/debug/apollo-spoke');
+const spokeLauncher = join(repoRoot, 'deploy/apollo-spoke');
 
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -1390,9 +1391,9 @@ console.log(JSON.stringify({
 
 // =============================================================================
 // 7. P2 #9: Runtime sealed-bundle unsealing (`MDNSB1`) in spoke.mjs, airgap.mjs,
-//    and compiled Rust `apollo-spoke` (fail-closed without decryption key!)
+//    and the `apollo-spoke` launcher (fail-closed without decryption key!)
 // =============================================================================
-test('v1.2 P2 #9: Runtime sealed-bundle unsealing in spoke.mjs, airgap.mjs, and Rust apollo-spoke (fail-closed without key)', async (t) => {
+test('v1.2 P2 #9: Runtime sealed-bundle unsealing in spoke.mjs, airgap.mjs, and apollo-spoke launcher (fail-closed without key)', async (t) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apollo-v12-sealed-')));
   let hub;
   t.after(async () => {
@@ -1486,7 +1487,7 @@ if (actualSha !== ${JSON.stringify(plainSha)}) {
   console.error('Expected plaintext tar sha ' + ${JSON.stringify(plainSha)} + ' got ' + actualSha);
   process.exit(2);
 }
-appendFileSync(${JSON.stringify(adapterVerifyLog)}, target + '|' + digest + '|' + actualSha + '\\n');
+appendFileSync(${JSON.stringify(adapterVerifyLog)}, JSON.stringify({ target, digest, actualSha, archivePath }) + '\\n');
 console.log(JSON.stringify({
   target,
   digest,
@@ -1536,6 +1537,20 @@ console.log(JSON.stringify({
   const hubAfterNode = await opApi('/api/v1/installations/sealed-node-1');
   assert.equal(hubAfterNode.body.drift, 'in_sync');
   assert.equal(readLocalState({ receiptFile: nodeReceipt }).plaintextSha256, plainSha);
+  const staged = JSON.parse(readFileSync(adapterVerifyLog, 'utf8'));
+  assert.equal(staged.digest, plainSha);
+  assert.equal(staged.actualSha, plainSha);
+  assert.equal(existsSync(staged.archivePath), false, 'temporary plaintext must be gone after apply');
+
+  // Rehearse the README rollback step with real encrypted bytes in the Node cache.
+  const current = join(nodeCache, `${sealedSha}.mdn-sealed`);
+  const previous = join(nodeCache, `${sealedSha}.tar.gz`);
+  assert.equal(existsSync(previous), false);
+  execFileSync('ln', [current, previous]);
+  assert.deepEqual(readFileSync(previous), sealed.bundle);
+  assert.equal(statSync(previous).mode & 0o777, 0o600);
+  assert.ok(readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+    .includes('ln "$APOLLO_ARCHIVE_CACHE/$digest.mdn-sealed" "$APOLLO_ARCHIVE_CACHE/$digest.tar.gz"'));
 
   // 7c. Sealed airgap bundle export & apply (fail-closed without key, succeeds with key)
   const agReg = await testRegistry(t, { publisherPublicKeys: { 'pub-sealed': pubKey.pub } });
@@ -1584,69 +1599,69 @@ console.log(JSON.stringify({
   assert.equal(agApplied.applied, true);
   assert.equal(agApplied.signedReport.actual.archiveDigest, sealedSha);
 
-  // 7d. Rust `apollo-spoke` sealed-bundle parity (if compiled binary is present)
-  if (existsSync(rustSpokeBin)) {
-    const rustKey = makeEd25519();
+  // 7d. `apollo-spoke` launcher sealed-bundle parity
+  {
+    const launcherKey = makeEd25519();
     assert.equal((await opApi('/api/v1/installations', {
       method: 'POST',
       body: {
-        installationId: 'sealed-rust-1',
+        installationId: 'sealed-launcher-1',
         customer: 'acme',
         stage: 'prod',
         channel: 'release',
         desiredSolution: 'eigos',
         desiredSolutionVersion: '4.0.0',
         desiredArchiveDigest: sealedSha,
-        publicKeyPem: rustKey.pub,
+        publicKeyPem: launcherKey.pub,
       },
     })).status, 201);
 
-    const rustPrivFile = join(dir, 'rust-spoke.pem');
-    const rustPubFile = join(dir, 'rust-pub.json');
-    const rustDecFile = join(dir, 'rust-dec.pem');
-    const rustReceipt = join(dir, 'rust-sealed-receipt.json');
-    const rustCache = join(dir, 'rust-sealed-cache');
-    writeFileSync(rustPrivFile, rustKey.priv, { mode: 0o600 });
-    writeFileSync(rustPubFile, JSON.stringify({ 'pub-sealed': pubKey.pub }));
-    writeFileSync(rustDecFile, recipientKey.privateKeyPem, { mode: 0o600 });
+    const launcherPrivFile = join(dir, 'launcher-spoke.pem');
+    const launcherPubFile = join(dir, 'launcher-pub.json');
+    const launcherDecFile = join(dir, 'launcher-dec.pem');
+    const launcherReceipt = join(dir, 'launcher-sealed-receipt.json');
+    const launcherCache = join(dir, 'launcher-sealed-cache');
+    writeFileSync(launcherPrivFile, launcherKey.priv, { mode: 0o600 });
+    writeFileSync(launcherPubFile, JSON.stringify({ 'pub-sealed': pubKey.pub }));
+    writeFileSync(launcherDecFile, recipientKey.privateKeyPem, { mode: 0o600 });
 
-    const rustCfgNoKey = join(dir, 'rust-nokey.json');
-    writeFileSync(rustCfgNoKey, JSON.stringify({
+    const launcherCfgNoKey = join(dir, 'launcher-nokey.json');
+    writeFileSync(launcherCfgNoKey, JSON.stringify({
       hubUrl,
-      installationId: 'sealed-rust-1',
+      installationId: 'sealed-launcher-1',
       customer: 'acme',
       stage: 'prod',
       solution: 'eigos',
       adapter,
-      receiptFile: rustReceipt,
-      archiveCacheDir: rustCache,
-      privateKeyFile: rustPrivFile,
-      publisherPublicKeyFile: rustPubFile,
+      receiptFile: launcherReceipt,
+      archiveCacheDir: launcherCache,
+      privateKeyFile: launcherPrivFile,
+      publisherPublicKeyFile: launcherPubFile,
       requirePublisherSignature: true,
     }));
-    await assert.rejects(() => execFileAsync(rustSpokeBin, ['--config', rustCfgNoKey, '--once'], { encoding: 'utf8' }));
-    await opApi('/api/v1/installations/sealed-rust-1/resume', { method: 'POST', body: { reason: 'configured_decryption_key' } });
+    await assert.rejects(() => execFileAsync(spokeLauncher, ['--config', launcherCfgNoKey, '--once'], { encoding: 'utf8' }));
+    await opApi('/api/v1/installations/sealed-launcher-1/resume', { method: 'POST', body: { reason: 'configured_decryption_key' } });
 
-    const rustCfgWithKey = join(dir, 'rust-withkey.json');
-    writeFileSync(rustCfgWithKey, JSON.stringify({
+    const launcherCfgWithKey = join(dir, 'launcher-withkey.json');
+    writeFileSync(launcherCfgWithKey, JSON.stringify({
       hubUrl,
-      installationId: 'sealed-rust-1',
+      installationId: 'sealed-launcher-1',
       customer: 'acme',
       stage: 'prod',
       solution: 'eigos',
       adapter,
-      receiptFile: rustReceipt,
-      archiveCacheDir: rustCache,
-      privateKeyFile: rustPrivFile,
-      publisherPublicKeyFile: rustPubFile,
+      receiptFile: launcherReceipt,
+      archiveCacheDir: launcherCache,
+      privateKeyFile: launcherPrivFile,
+      publisherPublicKeyFile: launcherPubFile,
       requirePublisherSignature: true,
-      decryptionKeyFile: rustDecFile,
+      decryptionKeyFile: launcherDecFile,
       decryptionRecipientId: 'acme-site-1',
     }));
-    const rustOut = JSON.parse((await execFileAsync(rustSpokeBin, ['--config', rustCfgWithKey, '--once'], { encoding: 'utf8' })).stdout);
-    assert.equal(rustOut.action, 'applied');
-    assert.equal(rustOut.postReport.actual.archiveDigest, sealedSha);
-    const hubAfterRust = await opApi('/api/v1/installations/sealed-rust-1');
-    assert.equal(hubAfterRust.body.drift, 'in_sync');
+    const launcherOut = JSON.parse((await execFileAsync(spokeLauncher, ['--config', launcherCfgWithKey, '--once'], { encoding: 'utf8' })).stdout);
+    assert.equal(launcherOut.action, 'applied');
+    assert.equal(launcherOut.postReport.actual.archiveDigest, sealedSha);
+    const hubAfterLauncher = await opApi('/api/v1/installations/sealed-launcher-1');
+    assert.equal(hubAfterLauncher.body.drift, 'in_sync');
   }
 });
