@@ -78,6 +78,67 @@ console.log(`));
   }
 }
 
+for (const hold of ['pause', 'global', 'product:Engine']) {
+  test('a digest-only keepalive with one remaining match honors ' + hold, async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1' } });
+    await s.entity('ea', 'Engine2');
+    await s.entity('eb', 'Engine2');
+    const { result, decision } = await duringRollout(t, s, async () => {
+      await s.entity('ea', 'Engine3');
+      if (hold === 'pause') await s.registry.pause('site', 'wait');
+      else await s.registry.createFreeze({ scope: hold, reason: 'wait' });
+    }, { legacy: true });
+    assert.equal(result.action, 'blocked');
+    assert.deepEqual(s.calls(), []);
+    assert.equal(decision.entityId, undefined);
+    assert.equal(decision.archiveDigest, s.digest('Engine2'));
+    assert.deepEqual(decision.refusedEntities, ['ea', 'eb']);
+    assert.equal(s.installed().ea, 'Engine1');
+  });
+}
+
+for (const shared of [false, true]) {
+  for (const adapter of [false, true]) {
+    const phase = adapter ? 'apply' : 'download';
+    test('a recall takes priority over a channel freeze during ' + phase + ', shared=' + shared, async t => {
+      const s = await rolloutSite(t, { entities: shared ? { ea: 'Engine1', eb: 'Engine1' } : { eb: 'Engine1' } });
+      await devTarget(s, 'eb', 'Engine2');
+      const { result, decision } = await duringRollout(t, s, async () => {
+        if (shared) await s.entity('ea', 'Engine2');
+        await freeze(s);
+        await s.recall('Engine2');
+      }, { adapter });
+      assert.equal(result.action, adapter ? 'rolled_back' : 'recalled');
+      assert.equal(decision.action, 'recalled');
+      assert.equal(decision.entityId, 'eb');
+      assert.equal(decision.archiveDigest, s.digest('Engine2'));
+      assert.deepEqual(s.calls(), adapter ? ['Engine2/eb', 'Engine1/eb back'] : []);
+      assert.equal(s.installed().eb, 'Engine1');
+      assert.equal(s.receipt().entities.eb.archiveDigest, s.digest('Engine1'));
+    });
+  }
+}
+
+test('a deleted copy gets its own archive recall before an earlier Pack recall', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Pack1', eb: 'Engine1', ec: 'Engine1' } });
+  await s.entity('eb', 'Engine2');
+  await s.entity('ec', 'Engine2');
+  const { result, decision } = await duringRollout(t, s, async () => {
+    await s.registry.deleteEntity('site', 'eb');
+    await s.entity('ea', 'Pack2');
+    await s.recall('Pack2');
+    await s.recall('Engine2');
+  }, { adapter: true });
+  assert.equal(result.action, 'rolled_back');
+  assert.equal(decision.action, 'recalled');
+  assert.equal(decision.archiveDigest, s.digest('Engine2'));
+  assert.equal(decision.entityId, undefined);
+  assert.deepEqual(decision.refusedEntities, ['ea', 'ec']);
+  assert.deepEqual(s.calls(), ['Engine2/eb', 'Engine1/eb back']);
+  assert.equal(s.installed().eb, 'Engine1');
+  assert.equal(s.receipt().entities.eb.archiveDigest, s.digest('Engine1'));
+});
+
 for (const adapter of [false, true]) {
   test('a deleted entity still sees a shared recall during ' + (adapter ? 'apply' : 'download'), async t => {
     const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1', ec: 'Pack1' } });

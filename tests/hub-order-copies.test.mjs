@@ -419,6 +419,21 @@ test('a freeze of the main product leaves an independent entity order alone', as
 });
 
 for (const target of ['App2', 'Pack2', 'Engine2']) {
+  test('a paused site reports a recalled target for ' + target, async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1' } });
+    if (target === 'App2') await s.want(target);
+    if (target === 'Pack2') await s.overlay(target);
+    if (target === 'Engine2') await s.entity('ea', target);
+    await s.registry.pause('site', 'wait');
+    await s.recall(target);
+    const result = await s.tick();
+    assert.equal(result.action, 'recalled');
+    assert.equal(result.directive.archiveDigest, s.digest(target));
+    assert.deepEqual(s.calls(), []);
+    // The main solver can report the recall before reaching the gate.
+    await assert.rejects(s.registry.checkGate('site', { archiveDigest: s.digest(target) }), { recalled: true });
+  });
+
   test('a hold mentioning a recall differs from a real recall for ' + target, async t => {
     const s = await rolloutSite(t, { entities: { ea: 'Engine1' } });
     if (target === 'App2') await s.want(target);
