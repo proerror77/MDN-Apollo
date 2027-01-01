@@ -10,7 +10,7 @@ import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixtu
 
 // One PostgreSQL schema, a real Hub and a new CLI process for each tick.
 // The adapter logs the installed versions independently of receipt publication.
-export async function rolloutSite(t, { dependency, initialDependency, irreversible, entities = {}, autoPause = false } = {}) {
+export async function rolloutSite(t, { dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
   const archiveCacheDir = join(dir, 'cache');
   mkdirSync(archiveCacheDir);
@@ -35,22 +35,29 @@ export async function rolloutSite(t, { dependency, initialDependency, irreversib
     adapter: join(dir, 'adapter.cjs'), configDir: join(dir, 'config'), rollbackOnFailure: true, offlineReconcile: true,
   };
   const releases = {};
-  async function release(product, version, kind) {
+  async function release(product, version, kind, dependencies) {
     const name = product + version;
     const archiveDigest = createHash('sha256').update(name).digest('hex');
     const solutionVersion = version.toString().split('.').concat('0', '0').slice(0, 3).join('.');
     const signatureEnvelope = signReleaseAttestation({
       solution: product, solutionVersion, archiveDigest, kind, channel: 'release',
       migration: { mode: 'online', reversible: name !== irreversible },
-      ...(name === 'App1' && initialDependency && { dependencies: { Engine: initialDependency } }),
-      ...(name === 'App2' && dependency && { dependencies: { Engine: dependency } }),
+      ...(dependencies && { dependencies }),
     }, version === 2 ? second.privateKey : publisher.privateKey, version === 2 ? 'next' : 'ci');
     writeFileSync(join(dir, archiveDigest + '.tar.gz'), name);
     if (version < 2) writeFileSync(join(archiveCacheDir, archiveDigest + '.tar.gz'), name);
     await registry.registerRelease({ signatureEnvelope });
     releases[name] = { product, version: solutionVersion, archiveDigest, kind };
   }
-  for (const v of [0.9, 1, 2, 3]) await release('App', v, 'solution');
+  await release('App', 0.9, 'solution');
+  await release('App', 1, 'solution', initialDependency && { Engine: initialDependency });
+  await release('App', 2, 'solution', dependency && { Engine: dependency });
+  await release('App', 3, 'solution', toolDependency && { Engine: initialDependency });
+  if (toolDependency) {
+    await release('App', 1.5, 'solution', { Engine: initialDependency, Tool: '2.0.0' });
+    await release('Tool', 1, 'function', { Engine: initialDependency });
+    await release('Tool', 2, 'function', { Engine: toolDependency });
+  }
   for (const v of [1, 1.5, 2, 3]) await release('Engine', v, 'engine');
   await release('Pack', 1, 'agent-pack');
   await release('Pack', 2, 'agent-pack');
@@ -70,6 +77,7 @@ export async function rolloutSite(t, { dependency, initialDependency, irreversib
   const initial = { solution: 'App', solutionVersion: '1.0.0', digest: digest('App1'),
     components: { App: releases.App1, Engine: releases.Engine1 }, entities: {},
     lastVerifiedAt, health: { status: 'healthy', lastVerifiedAt } };
+  if (toolDependency) initial.components.Tool = releases.Tool1;
   for (const [id, name] of Object.entries(entities)) {
     initial.entities[id] = { ...releases[name], status: 'converged' };
     await entity(id, name);
@@ -79,7 +87,7 @@ export async function rolloutSite(t, { dependency, initialDependency, irreversib
   const log = join(dir, 'calls.json');
   const faults = join(dir, 'faults.json');
   const live = join(dir, 'installed.json');
-  write(live, entities);
+  write(live, toolDependency ? { App: 'App1', Engine: 'Engine1', Tool: 'Tool1', ...entities } : entities);
   write(log, []);
   writeFileSync(config.adapter, `#!/usr/bin/env node
 const fs = require('node:fs');

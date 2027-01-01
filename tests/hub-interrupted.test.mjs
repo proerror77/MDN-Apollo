@@ -54,6 +54,15 @@ test('an unknown entity waits even when it has a signed checkpoint', async t => 
   assert.equal(target.archiveDigest, s.digest('Engine1'));
 });
 
+test('the installed App leaves a recalled open Engine it does not need to the operator', async t => {
+  const s = await rolloutSite(t);
+  await s.recall('Engine1');
+  const order = await heartbeat(s, [{ ...engine, archiveDigest: s.digest('Engine2') }]);
+  assert.equal(order.action, 'recalled');
+  assert.equal(order.product, 'Engine');
+  assert.equal(order.steps, undefined);
+});
+
 test('the open sibling alone needs its desired digest reissued with its own settings', async t => {
   const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1' } });
   await s.entity('eb', 'Engine1', { replicas: 3 });

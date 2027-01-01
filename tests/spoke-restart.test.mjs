@@ -38,6 +38,66 @@ test('the same desired plan starts with the interrupted Engine again', async t =
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
+async function cutTool(t, { target = 'App1.5', toolDependency = '^1.0.0', irreversible } = {}) {
+  const s = await rolloutSite(t, { ...bothPlans, toolDependency, irreversible });
+  await s.want(target);
+  await s.cut(target === 'App2' ? [null, null, 'cut'] : ['cut']);
+  assert.deepEqual(s.calls(), target === 'App2' ? ['Engine2', 'App2', 'Tool2'] : ['Tool2']);
+  assert.equal(s.installed().Tool, 'Tool2');
+  assert.equal(s.receipt().components.Tool.archiveDigest, s.digest('Tool1'));
+  return s;
+}
+
+async function checkToolRepair(s, calls, app, engine) {
+  await s.tick();
+  assert.deepEqual(s.calls(), calls);
+  const installed = { App: app, Engine: engine, Tool: 'Tool2' };
+  assert.deepEqual(s.installed(), installed);
+  const receipt = s.receipt();
+  for (const [product, name] of Object.entries(installed)) {
+    assert.equal(receipt.components[product].archiveDigest, s.digest(name));
+  }
+  assert.equal(receipt.rolloutProgress, undefined);
+  assert.equal((await s.status()).healthStatus, 'healthy');
+}
+
+test('the next tick finishes the interrupted Tool step after App and Engine are installed', async t => {
+  const s = await cutTool(t, { target: 'App2', toolDependency: '^2.0.0' });
+  await checkToolRepair(s, ['Tool2'], 'App2', 'Engine2');
+});
+
+test('the Hub blocks an Engine upgrade that would break the open Tool and can resume the original plan', async t => {
+  const s = await cutTool(t);
+  await s.want('App2');
+  const result = await s.tick();
+  assert.equal(result.action, 'blocked');
+  assert.match(result.reason, /dependency conflict for Engine/i);
+  assert.deepEqual(s.calls(), []);
+  const status = await s.status();
+  assert.equal(status.healthStatus, 'unknown');
+  assert.deepEqual(status.healthChecks._rolloutInProgress.open, [{ product: 'Tool', archiveDigest: s.digest('Tool2') }]);
+  await s.want('App1.5');
+  await checkToolRepair(s, ['Tool2', 'App1.5'], 'App1.5', 'Engine1');
+});
+
+test('a recalled open Tool waits on the installed App and moves with a new App', async t => {
+  const s = await cutTool(t);
+  await s.want('App1');
+  await s.recall('Tool1');
+  assert.equal((await s.tick()).action, 'recalled');
+  assert.deepEqual(s.calls(), []);
+  assert.equal((await s.status()).healthStatus, 'unknown');
+  await s.want('App3');
+  await checkToolRepair(s, ['App3', 'Tool2'], 'App3', 'Engine1');
+});
+
+test('an Engine upgrade repeats an interrupted irreversible Tool step when Tool 1 no longer fits', async t => {
+  const s = await cutTool(t, { irreversible: 'Tool2', toolDependency: '>=1.0.0 <3.0.0' });
+  assert.equal(s.receipt().rolloutProgress.open[0].reversible, false);
+  await s.want('App2');
+  await checkToolRepair(s, ['Engine2', 'App2', 'Tool2'], 'App2', 'Engine2');
+});
+
 test('dropping a dependency leaves it open until a desired plan includes it', async t => {
   const s = await rolloutSite(t, plan);
   await s.want('App2');
