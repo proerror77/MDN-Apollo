@@ -410,7 +410,7 @@ export function interruptedRollout(entry) {
     const digest = product === entry.actual?.solution ? entry.actual.archiveDigest : entry.components?.[product]?.archiveDigest;
     if ([...ids].every(entityId => coversEntity({ product, entityId }) &&
         readEntity({ product, entityId }).archiveDigest === digest)) {
-      uncertainProducts.set(product, { reversible: !copies.some(copy => copy.reversible === false) });
+      uncertainProducts.set(product, { recordedDigest: digest, reversible: !copies.some(copy => copy.reversible === false) });
     }
   }
   return { uncertainProducts, coversEntity };

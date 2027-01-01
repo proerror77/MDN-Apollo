@@ -4002,7 +4002,6 @@ function rolloutSteps(directive) {
     migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
     reversible: directive.reversible,
     isRollback: isRollbackDirective,
-    preferVerifiedCache: isRollbackDirective,
     evolve_provenance: directive.evolve_provenance ?? null,
     releaseSignature: directive.releaseSignature ?? null,
   }];

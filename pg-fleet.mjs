@@ -2742,12 +2742,14 @@ export class PgFleetRegistry {
       const rawReportedGen = report.health?.checks?._resumeGeneration;
       const reportedGen = Number.isInteger(rawReportedGen) && rawReportedGen >= 0 ? rawReportedGen : null;
       const isFoundryRecoveryHold = /^foundry_recovery_hold:/.test(blockedStr);
+      const pullFailure = blockedStr.startsWith('artifact_pull_failed:');
       const failedDigest = failedRolloutDigest(blockedStr, report.health?.checks);
       const reportedEntityId = report.health?.checks?.rollback?.targetEntityId;
       const entityId = typeof reportedEntityId === 'string' && reportedEntityId ? reportedEntityId : null;
       let failureTarget = inst.desired_archive_digest;
       let failureInstalled = installed;
-      if (failedDigest && failedDigest !== failureTarget) {
+      // A download failure can pause the site regardless of the order, but only refuse the main target.
+      if (!pullFailure && failedDigest && failedDigest !== failureTarget) {
         // A main or overlay rollout can also carry an entity ID for settings.
         // Only look for an independent entity target after checking both.
         const overlay = inst.desired_overlay_digest ?? inst.desired_overlay_config_digest;
@@ -2775,12 +2777,13 @@ export class PgFleetRegistry {
         inst.cleared_failed_target_digest &&
         inst.cleared_failed_target_digest === failureTarget,
       );
-      const ignoreFailure = isStalePreResumeFailure || (failedDigest !== null && !failureTarget);
+      const ignoreFailure = isStalePreResumeFailure || (!pullFailure && failedDigest !== null && !failureTarget);
       const isRollbackCircuitBreak = !ignoreFailure &&
         /^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|foundry_recovery_hold):/.test(blockedStr);
       const isFailedDesiredTarget = Boolean(
         !ignoreFailure &&
         failureTarget &&
+        (!failedDigest || failedDigest === failureTarget) &&
         (failureInstalled !== failureTarget || (failedDigest && signatureValid && reportedOpenCopies(report.health.checks).length)) &&
         (isRollbackCircuitBreak || /^(spoke_apply_failed|artifact_pull_failed):/.test(blockedStr)),
       );
@@ -3425,8 +3428,8 @@ export class PgFleetRegistry {
     return verifyStoredPromotion(gate, record, release, entry.channel, nowMs);
   }
 
-  async solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null, channel = null } = {}) {
-    const entry = await this.statusOne(installationId);
+  async solvePlan(installationId, { targetProduct, targetVersion = '*', targetDigest = null, channel = null } = {}, status) {
+    const entry = status ?? await this.statusOne(installationId);
     const currentComponents = { ...(entry.components ?? {}) };
     if (entry.actual?.solution && entry.actual?.solutionVersion) {
       currentComponents[entry.actual.solution] = {

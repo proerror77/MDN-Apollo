@@ -645,7 +645,7 @@ export function solveUpgradePlan({
   }
 
   // Extract only catalog-backed releases (kept current components require no upgrade step).
-  const chosen = new Map();
+  let chosen = new Map();
   for (const [product, cand] of solvedAssignment.entries()) {
     if (!cand.__keepCurrent) {
       chosen.set(product, cand);
@@ -653,7 +653,7 @@ export function solveUpgradePlan({
   }
 
   // Repeats may add dependency edges, but never change the search or its solution.
-  const repeats = new Set();
+  const repeats = new Map();
   if (uncertainProducts.size) {
     const needed = new Set([targetProduct]);
     for (const [product, cand] of solvedAssignment) {
@@ -665,11 +665,16 @@ export function solveUpgradePlan({
       const attempt = uncertainProducts.get(product);
       if (!attempt || (product !== targetProduct && attempt.reversible === false)) continue;
       if (findUpgradePath(product, cand).length) continue;
+      if (!cand.archiveDigest || cand.archiveDigest !== currentComponents[product]?.archiveDigest) continue;
       const recorded = getEligibleCandidates(product, [], catalog, minRank, recalls)
         .find(r => r.archiveDigest === cand.archiveDigest);
-      if (!recorded) continue;
-      chosen.set(product, recorded);
-      repeats.add(product);
+      if (recorded) repeats.set(product, recorded);
+    }
+    if (repeats.size) {
+      // A repeat can bring back catalog edges absent from the reported dependencies.
+      const withRepeats = new Map([...chosen, ...repeats]);
+      if (detectAssignmentCycle(withRepeats, targetProduct)) repeats.clear();
+      else chosen = withRepeats;
     }
   }
 

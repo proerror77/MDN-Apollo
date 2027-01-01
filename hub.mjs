@@ -619,7 +619,7 @@ export function createApolloHubServer({
     return registry.solvePlan(entry.installationId, {
       targetProduct: ADDON_PRODUCT_KINDS.has(release?.kind) ? release.solution : entry.desired.solution,
       targetDigest: entry.desired.archiveDigest,
-    });
+    }, entry);
   }
 
   async function isInstallationAuthorizedForDigest(installationId, digest) {
@@ -651,7 +651,7 @@ export function createApolloHubServer({
           targetProduct: ent.product,
           targetDigest: ent.desiredDigest,
           channel: ent.channel,
-        });
+        }, entry);
         if (solved.steps.some(s => s.archiveDigest === digest)) return true;
       } catch {
         // Ignore unsolvable entity plan errors.
@@ -926,7 +926,8 @@ export function createApolloHubServer({
       }
       // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
       const overlay = uncertainProducts.size && entry.desired.overlayDigest ? await registry.getRelease(entry.desired.overlayDigest) : null;
-      if ((entry.drift === 'overlay_outdated' || uncertainProducts.has(overlay?.solution)) &&
+      const repeatOverlay = overlay && uncertainProducts.get(overlay.solution)?.recordedDigest === entry.desired.overlayDigest;
+      if ((entry.drift === 'overlay_outdated' || repeatOverlay) &&
           (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
         const hasOverlayDigest = Boolean(entry.desired.overlayDigest);
         const targetOvDigest = entry.desired.overlayDigest ?? entry.desired.overlayConfigDigest;
