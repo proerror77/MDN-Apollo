@@ -905,19 +905,36 @@ test('a recalled prior Engine stays untouched through no desired release and an 
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
+function recallDuringApply(s, live, step) {
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8') + '\nif (!rollback) setTimeout(() => {}, 350);');
+  const deliver = s.reply.handle;
+  s.reply.handle = (req, res) => {
+    if (req.url.endsWith('/heartbeat') && read(live)[step.product].archiveDigest === step.archiveDigest)
+      return res.end(JSON.stringify({ directive: recall(step) }));
+    return deliver(req, res);
+  };
+}
+
+test('a recall during apply keeps its rollback reason after a cut during undo', async t => {
+  const { s, app, old, cut, live } = await interruptedPlan(t);
+  s.live(apply(app));
+  recallDuringApply(s, live, app);
+  await cut('before rollback', { ...auto, heartbeatKeepaliveMs: 50 });
+  assert.equal(s.receipt().rolloutProgress.withdrawn.action, 'recalled');
+  rmSync(join(s.config.archiveCacheDir, old.archiveDigest + '.tar.gz'));
+  s.live(block(app));
+  await s.tick(auto);
+  assert.match(s.receipt().blockedReason, /^partial_rollback:/);
+  assert.equal(s.reports.at(-1).blockedReason, s.receipt().blockedReason);
+});
+
 test('recalling a running Engine order leaves an open App unknown even with passing probes', async t => {
   const { s, app, engine, cut, live } = await interruptedPlan(t);
   const prior = read(live).Engine.archiveDigest;
   s.live(apply(app));
   await cut('returned App');
-  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8') + '\nif (!rollback) setTimeout(() => {}, 350);');
   s.live(engineOnly(engine));
-  const deliver = s.reply.handle;
-  s.reply.handle = (req, res) => {
-    if (req.url.endsWith('/heartbeat') && read(live).Engine.archiveDigest === engine.archiveDigest)
-      return res.end(JSON.stringify({ directive: recall(engine) }));
-    return deliver(req, res);
-  };
+  recallDuringApply(s, live, engine);
   await s.tick({ ...auto, heartbeatKeepaliveMs: 50, healthProbes: failOnDigest(s, 'never') });
   assert.deepEqual(s.calls().filter(c => c.rollback).map(c => c.digest), [prior]);
   assert.equal(s.receipt().rolloutProgress.open[0].product, 'App');
