@@ -202,13 +202,19 @@ The next heartbeat shows `unknown` and lists the open copies in
 `lastVerifiedAt` unchanged while any copy is open. A failure still reports
 its own reason and target alongside the list.
 
-The Hub treats an open copy as uninstalled. It checks the desired main
-release and its dependencies first, then the overlay and entity targets.
-It orders the steps needed for an open copy again, even when the receipt
-already lists the desired digest. A copy outside those plans and targets
-waits. So does a copy if a product order would reach a different entity
-or change a sibling whose version is known. A reported version alone
-gives no download rights.
+The Hub checks the desired main release and its dependencies first,
+then the overlay and entity targets. It can order a needed step again
+even when the receipt already lists the desired digest.
+
+An open copy can wait if nothing needs it. Every plan keeps a waiting
+copy's recorded version and its dependencies. The Hub ignores the
+attempted version for this check. If an update would break the copy,
+the Hub moves it to a compatible version in the same plan or refuses
+the update.
+
+A product order also waits if it would reach a different entity or
+change a sibling whose version is known. A reported version alone gives
+no download rights.
 
 A pause, freeze, maintenance window, missing approval, license restriction
 or missing desired main release can hold the repair. A recalled target
@@ -218,7 +224,7 @@ only an eligible cached order or local bundle covering an open copy can
 run. Otherwise the Spoke defers work with `interrupted_rollout`. Without
 offline autonomy an unreachable Hub makes `--once` exit with status 1.
 
-To settle an open copy, select a release whose plan includes the product
+To settle an open copy, select a release with a step for the product
 or set a target for its entity or overlay. Register a removed entity again
 before setting its target. Verified prepared recovery closes the product
 it installed. If another copy is open, prepared unlock waits at

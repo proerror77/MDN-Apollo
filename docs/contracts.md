@@ -122,10 +122,10 @@ open at the start of the order. An unchanged waiting list without `action`
 produces no extra `report_ingested` events between normal audit checkpoints.
 
 The Hub reads the stored signed report and ignores items without a string
-`product`. It treats open copies as uninstalled. An entity target governs
-its own copy, including a product-wide marker. A product order waits when
-it would reach a different sole entity or change a known sibling in a
-product-wide update. Settings and secret references come from the Hub.
+`product`. An entity target governs its own copy, including a product-wide
+marker. A product order waits when it would reach a different sole entity
+or change a known sibling in a product-wide update. Settings and secret
+references come from the Hub.
 
 The desired main plan goes first, followed by the desired overlay and
 entity targets. Each uses its normal gates. A needed open dependency
@@ -137,13 +137,18 @@ solver tries no step before other eligible versions. An explicit selection
 can replace a completed irreversible step. The normal recall fallback can
 run even after an irreversible attempt if both main releases are recalled.
 
-An open copy outside the desired plan and targets waits without a download.
+A waiting copy keeps its recorded version and dependencies in every plan.
+The solver uses the receipt for this check and ignores the attempted
+version. A waiting copy alone triggers no repairs of its dependencies.
+If an update would break the copy, the Hub moves it to a compatible
+version in the same plan or refuses the update.
+
 A recalled desired release waits for a different selection or a lifted
 recall. For a step matching the receipt, the Spoke checks the local archive
 against its SHA-256 first. A missing archive can be downloaded through the
 normal plan authorization. Reporting a version alone grants no access.
 
-Select a release whose plan includes the product or set an entity or
+Select a release with a step for the product or set an entity or
 overlay target. Register a removed entity again before setting its target.
 A verified prepared recovery closes only the product it installed. With
 another copy open, prepared unlock reports `unknown` and the Hub replies
