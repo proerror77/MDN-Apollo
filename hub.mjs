@@ -912,7 +912,7 @@ export function createApolloHubServer({
     if (inSync && uncertainProducts.size && (mainOpen || !affected.length)) {
       try {
         repairPlan = await solveDesiredPlan(entry, release);
-        inSync = !mainOpen && !repairPlan.steps.some(step => uncertainProducts.has(step.product));
+        inSync = !repairPlan.steps.some(step => uncertainProducts.has(step.product));
       } catch {
         // An unsolvable plan does not change the decision for an installed release.
       }

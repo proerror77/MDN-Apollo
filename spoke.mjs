@@ -6213,8 +6213,8 @@ export async function reconcileOnce(config) {
       };
 
       const restoredWithdrawal = fullRollback && rolloutError instanceof RolloutRecalled;
-      const failStatus = open.length ? (restoredWithdrawal ? 'unknown' : 'unhealthy')
-        : restoredWithdrawal ? (rollbackProbe?.healthStatus ?? effectiveHealthStatus)
+      const failStatus = restoredWithdrawal
+        ? (open.length ? 'unknown' : rollbackProbe?.healthStatus ?? effectiveHealthStatus)
         : fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
       if (restoredWithdrawal) {

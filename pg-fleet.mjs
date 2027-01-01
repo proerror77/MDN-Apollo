@@ -93,10 +93,11 @@ const schemaRegex = /^[a-z_][a-z0-9_]{0,62}$/;
 // Keep its signed report and audit event without failing the new target.
 // Reports without a usable target digest retain the old breaker behavior.
 function failedRolloutDigest(reason, checks) {
-  if (!/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return null;
+  const pull = /^artifact_pull_failed:/.test(reason);
+  if (!pull && !/^(auto_rolled_back|partial_rollback|rollback_probe_failed|irreversible_migration_blocked|spoke_apply_failed):/.test(reason)) return null;
   // Older Spokes list only the steps they attempted. The target may never
   // have been reached, so a step digest cannot identify the failed rollout.
-  const digest = checks?.rollback?.targetArchiveDigest;
+  const digest = pull ? checks?.pullError?.targetDigest : checks?.rollback?.targetArchiveDigest;
   return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) ? digest : null;
 }
 

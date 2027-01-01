@@ -193,7 +193,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
  *
  * @param {object} params
  * @param {Record<string, { version: string, archiveDigest?: string }>} params.currentComponents
- * @param {Map<string, { archiveDigest?: string, reversible?: boolean }>} [params.uncertainProducts]
+ * @param {Map<string, { reversible?: boolean }>} [params.uncertainProducts]
  * @param {string} params.targetProduct
  * @param {string} [params.targetVersion] - semver or range (defaults to '*')
  * @param {string} [params.targetDigest] - optional exact archiveDigest pin
@@ -338,10 +338,11 @@ export function solveUpgradePlan({
     if (upgradePathCache.has(cacheKey)) return upgradePathCache.get(cacheKey);
 
     const current = effectiveComponents[product] ?? null;
-    const matches = current?.archiveDigest
-      ? current.archiveDigest === cand.archiveDigest
-      : current?.version === cand.solutionVersion && !(product === targetProduct && targetDigest === cand.archiveDigest);
-    if (matches && !uncertainProducts.has(product)) {
+    if (current?.archiveDigest && current.archiveDigest === cand.archiveDigest) {
+      upgradePathCache.set(cacheKey, []);
+      return [];
+    }
+    if (!current?.archiveDigest && current?.version === cand.solutionVersion && !(product === targetProduct && targetDigest === cand.archiveDigest)) {
       upgradePathCache.set(cacheKey, []);
       return [];
     }
@@ -455,7 +456,7 @@ export function solveUpgradePlan({
     recordedConflicts.push(conflict);
   }
 
-  function backtrack(assignment, needed) {
+  function backtrack(assignment) {
     stepsUsed += 1;
     if (stepsUsed > maxSteps) {
       budgetExceeded = true;
@@ -503,10 +504,8 @@ export function solveUpgradePlan({
     }
 
     // Forward checking + deterministic Minimum Remaining Values (MRV) with lexicographical tie-break.
-    const canWait = product => uncertainProducts.has(product) && !needed.has(product);
     let nextProduct = null;
     let nextCandidates = null;
-    let fewest = Infinity;
     for (const product of unassigned) {
       const reqs = activeConstraints.get(product) ?? [];
       const ranges = reqs.map(c => c.range);
@@ -520,12 +519,11 @@ export function solveUpgradePlan({
           }
         }
       } else {
-        const attempt = uncertainProducts.get(product);
         const keep = makeKeepCurrentCandidate(product, ranges);
         if (keep) cands.push(keep);
         const eligible = getEligibleCandidates(product, ranges, catalog, minRank, recalls);
         for (const cand of eligible) {
-          if ((!attempt || canWait(product)) && keep && (
+          if (keep && (
             (keep.archiveDigest && cand.archiveDigest === keep.archiveDigest) ||
             (!keep.archiveDigest && cand.solutionVersion === keep.solutionVersion)
           )) {
@@ -534,18 +532,6 @@ export function solveUpgradePlan({
           if (findUpgradePath(product, cand) !== null) {
             cands.push(cand);
           }
-        }
-        if (attempt) {
-          // Keep the no-step alternative for backtracking. Stable sorting preserves
-          // the normal highest-first order among all other eligible releases.
-          const irreversible = attempt.reversible === false;
-          const rank = cand => {
-            if (cand.__keepCurrent && canWait(product)) return -1;
-            if (cand.__keepCurrent) return irreversible ? 1 : 3;
-            if (!irreversible && cand.archiveDigest === keep?.archiveDigest) return 0;
-            return cand.archiveDigest === attempt.archiveDigest ? (irreversible ? 0 : 1) : 2;
-          };
-          cands.sort((a, b) => rank(a) - rank(b));
         }
       }
 
@@ -561,11 +547,7 @@ export function solveUpgradePlan({
         return null;
       }
 
-      // Retrying and keeping the same release are one version choice for MRV.
-      const count = uncertainProducts.has(product)
-        ? new Set(cands.map(c => c.archiveDigest ?? c.solutionVersion)).size : cands.length;
-      if (count < fewest) {
-        fewest = count;
+      if (nextCandidates === null || cands.length < nextCandidates.length) {
         nextProduct = product;
         nextCandidates = cands;
       }
@@ -575,16 +557,7 @@ export function solveUpgradePlan({
     // synchronously rewinding on failure.
     for (const cand of nextCandidates) {
       assignment.set(nextProduct, cand);
-      // Waiting copies constrain versions without requesting repairs. Revisit a
-      // newly needed copy here, leaving range conflicts to normal backtracking.
-      const waiting = cand.__keepCurrent && canWait(nextProduct);
-      const deps = uncertainProducts.size && !waiting ? Object.keys(cand.dependencies ?? {}).filter(canWait) : [];
-      const branch = deps.length ? new Map(assignment) : assignment;
-      for (const dep of deps) {
-        const prior = branch.get(dep);
-        if (prior?.__keepCurrent && satisfiesRange(prior.solutionVersion, cand.dependencies[dep])) branch.delete(dep);
-      }
-      const solved = backtrack(branch, deps.length ? new Set([...needed, ...deps]) : needed);
+      const solved = backtrack(assignment);
       if (solved !== null) {
         return solved;
       }
@@ -604,7 +577,7 @@ export function solveUpgradePlan({
       continue;
     }
     const initial = new Map([[targetProduct, rootCand]]);
-    const result = backtrack(initial, new Set(Object.keys(rootCand.dependencies ?? {})));
+    const result = backtrack(initial);
     if (result !== null) {
       solvedAssignment = result;
       chosenRoot = rootCand;
@@ -679,6 +652,27 @@ export function solveUpgradePlan({
     }
   }
 
+  // Repeats may add dependency edges, but never change the search or its solution.
+  const repeats = new Set();
+  if (uncertainProducts.size) {
+    const needed = new Set([targetProduct]);
+    for (const [product, cand] of solvedAssignment) {
+      if (!uncertainProducts.has(product) || findUpgradePath(product, cand).length) needed.add(product);
+    }
+    for (const product of needed) {
+      const cand = solvedAssignment.get(product);
+      for (const dep of Object.keys(cand.dependencies ?? {})) needed.add(dep);
+      const attempt = uncertainProducts.get(product);
+      if (!attempt || (product !== targetProduct && attempt.reversible === false)) continue;
+      if (findUpgradePath(product, cand).length) continue;
+      const recorded = getEligibleCandidates(product, [], catalog, minRank, recalls)
+        .find(r => r.archiveDigest === cand.archiveDigest);
+      if (!recorded) continue;
+      chosen.set(product, recorded);
+      repeats.add(product);
+    }
+  }
+
   // Deterministic topological sort (Kahn's algorithm) breaking independent-branch ties strictly by
   // (PRODUCT_KIND_ORDER, productName) so output ordering is 100% input-order-independent.
   const indegree = new Map();
@@ -727,7 +721,7 @@ export function solveUpgradePlan({
   // direct jumps were blocked by migration.minFromVersion.
   const steps = [];
   for (const rel of topoOrder) {
-    const hopPath = findUpgradePath(rel.solution, rel);
+    const hopPath = repeats.has(rel.solution) ? [rel] : findUpgradePath(rel.solution, rel);
     if (!hopPath || hopPath.length === 0) continue;
     let runningFromVer = effectiveComponents[rel.solution]?.version ?? null;
     for (const hop of hopPath) {

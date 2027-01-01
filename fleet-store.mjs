@@ -385,26 +385,33 @@ export function reportedOpenCopies(checks) {
 }
 
 // A product order goes to the sole registered entity, or to every copy.
-// Only request one if it can reach the open copy without changing a known sibling.
+// Repeat a release only when all affected copies share the product checkpoint.
 export function interruptedRollout(entry) {
   const open = entry.signatureVerified ? reportedOpenCopies(entry.healthChecks) : [];
   const coversEntity = ({ product, entityId }) => open.some(copy =>
     copy.product === product && (!copy.entityId || copy.entityId === entityId));
   const uncertainProducts = new Map();
-  const known = new Set();
-  if (open.length) {
-    for (const [entityId, actual] of Object.entries(entry.actual?.entities ?? {})) {
-      if (actual?.archiveDigest && !coversEntity({ product: actual.product, entityId })) known.add(actual.product);
-    }
-  }
-  for (const copy of open) {
-    const { product, entityId } = copy;
+  if (!open.length) return { uncertainProducts, coversEntity };
+
+  const readEntity = reportedEntityLookup(entry, entry.actual?.solution);
+  for (const product of new Set(open.map(copy => copy.product))) {
     const entities = (entry.entities ?? []).filter(ent => ent.product === product);
-    if (entities.some(ent => ent.desiredDigest && (!entityId || ent.entityId === entityId))) continue;
-    if (entities.length === 1) {
-      if (entityId && entityId !== entities[0].entityId) continue;
-    } else if (known.has(product)) continue;
-    if (!uncertainProducts.has(product) || copy.reversible === false) uncertainProducts.set(product, copy);
+    if (entities.some(ent => ent.desiredDigest)) continue;
+    const sole = entities.length === 1 ? entities[0].entityId : null;
+    const copies = open.filter(copy => copy.product === product && (!sole || !copy.entityId || copy.entityId === sole));
+    if (!copies.length) continue;
+    const ids = new Set(entities.map(ent => ent.entityId));
+    if (!sole) {
+      for (const [id, actual] of Object.entries(entry.actual?.entities ?? {})) {
+        if (actual?.product === product) ids.add(id);
+      }
+      for (const copy of copies) if (copy.entityId) ids.add(copy.entityId);
+    }
+    const digest = product === entry.actual?.solution ? entry.actual.archiveDigest : entry.components?.[product]?.archiveDigest;
+    if ([...ids].every(entityId => coversEntity({ product, entityId }) &&
+        readEntity({ product, entityId }).archiveDigest === digest)) {
+      uncertainProducts.set(product, { reversible: !copies.some(copy => copy.reversible === false) });
+    }
   }
   return { uncertainProducts, coversEntity };
 }
