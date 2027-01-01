@@ -280,6 +280,40 @@ export function classifyHubError(error) {
   };
 }
 
+function selectEntityDirective(orders, progress) {
+  const refused = ({ directive }) => directive.action === 'blocked' || directive.action === 'recalled';
+  const firstRefusal = orders.find(refused);
+  const held = orders.filter(order => order.isArchive && refused(order));
+  // Walk the chain in both directions. Each newly held archive joins the
+  // queue once. Settings can wait for an archive but never hold another order.
+  for (const source of held) {
+    for (const order of orders) {
+      if (refused(order)) continue;
+      const { entityId, product, archiveDigest } = order.directive;
+      if (!Object.hasOwn(order.dependencies, source.directive.product) &&
+          !Object.hasOwn(source.dependencies, product)) continue;
+      order.directive = {
+        action: 'blocked', entityId, product, archiveDigest,
+        reason: `Promotion blocked: entity ${entityId} is waiting for entity ${source.directive.entityId}`,
+      };
+      if (order.isArchive) held.push(order);
+    }
+  }
+
+  const refusedEntities = orders.filter(refused).map(order => order.directive.entityId);
+  let choice = orders.find(order => !refused(order)) ?? firstRefusal;
+  if (progress?.targetDigest) {
+    const active = orders.filter(({ isArchive, directive }) => isArchive &&
+      directive.archiveDigest === progress.targetDigest &&
+      (!progress.entityId || directive.entityId === progress.entityId));
+    choice = active.find(refused) ?? active[0] ?? held[0] ?? choice;
+    // A removed order or an ambiguous digest has no single entity to
+    // address. The Spoke must still see the withdrawal during download.
+    if (active.length !== 1 && choice.isArchive && refused(choice)) delete choice.directive.entityId;
+  }
+  return { ...choice.directive, refusedEntities };
+}
+
 export function createApolloHubServer({
   dbPath,
   databaseUrl = null,
@@ -1002,32 +1036,11 @@ export function createApolloHubServer({
 
       // Check for drifted co-located entities (archive drift OR config/secret-only drift).
       const readEntity = reportedEntityLookup(entry, entry.desired.solution);
-      const entities = entry.entities ?? [];
-      const needsArchive = (ent, actual) => ent.desiredDigest && (actual.archiveDigest !== ent.desiredDigest || coversEntity(ent));
-      // A keepalive asks about the order already under way. Older Spokes
-      // identify it only by digest, so all matching orders must pass.
-      const progress = entry.signatureVerified && entry.healthChecks?._rolloutInProgress;
-      const active = progress?.action === 'apply' && progress.targetDigest
-        ? entities.filter(ent => ent.desiredDigest === progress.targetDigest &&
-          (!progress.entityId || ent.entityId === progress.entityId) && needsArchive(ent, readEntity(ent)))
-        : [];
-      let legacyGrant;
-      let firstRefusal;
-      const refusedEntities = [];
-      const reply = directive => refusedEntities.length ? { ...directive, refusedEntities } : directive;
-      const heldProducts = new Set();
-      const heldRequirements = new Set();
-      const related = (product, release) => heldRequirements.has(product) ||
-        Object.keys(release?.dependencies ?? {}).some(name => heldProducts.has(name));
-      function holdArchive(ent, release) {
-        refusedEntities.push(ent.entityId);
-        heldProducts.add(ent.product);
-        for (const name of Object.keys(release?.dependencies ?? {})) heldRequirements.add(name);
-      }
-      for (const ent of active.length ? active : entities) {
+      const orders = [];
+      for (const ent of entry.entities ?? []) {
         const actualEnt = readEntity(ent);
         const actualEntDigest = actualEnt.archiveDigest;
-        const digestDrifted = needsArchive(ent, actualEnt);
+        const digestDrifted = Boolean(ent.desiredDigest && (actualEntDigest !== ent.desiredDigest || coversEntity(ent)));
         const actualEntConfigDigest = actualEnt.configDigest;
         const actualEntSecretDigests = actualEnt.secretDigests;
         const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
@@ -1052,14 +1065,14 @@ export function createApolloHubServer({
 
         if (!digestDrifted && !configDrifted) continue;
 
-        if (!digestDrifted && configDrifted) {
-          const targetDigest = ent.desiredDigest ?? actualEntDigest ?? desiredDigest;
-          try {
-            const archive = ent.desiredDigest ?? actualEntDigest;
-            if (heldProducts.size && related(ent.product, archive && await registry.getRelease(archive))) {
-              refusedEntities.push(ent.entityId);
-              continue;
-            }
+        const entityDigest = ent.desiredDigest ?? actualEntDigest;
+        const target = { entityId: ent.entityId, product: ent.product, archiveDigest: entityDigest ?? desiredDigest };
+        const order = { isArchive: digestDrifted, dependencies: {} };
+        orders.push(order);
+        try {
+          const entRel = entityDigest ? await registry.getRelease(entityDigest) : null;
+          order.dependencies = entRel?.dependencies ?? {};
+          if (!digestDrifted) {
             await registry.checkEntityConfigGate(installationId, ent.entityId, {
               effectiveConfigDigest: desiredEffectiveDigest,
               configDigest: ent.configDigest,
@@ -1067,45 +1080,24 @@ export function createApolloHubServer({
               channel: ent.channel,
               now,
             });
-            return reply({
+            order.directive = {
+              ...target,
               action: 'apply_config',
               reason: 'entity_config_update_permitted',
-              entityId: ent.entityId,
               kind: ent.kind ?? 'solution',
-              product: ent.product,
               productVersion: ent.desiredVersion ?? null,
               solution: entry.desired.solution,
               solutionVersion: entry.desired.solutionVersion,
-              archiveDigest: targetDigest,
               configOverrides: ent.configOverrides ?? null,
               configDigest: ent.configDigest ?? null,
               secretRefs: ent.secretRefs ?? [],
               secretDigests: ent.secretDigests ?? {},
               effectiveConfigDigest: desiredEffectiveDigest,
               ...((ent.secretRefs?.length ?? 0) > 0 ? { secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
-            });
-          } catch (error) {
-            refusedEntities.push(ent.entityId);
-            firstRefusal ??= {
-              action: 'blocked',
-              reason: error.message,
-              entityId: ent.entityId,
-              product: ent.product,
-              archiveDigest: targetDigest,
-              effectiveConfigDigest: desiredEffectiveDigest,
             };
             continue;
           }
-        }
 
-        if (!ent.desiredDigest) continue;
-        let entRel;
-        try {
-          entRel = await registry.getRelease(ent.desiredDigest);
-          if (related(ent.product, entRel)) {
-            holdArchive(ent, entRel);
-            continue;
-          }
           const entKind = entRel?.kind ?? ent.kind ?? 'solution';
           const entOciImage = entRel?.ociImage ?? null;
           const entMigMode = entRel?.migration?.mode ?? defaultMigrationMode(entKind);
@@ -1135,16 +1127,14 @@ export function createApolloHubServer({
           }
           const hasEntArtifact = hasDeliverableArtifact(ent.desiredDigest);
           const canDeliverEnt = hasEntArtifact || Boolean(entOciImage);
-          const directive = {
+          order.directive = {
+            ...target,
             action: canDeliverEnt ? 'apply' : 'blocked',
             reason: canDeliverEnt ? 'entity_rollout_permitted' : 'entity_artifact_not_staged_on_hub',
-            entityId: ent.entityId,
             kind: entKind,
-            product: ent.product,
             productVersion: entRel?.solutionVersion ?? ent.desiredVersion ?? null,
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
-            archiveDigest: ent.desiredDigest,
             ...(entOciImage ? { ociImage: entOciImage } : {}),
             ...(entRel?.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
             ...resolveSealedDirectiveFields(ent.desiredDigest, entRel),
@@ -1159,32 +1149,18 @@ export function createApolloHubServer({
             reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
             releaseSignature: entRel?.signature ?? null,
           };
-          if (canDeliverEnt) {
-            if (active.length < 2) return reply(directive);
-            legacyGrant ??= directive;
-            continue;
-          }
-          firstRefusal ??= directive;
         } catch (error) {
-          firstRefusal ??= {
-            action: blockedAction(error),
+          order.directive = {
+            ...target,
+            action: digestDrifted ? blockedAction(error) : 'blocked',
             reason: error instanceof PromotionBlocked
               ? `platform_baseline_gate_blocked: ${error.message}`
               : error.message,
-            entityId: ent.entityId,
-            product: ent.product,
-            archiveDigest: ent.desiredDigest,
+            ...(!digestDrifted && { effectiveConfigDigest: desiredEffectiveDigest }),
           };
         }
-        holdArchive(ent, entRel);
-        if (active.length) {
-          // A digest-only withdrawal must reach whichever sibling is installing.
-          if (active.length > 1) delete firstRefusal.entityId;
-          return reply(firstRefusal);
-        }
       }
-      if (legacyGrant) return legacyGrant;
-      if (firstRefusal) return reply(firstRefusal);
+      if (orders.length) return selectEntityDirective(orders, entry.signatureVerified && entry.healthChecks?._rolloutInProgress);
 
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };

@@ -29,7 +29,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Fail-Closed Compatibility Gates**: Evaluates `compatibility` (`foundry`, `agents`, `node`, `postgres`, `apollo`) strictly against planned or reported installation component versions (never trusting `releaseMeta.foundryVersion` self-attestation) and fails closed whenever a declared constraint lacks a known or planned version.
 - **Bounded Backtracking Dependency Solver**: Topologically solves upgrades across `engine`, `solution`, `agent`, `overlay`, `function`, `agent-pack`, and `bundle` products while honoring channels, skipping recalls, and detecting cycles/conflicts.
 - **Autonomous Waves with Rollback Preservation**: Multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with canary auto-recall on Batch 0 failure. Persists `previous_desired_version`, `previous_desired_archive_digest`, and `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering subsequent manual operator changes.
-- **Maintenance Windows & Scoped Freezes** support local time zones, windows across midnight and separate rules for `online` and `maintenance` migrations. Freezes can be time-bound and scoped to `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`. A product freeze holds an overlay if it covers the site's main product or the overlay's own product. Without a catalog record the overlay's product is unknown, so only the main product freeze applies.
+- **Maintenance Windows & Scoped Freezes** support local time zones, windows across midnight and separate rules for `online` and `maintenance` migrations. Freezes can be time-bound and scoped to `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`. A product freeze holds an overlay if it covers the site's main product or the overlay's own product. Without a catalog record the Hub uses `overlay:<customer>` as the product, so `product:overlay:acme` holds an uncatalogued overlay for `acme`.
 
 ### 3. Recall, rollback and the Spoke pull agent (`spoke.mjs`)
 - **Node.js pull agent**. `spoke.mjs` makes outbound connections from customer networks. It authenticates with Ed25519 and supports dual-key rotation. Background heartbeats continue during rollout. The Spoke bounds the archive cache, suppresses repeated `noop` messages unless verbose, strips `x-apollo-*` headers on redirects and drains on `SIGTERM` or `SIGINT`.
@@ -231,18 +231,19 @@ remove the entity target or use a separate installation for that copy.
 
 The Hub checks the main release and its plan first, then the overlay,
 then individual entities. For an entity order, only a product freeze on
-that entity's product applies. The Hub sends the first permitted archive
-or settings change. If none can run, it returns the first refusal.
-When the Hub refuses an archive, later orders wait if either release
-depends on the other's product. This applies down the chain, but a
-refused settings change holds no other entity.
+that entity's product applies. The Hub checks every pending entity
+before it answers. A refused archive holds related orders along the
+dependency chain in both directions, regardless of entity ID order.
+A refused settings change holds no other entity.
 
-During a rollout the Spoke names the active entity in its keepalive so
-the Hub checks that order first. With an older Spoke that sends only a
-digest, pending copies with that digest wait together.
+A poll gets the first order that can run or, if none can, the first
+gate refusal. A keepalive gets the decision for the active order.
+With an older Spoke that sends only a digest, pending copies with that
+digest wait together. If that order is gone, an archive refusal can
+still stop the download before the first adapter call.
 
-The Hub lists held entities in `refusedEntities` even when another copy
-gets an order. Upgrade the Spoke to cancel pending offline settings for
+The Hub lists every held entity in `refusedEntities`, including in
+keepalive replies. Upgrade the Spoke to cancel pending offline settings for
 those entities while keeping other grants and repairs of applied settings.
 
 For a repeat, every copy reached must be open, have no target of its
