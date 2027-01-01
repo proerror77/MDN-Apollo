@@ -291,7 +291,7 @@ function checkFailureOutput(s, result, expected) {
   const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
   assert.ok(verifyFleetReportSignature(report, key));
   for (const text of [JSON.stringify(report), JSON.stringify(s.receipt()), result.stdout + result.stderr]) {
-    assert.doesNotMatch(text, /PRIVATE_OUTPUT_MARKER/);
+    assert.doesNotMatch(text, /MARKER49/);
     assert.match(text, expected);
   }
 }
@@ -300,8 +300,8 @@ test('failed command probes report exit or signal and stderr without stdout', as
   const s = await site(t);
   s.live({ action: 'noop', reason: 'in_sync' });
   const commands = [
-    { name: 'worker', command: '/bin/sh', args: ['-c', 'echo PRIVATE_OUTPUT_MARKER; exit 9'] },
-    { name: 'other', command: '/bin/sh', args: ['-c', 'echo PRIVATE_OUTPUT_MARKER; echo diagnostic >&2; kill -TERM $$'] },
+    { name: 'worker', command: '/bin/sh', args: ['-c', 'echo MARKER49; exit 9'] },
+    { name: 'other', command: '/bin/sh', args: ['-c', 'echo MARKER49; echo diagnostic >&2; kill -TERM $$'] },
   ];
   const result = await runLauncher({ ...s.config, healthProbes: { commands } });
   assert.equal(result.code, 0);
@@ -313,7 +313,7 @@ test('failed command probes report exit or signal and stderr without stdout', as
 test('malformed adapter JSON gives a fixed error without stdout in the report, receipt or CLI', async t => {
   const s = await site(t);
   s.live(apply(s.release('App', 'online', '2.0.0')));
-  writeFileSync(s.config.adapter, '#!/bin/sh\necho PRIVATE_OUTPUT_MARKER\n');
+  writeFileSync(s.config.adapter, '#!/bin/sh\necho MARKER49\n');
   const result = await runLauncher({ ...s.config, rollbackOnFailure: false });
   assert.equal(result.code, 1);
   assert.equal(s.reports.length, 2);

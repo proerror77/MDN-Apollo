@@ -837,9 +837,13 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
   assert.equal(convLiveFoundryOk.observed.active_candidate_digest, v1Sha);
   assert.equal(convLiveFoundryOk.observed.active_proposal_id, 'prop-evolve-200');
   assert.equal(convLiveFoundryOk.observed.active_eval_run_id, 'eval-evolve-200');
-  const blank = await verifyFoundryCandidateConvergence({ ...liveOptions, expectedArchiveDigest: '' });
+  const blank = await verifyFoundryCandidateConvergence({
+    ...liveOptions, expectedArchiveDigest: '', expectedReleaseVersion: '', expectedProposalId: '', expectedEvalRunId: '',
+  });
   assert.equal(blank.matched, false);
-  assert.ok(blank.reasons.some(reason => reason.endsWith('archive_digest_mismatch')));
+  for (const field of ['archive_digest', 'release_version', 'proposal_id', 'eval_run_id']) {
+    assert.ok(blank.reasons.some(reason => reason.endsWith(field + '_mismatch')));
+  }
 
   const convLiveFoundryWrong = await verifyFoundryCandidateConvergence({
     expectedCandidateDigest: v2Sha,

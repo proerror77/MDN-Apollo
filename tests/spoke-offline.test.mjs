@@ -673,10 +673,11 @@ for (const [kind, reason] of [
     });
   }
 
-  test(`a ${kind} desired-state cache stops offline work even with a valid local bundle`, async t => {
+  test(`offline work stops with a valid local bundle and a cache that is ${kind}`, async t => {
     const s = await site(t);
     badCache(s);
-    s.bundle(oldDigest);
+    const archiveDigest = s.bundle(oldDigest);
+    if (kind === 'unreadable') s.installed(oldDigest, { rolloutProgress: { open: [{ product: 'App', archiveDigest }] } });
     const before = s.receipt();
     const result = await onceInNewProcess(s.config);
     assert.equal(result.code, 1);
@@ -686,7 +687,7 @@ for (const [kind, reason] of [
     assert.deepEqual(s.receipt(), before);
   });
 
-  test(`a ${kind} desired-state cache cannot supply data to the next Hub answer`, async t => {
+  test(`the next Hub answer ignores a desired-state cache that is ${kind}`, async t => {
     const s = await site(t);
     badCache(s);
     s.live({ action: 'noop', reason: 'in_sync', archiveDigest: oldDigest });
