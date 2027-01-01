@@ -429,6 +429,16 @@ fs.fsyncSync = fd => {
 test('undo can start when its marker was renamed before directory sync failed', async t => {
   const { s, old, app, engine, directive, live } = await interruptedPlan(t);
   const previous = read(live).Engine.archiveDigest;
+  const failedSync = join(s.config.archiveCacheDir, 'sync-failed');
+  const atUndo = join(s.config.archiveCacheDir, 'undo-entry.json');
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8').replace('current[product] =', `
+if (rollback && digest === '${old.archiveDigest}') {
+  const receipt = JSON.parse(fs.readFileSync(${JSON.stringify(s.config.receiptFile)}));
+  fs.writeFileSync(${JSON.stringify(atUndo)}, JSON.stringify({
+    failed: fs.existsSync(${JSON.stringify(failedSync)}), open: receipt.rolloutProgress?.open,
+  }));
+}
+current[product] =`));
   const preload = instrument(`
 let renamed = false;
 fs.renameSync = (from, to) => {
@@ -439,11 +449,15 @@ fs.renameSync = (from, to) => {
   return renameSync(from, to);
 };
 fs.fsyncSync = fd => {
-  if (renamed && fs.fstatSync(fd).isDirectory()) throw new Error('directory sync failed');
+  if (renamed && fs.fstatSync(fd).isDirectory()) {
+    fs.writeFileSync(${JSON.stringify(failedSync)}, 'failed');
+    throw new Error('directory sync failed');
+  }
   return fsyncSync(fd);
 };`);
   s.live(directive);
   await runOnce(s, { preload, extra: { ...auto, healthProbes: failOnDigest(s, app.archiveDigest) } });
+  assert.deepEqual(read(atUndo), { failed: true, open: [{ product: 'App', archiveDigest: old.archiveDigest }] });
   assert.deepEqual(s.calls().map(c => c.digest), [engine.archiveDigest, app.archiveDigest, old.archiveDigest, previous]);
   assert.equal(s.receipt().rolloutProgress, undefined);
 });

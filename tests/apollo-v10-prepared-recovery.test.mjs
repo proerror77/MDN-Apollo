@@ -244,6 +244,7 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
     saveRequest({ ...request, requestId, recoveryId: request.requestId,
       installationSha256: recovered.health.checks.preparedRecovery.installationSha256, receiptSha256: sha(bytes) });
     assert.equal(JSON.parse((await unlock()).stdout).action, 'prepared_unlock_verified');
+    assert.equal((await tick()).reason, 'prepared_unlock_awaiting_named_resume');
     assert.equal((await call(endpoint + '/resume-prepared', 'POST', { requestId }, approver)).status, 201);
     for (let i = 0; i < 2; i++) {
       const result = await tick();
@@ -252,6 +253,15 @@ console.log(JSON.stringify({target,digest,status:'verified',protocol:'mdn-compan
       assert.deepEqual(result.report.health.checks._rolloutInProgress, progress);
       assert.deepEqual(JSON.parse(readFileSync(receiptFile)).rolloutProgress, progress);
       assert.equal((await call(endpoint)).data.paused, otherOpen);
+    }
+    if (otherOpen) {
+      const repaired = JSON.parse(readFileSync(receiptFile));
+      delete repaired.rolloutProgress;
+      writeFileSync(receiptFile, JSON.stringify(repaired));
+      const completed = await tick();
+      assert.equal(completed.reason, 'in_sync');
+      assert.equal(completed.report.health.checks._rolloutInProgress, undefined);
+      assert.equal((await call(endpoint)).data.paused, false);
     }
     assert.equal(readFileSync(calls, 'utf8'), 'apply\nverify\n');
     return;

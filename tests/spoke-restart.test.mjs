@@ -6,6 +6,7 @@ import { rolloutSite } from './rollout-site.mjs';
 import { read, write } from './spoke-fixture.mjs';
 
 const plan = { dependency: '2.0.0' };
+const bothPlans = { ...plan, initialDependency: '>=1.0.0 <2.0.0' };
 const oneEngine = { entities: { ea: 'Engine1' } };
 const offline = { hubUrl: 'http://127.0.0.1:9' };
 
@@ -37,14 +38,15 @@ test('the same desired plan starts with the interrupted Engine again', async t =
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
-test('dropping a dependency lets the Hub order its recorded version from the local cache', async t => {
+test('dropping a dependency leaves it open until a desired plan includes it', async t => {
   const s = await rolloutSite(t, plan);
   await s.want('App2');
   await s.cut();
   await s.want('App1');
-  const result = await s.tick();
-  assert.deepEqual(s.calls(), ['Engine1']);
-  assert.equal(result.directive.reason, 'interrupted_step_restore_permitted');
+  await assertWaiting(s, [undefined]);
+  await s.want('App2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2', 'App2']);
   assert.equal(s.receipt().health.status, 'healthy');
 });
 
@@ -64,31 +66,38 @@ test('an irreversible dependency waits for a plan containing it', async t => {
   assert.deepEqual(s.calls(), ['Engine2', 'App2']);
 });
 
-test('a recalled desired App is reported again after restoring the recorded App', async t => {
+test('a recalled desired App waits for a different selection', async t => {
   const s = await rolloutSite(t);
   await s.want('App2');
   await s.cut();
   await s.recall('App2');
-  await s.tick();
-  assert.deepEqual(s.calls(), ['App1']);
   assert.equal((await s.tick()).action, 'recalled');
   assert.deepEqual(s.calls(), []);
+  assert.equal((await s.status()).healthStatus, 'unknown');
+  await s.want('App1');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['App1']);
+  assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
-test('a recalled entity target restores the recorded copy with current Hub settings', async t => {
+test('a recalled entity waits for a new target and uses its current Hub settings', async t => {
   const s = await rolloutSite(t, oneEngine);
   await s.entity('ea', 'Engine2', { replicas: 2 });
   await s.cut();
   await s.entity('ea', 'Engine2', { replicas: 3 });
   await s.recall('Engine2');
+  assert.equal((await s.tick()).action, 'recalled');
+  assert.deepEqual(s.calls(), []);
+  assert.equal((await s.status()).healthStatus, 'unknown');
+  await s.entity('ea', 'Engine1', { replicas: 3 });
   await s.tick();
   assert.deepEqual(s.calls(), ['Engine1/ea']);
   assert.deepEqual(read(join(s.config.configDir, 'ea', 'config.json')), { replicas: 3 });
   assert.equal(s.receipt().entities.ea.archiveDigest, s.digest('Engine1'));
 });
 
-test('recall of both App versions still uses the ordinary safe fallback', async t => {
-  const s = await rolloutSite(t);
+test('recall of both App versions still uses the safe fallback after an irreversible attempt', async t => {
+  const s = await rolloutSite(t, { irreversible: 'App2' });
   await s.want('App2');
   await s.cut();
   await s.recall('App2');
@@ -187,7 +196,7 @@ test('a different overlay cannot authorize a missing, recalled Pack checkpoint',
   assert.equal((await s.status()).healthStatus, 'unknown');
 });
 
-test('a matching desired overlay and a withdrawn overlay both reinstall the recorded Pack', async t => {
+test('an open overlay repeats the selected Pack and waits when the selection is withdrawn', async t => {
   const s = await rolloutSite(t);
   await s.overlay('Pack1');
   await s.tick();
@@ -200,8 +209,7 @@ test('a matching desired overlay and a withdrawn overlay both reinstall the reco
   await s.overlay('Pack2');
   await s.cut();
   await s.overlay(null);
-  assert.equal((await s.tick()).directive.reason, 'interrupted_step_restore_permitted');
-  assert.deepEqual(s.calls(), ['Pack1']);
+  await assertWaiting(s, [undefined]);
 });
 
 test('a cut in undo retries the order and keeps App open if both calls fail', async t => {
@@ -223,15 +231,12 @@ test('a cut in undo retries the order and keeps App open if both calls fail', as
   assert.deepEqual(s.calls(), ['App2']);
 });
 
-test('after cutting the last undo the main release precedes the recorded Engine', async t => {
+test('after cutting the last undo one plan runs Engine before App', async t => {
   const s = await rolloutSite(t, plan);
   await s.want('App2');
   await s.cut([null, 'fail', null, 'cut']);
-  await s.tick();
-  assert.deepEqual(s.calls(), ['App2']);
-  assert.equal(s.reports().at(-1).health.status, 'unknown');
-  await s.tick();
-  assert.deepEqual(s.calls(), ['Engine2']);
+  assert.equal((await s.tick()).action, 'applied_plan');
+  assert.deepEqual(s.calls(), ['Engine2', 'App2']);
   assert.equal(s.receipt().health.status, 'healthy');
 });
 
@@ -250,24 +255,22 @@ test('the first installation of a dependency has no recorded version to restore'
   assert.deepEqual(s.calls(), ['Engine2', 'App2']);
 });
 
-test('a missing local archive needs an authorized download before the copy can close', async t => {
-  const s = await rolloutSite(t, plan);
+test('a missing Engine archive downloads as a dependency step of the installed App', async t => {
+  const s = await rolloutSite(t, bothPlans);
   await s.want('App2');
   await s.cut();
   await s.want('App1');
-  rmSync(join(s.config.archiveCacheDir, s.digest('Engine1') + '.tar.gz'));
-  await assert.rejects(s.tick(), /Artifact pull failed \(403\)/);
-  assert.deepEqual(s.calls(), []);
-  assert.match(s.reports().at(-1).blockedReason, /^artifact_pull_failed:/);
-  assert.equal((await s.status()).healthStatus, 'unknown');
-  await s.entity('ea', 'Engine1');
-  await s.tick();
-  assert.deepEqual(s.calls(), ['Engine1/ea']);
+  const archive = join(s.config.archiveCacheDir, s.digest('Engine1') + '.tar.gz');
+  rmSync(archive);
+  const result = await s.tick();
+  assert.equal(result.action, 'applied_plan');
+  assert.deepEqual(s.calls(), ['Engine1']);
+  assert.ok(existsSync(archive));
   assert.equal(s.receipt().rolloutProgress, undefined);
 });
 
-test('restoring a dependency waits for approval', async t => {
-  const s = await rolloutSite(t, plan);
+test('a dependency repair waits for approval of its step', async t => {
+  const s = await rolloutSite(t, bothPlans);
   await s.want('App2');
   await s.cut();
   await s.want('App1');
@@ -277,6 +280,12 @@ test('restoring a dependency waits for approval', async t => {
   assert.match(result.reason, /approved/);
   assert.deepEqual(s.calls(), []);
   assert.equal((await s.status()).healthStatus, 'unknown');
+  const request = await s.registry.createChangeRequest({
+    installationId: 'site', archiveDigest: s.digest('Engine1'), reason: 'repair', requestedBy: 'operator',
+  });
+  await s.registry.approveChangeRequest(request.id, { approver: 'reviewer' });
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine1']);
 });
 
 test('a pause holds even a matching desired digest until resume', async t => {
@@ -326,8 +335,8 @@ test('lifting a quarantine with App open takes one resume', async t => {
   assert.equal((await s.status()).paused, false);
 });
 
-test('a product step opens both installed entities and each gets its own recorded version', async t => {
-  const s = await rolloutSite(t, { dependency: '3.0.0', entities: { ea: 'Engine2', eb: 'Engine1.5' } });
+test('one product step settles both open entities in the selected App plan', async t => {
+  const s = await rolloutSite(t, { ...bothPlans, entities: { ea: 'Engine1.5', eb: 'Engine1' } });
   await s.entity('ea', null);
   await s.entity('eb', null);
   await s.want('App2');
@@ -335,11 +344,9 @@ test('a product step opens both installed entities and each gets its own recorde
   assert.deepEqual(s.receipt().rolloutProgress.open.map(c => c.entityId).sort(), ['ea', 'eb']);
   await s.want('App1');
   await s.tick();
-  const first = s.calls();
-  assert.equal(s.receipt().rolloutProgress.open.length, 1);
-  assert.equal((await s.status()).healthStatus, 'unknown');
-  await s.tick();
-  assert.deepEqual([...first, ...s.calls()].sort(), ['Engine1.5/eb', 'Engine2/ea']);
+  assert.deepEqual(s.calls(), ['Engine1']);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+  for (const id of ['ea', 'eb']) assert.equal(s.receipt().entities[id].archiveDigest, s.digest('Engine1'));
   assert.equal((await s.status()).healthStatus, 'healthy');
 });
 
@@ -369,22 +376,13 @@ test('a legacy rollout_in_progress receipt still reports its original failure', 
   assert.equal(s.receipt().health.status, 'healthy');
 });
 
-test('installing App with a one-archive cache retains the recorded entity release for repair', async t => {
+test('installing App with a one-archive cache retains the entity archive', async t => {
   const s = await rolloutSite(t, { entities: { ea: 'Engine1.5' } });
   s.config.maxCachedArchives = 1;
   await s.want('App2');
   await s.tick();
   assert.ok(existsSync(join(s.config.archiveCacheDir, s.digest('Engine1.5') + '.tar.gz')));
-  await s.entity('ea', 'Engine2');
-  await s.cut();
-  await s.recall('Engine2');
-  await s.tick();
-  assert.deepEqual(s.calls(), ['Engine1.5/ea']);
-  assert.equal(s.receipt().entities.ea.archiveDigest, s.digest('Engine1.5'));
-  assert.equal((await s.status()).healthStatus, 'healthy');
 });
-
-const bothPlans = { ...plan, initialDependency: '>=1.0.0 <2.0.0' };
 
 async function assertWaiting(s, ids) {
   await s.tick();
