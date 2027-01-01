@@ -1,5 +1,5 @@
 import {test} from 'node:test';
-import {testDatabase} from './postgres.mjs';
+import {testDatabase, testRegistry} from './postgres.mjs';
 import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
@@ -7,12 +7,12 @@ import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-function controller(t) {
+function controller(t, fleet) {
   const dir = mkdtempSync(join(tmpdir(),'mdn-deploy-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
   const path = name => join(dir,name);
   const targets = {dev:'customer-dev',staging:'customer-stage',production:'customer-prod'};
-  writeFileSync(path('config'), JSON.stringify({solution:'demo',targets,database:path('journal'),adapter:path('adapter')}));
+  writeFileSync(path('config'), JSON.stringify({solution:'demo',targets,database:path('journal'),adapter:path('adapter'),fleet}));
   writeFileSync(path('adapter'), `#!/usr/bin/env node
 const fs=require('node:fs'), [op,target,digest]=process.argv.slice(2);
 const file=__dirname+'/'+target;
@@ -20,7 +20,7 @@ if(op==='apply') {
   fs.appendFileSync(__dirname+'/writes', target+'\\n');
   if(fs.existsSync(__dirname+'/fail-before')) process.exit(1);
   fs.writeFileSync(file,digest);
-  if(fs.existsSync(__dirname+'/fail-after')) process.exit(1);
+  if(fs.existsSync(__dirname+'/fail-after')) process.exit(3);
 }
 console.log(JSON.stringify({target,digest:fs.readFileSync(file,'utf8'),
  installation:{instance:target,storage:'db',release:'release',projection:'projection',bindings:'bindings',runtime:'runtime'}}));
@@ -67,6 +67,68 @@ test('promote verified bytes and reconcile interrupted writes', t => {
   assert.equal(history.find(row=>row.id===second).state,'recovered');
   assert.equal(history.find(row=>row.id===retry).state,'verified');
   assert.equal(readFileSync(path('writes'),'utf8').trim().split('\n').length,5);
+});
+
+async function fleetController(t) {
+  const db = testDatabase(t);
+  const registry = await testRegistry(t, {}, db);
+  const { path, cli, sha } = controller(t, { ...db, installations: { dev: 'site' } });
+  for (const version of ['1.0.0', '2.0.0']) {
+    writeFileSync(path(version), version);
+    await registry.registerRelease({
+      solution: 'demo', solutionVersion: version, archiveDigest: sha(version), channel: 'release',
+    });
+  }
+  await registry.registerInstallation({
+    installationId: 'site', customer: 'acme', stage: 'dev', channel: 'release',
+    desiredSolution: 'demo', desiredSolutionVersion: '1.0.0', desiredArchiveDigest: sha('1.0.0'),
+  });
+  const plan = version => cli('plan', 'dev', path(version), sha(version)).id;
+  const pin = version => registry.upsertEntity('site', {
+    entityId: 'ea', product: 'demo', channel: 'dev', desiredVersion: version, desiredDigest: sha(version),
+  });
+  return { registry, path, cli, sha, plan, pin };
+}
+
+for (const frozen of [false, true]) {
+  test('recover restores verified bytes despite ' + (frozen ? 'a frozen copy' : 'a conflicting copy target'), async t => {
+    const { registry, path, cli, sha, plan, pin } = await fleetController(t);
+    cli('apply', plan('1.0.0'));
+    const next = plan('2.0.0');
+    await registry.setDesired({
+      installationId: 'site', desiredSolutionVersion: '2.0.0', desiredArchiveDigest: sha('2.0.0'),
+    });
+    await pin('1.0.0');
+    assert.throws(() => cli('apply', next), /Promotion blocked: entity ea/);
+    assert.equal(cli('history').at(-1).state, 'planned');
+    await pin('2.0.0');
+    writeFileSync(path('fail-after'), '');
+    assert.throws(() => cli('apply', next));
+    rmSync(path('fail-after'));
+    assert.equal(readFileSync(path('customer-dev'), 'utf8'), sha('2.0.0'));
+    assert.equal(cli('history').at(-1).state, 'uncertain');
+
+    if (frozen) await registry.createFreeze({ scope: 'channel:dev', reason: 'hold copy' });
+    const hold = await registry.createFreeze({ scope: 'channel:release', reason: 'hold site' });
+    assert.throws(() => cli('recover', next), /active channel:release freeze/);
+    await registry.liftFreeze(hold.id);
+    assert.equal(cli('recover', next).digest, sha('1.0.0'));
+    assert.equal(readFileSync(path('customer-dev'), 'utf8'), sha('1.0.0'));
+    assert.equal(cli('history').at(-1).state, 'recovered');
+  });
+}
+
+test('recover completes an interrupted first deployment despite a frozen copy', async t => {
+  const { registry, path, cli, sha, plan, pin } = await fleetController(t);
+  await pin('1.0.0');
+  const first = plan('1.0.0');
+  writeFileSync(path('fail-before'), '');
+  assert.throws(() => cli('apply', first));
+  rmSync(path('fail-before'));
+  await registry.createFreeze({ scope: 'channel:dev', reason: 'hold copy' });
+  assert.equal(cli('recover', first).digest, sha('1.0.0'));
+  assert.equal(readFileSync(path('customer-dev'), 'utf8'), sha('1.0.0'));
+  assert.equal(cli('history').at(-1).state, 'recovered');
 });
 
 for (const interrupted of [true, false]) {

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { exportAirgapBundle } from '../airgap.mjs';
+import { applyAirgapBundle, exportAirgapBundle } from '../airgap.mjs';
 import { rolloutSite } from './rollout-site.mjs';
 import { publisher, read, write } from './spoke-fixture.mjs';
 
@@ -315,6 +315,33 @@ function exportOrder(s, options) {
     publisherPrivateKeyPem: publisher.privateKey, ...options,
   });
 }
+
+function exportPack4(s) {
+  const archiveDigest = stageUncatalogued(s, 'Pack4');
+  return exportOrder(s, { steps: [{ product: 'Pack', kind: 'agent-pack', toVersion: '4.0.0', archiveDigest }] });
+}
+
+test('an uncatalogued air-gap Pack ignores an App target on export and apply', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+  await inSync(s);
+  await exportPack4(s);
+  const result = await applyAirgapBundle({
+    bundleDir: join(s.artifactDir, 'out'), installationId: 'site', adapter: s.config.adapter,
+    publisherPublicKeys: publisher.publicKey, spokePrivateKeyPem: s.config.privateKeyPem,
+    currentArchiveDigest: s.digest('App1'),
+  });
+  assert.deepEqual(result.appliedReceipts.map(r => [r.product, r.version]), [['Pack', '4.0.0']]);
+  assert.deepEqual(s.calls(), ['Pack4']);
+  assert.deepEqual(s.installed(), { ea: 'App1', Pack: 'Pack4' });
+});
+
+test('an uncatalogued air-gap Pack still checks the Pack copy target before export', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Pack1' } });
+  await s.release('Pack', 3, 'agent-pack');
+  await s.entity('ea', 'Pack3');
+  await assert.rejects(exportPack4(s), /entity ea targets Pack@3\.0\.0.*Pack@4\.0\.0/);
+  assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+});
 
 test('an air-gap plan may cross an intermediate App version', async t => {
   const s = await rolloutSite(t, { entities: { ea: 'App1' } });
