@@ -1064,12 +1064,11 @@ test('W2.4: PostgreSQL persists Wave 2 metrics, encrypted secrets and policies a
     publicKeyPem: edKey.pub,
     encryptionPublicKeyPem: xKey.pub,
   });
-  await reg.upsertEntity('inst-mig', { entityId: 'svc-1', product: 'billing', desiredDigest: d1, configOverrides: { mode: 'strict' } });
+  await reg.upsertEntity('inst-mig', { entityId: 'svc-1', product: 'billing', configOverrides: { mode: 'strict' } });
   await reg.putSecret('inst-mig', 'svc-1', { name: 'JWT_SIGNING_KEY', value: 'mig-secret-value-42' });
   await reg.upsertEntity('inst-mig', {
     entityId: 'svc-1',
     product: 'billing',
-    desiredDigest: d1,
     configOverrides: { mode: 'strict' },
     secretRefs: [{ name: 'JWT_SIGNING_KEY', version: 1 }],
   });
@@ -1223,7 +1222,6 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
   const ent0 = await hub.registry.upsertEntity('inst-reg', {
     entityId: 'edge-svc',
     product: 'edge',
-    desiredDigest: d1,
     configOverrides: { mode: 'fast' },
   });
 
@@ -1239,7 +1237,6 @@ test('W2.5: Verifier #134 regressions (secretRef version omission, HTTP gate/clo
   const ent1 = await hub.registry.upsertEntity('inst-reg', {
     entityId: 'edge-svc',
     product: 'edge',
-    desiredDigest: d1,
     configOverrides: { mode: 'fast' },
     secretRefs: [{ name: 'EDGE_TOKEN', version: 1 }],
   });

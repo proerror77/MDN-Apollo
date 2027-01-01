@@ -156,8 +156,17 @@ hops stay the same. Their positions can change.
 
 A product order goes to the sole registered entity if there is one.
 Otherwise it reaches every registered or reported entity of the product.
-With no entities it reaches the product itself. For a repeat of the main
-release, an overlay or a dependency, every copy reached must be open.
+With no entities it reaches the product itself. A freeze on a registered
+copy's channel blocks the whole order. Each entity target must match the
+digest of the product's final step, including in an air-gap export.
+An order for one entity must match any main or overlay target for the
+same product and satisfy both targets' dependency ranges for that product.
+The Hub ignores recalled targets and targets signed by revoked keys when
+comparing orders. A conflict returns `blocked`. Remove the entity target
+or give the copy a separate installation.
+
+For a repeat of the main release, an overlay or a dependency, every
+copy reached must be open.
 Each must match the product's recorded release and have no target of its
 own. An entity with a version needs its own `archiveDigest`. An entity
 with only settings can still inherit the product digest. If a repeat

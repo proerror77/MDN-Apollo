@@ -771,6 +771,11 @@ export function createApolloHubServer({
     };
   }
 
+  function blockedAction(error) {
+    // Entity names and freeze reasons can themselves contain "recalled".
+    return error.code !== 'ORDER_BLOCKED' && /recalled/i.test(error.message) ? 'recalled' : 'blocked';
+  }
+
   async function evaluateSpokeDirective(installationId, now) {
     const entry = await registry.statusOne(installationId);
     const result = await _evaluateSpokeDirectiveCore(installationId, entry, now);
@@ -935,6 +940,7 @@ export function createApolloHubServer({
         let ovKind = 'overlay';
         try {
           const ovRel = overlay ?? await registry.getRelease(targetOvDigest);
+          const ovProduct = ovRel?.solution ?? `overlay:${entry.customer}`;
           ovKind = ovRel?.kind ?? 'overlay';
           const ovOciImage = ovRel?.ociImage ?? null;
           const ovMigrationMode = ovRel?.migration?.mode ?? defaultMigrationMode(ovKind);
@@ -954,6 +960,7 @@ export function createApolloHubServer({
             archiveDigest: targetOvDigest,
             planDigest: ovPlanDigest,
             kind: ovKind,
+            product: ovProduct,
             now,
           });
           const hasOvArtifact = hasDeliverableArtifact(targetOvDigest);
@@ -968,7 +975,7 @@ export function createApolloHubServer({
               ? (hasOverlayDigest ? 'overlay_hot_update_permitted' : 'overlay_config_hot_update_permitted')
               : (hasOverlayDigest ? 'overlay_artifact_not_staged_on_hub' : 'overlay_config_artifact_not_staged_on_hub'),
             kind: ovKind,
-            product: ovRel?.solution ?? `overlay:${entry.customer}`,
+            product: ovProduct,
             productVersion: ovRel?.solutionVersion ?? null,
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
@@ -984,9 +991,8 @@ export function createApolloHubServer({
             releaseSignature: ovRel?.signature ?? null,
           };
         } catch (error) {
-          const isRecalled = /recalled/i.test(error.message);
           return {
-            action: isRecalled ? 'recalled' : 'blocked',
+            action: blockedAction(error),
             reason: error.message,
             kind: ovKind,
             archiveDigest: targetOvDigest,
@@ -1086,6 +1092,7 @@ export function createApolloHubServer({
             archiveDigest: ent.desiredDigest,
             planDigest: entPlanDigest,
             kind: entKind,
+            entityId: ent.entityId,
             entityProduct: ent.product,
             channel: ent.channel,
             now,
@@ -1120,9 +1127,8 @@ export function createApolloHubServer({
             releaseSignature: entRel?.signature ?? null,
           };
         } catch (error) {
-          const isRecalled = /recalled/i.test(error.message);
           return {
-            action: isRecalled ? 'recalled' : 'blocked',
+            action: blockedAction(error),
             reason: error instanceof PromotionBlocked
               ? `platform_baseline_gate_blocked: ${error.message}`
               : error.message,
@@ -1245,13 +1251,12 @@ export function createApolloHubServer({
           archiveDigest: desiredDigest,
         };
       }
-      const isRecalled = /recalled/i.test(error.message);
       const details = error.code === 'SOLVER_CONFLICT' ? affected.map(item => {
         const alert = alerts.get(item.archiveDigest);
         return `${item.product ?? alert.product}@${alert.version ?? 'unknown'} (${item.archiveDigest}) ${alert.reason}`;
       }) : [];
       return {
-        action: isRecalled ? 'recalled' : 'blocked',
+        action: blockedAction(error),
         reason: [error.message, ...details].join(' | '),
         archiveDigest: desiredDigest,
       };
