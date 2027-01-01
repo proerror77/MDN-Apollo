@@ -190,36 +190,44 @@ adapter group to stop, including two seconds between SIGTERM and SIGKILL.
 Keep the total below the service manager's deadline (20 seconds for launchd
 by default).
 
-Keep the receipt and archive cache across restarts. An open step means the
-installed version of that product is uncertain. While any step is open,
-the Spoke reports `unknown` after a restart and at the end of an order,
-or `unhealthy` after a failure. During a normal rollout, keepalives still
-carry the health from before the order.
+**Upgrade the Hub first.** An older Spoke works as before with the new Hub.
+After an interruption, a new Spoke with an older Hub can wait at `unknown`
+because the Hub cannot see which copies need repair.
 
-A new Hub order runs from the beginning. A successful step closes the
-matching open entries. A recall or block leaves them open. After a recall,
-choose another desired release. Offline, the Spoke can run an eligible
-cached order or local bundle. An undo already under way finishes first,
-even offline.
+Keep the receipt and archive cache across restarts. With a configured
+receipt file, the Spoke records each product or entity before calling the
+adapter. If the call is interrupted, the installed version is uncertain.
+The next heartbeat shows `unknown` and lists the open copies in
+`healthChecks._rolloutInProgress.open`. The Spoke skips probes and keeps
+`lastVerifiedAt` unchanged while any copy is open. A failure still reports
+its own reason and target alongside the list.
 
-When the Hub answers `noop` with `in_sync`, the Spoke restores open products
-to their previous versions, newest first. This requires automatic rollback,
-reversible releases and the previous archives or images. A product-wide
-restore also needs one common previous version across its entities. If any
-of these conditions is missing, the site waits as `unknown`. Pausing a site
-holds new releases but still allows this restore.
+The Hub orders the desired release again, starting with the main plan.
+If a copy has no desired release or its release was recalled or signed by
+a revoked key, the Hub can order the last version reported for that copy.
+A pause, freeze, maintenance window, missing approval, license restriction
+or missing desired main release can hold the repair. A `noop` never starts
+an adapter. Offline, only an eligible cached order or local bundle that
+covers an open copy can run. Otherwise the Spoke defers work with
+`interrupted_rollout`.
 
-If a restore fails, the Spoke reports `unhealthy` with `restore_failed`.
-Repair the cause and run `resume` to retry, or choose another desired
-release. After a manual repair, check the installed versions and stop the
-Spoke. Remove `rolloutProgress` only if the receipt lists exactly those
-versions.
+If the site is waiting, select a release whose plan includes the product,
+or set a desired release for the entity or overlay. A reported version
+alone grants no download access. If its verified archive is missing, a
+403 causes `artifact_pull_failed`. For a manual repair, check the installed
+versions, stop the Spoke and remove `rolloutProgress` only if the receipt
+lists exactly those versions. Without probes the site stays `unknown`
+after manual repair until the next order.
 
-Without a writable receipt, the Spoke changes no further product. It can
-still undo a step that the receipt on disk names as open.
+An irreversible attempt prevents automatic restoration to a different
+version. An operator can still select an older release even after an
+irreversible step completes. With automatic rollback enabled, a failed
+repair can try the same recorded version once more on the way back.
+Fix the cause and run `resume` before retrying the failed target.
 
-Before returning to an older Spoke, finish recovery and confirm that the
-receipt has no `rolloutProgress` field.
+Before returning to an older Spoke, confirm **both** that the site is
+healthy and that the receipt has no `rolloutProgress`. A missing field
+alone does not establish that the installation is healthy.
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
