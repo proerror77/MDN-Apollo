@@ -10,7 +10,9 @@ import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixtu
 
 // One PostgreSQL schema, a real Hub and a new CLI process for each tick.
 // The adapter logs the installed versions independently of receipt publication.
-export async function rolloutSite(t, { dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false } = {}) {
+export async function rolloutSite(t, {
+  dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false, metadata = {},
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
   const archiveCacheDir = join(dir, 'cache');
   mkdirSync(archiveCacheDir);
@@ -43,6 +45,7 @@ export async function rolloutSite(t, { dependency, initialDependency, toolDepend
       solution: product, solutionVersion, archiveDigest, kind, channel: 'release',
       migration: { mode: 'online', reversible: name !== irreversible },
       ...(dependencies && { dependencies }),
+      ...metadata[name],
     }, version === 2 ? second.privateKey : publisher.privateKey, version === 2 ? 'next' : 'ci');
     writeFileSync(join(dir, archiveDigest + '.tar.gz'), name);
     if (version < 2) writeFileSync(join(archiveCacheDir, archiveDigest + '.tar.gz'), name);
@@ -99,6 +102,7 @@ const name = fs.readFileSync(archive, 'utf8');
 calls.push(name + (id && id !== solution ? '/' + id : '') + (undo ? ' back' : ''));
 fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify(calls));
 const fault = require(${JSON.stringify(faults)})[calls.length - 1];
+if (fault === 'fail-before') process.exit(3);
 if (fault === 'cut-before') process.kill(process.ppid, 'SIGKILL');
 else {
   const installed = require(${JSON.stringify(live)});
@@ -117,7 +121,7 @@ console.log(JSON.stringify({ target, digest, installation: { solution, solutionV
     return onceInNewProcess({ ...config, ...extra }, preload);
   }
   return {
-    config, registry, initial, releases, digest, entity, tick, log, installed: () => read(live),
+    config, registry, initial, releases, release, digest, entity, tick, log, artifactDir: dir, live, installed: () => read(live),
     cut: (actions = ['cut']) => assert.rejects(tick(actions), e => e.signal === 'SIGKILL'),
     calls: () => read(log).slice(offset), receipt: () => read(config.receiptFile),
     reports: () => ingest.calls.map(c => c.arguments[0]),

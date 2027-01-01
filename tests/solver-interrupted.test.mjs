@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { satisfiesRange } from '../semver.mjs';
 import { solveUpgradePlan } from '../solver.mjs';
 
 const app = { solution: 'App', solutionVersion: '1.0.0', archiveDigest: 'app', channel: 'release' };
@@ -23,11 +22,13 @@ test('uncertain roots and dependencies are steps even when the digest or version
   assert.deepEqual(digests(solve('*', { currentComponents: { ...currentComponents, Engine: { version: '1.0.0' } } })), ['e1']);
 });
 
-test('uncertain dependencies prefer the recorded, attempted and highest eligible releases in order', () => {
+test('a needed open dependency repeats the recorded release or takes the ordinary upgrade', () => {
   assert.deepEqual(digests(solve('*')), ['e1']);
-  assert.deepEqual(digests(solve('>=2.0.0')), ['e2']);
+  assert.deepEqual(digests(solve('>=2.0.0')), ['e3']);
   assert.deepEqual(digests(solve('*', { recalls: new Set(['e1', 'e2']) })), ['e3']);
-  assert.deepEqual(digests(solve('*', { catalog: [{ ...app, dependencies: { Engine: '*' } }] })), []);
+  const target = { ...app, dependencies: { Engine: '*' } };
+  assert.deepEqual(digests(solve('*', { catalog: [target] })), []);
+  assert.deepEqual(digests(solve('*', { catalog: [target, { ...engines[0], channel: 'dev' }] })), []);
 });
 
 test('uncertain dependencies still backtrack across transitive constraints', () => {
@@ -36,16 +37,19 @@ test('uncertain dependencies still backtrack across transitive constraints', () 
   assert.deepEqual(digests(solve('*', { catalog })), ['e3']);
 });
 
-test('an irreversible attempt prefers its digest, then no step, then other eligible releases', () => {
+test('an irreversible dependency attempt waits unless the ordinary plan changes it', () => {
   const options = { uncertainProducts: uncertain({ reversible: false }) };
-  assert.deepEqual(digests(solve('*', options)), ['e2']);
+  assert.deepEqual(digests(solve('*', options)), []);
   assert.deepEqual(digests(solve('<2.0.0', options)), []);
   assert.deepEqual(digests(solve('>=3.0.0', options)), ['e3']);
+  const catalog = [{ ...app, dependencies: { Engine: '3.0.0' } }, engines[0], engines[1],
+    { ...engines[2], migration: { minFromVersion: '2.0.0' } }];
+  assert.deepEqual(solve(null, { catalog, ...options }), solve(null, { catalog, uncertainProducts: undefined }));
 });
 
 test('an unneeded uncertain product waits unless its recorded release was recalled', () => {
   assert.deepEqual(digests(solve(null)), []);
-  assert.deepEqual(digests(solve(null, { recalls: new Set(['e1']) })), ['e2']);
+  assert.deepEqual(digests(solve(null, { recalls: new Set(['e1']) })), ['e3']);
 });
 
 test('an empty set of uncertain products preserves the plan and digest', () => {
@@ -95,10 +99,10 @@ for (const recalled of [false, true]) {
   });
 }
 
-test('a recalled open sibling takes its attempted release before a higher version', () => {
+test('a recalled open sibling takes the ordinary replacement', () => {
   const tool2 = release('Tool', 2);
   const options = scenario([app, release('Tool', 1)], release('App', 2), [tool2, release('Tool', 3)], [tool2]);
-  assert.deepEqual(digests(solveUpgradePlan({ ...options, recalls: new Set(['Tool1']) })), ['App2', 'Tool2']);
+  assert.deepEqual(digests(solveUpgradePlan({ ...options, recalls: new Set(['Tool1']) })), ['App2', 'Tool3']);
 });
 
 test('a waiting Tool does not order a repair of its open Engine dependency', () => {
@@ -121,7 +125,37 @@ test('a late requirement repairs Lib without downgrading the Tool that needs it'
   assert.deepEqual(digests(solveUpgradePlan(options)), ['App3', 'Lib1']);
 });
 
-test('open products preserve solvability, all dependency ranges and repairs in seeded catalogs', () => {
+test('repeating Tool puts its Lib upgrade before Tool and App', () => {
+  const tool = release('Tool', 1, { Lib: '*' });
+  const options = scenario([app, tool, lib], release('App', 2, { Tool: '*' }), [release('Lib', 2)], [tool]);
+  options.recalls = new Set(['Lib1']);
+  const ordinary = solveUpgradePlan({ ...options, uncertainProducts: undefined });
+  assert.deepEqual(digests(ordinary), ['App2', 'Lib2']);
+  assert.equal(ordinary.planDigest, '12b2e245cb6b2cf087691e1d2001f079d9ecfd1673ef62f0a5adada994e2da8e');
+  const result = solveUpgradePlan(options);
+  assert.deepEqual(digests(result), ['Lib2', 'Tool1', 'App2']);
+  assert.deepEqual(result.resolved, ordinary.resolved);
+});
+
+for (const count of [1, 11]) {
+  test(`the default search budget suffices with ${count} open C products`, () => {
+    const names = Array.from({ length: 11 }, (_, i) => 'C' + i);
+    const dependencies = Object.fromEntries(['B', ...names].map(p => [p, '*']));
+    const current = ['App', 'B', ...names, 'D'].map(p => release(p, 1));
+    const attempts = names.map(p => release(p, 2));
+    const options = scenario(current, release('App', 2, { ...dependencies, D: '>=2.0.0' }), [
+      release('App', 3, { C0: '2.0.0' }), release('B', 2), ...attempts,
+      release('D', 2, { B: '2.0.0' }), release('D', 3, { B: '2.0.0' }),
+    ], attempts.slice(0, count));
+    const ordinary = solveUpgradePlan({ ...options, uncertainProducts: undefined });
+    assert.deepEqual(digests(ordinary), ['B2', 'D3', 'App2']);
+    const result = solveUpgradePlan(options);
+    assert.deepEqual(digests(result), ['B2', ...names.slice(0, count).sort().map(p => p + 1), 'D3', 'App2']);
+    assert.deepEqual(result.resolved, ordinary.resolved);
+  });
+}
+
+test('seeded plans keep every ordinary hop and repeat exactly the needed reversible products', () => {
   let seed = 233;
   const random = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -129,14 +163,8 @@ test('open products preserve solvability, all dependency ranges and repairs in s
   };
   const pick = values => values[Math.floor(random() * values.length)];
   const deps = { Lib: [], Engine: ['Lib'], Tool: ['Engine', 'Lib'], App: ['Tool', 'Engine', 'Lib'] };
-  function plan(options) {
-    try {
-      return solveUpgradePlan(options);
-    } catch (err) {
-      if (err.code !== 'SOLVER_CONFLICT') throw err;
-      return null;
-    }
-  }
+  const byProduct = steps => steps.map(({ order, ...step }) => step)
+    .sort((a, b) => a.product.localeCompare(b.product));
   for (let i = 0; i < 4000; ++i) {
     const label = 'seed ' + seed;
     const current = [], available = [], attempts = [];
@@ -161,33 +189,35 @@ test('open products preserve solvability, all dependency ranges and repairs in s
     }
     if (!attempts.length) continue;
     const options = scenario(current, target, available, attempts);
-    const ordinary = plan({ ...options, uncertainProducts: undefined });
-    const result = plan(options);
-    assert.equal(Boolean(result), Boolean(ordinary), label);
-    if (!result) continue;
-
-    const end = new Map(current.map(r => [r.solution, r]));
-    const steps = new Set();
-    for (const step of result.steps) {
-      steps.add(step.product);
-      end.set(step.product, options.catalog.find(r => r.archiveDigest === step.archiveDigest));
-    }
     const open = options.uncertainProducts;
-    const roots = new Set([...end.keys()].filter(p => !open.has(p) || steps.has(p)));
-    const needed = new Set();
-    for (const p of roots) {
-      for (const dep of Object.keys(end.get(p).dependencies)) {
-        needed.add(dep);
-        roots.add(dep);
-      }
+    for (const attempt of open.values()) if (random() < 0.25) attempt.reversible = false;
+    let ordinary;
+    try {
+      ordinary = solveUpgradePlan({ ...options, uncertainProducts: undefined });
+    } catch (err) {
+      assert.equal(err.code, 'SOLVER_CONFLICT', label);
+      assert.throws(() => solveUpgradePlan(options), { code: err.code, message: err.message }, label);
+      continue;
     }
-    const fits = r => Object.entries(r.dependencies).every(([dep, range]) => satisfiesRange(end.get(dep).solutionVersion, range));
-    for (const recorded of current) {
-      const p = recorded.solution;
-      const r = end.get(p);
-      assert.equal(result.resolved[p]?.archiveDigest, r.archiveDigest, label);
-      assert.ok(!r.recalled && fits(r), label);
-      if (open.has(p)) assert.equal(steps.has(p), needed.has(p) || recorded.recalled === true || !fits(recorded), label);
+
+    const result = solveUpgradePlan(options);
+    assert.deepEqual(result.resolved, ordinary.resolved, label);
+    const changed = new Set(ordinary.steps.map(step => step.product));
+    const needed = new Set(['App', ...changed, ...current.map(r => r.solution).filter(p => !open.has(p))]);
+    for (const product of needed) {
+      const chosen = options.catalog.find(r => r.archiveDigest === ordinary.resolved[product].archiveDigest);
+      for (const dep of Object.keys(chosen.dependencies)) needed.add(dep);
+    }
+    const repeats = current.filter(r => open.has(r.solution) && !changed.has(r.solution) &&
+      needed.has(r.solution) && open.get(r.solution).reversible !== false && !r.recalled);
+    const added = result.steps.filter(step => !changed.has(step.product));
+    assert.deepEqual(added.map(step => step.archiveDigest).sort(), repeats.map(r => r.archiveDigest).sort(), label);
+    assert.deepEqual(byProduct(result.steps.filter(step => changed.has(step.product))), byProduct(ordinary.steps), label);
+    for (const [i, step] of result.steps.entries()) {
+      assert.equal(step.order, i + 1, label);
+      for (const dep of Object.keys(step.dependencies)) {
+        assert.ok(result.steps.findLastIndex(s => s.product === dep) < i, label);
+      }
     }
   }
 });

@@ -96,14 +96,12 @@ test('a product freeze gates a dependency step even on an installed App', async 
   assert.match(order.reason, /product:Engine freeze/);
 });
 
-test('an irreversible dependency waits unless the desired plan accepts its attempt', async t => {
+test('an irreversible dependency waits even when the desired plan accepts its attempt', async t => {
   const s = await rolloutSite(t, { initialDependency: '>=1.0.0' });
   const copy = { ...engine, reversible: false };
   assert.equal((await heartbeat(s, [copy])).action, 'noop');
   copy.archiveDigest = s.digest('Engine2');
-  const order = await heartbeat(s, [copy]);
-  assert.equal(order.action, 'apply_plan');
-  assert.deepEqual(order.steps.map(step => step.archiveDigest), [s.digest('Engine2')]);
+  assert.equal((await heartbeat(s, [copy])).action, 'noop');
   await s.registry.setDesired({ installationId: 'site', desiredSolutionVersion: '1.0.0', desiredArchiveDigest: null });
   assert.equal((await heartbeat(s, [copy])).reason, 'no_desired_archive_digest');
 });
@@ -161,9 +159,25 @@ test('a known sibling prevents a broad repair with no registered entities or sev
   await s.entity('ea', null);
   await s.entity('eb', null);
   assert.equal((await heartbeat(s, open, actual)).action, 'noop');
-  const both = await heartbeat(s, [...open, { ...engine, entityId: 'eb' }], actual);
+  open.push({ ...engine, entityId: 'eb' });
+  assert.equal((await heartbeat(s, open, actual)).action, 'noop');
+  actual.entities.eb = s.releases.Engine1;
+  const both = await heartbeat(s, open, actual);
   assert.equal(both.action, 'apply_plan');
+  assert.deepEqual(both.steps.map(step => step.archiveDigest), [s.digest('Engine1')]);
   assert.equal(both.steps[0].entityId, undefined);
+});
+
+test('every registered copy must be open even when it inherits the product checkpoint', async t => {
+  const s = await rolloutSite(t, { initialDependency: '*' });
+  await s.entity('ea', null);
+  await s.entity('eb', null);
+  const open = [{ ...engine, entityId: 'ea' }];
+  assert.equal((await heartbeat(s, open)).action, 'noop');
+  open.push({ ...engine, entityId: 'eb' });
+  assert.equal((await heartbeat(s, open)).action, 'apply_plan');
+  open[0].reversible = false;
+  assert.equal((await heartbeat(s, open)).action, 'noop');
 });
 
 test('an unsolvable dependency of an installed App leaves its open copy waiting', async t => {

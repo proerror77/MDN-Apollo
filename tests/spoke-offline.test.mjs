@@ -1635,8 +1635,8 @@ if (digest === '${engine.archiveDigest}') process.exit(3);`);
   assert.equal(first.blockedReason, offline ? receipt.blockedReason : null);
   assert.deepEqual(first.health.checks.rollback, offline ? receipt.health.checks.rollback : undefined);
   assert.deepEqual(first.health.checks._rolloutInProgress.open, [{ product: 'App', archiveDigest: app.archiveDigest }]);
-  assert.equal(receipt.health.status, 'unhealthy');
-  assert.equal(first.health.status, offline ? 'unhealthy' : 'unknown');
+  assert.equal(receipt.health.status, 'degraded');
+  assert.equal(first.health.status, offline ? receipt.health.status : 'unknown');
   assert.equal(s.receipt().digest, next.archiveDigest);
   assert.equal(s.receipt().rolloutProgress, undefined);
 }

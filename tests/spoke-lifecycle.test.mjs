@@ -929,7 +929,8 @@ for (const outcome of ['success', 'failure', 'two cuts']) {
       assert.deepEqual(s.calls().map(c => c.digest), outcome === 'failure' ? [engine.archiveDigest, prior] : [engine.archiveDigest]);
       const report = s.reports.at(-1);
       assert.deepEqual(report.health.checks._rolloutInProgress.open, [{ product: 'App', archiveDigest: app.archiveDigest }]);
-      assert.equal(report.health.status, outcome === 'failure' ? 'unhealthy' : 'unknown');
+      assert.equal(report.health.status, outcome === 'failure' ? 'degraded' : 'unknown');
+      assert.equal(s.receipt().health.status, report.health.status);
       assert.equal(s.receipt().lastVerifiedAt ?? null, null);
       if (outcome === 'failure') assert.match(report.blockedReason, /^auto_rolled_back:/);
     }
@@ -939,6 +940,7 @@ for (const outcome of ['success', 'failure', 'two cuts']) {
     await s.tick(auto);
     assert.deepEqual(s.calls(), calls);
     assert.deepEqual(s.receipt().rolloutProgress, progress);
+    assert.equal(s.reports.at(-1).health.status, 'unknown');
     assert.equal(s.reports.at(-1).blockedReason, null);
   });
 }
