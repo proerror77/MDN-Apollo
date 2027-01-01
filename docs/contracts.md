@@ -156,8 +156,17 @@ hops stay the same. Their positions can change.
 
 A product order goes to the sole registered entity if there is one.
 Otherwise it reaches every registered or reported entity of the product.
-With no entities it reaches the product itself. For a repeat of the main
-release, an overlay or a dependency, every copy reached must be open.
+With no entities it reaches the product itself. A freeze on a registered
+copy's channel blocks the whole order. Each entity target must match the
+digest of the product's final step, including in an air-gap export.
+An order for one entity must match any main or overlay target for the
+same product and satisfy both targets' dependency ranges for that product.
+The Hub ignores recalled targets and targets signed by revoked keys when
+comparing orders. A conflict returns `blocked`. Remove the entity target
+or give the copy a separate installation.
+
+For a repeat of the main release, an overlay or a dependency, every
+copy reached must be open.
 Each must match the product's recorded release and have no target of its
 own. An entity with a version needs its own `archiveDigest`. An entity
 with only settings can still inherit the product digest. If a repeat
@@ -202,6 +211,12 @@ Spoke, confirm healthy status and the absence of `rolloutProgress`.
 - **Freezes**: scoped to `global`, `customer:<id>`, or `installation:<id>`, optionally time-bounded (`startsAt` / `endsAt`).
 - **Hardened Change Requests**: server clamps `minApprovals = Math.max(1, installation.min_approvals, input.minApprovals)` and forces `preventSelfApproval = true` whenever `require_approval` is enabled; enforces distinct approvers and TTL expiration.
 - **Autonomous Waves**: multi-batch state machine (`pending -> rolling -> soaking -> completed | halted`) with configurable `soakSeconds` (measured from `continuous_healthy_since_ms` for the main release and `addon_healthy_since_ms` for a targeted add-on), automatic canary recall on Batch 0 failure, and persisted `previous_desired_version` / `previous_desired_archive_digest` / `previous_desired_oci_image` on `fleet_wave_targets` to cleanly restore prior desired state on manual halt or canary auto-halt without clobbering later manual operator edits.
+
+Wave eligibility checks copies of the wave's own product. The Hub checks
+dependency copies when it issues the plan. If a freeze or conflicting
+target blocks a dependency, the site gets `blocked` and the wave stays
+`rolling`. After a halted wave restores the previous target, a freeze on
+the site or a copy also holds the return to that version until thaw.
 
 ---
 

@@ -209,7 +209,9 @@ export async function exportAirgapBundle({
       let planSteps;
       let solvedPlanDigest = null;
       if (Array.isArray(explicitSteps) && explicitSteps.length > 0) {
-        planSteps = explicitSteps.map((s, idx) => ({ ...s, order: s.order ?? (idx + 1) }));
+        // Apply executes explicit steps by order, regardless of file order.
+        planSteps = explicitSteps.map((s, idx) => ({ ...s, order: Number.isInteger(s.order) ? s.order : idx + 1 }))
+          .sort((a, b) => a.order - b.order);
       } else {
         const solved = await registry.solvePlan(installationId, {
           targetProduct: targetProduct ?? entry.desired.solution,
@@ -225,17 +227,27 @@ export async function exportAirgapBundle({
         solvedPlanDigest = solved.planDigest ?? null;
       }
 
+      // Compare each product's final target with its copies before writing
+      // the first file. Other release checks still run per step below.
+      const releases = new Map();
+      const targets = new Map();
+      for (const step of planSteps) {
+        const archiveDigest = validSha256(step.archiveDigest);
+        if (!archiveDigest) throw new Error(`Airgap plan step ${step.order} missing valid archiveDigest`);
+        const release = await registry.getRelease(archiveDigest);
+        releases.set(archiveDigest, release);
+        const solution = release?.solution ?? step.product ?? entry.desired.solution;
+        targets.set(solution, release ?? { solution, archiveDigest, solutionVersion: step.toVersion });
+      }
+      const blocker = await registry.orderBlocker(entry, targets, { activeFreezes: await registry.listFreezes(), now });
+      if (blocker) throw blocker;
+
       const stepsDir = join(outputDir, 'steps');
       mkdirSync(stepsDir, { recursive: true });
       const exportedSteps = [];
 
-      for (let i = 0; i < planSteps.length; i += 1) {
-        const step = planSteps[i];
-        const stepOrder = Number.isInteger(step.order) ? step.order : (i + 1);
-        const stepDigest = validSha256(step.archiveDigest);
-        if (!stepDigest) {
-          throw new Error(`Airgap plan step ${stepOrder} missing valid archiveDigest`);
-        }
+      for (const step of planSteps) {
+        const { order: stepOrder, archiveDigest: stepDigest } = step;
         const resolvedStepArchive = step.archivePath
           ?? findArchiveForStep(stepDigest, { archivePaths, artifactsDir });
         if (!resolvedStepArchive || !existsSync(resolvedStepArchive)) {
@@ -247,22 +259,23 @@ export async function exportAirgapBundle({
             `Airgap plan step ${stepOrder} archive SHA-256 mismatch: expected ${stepDigest}, got ${actualSha}`,
           );
         }
-        const release = await registry.getRelease(stepDigest);
+        const release = releases.get(stepDigest);
         if (release?.recalled) {
           throw new Error(`Cannot export multi-step airgap plan: step ${stepOrder} (${stepDigest}) is recalled`);
         }
         const stepKind = step.kind ?? release?.kind ?? 'solution';
-        const stepProduct = step.product ?? release?.solution ?? entry.desired.solution;
+        const stepProduct = release?.solution ?? step.product ?? entry.desired.solution;
         const stepVersion = step.toVersion ?? release?.solutionVersion ?? entry.desired.solutionVersion;
         let stepGateMigrationMode = null;
         if (stepProduct === entry.desired.solution || isHotSmallPackageKind(stepKind)) {
           const gate = await registry.checkGate(installationId, {
             archiveDigest: stepDigest,
             kind: stepKind,
+            product: stepProduct,
             solution: entry.desired.solution,
             ...(solvedPlanDigest ? { planDigest: solvedPlanDigest } : {}),
             now,
-          });
+          }, undefined, { checkedPlan: targets });
           stepGateMigrationMode = gate.migrationMode ?? null;
         }
         const releaseSignature = release?.signature ?? signReleaseAttestation({

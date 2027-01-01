@@ -220,13 +220,20 @@ uses the catalog.
 
 A product order reaches the sole registered entity if there is one.
 Otherwise it reaches all registered or reported entities of the product,
-or the product itself if there are none. For a repeat, every copy reached
-must be open, have no target of its own and match the product's recorded
-release. An entity with a version needs its own `archiveDigest`. A
-settings-only record can still inherit the product digest. If a repeat
-fails these checks, the ordinary plan runs and the copy waits for an
-operator. The Hub can still order a separate entity target. A report
-alone grants no download rights.
+or the product itself if there are none. A freeze on any registered
+copy's channel holds the order. Each copy's target digest must match
+the last step for that product. An order for one entity must match the
+site's main and overlay targets for its product and satisfy their
+dependency ranges. When comparing targets, the Hub ignores recalled
+releases and releases signed by revoked keys. If targets conflict,
+remove the entity target or use a separate installation for that copy.
+
+For a repeat, every copy reached must be open, have no target of its
+own and match the product's recorded release. An entity with a version
+needs its own `archiveDigest`. A settings-only record can still inherit
+the product digest. If a repeat fails these checks, the ordinary plan
+runs and the copy waits for an operator. The Hub can still order a
+separate entity target. A report alone grants no download rights.
 
 The main release, installed products and planned steps need their direct
 and indirect dependencies. An open product that passes the copy checks

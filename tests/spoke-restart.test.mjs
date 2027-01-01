@@ -573,9 +573,11 @@ for (const product of ['App', 'Engine']) {
     delete s.initial.entities.ea.archiveDigest;
     write(s.config.receiptFile, s.initial);
     await s.entity('ea', product + '3');
+    if (product === 'App') await s.want('App3');
     await s.cut(['cut-before']);
     assert.deepEqual(s.calls(), [product + '3/ea']);
     await s.entity('ea', null);
+    if (product === 'App') await s.want('App1');
     await assertWaiting(s, ['ea']);
     assert.equal(s.installed().ea, product + '2');
     assert.equal(s.receipt().entities.ea.version, '2.0.0');

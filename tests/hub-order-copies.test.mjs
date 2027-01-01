@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { applyAirgapBundle, exportAirgapBundle } from '../airgap.mjs';
+import { rolloutSite } from './rollout-site.mjs';
+import { publisher, read, write } from './spoke-fixture.mjs';
+
+const twoApps = { ea: 'App1', eb: 'App1' };
+const enginePlan = { initialDependency: '1.0.0', dependency: '2.0.0', entities: { ea: 'Engine1' } };
+const freeze = s => s.registry.createFreeze({ scope: 'channel:dev', reason: 'investigation' });
+
+function registerCopy(s, name, channel = 'dev') {
+  const { product, kind } = s.releases[name];
+  return s.registry.upsertEntity('site', { entityId: 'ea', product, kind, channel });
+}
+
+async function blocked(s, ...details) {
+  const before = s.installed();
+  const polls = [];
+  for (let i = 0; i < 3; i++) {
+    const { action, reason } = await s.tick();
+    polls.push({ action, reason, calls: s.calls() });
+  }
+  const { reason } = polls[0];
+  assert.deepEqual(polls, Array(3).fill({ action: 'blocked', reason, calls: [] }));
+  assert.deepEqual(s.installed(), before);
+  assert.match(reason, /^Promotion blocked: /);
+  assert.match(reason, /\bea\b/);
+  for (const detail of details) assert.ok(reason.includes(detail), reason);
+  if (!details.includes('channel:dev')) {
+    assert.match(reason, /remove .*target/i);
+    assert.match(reason, /separate installation/i);
+  }
+}
+
+async function inSync(s) {
+  assert.equal((await s.tick()).reason, 'in_sync');
+  assert.deepEqual(s.calls(), []);
+}
+
+for (const [order, name, entities, calls] of [
+  ['plan step', 'Engine1', { ea: 'Engine1' }, ['Engine2/ea', 'App2']],
+  ['main', 'App1', { ea: 'App1' }, ['App2/ea']],
+  ['overlay', 'Pack1', { ea: 'Pack1' }, ['Pack2/ea']],
+  ['main with two copies', 'App1', twoApps, ['App2']],
+]) {
+  test('a frozen copy holds the ' + order + ' until thaw', async t => {
+    const s = await rolloutSite(t, { entities, dependency: name === 'Engine1' ? '2.0.0' : undefined });
+    await registerCopy(s, name);
+    if (entities.eb) await s.entity('eb', null);
+    const hold = await freeze(s);
+    if (name === 'Pack1') await s.overlay('Pack2');
+    else await s.want('App2');
+    await blocked(s, 'channel:dev', 'investigation');
+    await s.registry.liftFreeze(hold.id);
+    await s.tick();
+    assert.deepEqual(s.calls(), calls);
+    for (const id of Object.keys(entities)) assert.equal(s.receipt().entities[id].version, '2.0.0');
+    await inSync(s);
+  });
+}
+
+for (const product of ['App', 'Pack']) {
+  test('an entity cannot replace the site target for ' + product, async t => {
+    const s = await rolloutSite(t, { entities: { ea: product + '1', eb: product + '1' } });
+    if (product === 'Pack') {
+      await s.release('Pack', 3, 'agent-pack');
+      await s.overlay('Pack1');
+      write(s.config.receiptFile, { ...s.initial, overlayDigest: s.digest('Pack1') });
+    }
+    await s.entity('ea', product + '3');
+    await blocked(s, product, '3.0.0', '1.0.0');
+    await s.entity('ea', null);
+    await inSync(s);
+  });
+}
+
+test('a main promotion waits for every conflicting entity target to be removed', async t => {
+  const s = await rolloutSite(t, { entities: twoApps });
+  await s.want('App2');
+  await blocked(s, 'App', '1.0.0', '2.0.0');
+  await s.entity('ea', null);
+  const second = await s.tick();
+  assert.equal(second.action, 'blocked');
+  assert.match(second.reason, /\beb\b/);
+  assert.deepEqual(s.calls(), []);
+  await s.entity('eb', null);
+  await s.tick();
+  assert.deepEqual(s.calls(), ['App2']);
+  for (const id of ['ea', 'eb']) assert.equal(s.receipt().entities[id].archiveDigest, s.digest('App2'));
+  await inSync(s);
+});
+
+test('the whole App plan waits when an Engine copy wants the old version', async t => {
+  const s = await rolloutSite(t, enginePlan);
+  await s.want('App2');
+  await blocked(s, 'Engine', '1.0.0', '2.0.0');
+  await s.entity('ea', null);
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea', 'App2']);
+  await inSync(s);
+});
+
+test('an Engine downgrade cannot break the installed App target', async t => {
+  const s = await rolloutSite(t, { ...enginePlan, dependency: '^2.0.0' });
+  await s.entity('ea', null);
+  await s.want('App2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea', 'App2']);
+  await s.entity('ea', 'Engine1');
+  await blocked(s, 'Engine', '1.0.0', 'App', '^2.0.0');
+  await s.entity('ea', null);
+  await inSync(s);
+});
+
+test('an overlay also constrains an entity dependency', async t => {
+  const s = await rolloutSite(t, {
+    entities: { ea: 'Engine1' }, metadata: { Pack1: { dependencies: { Engine: '^1.0.0' } } },
+  });
+  await s.overlay('Pack1');
+  await s.tick();
+  await s.entity('ea', 'Engine2');
+  await blocked(s, 'Engine', '2.0.0', 'Pack', '^1.0.0');
+  await s.entity('ea', 'Engine1.5');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine1.5/ea']);
+  await inSync(s);
+});
+
+test('a recalled overlay no longer constrains a replacement Engine', async t => {
+  const s = await rolloutSite(t, {
+    entities: { ea: 'Engine1' }, metadata: { Pack1: { dependencies: { Engine: '1.0.0' } } },
+  });
+  await s.overlay('Pack1');
+  await s.tick();
+  await s.recall('Pack1');
+  await s.entity('ea', 'Engine2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea']);
+});
+
+// With optional publisher signatures the Hub can order uncatalogued archives.
+function stageUncatalogued(s, name) {
+  s.registry.requireSignature = false;
+  s.config.requirePublisherSignature = false;
+  delete s.config.publisherPublicKeys;
+  const digest = createHash('sha256').update(name).digest('hex');
+  writeFileSync(join(s.artifactDir, digest + '.tar.gz'), name);
+  return digest;
+}
+
+test('an uncatalogued Engine uses its entity version for the App dependency', async t => {
+  const s = await rolloutSite(t, enginePlan);
+  await s.registry.upsertEntity('site', {
+    entityId: 'ea', product: 'Engine', kind: 'engine',
+    desiredDigest: stageUncatalogued(s, 'Engine4'), desiredVersion: '4.0.0',
+  });
+  await blocked(s, 'Engine', '4.0.0', 'App', '1.0.0');
+});
+
+test('an uncatalogued overlay settings order leaves the App copies alone', async t => {
+  const s = await rolloutSite(t, { entities: twoApps });
+  await s.registry.setDesiredOverlay({
+    installationId: 'site', overlayConfigDigest: stageUncatalogued(s, 'settings'),
+  });
+  await s.tick();
+  assert.deepEqual(s.calls(), ['settings']);
+  for (const id of ['ea', 'eb']) assert.equal(s.receipt().entities[id].archiveDigest, s.digest('App1'));
+});
+
+test('Engine 2 waits for App 2, then installs before it', async t => {
+  const s = await rolloutSite(t, enginePlan);
+  await s.entity('ea', 'Engine2');
+  await blocked(s, 'Engine', '2.0.0', 'App', '1.0.0');
+  await s.want('App2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea', 'App2']);
+  await inSync(s);
+});
+
+test('only the last Engine step has to match the entity target', async t => {
+  const s = await rolloutSite(t, {
+    ...enginePlan, metadata: { Engine2: { migration: { minFromVersion: '1.5.0', mode: 'online', reversible: true } } },
+  });
+  await s.entity('ea', 'Engine2');
+  await s.want('App2');
+  assert.equal((await s.tick()).action, 'applied_plan');
+  assert.deepEqual(s.calls(), ['Engine1.5/ea', 'Engine2/ea', 'App2']);
+  await inSync(s);
+});
+
+function preview(s) {
+  return fetch(s.config.hubUrl + '/api/v1/installations/site/reconcile-plan', {
+    method: 'POST', headers: { authorization: 'Bearer ' + 'test'.repeat(10), 'content-type': 'application/json' }, body: '{}',
+  });
+}
+
+test('reconcile-plan reports the frozen copy and keeps the conflicting digest 409', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+  await registerCopy(s, 'App1');
+  await inSync(s);
+  await s.want('App2');
+  const hold = await freeze(s);
+  const response = await preview(s);
+  assert.equal(response.status, 200);
+  const { gates } = await response.json();
+  assert.equal(gates.allowed, false);
+  assert.match(gates.reasons[0], /channel:dev.*ea/);
+  await s.registry.liftFreeze(hold.id);
+  await s.entity('ea', 'App1');
+  const conflict = await preview(s);
+  assert.equal(conflict.status, 409);
+  assert.match((await conflict.json()).error, /Conflicting target digests/);
+});
+
+for (const frozen of [true, false]) {
+  test('wave planning and launch ' + (frozen ? 'defer a frozen copy' : 'skip conflicting targets'), async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+    await registerCopy(s, 'App1');
+    await inSync(s);
+    await s.registry.registerInstallation({
+      installationId: 'other', customer: 'other', desiredSolution: 'App',
+      desiredSolutionVersion: '1.0.0', desiredArchiveDigest: s.digest('App1'),
+    });
+    const options = { solution: 'App', archiveDigest: s.digest('App2') };
+    const wave = await s.registry.createWave({ ...options, batchSizes: [2] });
+    const hold = frozen ? await freeze(s) : await s.entity('ea', 'App1');
+    const planned = await s.registry.planWave(options);
+    const running = await s.registry.tickWave(wave.id);
+    const target = running.targets.find(t => t.installationId === 'site');
+    assert.deepEqual(planned.canary.map(c => c.installationId), ['other']);
+    assert.equal(running.state, 'rolling');
+    assert.equal(target.state, frozen ? 'pending' : 'skipped');
+    assert.equal(target.detail, planned.skipped[0].reason);
+    assert.match(target.detail, frozen ? /frozen: channel:dev.*ea/ : /ea.*1\.0\.0.*2\.0\.0/);
+    assert.equal((await s.status()).desired.archiveDigest, s.digest('App1'));
+    if (frozen) {
+      await s.registry.liftFreeze(hold.id);
+      const resumed = await s.registry.tickWave(wave.id);
+      assert.equal(resumed.targets.find(t => t.installationId === 'site').state, 'rolling');
+      await s.tick();
+      assert.deepEqual(s.calls(), ['App2/ea']);
+      await inSync(s);
+    }
+  });
+}
+
+test('an unrelated channel freeze leaves untargeted copies free to move', async t => {
+  const s = await rolloutSite(t, { entities: twoApps });
+  await s.entity('ea', null);
+  await s.entity('eb', null);
+  await freeze(s);
+  await s.want('App2');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['App2']);
+  await inSync(s);
+});
+
+test('a freeze reason mentioning a recalled release still blocks the order', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+  await registerCopy(s, 'App1');
+  await s.registry.createFreeze({ scope: 'channel:dev', reason: 'investigate recalled release' });
+  await s.want('App2');
+  assert.equal((await s.tick()).action, 'blocked');
+  assert.deepEqual(s.calls(), []);
+});
+
+test('two independent Engine targets can differ and settings still apply separately', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1' } });
+  await s.entity('ea', 'Engine2');
+  await s.entity('eb', 'Engine3');
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine2/ea']);
+  await s.tick();
+  assert.deepEqual(s.calls(), ['Engine3/eb']);
+  assert.deepEqual(s.installed(), { ea: 'Engine2', eb: 'Engine3' });
+  await s.entity('ea', 'Engine2', { replicas: 2 });
+  assert.equal((await s.tick()).action, 'applied_config');
+  assert.deepEqual(s.calls(), []);
+  assert.deepEqual(read(join(s.config.configDir, 'ea', 'config.json')), { replicas: 2 });
+  await inSync(s);
+});
+
+test('a recall rollback still runs through a copy freeze and a conflicting target', async t => {
+  const s = await rolloutSite(t, { entities: twoApps });
+  await registerCopy(s, 'App1');
+  await s.entity('eb', 'App3');
+  await freeze(s);
+  await s.recall('App1');
+  assert.equal((await s.tick()).action, 'rolled_back');
+  assert.deepEqual(s.calls(), ['App0.9 back']);
+});
+
+for (const alert of ['recalled', 'revoked']) {
+  test('App 3 can replace a ' + alert + ' App 2 target on both copies', async t => {
+    const s = await rolloutSite(t, { entities: twoApps });
+    for (const id of ['ea', 'eb']) await s.entity(id, 'App2');
+    if (alert === 'recalled') await s.recall('App2');
+    else {
+      await s.registry.addPublisherKey({ keyId: 'next', publicKeyPem: s.config.publisherPublicKeys.next });
+      await s.registry.revokePublisherKey('next');
+    }
+    await s.want('App3');
+    await s.tick();
+    assert.deepEqual(s.calls(), ['App3']);
+    for (const id of ['ea', 'eb']) assert.equal(s.receipt().entities[id].archiveDigest, s.digest('App3'));
+  });
+}
+
+function exportOrder(s, options) {
+  return exportAirgapBundle({
+    installationId: 'site', registry: s.registry, artifactsDir: s.artifactDir, outputDir: join(s.artifactDir, 'out'),
+    publisherPrivateKeyPem: publisher.privateKey, ...options,
+  });
+}
+
+function exportPack4(s) {
+  const archiveDigest = stageUncatalogued(s, 'Pack4');
+  return exportOrder(s, { steps: [{ product: 'Pack', kind: 'agent-pack', toVersion: '4.0.0', archiveDigest }] });
+}
+
+test('an uncatalogued air-gap Pack ignores an App target on export and apply', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+  await inSync(s);
+  await exportPack4(s);
+  const result = await applyAirgapBundle({
+    bundleDir: join(s.artifactDir, 'out'), installationId: 'site', adapter: s.config.adapter,
+    publisherPublicKeys: publisher.publicKey, spokePrivateKeyPem: s.config.privateKeyPem,
+    currentArchiveDigest: s.digest('App1'),
+  });
+  assert.deepEqual(result.appliedReceipts.map(r => [r.product, r.version]), [['Pack', '4.0.0']]);
+  assert.deepEqual(s.calls(), ['Pack4']);
+  assert.deepEqual(s.installed(), { ea: 'App1', Pack: 'Pack4' });
+});
+
+test('an uncatalogued air-gap Pack still checks the Pack copy target before export', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Pack1' } });
+  await s.release('Pack', 3, 'agent-pack');
+  await s.entity('ea', 'Pack3');
+  await assert.rejects(exportPack4(s), /entity ea targets Pack@3\.0\.0.*Pack@4\.0\.0/);
+  assert.equal(existsSync(join(s.artifactDir, 'out')), false);
+});
+
+test('an air-gap plan may cross an intermediate App version', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'App1' } });
+  await s.entity('ea', 'App3');
+  // Air-gap apply uses step order even if the file lists the last step first.
+  const steps = ['App3', 'App2'].map((name, i) => ({ order: 2 - i, archiveDigest: s.digest(name) }));
+  const manifest = await exportOrder(s, { steps });
+  assert.deepEqual(manifest.steps.sort((a, b) => a.order - b.order).map(step => step.toVersion), ['2.0.0', '3.0.0']);
+});
+
+for (const mode of ['single overlay', 'solved plan', 'explicit plan']) {
+  for (const frozen of [true, false]) {
+    test('air-gap ' + mode + ' writes nothing for a ' + (frozen ? 'frozen copy' : 'conflicting target'), async t => {
+      const single = mode === 'single overlay';
+      const name = single ? 'Pack1' : 'Engine1';
+      const s = await rolloutSite(t, { dependency: '2.0.0', entities: { ea: name } });
+      await inSync(s);
+      if (frozen) {
+        await registerCopy(s, name);
+        await freeze(s);
+      }
+      const archiveDigest = s.digest('Pack2');
+      const options = single ? { archiveDigest, archivePath: join(s.artifactDir, archiveDigest + '.tar.gz') }
+        : mode === 'solved plan' ? { includePlan: true, targetDigest: s.digest('App2') }
+        : { steps: ['App2', 'Engine2'].map(n => ({ archiveDigest: s.digest(n) })) };
+      await assert.rejects(exportOrder(s, options), frozen ? /channel:dev.*ea/ : /ea.*1\.0\.0.*2\.0\.0/);
+      const out = join(s.artifactDir, 'out');
+      if (existsSync(out)) assert.deepEqual(readdirSync(out, { recursive: true }), []);
+    });
+  }
+}

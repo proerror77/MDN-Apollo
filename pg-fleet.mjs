@@ -3117,7 +3117,57 @@ export class PgFleetRegistry {
     return ordered;
   }
 
-  async checkGate(installationId, options = {}, client = this.pool) {
+  // A product order reaches every registered copy. Only an explicit entity
+  // order is independent of its siblings, and it must still fit both site targets.
+  async orderBlocker(entry, targets, { activeFreezes, now, entityId, alerts }, client = this.pool) {
+    const blocked = (reason, freezeReason) => Object.assign(new Error(`Promotion blocked: ${reason}`), {
+      code: 'ORDER_BLOCKED', kind: freezeReason ? 'defer' : 'skip', waveReason: freezeReason ?? reason,
+    });
+    const conflict = (id, product, version, requirement) => blocked(
+      `entity ${id} targets ${product}@${version} but ${requirement}. ` +
+      'Remove the entity target or use a separate installation for a copy with its own version.',
+    );
+    if (entityId) {
+      const [order] = targets.values();
+      const siteDigests = [entry.desired.archiveDigest, entry.desired.overlayDigest].filter(Boolean);
+      const unavailable = await this.releaseAlerts([], client, siteDigests);
+      for (const digest of siteDigests) {
+        if (unavailable.has(digest)) continue;
+        const target = await this.getRelease(digest, client) ?? (digest === entry.desired.archiveDigest ? entry.desired : null);
+        if (target?.solution === order.solution && digest !== order.archiveDigest) {
+          return conflict(entityId, order.solution, order.solutionVersion, `the site targets ${target.solution}@${target.solutionVersion}`);
+        }
+        const range = target?.dependencies?.[order.solution];
+        if (typeof range === 'string' && !satisfiesRange(order.solutionVersion, range)) {
+          return conflict(entityId, order.solution, order.solutionVersion,
+            `${target.solution}@${target.solutionVersion} requires ${order.solution}@${range}`);
+        }
+      }
+      return null;
+    }
+
+    const conflicts = [];
+    for (const copy of entry.entities) {
+      const target = targets.get(copy.product);
+      if (!target) continue;
+      const recipient = freezeTargetFromEntry(entry, { product: copy.product, channel: copy.channel });
+      const freeze = activeFreezes.find(f => isFreezeActiveFor(f, recipient, now));
+      if (freeze) {
+        return blocked(`active ${freeze.scope} freeze for entity ${copy.entityId} (${freeze.reason})`,
+          `frozen: ${freeze.scope} (${freeze.reason}) for entity ${copy.entityId}`);
+      }
+      if (copy.desiredDigest && copy.desiredDigest !== target.archiveDigest) conflicts.push(copy);
+    }
+    if (!conflicts.length) return null;
+    const unavailable = alerts ?? await this.releaseAlerts([], client, conflicts.map(copy => copy.desiredDigest));
+    const copy = conflicts.find(copy => !unavailable.has(copy.desiredDigest));
+    if (!copy) return null;
+    const target = targets.get(copy.product);
+    return conflict(copy.entityId, copy.product, copy.desiredVersion ?? copy.desiredDigest,
+      `the order ends at ${copy.product}@${target.solutionVersion ?? target.archiveDigest}`);
+  }
+
+  async checkGate(installationId, options = {}, client = this.pool, { checkedPlan, controllerRecovery } = {}) {
     const now = options.now ?? new Date();
     const entry = await this.statusOne(installationId, client);
     const prepared = options.preparedRecovery ?? options.preparedUnlock ?? options.preparedResume ?? options.preparedCompletion;
@@ -3191,6 +3241,21 @@ export class PgFleetRegistry {
       } : null);
       if (expectedCandidateDigest) {
         assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, releaseMeta, digest);
+      }
+      const product = releaseMeta?.solution ?? options.entityProduct ?? options.product ?? options.solution ?? entry.desired.solution;
+      // Controller recovery reconciles the journal. Air-gap export already
+      // compared the final targets with copies. Keep both out of request options.
+      if (!prepared && !controllerRecovery && !checkedPlan?.has(product)) {
+        const order = catalogRelease ?? {
+          solution: product,
+          archiveDigest: digest,
+          solutionVersion: releaseMeta?.solutionVersion ?? (options.entityId
+            ? entry.entities.find(e => e.entityId === options.entityId)?.desiredVersion ?? 'unknown'
+            : entry.desired.solutionVersion),
+        };
+        const blocker = await this.orderBlocker(entry, new Map([[product, order]]),
+          { activeFreezes, now, entityId: options.entityId }, client);
+        if (blocker) throw blocker;
       }
       const expectedSolution = options.entityProduct ?? entry.desired.solution;
       if (options.solution && options.solution !== expectedSolution) {
@@ -3267,6 +3332,7 @@ export class PgFleetRegistry {
 
     let anyStepRequiresWindow = Boolean(solved.requiresMaintenanceWindow);
     const plannedVersions = new Map();
+    const targets = new Map();
     for (const step of solved.steps) {
       const stepFreeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry, {
         product: step.product,
@@ -3284,6 +3350,7 @@ export class PgFleetRegistry {
       if (!stepRel) {
         throw new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) is not registered in catalog`);
       }
+      targets.set(stepRel.solution, stepRel);
       if (this.requireSignature && !stepRel.signed) {
         throw new Error(`Promotion blocked: plan step ${step.product}@${step.toVersion} (${step.archiveDigest}) lacks required publisher signature`);
       }
@@ -3356,6 +3423,8 @@ export class PgFleetRegistry {
       plannedVersions.set(step.product, step.toVersion);
       if (stepKind === 'agent') plannedVersions.set('__kind:agent__', step.toVersion);
     }
+    const blocker = await this.orderBlocker(entry, targets, { activeFreezes, now });
+    if (blocker) throw blocker;
 
     if (entry.maintenanceWindow && !options.bypassWindow) {
       const mustCheckWindow = Boolean(entry.maintenanceWindow.enforceForAll || anyStepRequiresWindow);
@@ -3624,10 +3693,21 @@ export class PgFleetRegistry {
     );
     const eligible = [];
     const skipped = [];
+    const target = releaseMeta ?? { solution, archiveDigest, solutionVersion: options.solutionVersion };
+    const targets = new Map([[target.solution, target]]);
+    const pins = all.flatMap(entry => entry.entities
+      .filter(copy => copy.product === target.solution && copy.desiredDigest && copy.desiredDigest !== archiveDigest)
+      .map(copy => copy.desiredDigest));
+    const alerts = pins.length ? await this.releaseAlerts([], this.pool, pins) : null;
     for (const entry of all) {
       if (entry.paused) { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `paused: ${entry.pauseReason}` }); continue; }
       const freeze = activeFreezes.find(f => isFreezeActiveFor(f, freezeTargetFromEntry(entry, { product: solution, channel: entry.channel }), now));
       if (freeze) { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `frozen: ${freeze.scope} (${freeze.reason})` }); continue; }
+      const blocker = await this.orderBlocker(entry, targets, { activeFreezes, now, alerts });
+      if (blocker) {
+        skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: blocker.waveReason });
+        continue;
+      }
       if (entry.blockedReason) { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: `blocked: ${entry.blockedReason}` }); continue; }
       const installed = installedReleaseRecord(entry.actual, releaseMeta).actual;
       if (installed?.archiveDigest === archiveDigest && entry.healthStatus === 'healthy') { skipped.push({ installationId: entry.installationId, customer: entry.customer, reason: 'already_in_sync' }); continue; }
@@ -3899,6 +3979,9 @@ export class PgFleetRegistry {
     if (hitFreeze) {
       return { ok: false, kind: 'defer', reason: `frozen: ${hitFreeze.scope} (${hitFreeze.reason})` };
     }
+    const blocker = await this.orderBlocker(status, new Map([[releaseMeta.solution, releaseMeta]]),
+      { activeFreezes, now: nowDate }, client);
+    if (blocker) return { ok: false, kind: blocker.kind, reason: blocker.waveReason };
     const compatErr = evaluateCompatibility(status, releaseMeta, null, { apolloVersion: this.apolloVersion });
     if (compatErr) {
       return { ok: false, kind: 'skip', reason: `incompatible: ${compatErr}` };
@@ -4124,7 +4207,8 @@ export class PgFleetRegistry {
         return;
       }
 
-      const releaseMeta = await this.getRelease(w.archive_digest, client);
+      const releaseMeta = await this.getRelease(w.archive_digest, client)
+        ?? { solution: w.solution, solutionVersion: w.solution_version, archiveDigest: w.archive_digest };
       const activeFreezes = await this.listFreezes({}, client);
       let targets = (await client.query(
         `SELECT * FROM ${this._t('fleet_wave_targets')} WHERE wave_id=$1 ORDER BY batch_index, installation_id`,

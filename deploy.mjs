@@ -103,7 +103,8 @@ async function checkFleetGate(stage, digest) {
   try {
     const installationId = fleetInstallationForStage(stage);
     if (installationId) {
-      await registry.checkGate(installationId, { archiveDigest: digest, solution: config.solution });
+      await registry.checkGate(installationId, { archiveDigest: digest, solution: config.solution },
+        undefined, { controllerRecovery: command === 'recover' });
     } else {
       // Even without a per-stage installation binding, enforce global recall blocklist.
       const recalls = await registry.listRecalls();
