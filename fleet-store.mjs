@@ -380,8 +380,11 @@ export function isSameReportedActual(prevActual, nextActual) {
 }
 
 export function isSameControlHealthChecks(prevChecks, nextChecks) {
-  if (Boolean(prevChecks?._rolloutInProgress) || Boolean(nextChecks?._rolloutInProgress)) {
-    return false;
+  const previous = prevChecks?._rolloutInProgress;
+  const next = nextChecks?._rolloutInProgress;
+  if (previous || next) {
+    if (previous?.action || next?.action || !Array.isArray(previous?.open) || !Array.isArray(next?.open) ||
+        canonicalJson(previous.open) !== canonicalJson(next.open)) return false;
   }
   if ((prevChecks?._resumeGeneration ?? null) !== (nextChecks?._resumeGeneration ?? null)) {
     return false;

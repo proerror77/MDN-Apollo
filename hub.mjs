@@ -777,6 +777,76 @@ export function createApolloHubServer({
     return finalizeSpokeDirective(result, entry);
   }
 
+  async function entityRollout(entry, ent, now, reason) {
+    const { installationId } = entry;
+    try {
+      const entRel = await registry.getRelease(ent.desiredDigest);
+      const entKind = entRel?.kind ?? ent.kind ?? 'solution';
+      const entOciImage = entRel?.ociImage ?? null;
+      const entMigMode = entRel?.migration?.mode ?? defaultMigrationMode(entKind);
+      const entPlanDigest = entRel?.solution && entRel?.solutionVersion
+        ? computePlanDigest([{
+          order: 1,
+          product: entRel.solution,
+          kind: entKind,
+          toVersion: entRel.solutionVersion,
+          archiveDigest: ent.desiredDigest,
+          ...(entOciImage ? { ociImage: entOciImage } : {}),
+          ...(entRel.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
+          migrationMode: entMigMode,
+        }])
+        : null;
+      await registry.checkGate(installationId, {
+        archiveDigest: ent.desiredDigest,
+        planDigest: entPlanDigest,
+        kind: entKind,
+        entityProduct: ent.product,
+        channel: ent.channel,
+        now,
+      });
+      if (entry.businessGate && entRel) {
+        await registry.verifyInstallationBusinessGate(installationId, entRel, { now });
+      }
+      const hasEntArtifact = hasDeliverableArtifact(ent.desiredDigest);
+      const canDeliverEnt = hasEntArtifact || Boolean(entOciImage);
+      return {
+        action: canDeliverEnt ? 'apply' : 'blocked',
+        reason: canDeliverEnt ? reason : 'entity_artifact_not_staged_on_hub',
+        entityId: ent.entityId,
+        kind: entKind,
+        product: ent.product,
+        productVersion: entRel?.solutionVersion ?? ent.desiredVersion ?? null,
+        solution: entry.desired.solution,
+        solutionVersion: entry.desired.solutionVersion,
+        archiveDigest: ent.desiredDigest,
+        ...(entOciImage ? { ociImage: entOciImage } : {}),
+        ...(entRel?.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
+        ...resolveSealedDirectiveFields(ent.desiredDigest, entRel),
+        ...(entPlanDigest ? { planDigest: entPlanDigest } : {}),
+        ...(ent.configOverrides ? { configOverrides: ent.configOverrides } : {}),
+        ...(ent.configDigest ? { configDigest: ent.configDigest } : {}),
+        ...(ent.secretRefs?.length > 0 ? { secretRefs: ent.secretRefs, secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
+        ...(ent.secretDigests && Object.keys(ent.secretDigests).length > 0 ? { secretDigests: ent.secretDigests } : {}),
+        ...(ent.effectiveConfigDigest ? { effectiveConfigDigest: ent.effectiveConfigDigest } : {}),
+        artifactPath: hasEntArtifact ? `/spoke/v1/artifacts/${ent.desiredDigest}` : null,
+        migrationMode: entMigMode,
+        reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
+        releaseSignature: entRel?.signature ?? null,
+      };
+    } catch (error) {
+      const isRecalled = /recalled/i.test(error.message);
+      return {
+        action: isRecalled ? 'recalled' : 'blocked',
+        reason: error instanceof PromotionBlocked
+          ? `platform_baseline_gate_blocked: ${error.message}`
+          : error.message,
+        entityId: ent.entityId,
+        product: ent.product,
+        archiveDigest: ent.desiredDigest,
+      };
+    }
+  }
+
   async function _evaluateSpokeDirectiveCore(installationId, entry, now) {
     const desiredDigest = entry.desired.archiveDigest;
     const actualDigest = entry.actual?.archiveDigest ?? null;
@@ -826,7 +896,12 @@ export function createApolloHubServer({
     // Evaluate active recalls & revoked publisher keys on the currently running release
     // BEFORE any `in_sync` noop early return or license block so compromised spokes always receive remediation.
     const installed = reportedReleases(entry.actual);
-    const alerts = await registry.releaseAlerts(installed);
+    const reportedOpen = entry.healthChecks?._rolloutInProgress?.open;
+    const open = entry.signatureVerified && Array.isArray(reportedOpen)
+      ? reportedOpen.filter(item => typeof item?.product === 'string') : [];
+    const entities = entry.entities ?? [];
+    const alerts = await registry.releaseAlerts(installed, undefined, open.length
+      ? [desiredDigest, entry.desired.overlayDigest, ...entities.map(ent => ent.desiredDigest)] : []);
     const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
     const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
     if (actualDigest) {
@@ -905,7 +980,35 @@ export function createApolloHubServer({
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
     const release = actualDigest === desiredDigest ? actualRel : await registry.getRelease(desiredDigest);
-    if (installedReleaseDigest(entry.actual, release) === desiredDigest) {
+    const overlaps = (copy, ent) => copy.product === ent.product && (!copy.entityId || copy.entityId === ent.entityId);
+    const hasDesiredEntity = copy => entities.some(ent => overlaps(copy, ent) && ent.desiredDigest);
+    const productOpen = product => open.some(copy => copy.product === product && !hasDesiredEntity(copy));
+    const mainProduct = release?.solution ?? entry.desired.solution;
+    const mainInstalled = installedReleaseDigest(entry.actual, release) === desiredDigest && !productOpen(mainProduct);
+    const overlay = open.length && entry.desired.overlayDigest ? await registry.getRelease(entry.desired.overlayDigest) : null;
+
+    // Prefer the current main plan. A restore uses only the exact version in
+    // this signed report, never the registry's accumulated product history.
+    if (mainInstalled || alerts.has(desiredDigest)) {
+      for (const copy of open) {
+        const { product, entityId } = copy;
+        const entity = entityId ? entities.find(ent => ent.entityId === entityId) : null;
+        if (entity && entity.product !== product) continue;
+        if (hasDesiredEntity(copy)) {
+          if (entities.some(ent => overlaps(copy, ent) && ent.desiredDigest && !alerts.has(ent.desiredDigest))) continue;
+        } else if ((product === mainProduct && !alerts.has(desiredDigest)) ||
+                   (product === overlay?.solution && !alerts.has(entry.desired.overlayDigest))) continue;
+
+        const named = entry.actual?.entities?.[entityId];
+        const component = entry.actual?.components?.[product];
+        const recorded = entityId ? (named?.product === product ? named.archiveDigest : null)
+          : product === entry.actual?.solution ? actualDigest : component?.archiveDigest ?? component?.digest;
+        if (!recorded || alerts.has(recorded) || (copy.reversible === false && copy.archiveDigest !== recorded)) continue;
+        return entityRollout(entry, { ...entity, product, entityId, desiredDigest: recorded }, now,
+          'interrupted_step_restore_permitted');
+      }
+    }
+    if (mainInstalled) {
       const isOfflineSecretDriftHeal =
         entry.healthStatus !== 'unhealthy' &&
         entry.blockedReason === 'offline_secret_drift_requires_hub';
@@ -913,13 +1016,14 @@ export function createApolloHubServer({
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
       // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
-      if (entry.drift === 'overlay_outdated' && (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
+      if ((entry.drift === 'overlay_outdated' || (overlay && productOpen(overlay.solution))) &&
+          (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
         const hasOverlayDigest = Boolean(entry.desired.overlayDigest);
         const targetOvDigest = entry.desired.overlayDigest ?? entry.desired.overlayConfigDigest;
         const ovCfgDigest = entry.desired.overlayConfigDigest ?? null;
         let ovKind = 'overlay';
         try {
-          const ovRel = await registry.getRelease(targetOvDigest);
+          const ovRel = overlay ?? await registry.getRelease(targetOvDigest);
           ovKind = ovRel?.kind ?? 'overlay';
           const ovOciImage = ovRel?.ociImage ?? null;
           const ovMigrationMode = ovRel?.migration?.mode ?? defaultMigrationMode(ovKind);
@@ -985,7 +1089,8 @@ export function createApolloHubServer({
       for (const ent of entry.entities ?? []) {
         const actualEnt = readEntity(ent);
         const actualEntDigest = actualEnt.archiveDigest;
-        const digestDrifted = Boolean(ent.desiredDigest && actualEntDigest !== ent.desiredDigest);
+        const digestDrifted = Boolean(ent.desiredDigest &&
+          (actualEntDigest !== ent.desiredDigest || open.some(copy => overlaps(copy, ent))));
         const actualEntConfigDigest = actualEnt.configDigest;
         const actualEntSecretDigests = actualEnt.secretDigests;
         const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
@@ -1050,72 +1155,7 @@ export function createApolloHubServer({
         }
 
         if (!ent.desiredDigest) continue;
-        try {
-          const entRel = await registry.getRelease(ent.desiredDigest);
-          const entKind = entRel?.kind ?? ent.kind ?? 'solution';
-          const entOciImage = entRel?.ociImage ?? null;
-          const entMigMode = entRel?.migration?.mode ?? defaultMigrationMode(entKind);
-          const entPlanDigest = entRel?.solution && entRel?.solutionVersion
-            ? computePlanDigest([{
-              order: 1,
-              product: entRel.solution,
-              kind: entKind,
-              toVersion: entRel.solutionVersion,
-              archiveDigest: ent.desiredDigest,
-              ...(entOciImage ? { ociImage: entOciImage } : {}),
-              ...(entRel.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
-              migrationMode: entMigMode,
-            }])
-            : null;
-          await registry.checkGate(installationId, {
-            archiveDigest: ent.desiredDigest,
-            planDigest: entPlanDigest,
-            kind: entKind,
-            entityProduct: ent.product,
-            channel: ent.channel,
-            now,
-          });
-          if (entry.businessGate && entRel) {
-            await registry.verifyInstallationBusinessGate(installationId, entRel, { now });
-          }
-          const hasEntArtifact = hasDeliverableArtifact(ent.desiredDigest);
-          const canDeliverEnt = hasEntArtifact || Boolean(entOciImage);
-          return {
-            action: canDeliverEnt ? 'apply' : 'blocked',
-            reason: canDeliverEnt ? 'entity_rollout_permitted' : 'entity_artifact_not_staged_on_hub',
-            entityId: ent.entityId,
-            kind: entKind,
-            product: ent.product,
-            productVersion: entRel?.solutionVersion ?? ent.desiredVersion ?? null,
-            solution: entry.desired.solution,
-            solutionVersion: entry.desired.solutionVersion,
-            archiveDigest: ent.desiredDigest,
-            ...(entOciImage ? { ociImage: entOciImage } : {}),
-            ...(entRel?.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
-            ...resolveSealedDirectiveFields(ent.desiredDigest, entRel),
-            ...(entPlanDigest ? { planDigest: entPlanDigest } : {}),
-            ...(ent.configOverrides ? { configOverrides: ent.configOverrides } : {}),
-            ...(ent.configDigest ? { configDigest: ent.configDigest } : {}),
-            ...(ent.secretRefs?.length > 0 ? { secretRefs: ent.secretRefs, secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
-            ...(ent.secretDigests && Object.keys(ent.secretDigests).length > 0 ? { secretDigests: ent.secretDigests } : {}),
-            ...(ent.effectiveConfigDigest ? { effectiveConfigDigest: ent.effectiveConfigDigest } : {}),
-            artifactPath: hasEntArtifact ? `/spoke/v1/artifacts/${ent.desiredDigest}` : null,
-            migrationMode: entMigMode,
-            reversible: entRel?.migration ? Boolean(entRel.migration.reversible) : true,
-            releaseSignature: entRel?.signature ?? null,
-          };
-        } catch (error) {
-          const isRecalled = /recalled/i.test(error.message);
-          return {
-            action: isRecalled ? 'recalled' : 'blocked',
-            reason: error instanceof PromotionBlocked
-              ? `platform_baseline_gate_blocked: ${error.message}`
-              : error.message,
-            entityId: ent.entityId,
-            product: ent.product,
-            archiveDigest: ent.desiredDigest,
-          };
-        }
+        return entityRollout(entry, ent, now, 'entity_rollout_permitted');
       }
 
       if (isOfflineSecretDriftHeal) {
