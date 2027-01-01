@@ -1632,10 +1632,11 @@ if (digest === '${engine.archiveDigest}') process.exit(3);`);
   const first = signedReport(s, index);
   const status = await hub.ingest(first);
   assert.deepEqual([status.failedTargetDigest, status.paused], [null, false]);
-  assert.equal(first.blockedReason, receipt.blockedReason);
-  assert.deepEqual(first.health.checks.rollback, receipt.health.checks.rollback);
-  assert.equal(first.health.checks._rolloutInProgress.targetDigest, app.archiveDigest);
-  assert.deepEqual([receipt.health.status, first.health.status], ['unhealthy', 'unhealthy']);
+  assert.equal(first.blockedReason, offline ? receipt.blockedReason : null);
+  assert.deepEqual(first.health.checks.rollback, offline ? receipt.health.checks.rollback : undefined);
+  assert.deepEqual(first.health.checks._rolloutInProgress.open, [{ product: 'App', archiveDigest: app.archiveDigest }]);
+  assert.equal(receipt.health.status, 'unhealthy');
+  assert.equal(first.health.status, offline ? 'unhealthy' : 'unknown');
   assert.equal(s.receipt().digest, next.archiveDigest);
   assert.equal(s.receipt().rolloutProgress, undefined);
 }

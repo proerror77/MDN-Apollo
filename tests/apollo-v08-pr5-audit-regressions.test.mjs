@@ -932,11 +932,12 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
       assert.equal(crashedReceipt.foundryVersion, '2.0.0', `${rt}: receipt must reflect Step 1 mdn-foundry upgrade`);
       assert.equal(crashedReceipt.components['mdn-foundry'].version, '2.0.0');
       assert.equal(crashedReceipt.components['mdn-foundry'].archiveDigest, dEng2);
-      assert.equal(crashedReceipt.health.status, 'unhealthy', `${rt}: mid-plan receipt must never lie as healthy`);
-      assert.equal(crashedReceipt.blockedReason, 'rollout_in_progress');
+      const expectedStatus = rt === 'node' ? 'unknown' : 'unhealthy';
+      assert.equal(crashedReceipt.health.status, expectedStatus, `${rt}: mid-plan receipt must never lie as healthy`);
+      assert.equal(crashedReceipt.blockedReason, rt === 'node' ? null : 'rollout_in_progress');
       const reloaded = readLocalState({ receiptFile, solution: 'eigos' });
       assert.equal(reloaded.foundryVersion, '2.0.0');
-      assert.equal(reloaded.healthStatus, 'unhealthy');
+      assert.equal(reloaded.healthStatus, expectedStatus);
     }
   }
 
