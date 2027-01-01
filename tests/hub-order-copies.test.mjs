@@ -17,18 +17,17 @@ function registerCopy(s, name, channel = 'dev') {
 
 async function blocked(s, ...details) {
   const before = s.installed();
-  let reason;
+  const polls = [];
   for (let i = 0; i < 3; i++) {
-    const result = await s.tick();
-    assert.equal(result.action, 'blocked');
-    assert.deepEqual(s.calls(), []);
-    assert.deepEqual(s.installed(), before);
-    assert.match(result.reason, /^Promotion blocked: /);
-    assert.match(result.reason, /\bea\b/);
-    for (const detail of details) assert.ok(result.reason.includes(detail), result.reason);
-    if (i) assert.equal(result.reason, reason);
-    reason = result.reason;
+    const { action, reason } = await s.tick();
+    polls.push({ action, reason, calls: s.calls() });
   }
+  const { reason } = polls[0];
+  assert.deepEqual(polls, Array(3).fill({ action: 'blocked', reason, calls: [] }));
+  assert.deepEqual(s.installed(), before);
+  assert.match(reason, /^Promotion blocked: /);
+  assert.match(reason, /\bea\b/);
+  for (const detail of details) assert.ok(reason.includes(detail), reason);
   if (!details.includes('channel:dev')) {
     assert.match(reason, /remove .*target/i);
     assert.match(reason, /separate installation/i);
@@ -262,9 +261,10 @@ function exportOrder(s, options) {
 test('an air-gap plan may cross an intermediate App version', async t => {
   const s = await rolloutSite(t, { entities: { ea: 'App1' } });
   await s.entity('ea', 'App3');
-  const steps = ['App2', 'App3'].map(name => ({ archiveDigest: s.digest(name) }));
+  // Air-gap apply uses step order even if the file lists the last step first.
+  const steps = ['App3', 'App2'].map((name, i) => ({ order: 2 - i, archiveDigest: s.digest(name) }));
   const manifest = await exportOrder(s, { steps });
-  assert.deepEqual(manifest.steps.map(step => step.toVersion), ['2.0.0', '3.0.0']);
+  assert.deepEqual(manifest.steps.sort((a, b) => a.order - b.order).map(step => step.toVersion), ['2.0.0', '3.0.0']);
 });
 
 for (const mode of ['single overlay', 'solved plan', 'explicit plan']) {
