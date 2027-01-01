@@ -1074,8 +1074,14 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
   // 2. 307 redirect strips x-apollo-* headers on external CDN target through the module and launcher!
   const cdnBytes = Buffer.from('redirected-archive-payload');
   const dCdn = sha(cdnBytes);
+  const cdnPath = `/cdn/${dCdn}.tar.gz`;
   const cdnReceivedHeaders = [];
   cdnSrv = createServer((req, res) => {
+    if (req.url !== cdnPath) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     cdnReceivedHeaders.push({ ...req.headers });
     res.writeHead(200, { 'content-type': 'application/gzip' });
     res.end(cdnBytes);
@@ -1120,7 +1126,7 @@ test('P1-3 / P1-5: Clock skew ±5m, 307 redirect strips x-apollo-* headers, DB 5
           res.end('BAD-SHA256-BYTES');
           return;
         }
-        res.writeHead(307, { location: `http://127.0.0.1:${cdnPort}/cdn/${dCdn}.tar.gz` });
+        res.writeHead(307, { location: `http://127.0.0.1:${cdnPort}${cdnPath}` });
         res.end();
         return;
       }

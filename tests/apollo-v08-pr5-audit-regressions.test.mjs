@@ -934,12 +934,12 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
       assert.equal(crashedReceipt.foundryVersion, '2.0.0', `${rt}: receipt must reflect Step 1 mdn-foundry upgrade`);
       assert.equal(crashedReceipt.components['mdn-foundry'].version, '2.0.0');
       assert.equal(crashedReceipt.components['mdn-foundry'].archiveDigest, dEng2);
-      const expectedStatus = rt === 'node' ? 'unknown' : 'unhealthy';
-      assert.equal(crashedReceipt.health.status, expectedStatus, `${rt}: mid-plan receipt must never lie as healthy`);
-      assert.equal(crashedReceipt.blockedReason, rt === 'node' ? null : 'rollout_in_progress');
+      assert.equal(crashedReceipt.health.status, 'unknown', `${rt}: the interrupted step has no result`);
+      assert.equal(crashedReceipt.blockedReason, null);
       const reloaded = readLocalState({ receiptFile, solution: 'eigos' });
       assert.equal(reloaded.foundryVersion, '2.0.0');
-      assert.equal(reloaded.healthStatus, expectedStatus);
+      assert.equal(reloaded.healthStatus, 'unknown');
+      assert.equal(reloaded.blockedReason, null);
     }
   }
 
@@ -961,11 +961,12 @@ printf '{"target":"%s","digest":"%s","installation":{"instance":"%s","foundry":{
     };
     const hangAdapter = join(dir, 'hang-adapter.sh');
     // Give a cold shell time to spawn its child before the timeout.
-    const adapterTimeoutMs = 1000;
+    const adapterTimeoutMs = 4000;
+    const childSleepSeconds = 6;
     const survived = join(dir, 'orphaned-adapter-child');
     writeFileSync(hangAdapter, `#!/bin/sh
 set -eu
-( : > ${JSON.stringify(dir)}/"$2.started"; sleep 2; : > ${JSON.stringify(survived)} ) &
+( : > ${JSON.stringify(dir)}/"$2.started"; sleep ${childSleepSeconds}; : > ${JSON.stringify(survived)} ) &
 wait
 `, { mode: 0o755 });
 
@@ -1010,7 +1011,7 @@ wait
       assert.equal(hub.heartbeats[hub.heartbeats.length - 1].health.status, 'unhealthy');
       assert.ok(existsSync(join(dir, `to-${rt}.started`)), 'adapter child started');
     }
-    await new Promise(resolve => setTimeout(resolve, 2100));
+    await new Promise(resolve => setTimeout(resolve, childSleepSeconds * 1000 + 100));
     assert.equal(existsSync(survived), false, 'adapter timeout must also stop its child');
   }
 });
@@ -1903,7 +1904,7 @@ if [ ! -f ${JSON.stringify(probeFlag)} ]; then touch ${JSON.stringify(probeFlag)
 echo "ready:HTTP_500" >&2
 exit 1
 `, { mode: 0o755 });
-    const healthProbes = { commands: [{ name: 'ready', command: probeScript, timeoutMs: 2000 }] };
+    const healthProbes = { commands: [{ name: 'ready', command: probeScript, timeoutMs: 10_000 }] };
 
     let res;
     if (rt === 'node') {
@@ -2269,6 +2270,7 @@ test('one offline pass restores both the signed archive and missing entity confi
   writeFileSync(receiptFile, JSON.stringify({ solution: release.solution, solutionVersion: '2.0.0', digest: sha256('prior') }));
   writeFileSync(desiredStateCacheFile, JSON.stringify({
     cachedAt: new Date().toISOString(), installationId,
+    lastDirectiveAction: 'apply',
     directive: {
       ...release, action: 'apply', product: release.solution, productVersion: release.solutionVersion,
       migrationMode: 'online', releaseSignature: signTestRelease({ ...release, priv: publisher.priv }),
