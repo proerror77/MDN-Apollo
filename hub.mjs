@@ -21,7 +21,7 @@ import {
 import { canonicalJson } from './fleet-report.mjs';
 import {
   ADDON_PRODUCT_KINDS, installedReleaseDigest, installedReleaseRecord, reportedReleases,
-  reportedEntityLookup, optionalIsoTimestamp, rejectLegacyFleetSettings,
+  reportedEntityLookup, interruptedRollout, optionalIsoTimestamp, rejectLegacyFleetSettings,
 } from './fleet-store.mjs';
 import { evaluateEntitlement, verifyLicense } from './license.mjs';
 import { PromotionBlocked } from './platform-baseline.mjs';
@@ -619,7 +619,7 @@ export function createApolloHubServer({
     return registry.solvePlan(entry.installationId, {
       targetProduct: ADDON_PRODUCT_KINDS.has(release?.kind) ? release.solution : entry.desired.solution,
       targetDigest: entry.desired.archiveDigest,
-    });
+    }, entry);
   }
 
   async function isInstallationAuthorizedForDigest(installationId, digest) {
@@ -651,7 +651,7 @@ export function createApolloHubServer({
           targetProduct: ent.product,
           targetDigest: ent.desiredDigest,
           channel: ent.channel,
-        });
+        }, entry);
         if (solved.steps.some(s => s.archiveDigest === digest)) return true;
       } catch {
         // Ignore unsolvable entity plan errors.
@@ -905,7 +905,19 @@ export function createApolloHubServer({
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
     const release = actualDigest === desiredDigest ? actualRel : await registry.getRelease(desiredDigest);
-    if (installedReleaseDigest(entry.actual, release) === desiredDigest) {
+    const { uncertainProducts, coversEntity } = interruptedRollout(entry);
+    const mainOpen = uncertainProducts.has(release?.solution ?? entry.desired.solution);
+    let inSync = installedReleaseDigest(entry.actual, release) === desiredDigest;
+    let repairPlan;
+    if (inSync && uncertainProducts.size && (mainOpen || !affected.length)) {
+      try {
+        repairPlan = await solveDesiredPlan(entry, release);
+        inSync = !repairPlan.steps.some(step => uncertainProducts.has(step.product));
+      } catch {
+        // An unsolvable plan does not change the decision for an installed release.
+      }
+    }
+    if (inSync) {
       const isOfflineSecretDriftHeal =
         entry.healthStatus !== 'unhealthy' &&
         entry.blockedReason === 'offline_secret_drift_requires_hub';
@@ -913,13 +925,16 @@ export function createApolloHubServer({
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };
       }
       // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
-      if (entry.drift === 'overlay_outdated' && (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
+      const overlay = uncertainProducts.size && entry.desired.overlayDigest ? await registry.getRelease(entry.desired.overlayDigest) : null;
+      const repeatOverlay = overlay && uncertainProducts.get(overlay.solution)?.recordedDigest === entry.desired.overlayDigest;
+      if ((entry.drift === 'overlay_outdated' || repeatOverlay) &&
+          (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
         const hasOverlayDigest = Boolean(entry.desired.overlayDigest);
         const targetOvDigest = entry.desired.overlayDigest ?? entry.desired.overlayConfigDigest;
         const ovCfgDigest = entry.desired.overlayConfigDigest ?? null;
         let ovKind = 'overlay';
         try {
-          const ovRel = await registry.getRelease(targetOvDigest);
+          const ovRel = overlay ?? await registry.getRelease(targetOvDigest);
           ovKind = ovRel?.kind ?? 'overlay';
           const ovOciImage = ovRel?.ociImage ?? null;
           const ovMigrationMode = ovRel?.migration?.mode ?? defaultMigrationMode(ovKind);
@@ -985,7 +1000,7 @@ export function createApolloHubServer({
       for (const ent of entry.entities ?? []) {
         const actualEnt = readEntity(ent);
         const actualEntDigest = actualEnt.archiveDigest;
-        const digestDrifted = Boolean(ent.desiredDigest && actualEntDigest !== ent.desiredDigest);
+        const digestDrifted = Boolean(ent.desiredDigest && (actualEntDigest !== ent.desiredDigest || coversEntity(ent)));
         const actualEntConfigDigest = actualEnt.configDigest;
         const actualEntSecretDigests = actualEnt.secretDigests;
         const actualEntEffectiveDigest = actualEnt?.effectiveConfigDigest ?? null;
@@ -1148,7 +1163,7 @@ export function createApolloHubServer({
         if (!ADDON_PRODUCT_KINDS.has(rootKind) && release.solution && release.solution !== entry.desired.solution) {
           throw new Error(`Promotion blocked: Release solution ${release.solution} does not match installation solution ${entry.desired.solution}`);
         }
-        const solved = await solveDesiredPlan(entry, release);
+        const solved = repairPlan ?? await solveDesiredPlan(entry, release);
         singleStepPlanDigest = solved.steps.length > 0 ? (solved.planDigest ?? null) : null;
         if (solved.steps.length > 1 || (solved.steps.length === 1 && solved.steps[0].archiveDigest !== desiredDigest)) {
           const planGate = await registry.checkPlanGate(installationId, solved, { now });

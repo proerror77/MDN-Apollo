@@ -17,7 +17,9 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   chmodSync,
   closeSync,
@@ -66,6 +68,8 @@ export { verifyCandidateDeliveryConvergence };
 const sha256Regex = /^[a-f0-9]{64}$/;
 const ociImageRegex = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
 const DEFAULT_ADAPTER_TIMEOUT_MS = 300_000;
+// Leave time for process-group cancellation before launchd's default 20s cutoff.
+const DEFAULT_SHUTDOWN_GRACE_MS = 10_000;
 const SECRET_ENVELOPE_FORMAT = 'mdn-apollo-secret-envelope-v1';
 const SECRET_PLAINTEXT_FORMAT = 'mdn-apollo-secrets-plaintext-v1';
 const SECRET_DEK_WRAP_PURPOSE = 'mdn-apollo-secret-dek-wrap-v1';
@@ -76,7 +80,7 @@ const SAFE_ENTITY_ID_REGEX = /^[a-z0-9][a-z0-9_.:-]{0,127}$/i;
 const SAFE_SECRET_NAME_REGEX = /^[a-z0-9][a-z0-9_.-]{0,127}$/i;
 let atomicTmpSeq = 0;
 
-function writeBytesAtomic0600(filePath, data, flush = false) {
+function writeBytesAtomic0600(filePath, data) {
   const parent = dirname(filePath);
   if (parent) {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -88,17 +92,27 @@ function writeBytesAtomic0600(filePath, data, flush = false) {
     parent,
     `.tmp.${basename(filePath)}.${process.pid}.${Date.now()}.${++atomicTmpSeq}`,
   );
-  writeFileSync(tmpPath, data, { mode: 0o600, flush });
-  chmodSync(tmpPath, 0o600);
-  renameSync(tmpPath, filePath);
-  if (flush) {
-    const fd = openSync(parent, 'r');
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+  // Open outside the cleanup region. A failed exclusive create does not
+  // confer ownership of the colliding name.
+  const fd = openSync(tmpPath, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
   }
+  const dirFd = openSync(parent, 'r');
+  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
 }
 
-function writeJsonAtomic0600(filePath, data, flush = false) {
-  writeBytesAtomic0600(filePath, JSON.stringify(data, null, 2) + '\n', flush);
+function writeJsonAtomic0600(filePath, data) {
+  writeBytesAtomic0600(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
 function resolveAdapterTimeoutMs(config, env = process.env) {
@@ -120,27 +134,12 @@ function collectPinnedArchiveDigests(directiveDigest, prevState, nextState) {
     if (valid) pinned.add(valid);
   };
   add(directiveDigest);
-  if (prevState) {
-    add(prevState.archiveDigest);
-    add(prevState.overlayDigest);
-    if (isPlainObject(prevState.components)) {
-      for (const comp of Object.values(prevState.components)) {
-        if (isPlainObject(comp)) {
-          add(comp.archiveDigest ?? comp.digest);
-        }
-      }
-    }
-  }
-  if (nextState) {
-    add(nextState.archiveDigest);
-    add(nextState.overlayDigest);
-    if (isPlainObject(nextState.components)) {
-      for (const comp of Object.values(nextState.components)) {
-        if (isPlainObject(comp)) {
-          add(comp.archiveDigest ?? comp.digest);
-        }
-      }
-    }
+  for (const state of [prevState, nextState]) {
+    if (!state) continue;
+    add(state.archiveDigest);
+    add(state.overlayDigest);
+    for (const comp of Object.values(state.components ?? {})) add(comp?.archiveDigest ?? comp?.digest);
+    for (const entity of Object.values(state.entities ?? {})) add(entity?.archiveDigest);
   }
   return [...pinned];
 }
@@ -737,7 +736,10 @@ function prepareEntityConfig(configDir, entityId, configOverrides, expectedConfi
     configPath,
     configDigest: computedDigest,
     publish() {
-      writeBytesAtomic0600(configPath, bytes, false);
+      writeBytesAtomic0600(configPath, bytes);
+      if (!safeHexEqual(sha256HexBuffer(readFileSync(configPath)), computedDigest)) {
+        throw new Error(`Config readback failed for entity "${entityId}"`);
+      }
       const metaPath = resolveSafeChildPath(configDir, entityId, '.config-meta.json');
       writeJsonAtomic0600(metaPath, { entityId, configDigest: computedDigest });
     },
@@ -756,7 +758,7 @@ function materializeEntitySecrets(secretsDir, entityId, secrets) {
     const targetPath = resolveSecretMountPath(root, entityId, secret);
     const valBuf = Buffer.from(secret.value, 'utf8');
     try {
-      writeBytesAtomic0600(targetPath, valBuf, false);
+      writeBytesAtomic0600(targetPath, valBuf);
     } finally {
       valBuf.fill(0);
     }
@@ -1823,11 +1825,12 @@ export function readLocalState(config) {
       ?? release.evolve_provenance
       ?? null,
     healthStatus,
-    lastVerifiedAt,
+    lastVerifiedAt: receipt.rolloutProgress?.open?.length ? priorVerifiedAt : lastVerifiedAt,
     checks: receipt.health?.checks ?? {},
     metrics: isPlainObject(receipt.health?.metrics) ? cloneJson(receipt.health.metrics) : null,
     blockedReason,
     offlineFailurePending: receipt.offlineFailurePending === true,
+    rolloutProgress: receipt.rolloutProgress ?? null,
     failedTargetDigest: validSha256(receipt.failedTargetDigest),
     lastResumeGeneration: Number.isInteger(receipt.lastResumeGeneration) && receipt.lastResumeGeneration >= 0
       ? receipt.lastResumeGeneration
@@ -2135,9 +2138,53 @@ function spokeChildEnv() {
   return env;
 }
 
+// Each tick owns only the commands it spawned, including commands started
+// by probes, prepared recovery and rollback.
+const tickCommands = new AsyncLocalStorage();
+
+// A cancelled command never returns to its caller's finally block. The
+// drain must remove staged files (including unsealed archives) after exit.
+function stageDirectory(prefix) {
+  const workDir = mkdtempSync(join(tmpdir(), prefix));
+  const scope = tickCommands.getStore();
+  const cleanup = () => {
+    if (scope) scope.cleanup = null;
+    rmSync(workDir, { recursive: true, force: true });
+  };
+  if (scope) scope.cleanup = cleanup;
+  return { workDir, cleanup };
+}
+
+function drainableTick(run) {
+  const scope = { cancelled: false, active: new Set() };
+  const initialPromise = tickCommands.run(scope, run);
+  return {
+    initialPromise,
+    async drain(graceMs = DEFAULT_SHUTDOWN_GRACE_MS) {
+      const grace = Math.max(50, Number(graceMs) || DEFAULT_SHUTDOWN_GRACE_MS);
+      let timer;
+      const drained = await Promise.race([
+        initialPromise.then(() => true, () => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), grace); }),
+      ]);
+      clearTimeout(timer);
+      if (!drained) {
+        scope.cancelled = true;
+        await Promise.all([...scope.active].map(cancel => cancel()));
+        scope.cleanup?.();
+      }
+      return { drained };
+    },
+  };
+}
+
 function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs = 0 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
-    let settled = false;
+    const scope = tickCommands.getStore();
+    // Only drain waits for a shutdown kill. Never resume a cancelled tick
+    // into a failure handler or let it start another command.
+    if (scope?.cancelled) return;
+    let stopped = null;
     let timer = null;
     const useProcessGroup = timeoutMs > 0 && process.platform !== 'win32';
     const child = spawn(command, args, {
@@ -2147,43 +2194,58 @@ function execCommandAsync(command, args = [], { env = spokeChildEnv(), timeoutMs
     });
     const stdoutChunks = [];
     const stderrChunks = [];
-    const finish = (err, out) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (err) rejectPromise(err);
-      else resolvePromise(out);
+    const closed = Promise.withResolvers();
+    const signalGroup = signal => {
+      if (!useProcessGroup || !child.pid) return false;
+      try { return process.kill(-child.pid, signal); } catch { return false; }
     };
+    let stopping;
+    async function terminate() {
+      // Give the VM wrapper time to run its EXIT trap, even when a child
+      // holds the output pipes or ignores SIGTERM.
+      if (!signalGroup('SIGTERM')) child.kill('SIGTERM');
+      const deadline = Date.now() + 2000;
+      while (signalGroup(0) || (child.exitCode === null && child.signalCode === null)) {
+        if (Date.now() >= deadline) {
+          if (!signalGroup('SIGKILL')) child.kill('SIGKILL');
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+    const cancel = (reason = 'Spoke shutdown deadline reached') => {
+      stopped ??= new Error(reason);
+      stopping ??= terminate();
+      return closed.promise;
+    };
+    scope?.active.add(cancel);
     if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (useProcessGroup && child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            // Fall back to direct child kill below.
-          }
-        }
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Ignore kill errors if child already exited.
-        }
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finish(new Error(`Command timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      timer = setTimeout(() => cancel(`Command timed out after ${timeoutMs}ms`), timeoutMs);
     }
     child.stdout.on('data', chunk => stdoutChunks.push(chunk));
     child.stderr.on('data', chunk => stderrChunks.push(chunk));
-    child.on('error', err => finish(err));
-    child.on('close', (code, signal) => {
+    child.on('error', err => { stopped ??= err; });
+    // A successful adapter may have started a long-lived service.
+    child.once('exit', code => {
+      if (code === 0) scope?.active.delete(cancel);
+      else if (!stopping) signalGroup('SIGKILL');
+    });
+    child.once('close', async (code, signal) => {
+      clearTimeout(timer);
+      if (stopping) await stopping;
+      scope?.active.delete(cancel);
+      closed.resolve();
+      if (scope?.cancelled) return;
+      if (stopped) return rejectPromise(stopped);
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (code === 0) {
-        finish(null, { stdout, stderr });
+        resolvePromise({ stdout, stderr });
       } else {
         const detail = stderr.trim() || stdout.trim() || (signal ? `signal ${signal}` : `exit code ${code}`);
-        finish(new Error(`Command failed (${command}): ${detail}`));
+        rejectPromise(new Error(`Command failed (${command}): ${detail}`));
       }
     });
   });
@@ -3323,7 +3385,7 @@ async function pullAndVerifyArtifact({
   }
   if (releaseSignature && step) {
     assertStepMatchesReleaseSignature(step, releaseSignature, {
-      isRollback: Boolean(step.isRollback || step.preferVerifiedCache),
+      isRollback: Boolean(step.isRollback),
     });
   }
   if (publisherPublicKeys || requirePublisherSignature) {
@@ -3613,6 +3675,12 @@ function writeSpokeReceipt(config, receipt) {
   writeJsonAtomic0600(config.receiptFile, receipt);
 }
 
+// A write failure after the adapter runs must not turn a completed step
+// into a rollback or prevent delivery of the outcome.
+function tryWriteSpokeReceipt(config, receipt) {
+  try { writeSpokeReceipt(config, receipt); return true; } catch { return false; }
+}
+
 function buildSpokeReport(config, options) {
   return buildFleetReport({
     ...options,
@@ -3621,6 +3689,7 @@ function buildSpokeReport(config, options) {
 }
 
 function rememberHubReply(config, report, body) {
+  if (tickCommands.getStore()?.cancelled) return;
   const directive = body?.directive;
   if (!isPlainObject(directive) || typeof directive.action !== 'string') {
     throw new Error('Invalid Hub heartbeat: expected a directive with a string action');
@@ -3744,7 +3813,7 @@ function startRolloutKeepalive({
   const timer = setInterval(() => {
     if (stopped) return;
     inFlightPromise = inFlightPromise.then(async () => {
-      if (stopped) return;
+      if (stopped || tickCommands.getStore()?.cancelled) return;
       const kaDate = advanceClock(now().getTime());
       const kaReport = buildSpokeReport(config, {
         ...reportTemplate,
@@ -3795,12 +3864,13 @@ function inspectOfflineEntityDrift(cache, { configDir, secretsDir, entities }) {
         } catch {
           actualDigest = null;
         }
-        if (actualDigest !== expectedDigest) {
+        // A cut after rename can leave correct bytes with no recorded entity.
+        if (actualDigest !== expectedDigest || entities?.[eid]?.configDigest !== expectedDigest) {
           driftedConfigs.push({
             entityId: eid,
             expectedDigest,
             actualDigest,
-            reason: 'digest_mismatch',
+            reason: actualDigest === expectedDigest ? 'unrecorded' : 'digest_mismatch',
             configOverrides: ent.configOverrides,
             migrationMode: nonEmptyString(ent.migrationMode) ?? 'online',
             entity: ent,
@@ -3932,10 +4002,23 @@ function rolloutSteps(directive) {
     migrationMode: directive.migrationMode ?? spokeDefaultMigrationMode(singleKind),
     reversible: directive.reversible,
     isRollback: isRollbackDirective,
-    preferVerifiedCache: isRollbackDirective,
     evolve_provenance: directive.evolve_provenance ?? null,
     releaseSignature: directive.releaseSignature ?? null,
   }];
+}
+
+// An unnamed step covers the whole product, including named entities.
+function overlaps(a, b) {
+  return a.product === b.product && (!a.entityId || !b.entityId || a.entityId === b.entityId);
+}
+
+// Only rolloutProgress can keep a copy open after manual repair.
+function storedChecks({ _rolloutInProgress, ...checks } = {}) {
+  return checks;
+}
+
+function progressChecks(open) {
+  return open.length ? { _rolloutInProgress: { open } } : {};
 }
 
 // Resolve the local target and configuration drift. Binary work always goes through
@@ -4069,7 +4152,10 @@ async function selectOfflineRollout(config, {
     state.blockedReason !== 'offline_secret_drift_requires_hub' &&
     (effectiveHealthStatus === 'unhealthy' || (effectiveHealthStatus === 'degraded' && Boolean(state.blockedReason))),
   );
-  const needsArchiveAction = !awaitingHub && (hasDigestDrift || needsSelfHeal);
+  const open = state.rolloutProgress?.open;
+  const repairsCopy = steps.some(step => open?.some(copy => overlaps(step, copy)));
+  if (open?.length && (!repairsCopy || awaitingHub || targetDigest === state.failedTargetDigest)) return null;
+  const needsArchiveAction = !awaitingHub && (hasDigestDrift || needsSelfHeal || repairsCopy);
 
   // A binary step can be permitted while another product's config is frozen.
   const deferredConfigs = new Map();
@@ -4087,10 +4173,6 @@ async function selectOfflineRollout(config, {
       if (deferredConfigs.has(item.entityId)) continue;
       const mat = prepareEntityConfig(configDir, item.entityId, item.configOverrides, item.expectedDigest);
       mat.publish();
-      const verifiedSha = sha256HexBuffer(readFileSync(mat.configPath));
-      if (verifiedSha !== item.expectedDigest) {
-        throw new Error(`Offline config self-heal verification mismatch for entity "${item.entityId}"`);
-      }
       const prevEnt = isPlainObject(nextEntities[item.entityId]) ? nextEntities[item.entityId] : {};
       const entSecretDigests = sanitizeSecretDigestsMap(item.entity.secretDigests)
         ?? sanitizeSecretDigestsMap(prevEnt.secretDigests);
@@ -4292,8 +4374,9 @@ export async function reconcileOnce(config) {
   validateHubUrl(hubUrl);
   const baseUrl = hubUrl.replace(/\/$/, '');
   const state = readLocalState(config);
+  const interrupted = state.rolloutProgress?.open ?? [];
   const quarantines = new Map();
-  if (state.archiveDigest && (state.checks?.recalled?.quarantined || state.blockedReason?.startsWith('recalled_quarantined:'))) {
+  if (!interrupted.length && state.archiveDigest && (state.checks?.recalled?.quarantined || state.blockedReason?.startsWith('recalled_quarantined:'))) {
     quarantines.set(state.archiveDigest, state.checks?.recalled ?? {
       quarantined: true, recalledDigest: state.archiveDigest, reason: state.blockedReason.slice('recalled_quarantined:'.length).trim(),
     });
@@ -4302,7 +4385,7 @@ export async function reconcileOnce(config) {
   const unlockTransition = state.blockedReason === preparedUnlockFence && state.preparedUnlockPending;
   if (unlockTransition) return pollPreparedUnlock(config, state, unlockTransition);
   const recoveryHold = state.blockedReason?.startsWith('foundry_recovery_hold:') ? state.blockedReason : null;
-  const probeResult = recoveryHold ? null : await runConfiguredProbes(config, state, now);
+  const probeResult = recoveryHold || interrupted.length ? null : await runConfiguredProbes(config, state, now);
   const initialDate = now();
   let lastReportedMs = initialDate.getTime();
   const advanceClock = (candidateMs) => {
@@ -4348,17 +4431,27 @@ export async function reconcileOnce(config) {
     effectiveLastVerifiedAt = state.lastVerifiedAt !== undefined
       ? state.lastVerifiedAt
       : (effectiveHealthStatus === 'healthy' ? heartbeatAt : null);
-    effectiveChecks = state.checks ?? {};
+    effectiveChecks = storedChecks(state.checks ?? {});
     effectiveBlockedReason = state.blockedReason ?? null;
     if (probeResult) {
       effectiveMetrics = probeResult.metrics ?? null;
-    } else if (!recoveryHold && resolveMetricsEndpoint(config)) {
+    } else if (!recoveryHold && !interrupted.length && resolveMetricsEndpoint(config)) {
       effectiveMetrics = await collectSloMetrics(config, null);
     } else {
       effectiveMetrics = state.metrics ?? null;
     }
   }
 
+  if (interrupted.length) {
+    // A stored offline failure has not yet reached the Hub. All other
+    // decisions, including quarantine, are made again on this heartbeat.
+    if (!state.offlineFailurePending && !recoveryHold) {
+      effectiveHealthStatus = 'unknown';
+      effectiveBlockedReason = null;
+      effectiveChecks = {};
+    }
+    effectiveChecks = { ...effectiveChecks, ...progressChecks(interrupted) };
+  }
   const initialReport = buildSpokeReport(config, {
     installationId,
     customer,
@@ -4408,13 +4501,16 @@ export async function reconcileOnce(config) {
     offline = await selectOfflineRollout(config, {
       state, effectiveHealthStatus, effectiveLastVerifiedAt, effectiveChecks, effectiveMetrics, hubError: hubErr, now,
     });
+    if (interrupted.length && !offline?.directive) {
+      return { action: 'offline_deferred', offline: true, reason: 'interrupted_rollout', hubError: hubErr.message };
+    }
     if (!offline) throw hubErr;
     if (offline.action) return offline;
   }
 
   if (state.offlineFailurePending) {
     acknowledgeOfflineFailure(config, state, probeResult);
-    effectiveChecks = probeResult?.checks ?? {};
+    effectiveChecks = probeResult?.checks ?? progressChecks(interrupted);
     effectiveBlockedReason = probeResult?.blockedReason ?? null;
     effectiveHealthStatus = probeResult?.healthStatus ?? 'unknown';
     effectiveLastVerifiedAt = probeResult?.lastVerifiedAt ?? state.lastVerifiedAt ?? null;
@@ -4590,19 +4686,19 @@ export async function reconcileOnce(config) {
         secretDigests: nextSecretDigests,
         entities: Object.keys(nextEntities).length > 0 ? nextEntities : null,
       };
-      const postProbe = await runConfiguredProbes(config, nextState, probeClock);
+      const postProbe = interrupted.length ? null : await runConfiguredProbes(config, nextState, probeClock);
       const postTime = advanceClock(now().getTime());
       const postMetrics = postProbe
         ? (postProbe.metrics ?? null)
-        : (resolveMetricsEndpoint(config) ? await collectSloMetrics(config, null) : effectiveMetrics);
+        : (!interrupted.length && resolveMetricsEndpoint(config) ? await collectSloMetrics(config, null) : effectiveMetrics);
       if (postProbe && !postProbe.ok) {
         const probeErr = new Error(postProbe.blockedReason ?? 'post_config_health_probe_failed');
         probeErr.probeChecks = postProbe.checks;
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const postHealthStatus = postProbe?.healthStatus ?? 'healthy';
-      const verifiedAtIso = postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
+      const postHealthStatus = interrupted.length ? 'unknown' : postProbe?.healthStatus ?? 'healthy';
+      const verifiedAtIso = interrupted.length ? effectiveLastVerifiedAt : postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
       const verifiedChecks = {
         ...(postProbe?.checks ?? effectiveChecks ?? {}),
         configApply: {
@@ -4932,6 +5028,7 @@ export async function reconcileOnce(config) {
       checks: withResumeGenerationCheck({
         ...effectiveChecks,
         _rolloutInProgress: {
+          ...(interrupted.length && { open: interrupted }),
           action: directive.action,
           targetDigest: directive.archiveDigest,
         },
@@ -4976,7 +5073,7 @@ export async function reconcileOnce(config) {
     return { action: withdrawn.action, reason: withdrawn.reason, directive: withdrawn, postReport: report };
   }
 
-  const workDir = mkdtempSync(join(tmpdir(), 'mdn-apollo-spoke-'));
+  const { workDir, cleanup } = stageDirectory('mdn-apollo-spoke-');
   try {
     // Stage and verify ALL step archives (or signed OCI digests) BEFORE mutating anything on the host.
     const stagedSteps = [];
@@ -5007,6 +5104,7 @@ export async function reconcileOnce(config) {
           installationId,
           step: {
             ...normalizedStep,
+            preferVerifiedCache: isRollbackDirective || installedProductDigest(step, directive, state) === step.archiveDigest,
             evolve_provenance: rawStepProv,
           },
           archiveDigest: normalizedStep.archiveDigest,
@@ -5106,6 +5204,7 @@ export async function reconcileOnce(config) {
     const hadInitialComponentsMap = isPlainObject(state.components);
     const updatedComponents = hadInitialComponentsMap ? cloneJson(state.components) : {};
     const touchedSteps = [];
+    let open = interrupted;
     const appliedReceipts = [];
     let finalReceipt = null;
     let liveMain = null;
@@ -5192,7 +5291,7 @@ export async function reconcileOnce(config) {
       const owner = packageFields[key];
       if (key === 'overlayConfigDigest') {
         return nonEmptyString(owner?.installation?.[key]) ?? nonEmptyString(laterApp(owner)?.[key])
-          ?? owner?.previousPackageConfig ?? state.overlayConfigDigest ?? null;
+          ?? (owner ? owner.previousPackageConfig : state.overlayConfigDigest) ?? null;
       }
       return owner.installation?.[key] ?? laterApp(owner)?.[key];
     }
@@ -5200,8 +5299,12 @@ export async function reconcileOnce(config) {
       const source = recovery ?? (main ? main.receipt?.installation : initialReceipt ?? overlay?.receipt?.installation);
       return isPlainObject(source) ? source : {};
     }
-    function rolloutReceipt(previous, installation, active, options) {
+    function rolloutReceipt(previous, installation, active, options, pending = open) {
       const doc = buildPersistedReceipt(previous, installation, active, options);
+      if (pending.length) {
+        doc.rolloutProgress = { open: pending };
+        if (state.failedTargetDigest && options.failedTargetDigest === undefined) doc.failedTargetDigest = state.failedTargetDigest;
+      } else delete doc.rolloutProgress;
       if (!appliedByProduct.size) return doc;
       // Apply omissions after merging the old receipt. A legacy nested snapshot
       // must not bring them back on restart.
@@ -5230,7 +5333,7 @@ export async function reconcileOnce(config) {
       return doc;
     }
 
-    const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, blockedReason) => {
+    const checkpointReceipt = (componentsMap, currentLiveMain, currentLiveOverlay, pending = open, required = false) => {
       try {
         const activeSol = currentLiveMain?.solution ?? state.solution;
         const activeVer = currentLiveMain?.version ?? state.solutionVersion;
@@ -5262,20 +5365,55 @@ export async function reconcileOnce(config) {
           lastResumeGeneration: state.lastResumeGeneration ?? 0,
         };
         if (!config.receiptFile) return;
-        writeSpokeReceipt(
-          config,
-          rolloutReceipt(initialReceipt ?? {}, instObj, checkpointState, {
-            lastVerifiedAt: effectiveLastVerifiedAt ?? null,
-            healthStatus: blockedReason ? 'unhealthy' : 'unknown',
-            checks: undefined,
-            blockedReason,
-            lastResumeGeneration: state.lastResumeGeneration ?? 0,
-          }),
-        );
-      } catch {
-        // Ignore checkpoint write failures during step transitions.
+        const checkpoint = rolloutReceipt(initialReceipt, instObj, checkpointState, {
+          lastVerifiedAt: effectiveLastVerifiedAt ?? null,
+          healthStatus: 'unknown',
+          blockedReason: null,
+          lastResumeGeneration: state.lastResumeGeneration ?? 0,
+        }, pending);
+        if (required) writeSpokeReceipt(config, checkpoint);
+        else tryWriteSpokeReceipt(config, checkpoint);
+      } catch (cause) {
+        if (required) throw new Error('Cannot checkpoint rollout progress', { cause });
       }
     };
+
+    // Publish each call before starting it. Only copies already uncertain
+    // stay open after an ordinary failure in this process.
+    function beginAttempt(step, digest, components, main, overlay, undo = false) {
+      const { product } = step;
+      const ids = step.entityId ? [step.entityId] : Object.keys(materializedEntitiesMap).filter(id => {
+        const entity = materializedEntitiesMap[id];
+        return entity.product === product && entity.archiveDigest;
+      });
+      if (!step.entityId) {
+        for (const item of open) {
+          if (item.product === product && item.entityId && !ids.includes(item.entityId)) ids.push(item.entityId);
+        }
+      }
+      if (!ids.length) ids.push(null);
+      const attempts = ids.map(entityId => {
+        const copy = { product, ...(entityId && { entityId }), archiveDigest: digest };
+        if (step.reversible === false || open.some(item => overlaps(copy, item) && item.reversible === false)) {
+          copy.reversible = false;
+        }
+        return copy;
+      });
+      const remaining = open.filter(item => !overlaps(step, item));
+      checkpointReceipt(components, main, overlay, [...remaining, ...attempts], !undo);
+      if (undo && config.receiptFile) {
+        // Directory sync can fail after rename. Only the visible file
+        // decides whether every affected copy was checkpointed.
+        try {
+          const saved = JSON.parse(readFileSync(config.receiptFile, 'utf8')).rolloutProgress?.open;
+          if (!attempts.every(copy => saved?.some(item => overlaps(copy, item)))) return false;
+        } catch {
+          return false;
+        }
+      }
+      open = [...remaining, ...attempts.filter(copy => open.some(item => overlaps(copy, item)))];
+      return true;
+    }
 
     try {
       // A keepalive can withdraw this rollout during any secret request.
@@ -5380,7 +5518,9 @@ export async function reconcileOnce(config) {
           archiveDigest: step.archiveDigest,
           ociImage: step.ociImage ?? null,
           evolve_provenance: step.evolve_provenance ?? null,
-          reversible: stepReversible,
+          // Repeating the recorded digest crosses no earlier migration.
+          reversible: stepReversible && !open.some(item =>
+            overlaps(item, step) && item.reversible === false && item.archiveDigest !== priorArchiveDigest),
           mutatesMain,
           mutatesOverlay,
           hadPriorComponent,
@@ -5408,13 +5548,13 @@ export async function reconcileOnce(config) {
             entity.status = 'pending';
           }
         }
-        touchedSteps.push(stepRecord);
-
         const stepAdapterDigest = step.adapterDigest ?? step.archiveDigest;
         const stepEntityId = nonEmptyString(step.entityId) ?? nonEmptyString(step.product) ?? primaryDirectiveEntityId;
         const stepEntityConfigDigest = (stepEntityId && materializedEntitiesMap[stepEntityId]?.configDigest)
           ?? materializedConfigDigest
           ?? null;
+        beginAttempt({ ...step, reversible: stepReversible }, step.archiveDigest, updatedComponents, liveMain, liveOverlay);
+        touchedSteps.push(stepRecord);
         const out = await runAdapterAsync(
           adapter,
           ['apply', target, stepAdapterDigest, step.archivePath],
@@ -5434,7 +5574,7 @@ export async function reconcileOnce(config) {
           adapterTimeoutMs,
         );
         const receipt = JSON.parse(out);
-        if (receipt.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
+        if (receipt?.target !== target || (receipt.digest !== stepAdapterDigest && receipt.digest !== step.archiveDigest)) {
           throw new Error(`Local adapter receipt mismatch on step ${step.product}@${step.toVersion}`);
         }
         if (stepKind === 'solution' && receipt.protocol === 'mdn-company-rollout-v1' && receipt.status !== 'verified') {
@@ -5517,14 +5657,17 @@ export async function reconcileOnce(config) {
           };
         }
         recordStepReadback(stepRecord, receipt.installation);
-        if (!foundryRecovery) recordEntityStep(step);
-        appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
+        // The first durable result of a recovery is the hold with its
+        // diagnostics. An intermediate checkpoint could lose the hold.
         finalReceipt = receipt;
+        if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
+        open = open.filter(item => !overlaps(step, item));
+        recordEntityStep(step);
+        appliedReceipts.push({ product: step.product, version: step.toVersion, receipt });
 
         // Atomically checkpoint receiptFile after every completed apply step so a mid-plan
         // SIGKILL never leaves a stale pre-plan healthy receipt contradicting live disk state.
-        checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress');
-        if (foundryRecovery) throw new Error(receipt.reason || 'Foundry rejected automatic recovery');
+        checkpointReceipt(updatedComponents, liveMain, liveOverlay);
         withdrawal(true);
       }
 
@@ -5568,7 +5711,7 @@ export async function reconcileOnce(config) {
       // Persist the newly applied deployment receipt immediately so local state matches disk
       // even if a subsequent post-rollout health probe fails without rollback.
       if (config.receiptFile && finalReceipt) {
-        writeSpokeReceipt(
+        tryWriteSpokeReceipt(
           config,
           rolloutReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: effectiveLastVerifiedAt ?? null,
@@ -5582,7 +5725,7 @@ export async function reconcileOnce(config) {
 
       await stopKeepalive();
       withdrawal(true);
-      const postProbe = await runConfiguredProbes(
+      const postProbe = open.length ? null : await runConfiguredProbes(
         config,
         {
           ...state,
@@ -5596,34 +5739,35 @@ export async function reconcileOnce(config) {
       const postTime = advanceClock(now().getTime());
       const postMetrics = postProbe
         ? (postProbe.metrics ?? null)
-        : (resolveMetricsEndpoint(config) ? await collectSloMetrics(config, null) : effectiveMetrics);
+        : (!open.length && resolveMetricsEndpoint(config) ? await collectSloMetrics(config, null) : effectiveMetrics);
       if (postProbe && !postProbe.ok) {
         const probeErr = new Error(postProbe.blockedReason ?? 'post_apply_health_probe_failed');
         probeErr.probeChecks = postProbe.checks;
         probeErr.probeMetrics = postMetrics;
         throw probeErr;
       }
-      const postHealthStatus = secretDrift.length ? 'degraded' : (postProbe?.healthStatus ?? 'healthy');
-      const verifiedAtIso = secretDrift.length || (isRollbackDirective && !postProbe)
+      const postHealthStatus = open.length ? 'unknown' : secretDrift.length ? 'degraded' : (postProbe?.healthStatus ?? 'healthy');
+      const verifiedAtIso = open.length || secretDrift.length || (isRollbackDirective && !postProbe)
         ? effectiveLastVerifiedAt ?? null
         : postProbe ? postProbe.lastVerifiedAt : postTime.toISOString();
       const verifiedChecks = {
         ...(postProbe?.checks ?? { adapterApplyVerified: true }),
         ...(offline && { offlineReconcile: { source: offline.source, reason: offline.reason, at: postTime.toISOString() } }),
         ...configChecks,
+        ...progressChecks(open),
         ...(secretDrift.length && { secretDrift }),
       };
 
       if (config.receiptFile && finalReceipt) {
-        writeSpokeReceipt(
+        tryWriteSpokeReceipt(
           config,
           rolloutReceipt(secondaryOnly ? initialReceipt : {}, finalInst, appliedState, {
             lastVerifiedAt: verifiedAtIso,
             healthStatus: postHealthStatus,
             checks: verifiedChecks,
             metrics: postMetrics ?? undefined,
-            blockedReason: secretDrift.length ? 'offline_secret_drift_requires_hub' : null,
-            failedTargetDigest: null,
+            blockedReason: !open.length && secretDrift.length ? 'offline_secret_drift_requires_hub' : null,
+            failedTargetDigest: open.length ? state.failedTargetDigest : null,
             lastResumeGeneration: state.lastResumeGeneration ?? 0,
           }),
         );
@@ -5690,9 +5834,23 @@ export async function reconcileOnce(config) {
       previousPackageConfig = state.overlayConfigDigest ?? null;
 
       if (!foundryRecovery && !isRollbackDirective && rollbackOnFailure && touchedSteps.length > 0) {
+        const refuse = (step, status) => {
+          unrevertedStepsCount++;
+          addUnique(unrevertedProducts, step.product);
+          unrevertedLabels.push(`${step.product}@${step.toVersion}`);
+          rollbackSteps.push({
+            order: step.order, product: step.product, kind: step.kind, applied: step.applied, status,
+            mutatesMain: step.mutatesMain, fromVersion: step.priorVersion, toVersion: step.toVersion,
+            priorArchiveDigest: step.priorArchiveDigest, targetArchiveDigest: step.archiveDigest,
+          });
+        };
         for (let i = touchedSteps.length - 1; i >= 0; i -= 1) {
           const step = touchedSteps[i];
           const priorDigest = step.priorArchiveDigest;
+          if (touchedSteps.slice(i + 1).some(later => !later.reverted && overlaps(step, later))) {
+            refuse(step, 'later_step_not_reverted');
+            continue;
+          }
 
           // Refuse automatic binary rollback for steps marked `reversible: false` once `apply` has executed.
           if (step.reversible === false) {
@@ -5789,6 +5947,11 @@ export async function reconcileOnce(config) {
               rbArchivePath = unsealedPrior.archivePath;
               rbAdapterDigest = unsealedPrior.adapterDigest;
               rbPlaintextSha256 = unsealedPrior.plaintextSha256;
+            }
+            if (!beginAttempt(step, priorDigest, postFailureComponents, liveMainAfter, liveOverlayAfter, true)) {
+              // Earlier steps can be dependencies of this one. Stop the whole undo.
+              for (; i >= 0; i--) refuse(touchedSteps[i], 'receipt_not_saved');
+              break;
             }
             const rbOut = await runAdapterAsync(
               adapter,
@@ -5901,7 +6064,8 @@ export async function reconcileOnce(config) {
               remainingArchiveDigest: priorDigest,
             });
             // Atomically checkpoint receiptFile after every completed rollback step.
-            checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter, 'rollback_in_progress');
+            open = open.filter(item => !overlaps(step, item));
+            checkpointReceipt(postFailureComponents, liveMainAfter, liveOverlayAfter);
           } catch (rbErr) {
             unrevertedStepsCount += 1;
             addUnique(unrevertedProducts, step.product);
@@ -5937,10 +6101,8 @@ export async function reconcileOnce(config) {
       const disjointRevertedProducts = revertedProducts.filter(p => !unrevertedProducts.includes(p));
 
       let lastAppliedOverlayStep = null;
-      let hasAppliedStep = false;
       for (const step of touchedSteps) {
         if (step.applied) {
-          hasAppliedStep = true;
           if (step.mutatesOverlay) lastAppliedOverlayStep = step;
         }
       }
@@ -6008,7 +6170,7 @@ export async function reconcileOnce(config) {
       const partialRollback = Boolean(!foundryRecovery && !isRollbackDirective && rollbackOnFailure && revertedStepsCount > 0 && unrevertedStepsCount > 0);
       let rollbackProbe = null;
       let rollbackProbeFailed = false;
-      if (fullRollback) {
+      if (fullRollback && !open.length) {
         rollbackProbe = await runConfiguredProbes(
           config,
           {
@@ -6050,7 +6212,8 @@ export async function reconcileOnce(config) {
       };
 
       const restoredWithdrawal = fullRollback && rolloutError instanceof RolloutRecalled;
-      const failStatus = restoredWithdrawal ? (rollbackProbe?.healthStatus ?? effectiveHealthStatus)
+      const failStatus = restoredWithdrawal
+        ? (open.length ? 'unknown' : rollbackProbe?.healthStatus ?? effectiveHealthStatus)
         : fullRollback ? 'degraded' : 'unhealthy';
       let failBlockedReason;
       if (restoredWithdrawal) {
@@ -6097,6 +6260,7 @@ export async function reconcileOnce(config) {
         ...(isPlainObject(rolloutError.probeChecks) ? cloneJson(rolloutError.probeChecks) : {}),
         ...(rollbackProbe?.checks ? { rollbackProbes: rollbackProbe.checks } : {}),
         rollback: rollbackSummary,
+        ...progressChecks(open),
         ...(restoredWithdrawal && { withdrawn: rolloutError.decision }),
         ...(foundryRecovery && { foundryDiagnostics: rolloutDiagnostics(foundryRecovery) }),
         ...(interruptedPreparedSignature && failBlockedReason === preparedRecoveryHold && { interruptedPreparedSignature }),
@@ -6106,7 +6270,7 @@ export async function reconcileOnce(config) {
         : undefined;
 
       const failMetrics = rollbackProbe?.metrics ?? rolloutError.probeMetrics ?? effectiveMetrics ?? null;
-      if (config.receiptFile && (foundryRecovery || initialReceipt !== null || existsSync(config.receiptFile) || hasAppliedStep || revertedStepsCount > 0)) {
+      if (config.receiptFile && (initialReceipt || touchedSteps.length || foundryRecovery)) {
         try {
           const baseReceipt = offline && !foundryRecovery
             ? { ...initialReceipt, offlineFailurePending: true }
@@ -6203,7 +6367,7 @@ export async function reconcileOnce(config) {
     };
   } finally {
     await stopKeepalive();
-    rmSync(workDir, { recursive: true, force: true });
+    cleanup();
   }
 }
 
@@ -6215,7 +6379,7 @@ export function startSpokeDaemon(runtimeCfg, {
   let inFlight = false;
   let stopped = false;
   let skippedTicks = 0;
-  let activeTickPromise = null;
+  let activeTick = null;
   let lastNoopSignature = null;
 
   const verbose = Boolean(runtimeCfg?.verbose);
@@ -6236,10 +6400,10 @@ export function startSpokeDaemon(runtimeCfg, {
   const tick = () => {
     if (stopped || inFlight) {
       if (inFlight) skippedTicks += 1;
-      return activeTickPromise ?? Promise.resolve();
+      return activeTick?.initialPromise ?? Promise.resolve();
     }
     inFlight = true;
-    const run = (async () => {
+    activeTick = drainableTick(async () => {
       try {
         const res = await reconcileFn(runtimeCfg);
         if (!stopped || res?.action !== 'noop') handleResult(res);
@@ -6247,11 +6411,9 @@ export function startSpokeDaemon(runtimeCfg, {
         if (!stopped) onError(err);
       } finally {
         inFlight = false;
-        if (activeTickPromise === run) activeTickPromise = null;
       }
-    })();
-    activeTickPromise = run;
-    return run;
+    });
+    return activeTick.initialPromise;
   };
 
   const initialPromise = tick();
@@ -6265,21 +6427,10 @@ export function startSpokeDaemon(runtimeCfg, {
       stopped = true;
       clearInterval(timer);
     },
-    async drain(graceMs = runtimeCfg?.shutdownGraceMs ?? 30_000) {
+    async drain(graceMs = runtimeCfg?.shutdownGraceMs) {
       stopped = true;
       clearInterval(timer);
-      if (!activeTickPromise) return { drained: true };
-      const boundedGrace = Math.max(50, Number(graceMs) || 30_000);
-      let timeoutHandle = null;
-      const outcome = await Promise.race([
-        activeTickPromise.then(() => ({ drained: true })),
-        new Promise((resolvePromise) => {
-          timeoutHandle = setTimeout(() => resolvePromise({ drained: false }), boundedGrace);
-          if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
-        }),
-      ]);
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      return outcome;
+      return inFlight ? activeTick.drain(graceMs) : { drained: true };
     },
   };
 }
@@ -6410,7 +6561,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
           old.ontologyRelease !== request.prepared.release || old.archiveDigest !== request.digest) {
         throw new Error('Committed prepared recovery audit does not match');
       }
-      writeJsonAtomic0600(audit, { ...prior, action: 'recovered_prepared', finishedAt: prior.finishedAt ?? new Date().toISOString() }, true);
+      writeJsonAtomic0600(audit, { ...prior, action: 'recovered_prepared', finishedAt: prior.finishedAt ?? new Date().toISOString() });
       return { action: 'already_recovered_prepared', reason: preparedVerifiedHold };
     }
     validate(request);
@@ -6456,8 +6607,8 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
       originalDiagnostics: rolloutDiagnostics({ diagnostics: heldReceipt.health?.checks?.foundryDiagnostics }),
       ...(firstOnboarding && { firstOnboarding: true }),
       ...(forward && { heldReceiptBase64: heldBytes.toString('base64') }) };
-    if (!prior) writeJsonAtomic0600(audit, { ...started, status: 'authorized' }, true);
-    const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-recovery-'));
+    if (!prior) writeJsonAtomic0600(audit, { ...started, status: 'authorized' });
+    const { workDir, cleanup } = stageDirectory('mdn-prepared-recovery-');
     let checkpointWritten = false;
     const readbackOnly = Boolean(prior && prior.status !== 'authorized');
     let applyStarted = readbackOnly;
@@ -6489,7 +6640,7 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
             await authorize();
             if (!readFileSync(receiptFile).equals(heldBytes)) throw new Error('Held receipt changed after successor preflight');
           }
-          writeJsonAtomic0600(audit, { ...started, status: 'apply_started' }, true);
+          writeJsonAtomic0600(audit, { ...started, status: 'apply_started' });
           applyStarted = true;
           env.MDN_PREPARED_FORWARD = JSON.stringify(request);
         } else {
@@ -6553,12 +6704,16 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         ...(forward && { anchorInstallationId: request.anchorInstallationId }),
         ...(firstOnboarding && { firstOnboarding: true }),
         installationSha256: recoveryFingerprint(result.installation) };
-      const checks = { ...heldReceipt.health?.checks, preparedRecovery: marker };
-      writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker }, true);
+      const open = (heldReceipt.rolloutProgress?.open ?? []).filter(copy => copy.product !== preparedRecoveryProduct);
+      const checks = { ...storedChecks(heldReceipt.health?.checks ?? {}), ...progressChecks(open), preparedRecovery: marker };
+      writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker });
       checkpointWritten = true;
-      writeJsonAtomic0600(receiptFile, buildPersistedReceipt(heldReceipt, result.installation, active, {
+      const recovered = buildPersistedReceipt(heldReceipt, result.installation, active, {
         lastVerifiedAt: null, healthStatus: 'unhealthy', checks, blockedReason, failedTargetDigest: null,
-      }), true);
+      });
+      if (open.length) recovered.rolloutProgress = { open };
+      else delete recovered.rolloutProgress;
+      writeJsonAtomic0600(receiptFile, recovered);
       const report = buildFleetReport({ installationId, customer, stage, ...active,
         healthStatus: 'unhealthy', checks, blockedReason, lastVerifiedAt: null, reportedAt: new Date().toISOString(),
         privateKeyPem, keyId: config.keyId ?? 'spoke-default' });
@@ -6579,14 +6734,14 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         ...(Object.keys(diagnostics).length > 0 && { diagnostics }), hubRejectionRecorded,
       });
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      cleanup();
     }
 
     function finish(result, marker) {
       if (result.action === 'blocked' && prior?.action === 'verified_pending_receipt') return result;
       const retry = forward && result.action === 'blocked' && !applyStarted;
       writeJsonAtomic0600(audit, { ...started, ...result, ...(marker && { marker }),
-        ...(retry && { status: 'authorized' }), finishedAt: new Date().toISOString() }, true);
+        ...(retry && { status: 'authorized' }), finishedAt: new Date().toISOString() });
       return result;
     }
   } finally {
@@ -6671,7 +6826,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         signature.kind !== 'solution' || signature.archiveDigest !== request.digest) {
       throw new Error('Original signed release is unavailable for prepared unlock');
     }
-    const workDir = mkdtempSync(join(tmpdir(), 'mdn-prepared-unlock-'));
+    const { workDir, cleanup } = stageDirectory('mdn-prepared-unlock-');
     try {
       if (request.successor) {
         const previous = releases.find(item => item.archiveDigest === request.successor.previousDigest);
@@ -6717,7 +6872,7 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
       const localApproval = { request, actor: actor.id, hubUrl: baseUrl, verifiedAt: health.lastVerifiedAt,
         heldReceiptBase64: heldBytes.toString('base64') };
       if (!existsSync(audit)) {
-        writeJsonAtomic0600(audit, localApproval, true);
+        writeJsonAtomic0600(audit, localApproval);
       } else {
         const prior = readPreparedRequest(audit);
         if (prior.actor !== localApproval.actor || prior.hubUrl !== baseUrl ||
@@ -6729,10 +6884,10 @@ export async function unlockPreparedOnce(config, { requestFile, approvalTokenFil
         ...held, blockedReason: preparedUnlockFence, health: { status: 'unhealthy', lastVerifiedAt: health.lastVerifiedAt, checks: {
           ...held.health.checks, preparedUnlock: pending,
         } }, preparedUnlockPending: pending,
-      }, true);
+      });
       return { action: 'prepared_unlock_verified', hubResumeRequired: true };
     } finally {
-      rmSync(workDir, { recursive: true, force: true });
+      cleanup();
     }
   } finally {
     ledger.close();
@@ -6776,7 +6931,8 @@ async function pollPreparedUnlock(config, state, pending) {
     const configuredProbes = config.healthProbes ?? config.probes;
     const http = configuredProbes?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
     const foundry = Array.isArray(configuredProbes?.foundry) ? configuredProbes.foundry : [];
-    const probe = await runConfiguredProbes(
+    const open = receipt.rolloutProgress?.open ?? [];
+    const probe = open.length ? null : await runConfiguredProbes(
       {
         allowRelaxedTokenFilePermissions: config.allowRelaxedTokenFilePermissions,
         healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) },
@@ -6792,8 +6948,8 @@ async function pollPreparedUnlock(config, state, pending) {
     let reportedAt = now().getTime();
     const heartbeat = async (fenced) => {
       const report = buildFleetReport({ ...state, installationId, customer, stage,
-        healthStatus: probeHealthyVerified ? 'healthy' : (probeDegraded ? 'degraded' : 'unhealthy'),
-        checks: { ...receipt.health.checks, ...probe?.checks, preparedUnlock: pending,
+        healthStatus: open.length ? 'unknown' : probeHealthyVerified ? 'healthy' : (probeDegraded ? 'degraded' : 'unhealthy'),
+        checks: { ...storedChecks(receipt.health.checks), ...probe?.checks, ...progressChecks(open), preparedUnlock: pending,
           preparedUnlockAuditClosed: pending.approvalSha256 },
         blockedReason: fenced ? preparedUnlockFence : null, lastVerifiedAt: validProbeVerifiedAt,
         reportedAt: new Date(reportedAt++).toISOString(), privateKeyPem, keyId });
@@ -6807,6 +6963,7 @@ async function pollPreparedUnlock(config, state, pending) {
       return { report, directive: body.directive };
     };
     let result = await heartbeat(!receipt.preparedUnlockReady || !probeHealthyVerified);
+    if (open.length) return { ...blocked(result.directive?.reason), ...result };
     const permitted = reason => {
       const signed = result.directive?.releaseSignature;
       return result.directive?.action === 'noop' && result.directive.reason === reason &&
@@ -6823,14 +6980,14 @@ async function pollPreparedUnlock(config, state, pending) {
     if (!receipt.preparedUnlockReady) {
       if (!permitted('prepared_resume_permitted')) return { ...blocked(result.directive?.reason ?? 'prepared resume not authorized'), ...result };
       receipt.preparedUnlockReady = true;
-      writeJsonAtomic0600(receiptFile, receipt, true);
+      writeJsonAtomic0600(receiptFile, receipt);
       result = await heartbeat(false);
     }
     if (!permitted('in_sync')) return { ...blocked(result.directive?.reason ?? 'prepared resume not committed'), ...result };
     delete receipt.preparedUnlockPending;
     delete receipt.preparedUnlockReady;
     writeJsonAtomic0600(receiptFile, { ...receipt, blockedReason: null, lastVerifiedAt: probe.lastVerifiedAt,
-      health: { status: 'healthy', checks: result.report.health.checks, lastVerifiedAt: probe.lastVerifiedAt } }, true);
+      health: { status: 'healthy', checks: result.report.health.checks, lastVerifiedAt: probe.lastVerifiedAt } });
     return { action: 'noop', reason: 'in_sync', ...result };
   } finally {
     ledger.close();
@@ -6925,7 +7082,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   const rawGrace = flags['shutdown-grace-ms'] ?? cfg.shutdownGraceMs ?? env.APOLLO_SHUTDOWN_GRACE_MS;
   const shutdownGraceMs = rawGrace !== undefined && rawGrace !== null && rawGrace !== '' && Number.isFinite(Number(rawGrace)) && Number(rawGrace) > 0
     ? Math.max(100, Math.floor(Number(rawGrace)))
-    : 30_000;
+    : DEFAULT_SHUTDOWN_GRACE_MS;
   const verbose = Boolean(flags.verbose || cfg.verbose || env.APOLLO_VERBOSE === 'true');
   const daemon = flags.once
     ? false
@@ -6980,10 +7137,7 @@ export function loadSpokeRuntimeConfig(flags = {}, env = process.env) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  process.umask(0o077);
-  const flags = parseFlags(process.argv.slice(2));
-  const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
+async function runSingleCommand(flags, runtimeCfg) {
   if (flags['unlock-prepared']) {
     if (flags.once !== true || flags.daemon || flags['recover-prepared'] || flags['forward-prepared']) throw new Error('Prepared unlock requires its own --once invocation');
     console.log(JSON.stringify(await unlockPreparedOnce(runtimeCfg, {
@@ -6995,21 +7149,29 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       requestFile: flags['forward-prepared'] ?? flags['recover-prepared'], approvalTokenFile: flags['approval-token-file'],
       forward: Boolean(flags['forward-prepared']),
     }), null, 2));
-  } else if (runtimeCfg.daemon) {
-    const runner = startSpokeDaemon(runtimeCfg);
-    let shuttingDown = false;
-    const shutdown = async () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      const { drained } = await runner.drain(runtimeCfg.shutdownGraceMs);
-      process.exit(drained ? 0 : 1);
-    };
-    process.on('SIGTERM', () => { void shutdown(); });
-    process.on('SIGINT', () => { void shutdown(); });
-    await runner.initialPromise;
   } else {
     const result = await reconcileOnce(runtimeCfg);
     console.log(JSON.stringify(result, null, 2));
     if (result.action === 'offline_failed') process.exitCode = 1;
   }
+}
+
+if (process.argv[1] && existsSync(process.argv[1]) && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  process.umask(0o077);
+  const flags = parseFlags(process.argv.slice(2));
+  const runtimeCfg = loadSpokeRuntimeConfig(flags, process.env);
+  const prepared = flags['unlock-prepared'] || flags['recover-prepared'] || flags['forward-prepared'];
+  const runner = runtimeCfg.daemon && !prepared
+    ? startSpokeDaemon(runtimeCfg)
+    : drainableTick(() => runSingleCommand(flags, runtimeCfg));
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const { drained } = await runner.drain(runtimeCfg.shutdownGraceMs);
+    process.exit(drained ? process.exitCode ?? 0 : 1);
+  };
+  process.on('SIGTERM', () => { void shutdown(); });
+  process.on('SIGINT', () => { void shutdown(); });
+  await runner.initialPromise;
 }

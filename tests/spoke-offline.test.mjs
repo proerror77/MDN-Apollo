@@ -1,140 +1,18 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { createHash, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, createPublicKey } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { canonicalJson, verifyFleetReportSignature } from '../fleet-report.mjs';
 import { signReleaseAttestation } from '../signing.mjs';
 import { sealSecretEnvelope } from '../secrets-vault.mjs';
 import { loadSpokeRuntimeConfig, readLocalState, reconcileOnce, startSpokeDaemon } from '../spoke.mjs';
+import { apply, failOnDigest, oldDigest, onceInNewProcess, plan, publisher, read, reportingHub, site, write } from './spoke-fixture.mjs';
 
-const keyPair = () => generateKeyPairSync('ed25519', {
-  publicKeyEncoding: { type: 'spki', format: 'pem' },
-  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-});
-const publisher = keyPair();
-const installationId = 'offline-site';
-const oldDigest = 'a'.repeat(64);
-const read = file => JSON.parse(readFileSync(file, 'utf8'));
-const write = (file, value) => writeFileSync(file, JSON.stringify(value));
 const outside = { daysOfWeek: [1], startHour: 1, durationMinutes: 60 };
-
-async function site(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'apollo-offline-'));
-  const requests = [];
-  const reports = [];
-  const reply = { status: 503, body: 'offline' };
-  const server = createServer((req, res) => {
-    requests.push(req.url);
-    if (req.url === '/spoke/v1/heartbeat') {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', () => reports.push(JSON.parse(body)));
-    }
-    req.resume();
-    if (reply.handle) return reply.handle(req, res);
-    res.writeHead(reply.status).end(reply.body);
-  });
-  t.after(() => {
-    server.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const config = {
-    installationId, customer: 'acme', solution: 'App', stage: 'production',
-    hubUrl: `http://127.0.0.1:${server.address().port}`,
-    privateKeyPem: keyPair().privateKey, publisherPublicKeys: { ci: publisher.publicKey },
-    requirePublisherSignature: true, offlineReconcile: true,
-    receiptFile: join(dir, 'receipt.json'), desiredStateCacheFile: join(dir, 'desired.json'),
-    archiveCacheDir: join(dir, 'cache'), localAirgapDir: join(dir, 'local'),
-    adapter: join(dir, 'adapter.cjs'), now: () => new Date('2026-01-04T01:30:00Z'),
-  };
-  mkdirSync(config.archiveCacheDir);
-  mkdirSync(config.localAirgapDir);
-  const log = join(dir, 'calls');
-  writeFileSync(config.adapter, `#!/usr/bin/env node
-const fs = require('node:fs');
-const [, , op, target, digest, archive] = process.argv;
-const { MDN_PRODUCT_NAME: product, MDN_PRODUCT_VERSION: version, MDN_ROLLBACK: rollback } = process.env;
-const sha = require('node:crypto').createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
-if (op !== 'apply' || sha !== digest) process.exit(2);
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ product, digest, rollback, entityId: process.env.MDN_ENTITY_ID }) + '\\n');
-console.log(JSON.stringify({ target, digest, installation: { solution: product, solutionVersion: version, digest } }));
-`, { mode: 0o755 });
-  const calls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [];
-  const installed = (digest, extra = {}) => write(config.receiptFile, {
-    solution: 'App', solutionVersion: '1.0.0', digest, health: { status: 'healthy' }, ...extra,
-  });
-  installed(oldDigest);
-  function release(product = 'App', mode = 'online', version = '1.0.0', directory = config.archiveCacheDir) {
-    const bytes = Buffer.from(`${product} ${version} ${mode}`);
-    const archiveDigest = createHash('sha256').update(bytes).digest('hex');
-    const kind = ['App', 'Other'].includes(product) ? 'solution' : ['Pack', 'Pack2'].includes(product) ? 'overlay' : 'engine';
-    const releaseSignature = signReleaseAttestation({
-      solution: product, solutionVersion: version, archiveDigest, kind, channel: 'release',
-      migration: { mode, reversible: true },
-    }, publisher.privateKey, 'ci');
-    writeFileSync(join(directory, `${archiveDigest}.tar.gz`), bytes);
-    return { product, kind, toVersion: version, archiveDigest, migrationMode: mode, releaseSignature,
-      artifactPath: `/spoke/v1/artifacts/${archiveDigest}` };
-  }
-  function bundle(expectedPreviousDigest) {
-    const { archiveDigest, releaseSignature } = release('App', 'online', '0.9.0', dir);
-    const manifest = {
-      format: 'mdn-apollo-airgap-v1', installationId, solution: 'App', solutionVersion: '0.9.0',
-      archiveDigest, expectedPreviousDigest, migrationMode: 'online',
-    };
-    const value = sign(null, Buffer.from(canonicalJson(manifest)), publisher.privateKey).toString('base64');
-    write(join(config.localAirgapDir, 'bundle-manifest.json'), {
-      ...manifest, signature: { algorithm: 'ed25519', keyId: 'ci', value },
-    });
-    write(join(config.localAirgapDir, 'release-signature.json'), releaseSignature);
-    writeFileSync(join(config.localAirgapDir, 'archive.tar.gz'), readFileSync(join(dir, `${archiveDigest}.tar.gz`)));
-    return archiveDigest;
-  }
-  const cache = (directive, extra = {}) => write(config.desiredStateCacheFile, {
-    format: 'mdn-apollo-spoke-desired-cache-v1', installationId, directive, lastDirectiveAction: directive.action, ...extra,
-  });
-  async function tick(overrides = {}) {
-    requests.length = 0;
-    try {
-      return await reconcileOnce({ ...config, ...overrides });
-    } finally {
-      if (reply.status !== 200) assert.deepEqual(requests, ['/spoke/v1/heartbeat']);
-    }
-  }
-  function live(...answers) {
-    reply.status = 200;
-    reply.handle = (req, res) => {
-      if (req.url.startsWith('/spoke/v1/artifacts/')) {
-        const file = join(config.archiveCacheDir, req.url.split('/').at(-1) + '.tar.gz');
-        return existsSync(file) ? res.end(readFileSync(file)) : res.writeHead(404).end();
-      }
-      res.end(JSON.stringify({ directive: answers.shift() ?? { action: 'noop' } }));
-    };
-  }
-  function disconnect() {
-    reply.status = 503;
-    delete reply.handle;
-  }
-  async function reconnect() {
-    live({ action: 'noop' });
-    const { report } = await tick();
-    const key = createPublicKey(config.privateKeyPem).export({ type: 'spki', format: 'pem' });
-    assert.equal(verifyFleetReportSignature(report, key), true);
-    return report.actual;
-  }
-  return { config, installed, release, bundle, reply, cache, tick, calls, live, disconnect, reconnect, reports, receipt: () => read(config.receiptFile) };
-}
-
-const apply = step => ({ action: 'apply', solution: step.product, solutionVersion: step.toVersion, ...step });
 const recall = digest => ({
   action: 'recalled', reason: 'release_recalled', quarantine: true, archiveDigest: digest, recalledDigest: digest,
 });
@@ -190,11 +68,6 @@ test('a permitted cached rollback invokes the adapter in rollback mode', async t
   assert.equal((await s.tick()).action, 'offline_applied');
   assert.deepEqual(s.calls(), [{ product: 'App', entityId: 'App', digest: step.archiveDigest, rollback: 'true' }]);
 });
-
-function plan(engine, app) {
-  return { action: 'apply_plan', solution: 'App', solutionVersion: app.toVersion, archiveDigest: app.archiveDigest,
-    steps: [{ order: 1, ...engine }, { order: 2, ...app }] };
-}
 
 for (const online of [false, true]) {
   const cases = [[false, 'reported', '4'], [true, 'reported', '1']];
@@ -952,26 +825,6 @@ for (const action of ['noop', 'blocked']) {
     assert.deepEqual(s.calls(), []);
     assert.equal(s.receipt().digest, oldDigest);
   });
-}
-
-const cli = fileURLToPath(new URL('../spoke.mjs', import.meta.url));
-async function onceInNewProcess(config) {
-  const path = join(config.archiveCacheDir, 'spoke.json');
-  write(path, config);
-  try {
-    const { stdout } = await promisify(execFile)(process.execPath, [cli, '--once', '--config', path]);
-    return { code: 0, ...JSON.parse(stdout) };
-  } catch (error) {
-    if (!error.stdout) throw error;
-    return { code: error.code, ...JSON.parse(error.stdout) };
-  }
-}
-
-function failOnDigest(s, digest) {
-  return { commands: [{
-    command: process.execPath,
-    args: ['-e', `if (require(${JSON.stringify(s.config.receiptFile)}).digest === '${digest}') process.exit(1)`],
-  }] };
 }
 
 test('a failed cached rollback probe permits only one attempt across restarts until a fresh live rollback', async t => {
@@ -1740,6 +1593,61 @@ for (const rollback of [false, true]) {
     });
   }
 }
+
+async function failedDependencyAfterCut(t, offline) {
+  const s = await site(t);
+  s.config.now = () => new Date();
+  const old = s.release('Engine');
+  const engine = s.release('Engine', 'online', '2.0.0');
+  const app = s.release('App', 'online', '2.0.0');
+  const failed = s.release('App', 'online', '1.5.0');
+  const next = s.release('App', 'online', '3.0.0');
+  s.installed(s.release().archiveDigest, { components: { Engine: { archiveDigest: old.archiveDigest, version: '1.0.0' } } });
+  writeFileSync(s.config.adapter, readFileSync(s.config.adapter, 'utf8') + `
+if (digest === '${app.archiveDigest}') process.kill(process.ppid, 'SIGKILL');
+if (digest === '${engine.archiveDigest}') process.exit(3);`);
+  s.live(apply(app));
+  await assert.rejects(onceInNewProcess(s.config), err => err.signal === 'SIGKILL');
+  const hub = await reportingHub(t, s, failed);
+  const order = plan(engine, failed);
+  if (offline) {
+    s.cache(order);
+    s.disconnect();
+  } else s.live(order);
+  await s.tick({ rollbackOnFailure: true });
+  assert.deepEqual(s.calls().map(c => c.digest), [app, engine, old].map(r => r.archiveDigest));
+  const receipt = s.receipt();
+  assert.match(receipt.blockedReason, /^auto_rolled_back:/);
+  assert.equal(receipt.health.checks.rollback.targetArchiveDigest, failed.archiveDigest);
+  let resumeGeneration = 0;
+  if (!offline) {
+    const status = await hub.ingest(s.reports.at(-1));
+    assert.deepEqual([status.failedTargetDigest, status.paused], [failed.archiveDigest, true]);
+    resumeGeneration = (await hub.resume()).resumeGeneration;
+  }
+  await hub.desire(next);
+  const index = s.reports.length;
+  s.live({ ...apply(next), resumeGeneration });
+  assert.equal((await s.tick()).action, 'applied');
+  const first = signedReport(s, index);
+  const status = await hub.ingest(first);
+  assert.deepEqual([status.failedTargetDigest, status.paused], [null, false]);
+  assert.equal(first.blockedReason, offline ? receipt.blockedReason : null);
+  assert.deepEqual(first.health.checks.rollback, offline ? receipt.health.checks.rollback : undefined);
+  assert.deepEqual(first.health.checks._rolloutInProgress.open, [{ product: 'App', archiveDigest: app.archiveDigest }]);
+  assert.equal(receipt.health.status, 'degraded');
+  assert.equal(first.health.status, offline ? receipt.health.status : 'unknown');
+  assert.equal(s.receipt().digest, next.archiveDigest);
+  assert.equal(s.receipt().rolloutProgress, undefined);
+}
+
+test('reconnecting with an open App reports the failed offline plan without pausing App 3', async t => {
+  await failedDependencyAfterCut(t, true);
+});
+
+test('resuming an online failure with an open App does not trip the breaker again for App 3', async t => {
+  await failedDependencyAfterCut(t, false);
+});
 
 test('an online failure already accepted by the Hub can clear on the next passing probe', async t => {
   const s = await site(t);
