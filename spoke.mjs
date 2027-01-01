@@ -6360,7 +6360,7 @@ export async function reconcileOnce(config) {
         failBlockedReason = null;
       } else if (foundryRecovery) {
         failBlockedReason = truncateChars(`foundry_recovery_hold: ${foundryRecovery.reason || rolloutError.message}`, 480);
-      } else if (interruptedWithdrawal) {
+      } else if (interruptedWithdrawal?.action === 'noop') {
         failBlockedReason = rollbackProbeFailed ? rollbackProbe.blockedReason
           : truncateChars(`restore_failed: unreverted=[${unrevertedLabels.join(',')}]`, 480);
       } else if (isRollbackDirective) {
