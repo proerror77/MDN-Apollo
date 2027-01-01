@@ -5692,8 +5692,11 @@ export async function reconcileOnce(config) {
         // The receipt still holds the last confirmed version. Leave unrelated
         // entries alone and place this attempt last, even on a retry.
         const remaining = open.filter(entry => !overlaps(entry, step));
+        const attempt = [...remaining, stepRecord];
         checkpointReceipt(updatedComponents, liveMain, liveOverlay, 'rollout_in_progress',
-          marker('applying', [...remaining, stepRecord]), true);
+          marker('applying', attempt), true);
+        // A failed replacement must retain its own migration restriction.
+        if (remaining.length < open.length) open = attempt;
         touchedSteps.push(stepRecord);
         adapterStarted = true;
         const receipt = JSON.parse(await runAdapterAsync(
