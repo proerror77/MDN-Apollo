@@ -1825,7 +1825,7 @@ export function readLocalState(config) {
       ?? release.evolve_provenance
       ?? null,
     healthStatus,
-    lastVerifiedAt,
+    lastVerifiedAt: receipt.rolloutProgress?.open?.length ? priorVerifiedAt : lastVerifiedAt,
     checks: receipt.health?.checks ?? {},
     metrics: isPlainObject(receipt.health?.metrics) ? cloneJson(receipt.health.metrics) : null,
     blockedReason,
@@ -4013,6 +4013,11 @@ function overlaps(a, b) {
   return a.product === b.product && (!a.entityId || !b.entityId || a.entityId === b.entityId);
 }
 
+// Only rolloutProgress can keep a copy open after manual repair.
+function storedChecks({ _rolloutInProgress, ...checks } = {}) {
+  return checks;
+}
+
 function progressChecks(open) {
   return open.length ? { _rolloutInProgress: { open } } : {};
 }
@@ -4427,7 +4432,7 @@ export async function reconcileOnce(config) {
     effectiveLastVerifiedAt = state.lastVerifiedAt !== undefined
       ? state.lastVerifiedAt
       : (effectiveHealthStatus === 'healthy' ? heartbeatAt : null);
-    effectiveChecks = state.checks ?? {};
+    effectiveChecks = storedChecks(state.checks ?? {});
     effectiveBlockedReason = state.blockedReason ?? null;
     if (probeResult) {
       effectiveMetrics = probeResult.metrics ?? null;
@@ -4489,7 +4494,7 @@ export async function reconcileOnce(config) {
   try {
     hbBody = await sendSpokeReport(config, initialReport);
   } catch (hubErr) {
-    if ((!offlineAutonomyEnabled && !interrupted.length) || recoveryHold || !hubUnavailable(hubErr)) throw hubErr;
+    if (!offlineAutonomyEnabled || recoveryHold || !hubUnavailable(hubErr)) throw hubErr;
     if (state.offlineFailurePending) {
       return { action: 'offline_blocked', offline: true, reason: 'circuit_breaker_failed_target_digest',
         archiveDigest: state.failedTargetDigest, hubError: hubErr.message };
@@ -5297,8 +5302,10 @@ export async function reconcileOnce(config) {
     }
     function rolloutReceipt(previous, installation, active, options, pending = open) {
       const doc = buildPersistedReceipt(previous, installation, active, options);
-      if (pending.length) doc.rolloutProgress = { open: pending };
-      else delete doc.rolloutProgress;
+      if (pending.length) {
+        doc.rolloutProgress = { open: pending };
+        if (state.failedTargetDigest && options.failedTargetDigest === undefined) doc.failedTargetDigest = state.failedTargetDigest;
+      } else delete doc.rolloutProgress;
       if (!appliedByProduct.size) return doc;
       // Apply omissions after merging the old receipt. A legacy nested snapshot
       // must not bring them back on restart.
@@ -5380,6 +5387,11 @@ export async function reconcileOnce(config) {
         const entity = materializedEntitiesMap[id];
         return entity.product === product && entity.archiveDigest;
       });
+      if (!step.entityId) {
+        for (const item of open) {
+          if (item.product === product && item.entityId && !ids.includes(item.entityId)) ids.push(item.entityId);
+        }
+      }
       if (!ids.length) ids.push(null);
       const attempts = ids.map(entityId => {
         const copy = { product, ...(entityId && { entityId }), archiveDigest: digest };
@@ -6693,12 +6705,16 @@ export async function recoverPreparedOnce(config, { requestFile, approvalTokenFi
         ...(forward && { anchorInstallationId: request.anchorInstallationId }),
         ...(firstOnboarding && { firstOnboarding: true }),
         installationSha256: recoveryFingerprint(result.installation) };
-      const checks = { ...heldReceipt.health?.checks, preparedRecovery: marker };
+      const open = (heldReceipt.rolloutProgress?.open ?? []).filter(copy => copy.product !== preparedRecoveryProduct);
+      const checks = { ...storedChecks(heldReceipt.health?.checks ?? {}), ...progressChecks(open), preparedRecovery: marker };
       writeJsonAtomic0600(audit, { ...started, action: 'verified_pending_receipt', marker });
       checkpointWritten = true;
-      writeJsonAtomic0600(receiptFile, buildPersistedReceipt(heldReceipt, result.installation, active, {
+      const recovered = buildPersistedReceipt(heldReceipt, result.installation, active, {
         lastVerifiedAt: null, healthStatus: 'unhealthy', checks, blockedReason, failedTargetDigest: null,
-      }));
+      });
+      if (open.length) recovered.rolloutProgress = { open };
+      else delete recovered.rolloutProgress;
+      writeJsonAtomic0600(receiptFile, recovered);
       const report = buildFleetReport({ installationId, customer, stage, ...active,
         healthStatus: 'unhealthy', checks, blockedReason, lastVerifiedAt: null, reportedAt: new Date().toISOString(),
         privateKeyPem, keyId: config.keyId ?? 'spoke-default' });
@@ -6916,7 +6932,8 @@ async function pollPreparedUnlock(config, state, pending) {
     const configuredProbes = config.healthProbes ?? config.probes;
     const http = configuredProbes?.http ?? (config.healthUrl ? [{ url: config.healthUrl }] : []);
     const foundry = Array.isArray(configuredProbes?.foundry) ? configuredProbes.foundry : [];
-    const probe = await runConfiguredProbes(
+    const open = receipt.rolloutProgress?.open ?? [];
+    const probe = open.length ? null : await runConfiguredProbes(
       {
         allowRelaxedTokenFilePermissions: config.allowRelaxedTokenFilePermissions,
         healthProbes: { http, ...(foundry.length > 0 ? { foundry } : {}) },
@@ -6932,8 +6949,8 @@ async function pollPreparedUnlock(config, state, pending) {
     let reportedAt = now().getTime();
     const heartbeat = async (fenced) => {
       const report = buildFleetReport({ ...state, installationId, customer, stage,
-        healthStatus: probeHealthyVerified ? 'healthy' : (probeDegraded ? 'degraded' : 'unhealthy'),
-        checks: { ...receipt.health.checks, ...probe?.checks, preparedUnlock: pending,
+        healthStatus: open.length ? 'unknown' : probeHealthyVerified ? 'healthy' : (probeDegraded ? 'degraded' : 'unhealthy'),
+        checks: { ...storedChecks(receipt.health.checks), ...probe?.checks, ...progressChecks(open), preparedUnlock: pending,
           preparedUnlockAuditClosed: pending.approvalSha256 },
         blockedReason: fenced ? preparedUnlockFence : null, lastVerifiedAt: validProbeVerifiedAt,
         reportedAt: new Date(reportedAt++).toISOString(), privateKeyPem, keyId });
@@ -6947,6 +6964,7 @@ async function pollPreparedUnlock(config, state, pending) {
       return { report, directive: body.directive };
     };
     let result = await heartbeat(!receipt.preparedUnlockReady || !probeHealthyVerified);
+    if (open.length) return { ...blocked(result.directive?.reason), ...result };
     const permitted = reason => {
       const signed = result.directive?.releaseSignature;
       return result.directive?.action === 'noop' && result.directive.reason === reason &&
