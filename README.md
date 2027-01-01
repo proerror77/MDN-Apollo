@@ -202,28 +202,41 @@ The next heartbeat shows `unknown` and lists the open copies in
 `lastVerifiedAt` unchanged while any copy is open. A failure still reports
 its own reason and target alongside the list.
 
-The Hub orders the desired release again, starting with the main plan.
-If a copy has no desired release or its release was recalled or signed by
-a revoked key, the Hub can order the last version reported for that copy.
+The Hub treats an open copy as uninstalled. It checks the desired main
+release and its dependencies first, then the overlay and entity targets.
+It orders the steps needed for an open copy again, even when the receipt
+already lists the desired digest. A copy outside those plans and targets
+waits. So does a copy if a product order would reach a different entity
+or change a sibling whose version is known. A reported version alone
+gives no download rights.
+
 A pause, freeze, maintenance window, missing approval, license restriction
-or missing desired main release can hold the repair. A `noop` never starts
-an adapter. Offline, only an eligible cached order or local bundle that
-covers an open copy can run. Otherwise the Spoke defers work with
-`interrupted_rollout`.
+or missing desired main release can hold the repair. A recalled target
+keeps the site waiting until you select another release or target, or the
+recall is lifted. A `noop` never starts an adapter. With offline autonomy,
+only an eligible cached order or local bundle covering an open copy can
+run. Otherwise the Spoke defers work with `interrupted_rollout`. Without
+offline autonomy an unreachable Hub makes `--once` exit with status 1.
 
-If the site is waiting, select a release whose plan includes the product,
-or set a desired release for the entity or overlay. A reported version
-alone grants no download access. If its verified archive is missing, a
-403 causes `artifact_pull_failed`. For a manual repair, check the installed
-versions, stop the Spoke and remove `rolloutProgress` only if the receipt
-lists exactly those versions. Without probes the site stays `unknown`
-after manual repair until the next order.
+To settle an open copy, select a release whose plan includes the product
+or set a target for its entity or overlay. Register a removed entity again
+before setting its target. Verified prepared recovery closes the product
+it installed. If another copy is open, prepared unlock waits at
+`prepared_unlock_awaiting_healthy_tick`. Repair that copy by hand.
 
-An irreversible attempt prevents automatic restoration to a different
-version. An operator can still select an older release even after an
-irreversible step completes. With automatic rollback enabled, a failed
-repair can try the same recorded version once more on the way back.
-Fix the cause and run `resume` before retrying the failed target.
+For manual repair, stop the Spoke, check the installed versions and remove
+`rolloutProgress` from the receipt only when it lists exactly those versions.
+Restart the Spoke. Without probes the site stays `unknown` until the next
+order.
+
+After an irreversible dependency attempt, the Hub plans only the attempted
+version while the desired release accepts it. If that version does not
+fit and the plan can omit the step, the copy waits. The ordinary recall
+fallback can still run when both the installed and attempted main
+releases are recalled. An explicit selection can replace even a completed
+irreversible step with an older release. With automatic rollback, a failed
+repair can try the same version once more on the way back. Fix the cause
+and run `resume` before retrying the failed target.
 
 Before returning to an older Spoke, confirm **both** that the site is
 healthy and that the receipt has no `rolloutProgress`. A missing field
