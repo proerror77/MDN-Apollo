@@ -317,8 +317,7 @@ export function solveUpgradePlan({
   // All installed sibling products (outside targetProduct) must remain mutually satisfied
   // so upgrading a shared dependency can never break a sibling product in the environment.
   const installedSiblings = Object.keys(effectiveComponents)
-    .filter(p => p !== targetProduct && !uncertainProducts.has(p) &&
-      effectiveComponents[p]?.version && parseSemver(effectiveComponents[p].version))
+    .filter(p => p !== targetProduct && effectiveComponents[p]?.version && parseSemver(effectiveComponents[p].version))
     .sort();
 
   const migrationBlocks = [];
@@ -456,7 +455,7 @@ export function solveUpgradePlan({
     recordedConflicts.push(conflict);
   }
 
-  function backtrack(assignment) {
+  function backtrack(assignment, needed) {
     stepsUsed += 1;
     if (stepsUsed > maxSteps) {
       budgetExceeded = true;
@@ -504,8 +503,10 @@ export function solveUpgradePlan({
     }
 
     // Forward checking + deterministic Minimum Remaining Values (MRV) with lexicographical tie-break.
+    const canWait = product => uncertainProducts.has(product) && !needed.has(product);
     let nextProduct = null;
     let nextCandidates = null;
+    let fewest = Infinity;
     for (const product of unassigned) {
       const reqs = activeConstraints.get(product) ?? [];
       const ranges = reqs.map(c => c.range);
@@ -524,7 +525,7 @@ export function solveUpgradePlan({
         if (keep) cands.push(keep);
         const eligible = getEligibleCandidates(product, ranges, catalog, minRank, recalls);
         for (const cand of eligible) {
-          if (!attempt && keep && (
+          if ((!attempt || canWait(product)) && keep && (
             (keep.archiveDigest && cand.archiveDigest === keep.archiveDigest) ||
             (!keep.archiveDigest && cand.solutionVersion === keep.solutionVersion)
           )) {
@@ -539,6 +540,7 @@ export function solveUpgradePlan({
           // the normal highest-first order among all other eligible releases.
           const irreversible = attempt.reversible === false;
           const rank = cand => {
+            if (cand.__keepCurrent && canWait(product)) return -1;
             if (cand.__keepCurrent) return irreversible ? 1 : 3;
             if (!irreversible && cand.archiveDigest === keep?.archiveDigest) return 0;
             return cand.archiveDigest === attempt.archiveDigest ? (irreversible ? 0 : 1) : 2;
@@ -559,7 +561,11 @@ export function solveUpgradePlan({
         return null;
       }
 
-      if (nextCandidates === null || cands.length < nextCandidates.length) {
+      // Retrying and keeping the same release are one version choice for MRV.
+      const count = uncertainProducts.has(product)
+        ? new Set(cands.map(c => c.archiveDigest ?? c.solutionVersion)).size : cands.length;
+      if (count < fewest) {
+        fewest = count;
         nextProduct = product;
         nextCandidates = cands;
       }
@@ -569,7 +575,16 @@ export function solveUpgradePlan({
     // synchronously rewinding on failure.
     for (const cand of nextCandidates) {
       assignment.set(nextProduct, cand);
-      const solved = backtrack(assignment);
+      // Waiting copies constrain versions without requesting repairs. Revisit a
+      // newly needed copy here, leaving range conflicts to normal backtracking.
+      const waiting = cand.__keepCurrent && canWait(nextProduct);
+      const deps = uncertainProducts.size && !waiting ? Object.keys(cand.dependencies ?? {}).filter(canWait) : [];
+      const branch = deps.length ? new Map(assignment) : assignment;
+      for (const dep of deps) {
+        const prior = branch.get(dep);
+        if (prior?.__keepCurrent && satisfiesRange(prior.solutionVersion, cand.dependencies[dep])) branch.delete(dep);
+      }
+      const solved = backtrack(branch, deps.length ? new Set([...needed, ...deps]) : needed);
       if (solved !== null) {
         return solved;
       }
@@ -589,7 +604,7 @@ export function solveUpgradePlan({
       continue;
     }
     const initial = new Map([[targetProduct, rootCand]]);
-    const result = backtrack(initial);
+    const result = backtrack(initial, new Set(Object.keys(rootCand.dependencies ?? {})));
     if (result !== null) {
       solvedAssignment = result;
       chosenRoot = rootCand;
