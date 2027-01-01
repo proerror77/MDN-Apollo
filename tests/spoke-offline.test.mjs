@@ -658,14 +658,41 @@ test('the current cached Hub target takes priority over a matching signed older 
   assert.equal(s.receipt().digest, step.archiveDigest);
 });
 
+function invalidUtf8Cache(s) {
+  const configOverrides = { threads: 2 };
+  const configDigest = createHash('sha256').update(canonicalJson(configOverrides)).digest('hex');
+  const worker = { entityId: 'worker', product: 'Worker', configOverrides, configDigest };
+  s.installed(oldDigest, { entities: { worker: { configDigest } } });
+  s.cache({ action: 'noop', reason: 'in_sync' }, { entities: { worker } });
+  // A replacement character in this string would leave the JSON parseable.
+  const bytes = readFileSync(s.config.desiredStateCacheFile);
+  bytes[bytes.indexOf('in_sync')] = 0xff;
+  writeFileSync(s.config.desiredStateCacheFile, bytes);
+}
+
+test('invalid UTF-8 in the cache prevents offline repair of previously applied settings', async t => {
+  const s = await site(t);
+  invalidUtf8Cache(s);
+  const configDir = join(s.config.archiveCacheDir, 'config');
+  const before = s.receipt();
+  const result = await onceInNewProcess({ ...s.config, configDir });
+  assert.equal(existsSync(join(configDir, 'worker', 'config.json')), false);
+  assert.equal(result.code, 1);
+  assert.equal(result.reason, 'invalid_desired_state_cache');
+  assert.deepEqual(s.receipt(), before);
+  assert.deepEqual(s.calls(), []);
+});
+
 for (const [kind, reason] of [
   ['malformed', 'invalid_desired_state_cache'],
+  ['invalid UTF-8', 'invalid_desired_state_cache'],
   ['foreign', 'desired_state_cache_installation_mismatch'],
   ['unreadable', 'unreadable_desired_state_cache'],
 ]) {
   function badCache(s) {
     const file = s.config.desiredStateCacheFile;
     if (kind === 'malformed') writeFileSync(file, '{broken');
+    else if (kind === 'invalid UTF-8') invalidUtf8Cache(s);
     else if (kind === 'unreadable') mkdirSync(file);
     else s.cache(apply(s.release()), {
       installationId: 'other', entities: { private: { configOverrides: { other: true } } },

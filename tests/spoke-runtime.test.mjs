@@ -148,6 +148,21 @@ test('file switches reject quoted off values and name the setting to correct', t
   }
 });
 
+for (const [field, variable] of [
+  ['requirePublisherSignature', 'APOLLO_REQUIRE_PUBLISHER_SIGNATURE'],
+  ['rollbackOnFailure', 'APOLLO_ROLLBACK_ON_FAILURE'],
+  ['allowIrreversibleRollback', 'APOLLO_ALLOW_IRREVERSIBLE_ROLLBACK'],
+  ['offlineReconcile', 'APOLLO_OFFLINE_RECONCILE'],
+  ['verbose', 'APOLLO_VERBOSE'],
+  ['daemon', 'APOLLO_DAEMON'],
+]) {
+  test(`null ${field} in the file cannot enable the switch from the environment`, t => {
+    const { config } = fixture(t, { [field]: null });
+    assert.throws(() => loadSpokeRuntimeConfig({ config }, { [variable]: 'true' }),
+      new RegExp(field + '.*write false without quotes', 'i'));
+  });
+}
+
 test('zero heartbeatKeepaliveMs keeps the interval-based default', t => {
   for (const [intervalMs, expected] of [[30000, 15000], [3200, 1600], [100, 100]]) {
     const { config } = fixture(t, { intervalMs, heartbeatKeepaliveMs: 0 });
