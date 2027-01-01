@@ -193,47 +193,26 @@ Spoke, confirm healthy status and the absence of `rolloutProgress`.
 
 ---
 
-### Spoke key settings
+### Spoke settings
 
-The Node CLI and container launcher use the same loader. The first configured
-value in each row wins.
+The CLI and image read flags first, then the settings file, then the
+environment, unless the table gives a different order. Omit unused flags.
+An empty switch, path, URL or key argument stops startup. The settings file
+must be a JSON object.
 
-| Purpose | Sources in priority order |
+| Setting | Rule |
 | --- | --- |
-| Report signing key ID | `keyId`, `APOLLO_SPOKE_KEY_ID`, then `spoke-default` |
-| Publisher verification | `publisherPublicKeys`, `publisherPublicKeyFile`, `APOLLO_PUBLISHER_PUBLIC_KEY` (file), `APOLLO_PUBLISHER_PUBLIC_KEYS` (PEM or JSON keyring) |
-| Decryption private key | `decryptionPrivateKeyPem`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`, `--decryption-key-file`, `decryptionKeyFile`, `APOLLO_DECRYPTION_KEY_FILE`, `APOLLO_DECRYPTION_PRIVATE_KEY` |
-| Decryption KEK | `--decryption-kek`, `decryptionKek`, `APOLLO_DECRYPTION_KEK` |
-
-Configuring publisher keys enables signature verification by default. Keep
-revoked key IDs in the keyring. Blank text, an empty key map and malformed JSON all stop
-startup. Configuration parse errors omit the input.
-
-### Spoke switches, timers and proxies
-
-The switches `--once`, `--daemon`, `--verbose`, `--offline-reconcile` and
-`--allow-irreversible-rollback` accept a bare flag, `true` or `1` for on and
-`false` or `0` for off. Other values stop startup. An explicit flag wins over
-the file, then the environment. An enabled `--once` takes priority over daemon
-mode. Setting offline reconciliation to false stops offline recovery even
-with a cache path or local air-gap directory. While the Hub is reachable,
-the Spoke still refreshes an explicitly configured cache so that later
-offline recovery uses current state.
-
-The loader trims environment values and treats blanks as unset, except for
-the inline publisher keyring. Invalid numeric settings log only the setting
-name and use the default. Polling defaults to 30 seconds. The shutdown grace
-defaults to 10 seconds. With offline mode
-enabled, set `desiredStateCacheFile` to reuse an existing cache whose name
-differs from `<receipt>.desired-cache.json`.
-
-The image launcher enables `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` by setting
-`NODE_USE_ENV_PROXY=1` when unset. Set it to `0` to opt out. Adapters and
-command probes inherit only an operator-supplied value. Direct invocations
-need `NODE_USE_ENV_PROXY=1` in the environment before Node starts.
-[Node proxy support](https://nodejs.org/en/learn/http/enterprise-network-configuration)
-starts in 22.21.0 for the 22.x line. In the 24.x line, Hub polls using `fetch`
-need 24.0.0 and HTTP health probes need 24.5.0. Use 24.5.0 or newer for both.
+| Switches | `requirePublisherSignature`, `rollbackOnFailure`, `allowIrreversibleRollback`, `offlineReconcile`, `verbose` and `daemon` accept `true`, `"true"`, `1` or `"1"` for on in the file. Write `false` or `0` for off. Quoted `"false"` and `"0"` previously meant on and now stop startup. |
+| Flags and environment | Use `true` or `1` for on and `false` or `0` for off. Other switch values stop startup. A bare switch is on. Enabled `--once` overrides daemon mode. Environment value `1` now enables `APOLLO_REQUIRE_PUBLISHER_SIGNATURE` and `APOLLO_ROLLBACK_ON_FAILURE` too. |
+| Blank text | Blank environment values and blank file values for `configDir`, `secretsDir` and `metricsUrl` select the next source. A selected blank publisher keyring stops startup. |
+| Probes | In `healthProbes` or `probes`, each of `http`, `commands` and `foundry` is an array of objects. Omit unused groups or set them to `null`. Top-level `metricsTimeoutMs` wins over the probe setting. |
+| Numbers | Use nonnegative whole numbers or strings of decimal digits. Invalid values and timers above 2,147,483,647 ms give a warning and use the default. Polling defaults to 30 seconds and shutdown grace to 10 seconds. Zero `heartbeatKeepaliveMs` selects half the poll interval, bounded to 100–15,000 ms. |
+| Suppressions | An empty `suppressionWindows` list lets `APOLLO_SUPPRESSION_WINDOWS` apply. |
+| Offline work | A cache path or `localAirgapDir` alone enables offline work. With a receipt and no explicit cache path, the first Hub reply creates `<receipt>.desired-cache.json`. Explicit `false` disables offline work. Live replies still refresh an explicit `desiredStateCacheFile`. |
+| Report key ID | `keyId`, `APOLLO_SPOKE_KEY_ID`, then `spoke-default`. |
+| Publisher keys | `publisherPublicKeys`, `publisherPublicKeyFile`, `APOLLO_PUBLISHER_PUBLIC_KEY` (file), then `APOLLO_PUBLISHER_PUBLIC_KEYS` (PEM or JSON). Keys enable signature verification by default. Use a nonempty `keys` map with a key for each entry. Remove blank entries and keep revoked IDs in `revokedKeyIds`. |
+| Decryption | `decryptionPrivateKeyPem`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`, `--decryption-key-file`, `decryptionKeyFile`, `APOLLO_DECRYPTION_KEY_FILE`, then `APOLLO_DECRYPTION_PRIVATE_KEY`. For a KEK use `--decryption-kek`, `decryptionKek`, then `APOLLO_DECRYPTION_KEK`. |
+| Proxy | The launcher defaults `NODE_USE_ENV_PROXY` to `1` for `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. Set `0` to opt out. Direct Node runs need explicit opt-in. Adapters and command probes inherit only an operator-supplied setting. Use [Node 22.21.0 in 22.x or 24.5.0 and later](https://nodejs.org/en/learn/http/enterprise-network-configuration) for both polls and probes. |
 
 ## 4. Declarative Governance, Compatibility & Autonomous Waves
 
@@ -313,6 +292,11 @@ failure or an HTTP 5xx response. A failed TLS handshake counts as a
 connection failure. A heartbeat redirect, a 4xx, invalid JSON on success or
 a non-HTTP response stops the tick. Set `hubUrl` to the direct HTTP or HTTPS base URL
 without credentials, query or fragment. Invalid URLs stop startup.
+A missing cache allows local bundle selection. If an existing cache cannot
+be read or parsed, or names another installation, the Spoke reports
+`offline_failed` and `--once` exits 1 without applying a bundle or repairing
+settings. The next live reply replaces that cache using only current data.
+A write failure logs the cache path and the online tick continues.
 A cached recall defers all work. A cached rollback still requires a
 reversible migration or an explicit override and sets `MDN_ROLLBACK=true`.
 For a plan, the Spoke compares each installed component and checks every

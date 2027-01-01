@@ -292,6 +292,10 @@ alone does not establish that the installation is healthy.
    Check the file for `"daemon": false`. It overrides the image default
    `APOLLO_DAEMON=true`, so the container exits after one poll. Remove the
    setting or change it to `true` for continuous operation.
+   Top-level `metricsTimeoutMs` now takes priority over the timeout in
+   `healthProbes`. Remove conflicting values and verify the signed metrics.
+   With `maxCachedArchives: 0`, Node keeps five archives. Set it to `2`
+   to retain the old limit.
 4. For a proxy, use Node 22.21.0 or later in the 22.x line, or Node 24.5.0
    or newer. The launcher sets `NODE_USE_ENV_PROXY=1` unless already set.
    For direct `node spoke.mjs` runs, set it before starting Node. Include
@@ -300,7 +304,11 @@ alone does not establish that the installation is healthy.
 5. Run the Node Spoke with `--once` and the same configuration while the Hub
    is reachable. The first Hub reply refreshes the old cache. Until then,
    the Node Spoke can only repair settings whose digest the receipt records
-   as applied. Check the signed report, actual digest and health in the Hub.
+   as applied. Before relying on offline work, read the desired-state file
+   and confirm its installation ID, fresh `cachedAt` and `lastDirectiveAction`
+   against the Hub reply. A failed write logs the path and the online tick
+   continues.
+   Check the signed report, actual digest and health in the Hub.
    Respect any existing hold. Start the daemon only after verifying the result.
 6. To roll back, finish any rollout or recovery, confirm the site is healthy
    and stop Node. Check that the receipt has no `rolloutProgress` field.
@@ -315,13 +323,21 @@ alone does not establish that the installation is healthy.
 
    The hard link keeps the encrypted bytes and permissions. If the old name
    exists, compare both files with `cmp` and stop if they differ. Never
-   replace a different archive. Start the saved binary or image with the same
-   configuration and state. Confirm the signed report and health again.
+   replace a different archive.
+
+   The old program can treat a delivery retained in the new cache as
+   permission to install it after the Hub has withdrawn it. Start the saved
+   binary or image with `--offline-reconcile=false` and set
+   `desiredStateCacheFile` explicitly so a live reply can refresh it.
+   Keep offline work disabled until the Hub has answered, the cache is
+   newly written and readable, and its delivery matches the current Hub
+   decision. Check the signed report, installed digest and health. Only then
+   remove the flag to resume offline work.
 
 The launcher accepts `--decryption-kek`, `APOLLO_DECRYPTION_PRIVATE_KEY_PEM`,
 `APOLLO_PUBLISHER_PUBLIC_KEYS` and `APOLLO_SPOKE_KEY_ID`. Prefer protected
 configuration or key files to command-line secrets. See the [Spoke configuration
-rules](docs/contracts.md#spoke-key-settings).
+rules](docs/contracts.md#spoke-settings).
 
 ### Native `mdn-foundry` Engine & Ontology Rollouts (Linux `systemd` or macOS `launchd`)
 
