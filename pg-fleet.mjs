@@ -4034,10 +4034,22 @@ export class PgFleetRegistry {
     );
   }
 
-  async _collectWaveSloEvaluation(client, wave, batchTargets, { prometheusMetrics = null, nowDate = new Date(), releaseMeta, live = false } = {}) {
+  async _waveArchiveHealthySinceMs(client, target, release, nowMs, status) {
+    status ??= await this.statusOne(target.installation_id, client);
+    if (status.healthStatus !== 'healthy' || status.blockedReason || !status.lastVerifiedAt ||
+        installedReleaseDigest(status.actual, release) !== release.archiveDigest) return null;
+
+    // Use the Hub's clock. A missing add-on clock cannot prove continuity after retargeting.
+    const current = await this.getContinuousHealthySinceMs(target.installation_id, release.archiveDigest, client);
+    const previous = target.healthy_since_ms == null ? null : Number(target.healthy_since_ms);
+    if (current != null) return Math.max(previous ?? current, current);
+    return ADDON_PRODUCT_KINDS.has(release.kind) ? nowMs : previous ?? nowMs;
+  }
+
+  async _collectWaveSloEvaluation(client, wave, batchTargets, { prometheusMetrics = null, nowDate = new Date(), releaseMeta, archiveStarts } = {}) {
     const sloPolicy = parseMaybeJson(wave.slo_policy_json, null);
     if (!sloPolicy) return null;
-    if (releaseMeta === undefined) releaseMeta = await this.getRelease(wave.archive_digest, client);
+    releaseMeta ??= await this.getRelease(wave.archive_digest, client) ?? { archiveDigest: wave.archive_digest };
 
     const canaryIds = batchTargets
       .filter(t => t.state !== 'skipped' && t.state !== 'pending')
@@ -4047,13 +4059,9 @@ export class PgFleetRegistry {
     const canarySamples = [];
     for (const t of batchTargets) {
       if (!canaryIdSet.has(t.installation_id)) continue;
-      let sinceMs = t.healthy_since_ms == null ? null : Number(t.healthy_since_ms);
-      if (live) {
-        // The site may have joined, left or rejoined the release since the last tick.
-        const current = await this.getContinuousHealthySinceMs(t.installation_id, wave.archive_digest, client);
-        if (current == null) continue;
-        sinceMs = Math.max(sinceMs ?? current, current);
-      }
+      const sinceMs = archiveStarts
+        ? archiveStarts.get(t.installation_id)
+        : await this._waveArchiveHealthySinceMs(client, t, releaseMeta, nowDate.getTime());
       if (sinceMs == null) continue;
       const rRes = await client.query(
         `SELECT actual_json, health_metrics_json, reported_at_ms
@@ -4166,7 +4174,7 @@ export class PgFleetRegistry {
     const wave = this._formatWaveSync(waveRow, tRes.rows);
     const batchTargets = tRes.rows.filter(t => t.batch_index === waveRow.current_batch);
     const liveEvaluation = waveRow.slo_policy_json
-      ? await this._collectWaveSloEvaluation(this.pool, waveRow, batchTargets, { prometheusMetrics, nowDate, live: true })
+      ? await this._collectWaveSloEvaluation(this.pool, waveRow, batchTargets, { prometheusMetrics, nowDate })
       : null;
     const digestMetrics = [];
     for (const t of batchTargets) {
@@ -4269,6 +4277,7 @@ export class PgFleetRegistry {
       let allSoaked = !missingPrometheus;
       let anySoaking = false;
       let failure = null;
+      const archiveStarts = new Map();
       const readyToComplete = [];
       for (const t of batchTargets) {
         if (t.state === 'skipped') continue;
@@ -4295,36 +4304,26 @@ export class PgFleetRegistry {
           }
           if (tried) break;
         }
-        // The site's desired product may have changed since the wave began.
-        const installed = installedReleaseRecord(status.actual, releaseMeta);
-        const reached =
-          installed.actual?.archiveDigest === w.archive_digest &&
-          status.healthStatus === 'healthy' &&
-          Boolean(status.lastVerifiedAt) &&
-          (!w.expected_candidate_digest || installed.active_candidate_digest === w.expected_candidate_digest);
+        // Candidate identity gates soak and completion. SLO samples belong to the archive.
+        const healthySinceMs = await this._waveArchiveHealthySinceMs(client, t, releaseMeta, nowMs, status);
+        if (healthySinceMs != null) archiveStarts.set(t.installation_id, healthySinceMs);
+        const reached = healthySinceMs != null && (!w.expected_candidate_digest ||
+          installedReleaseRecord(status.actual, releaseMeta).active_candidate_digest === w.expected_candidate_digest);
         if (!reached) {
           if (t.healthy_since_ms != null) {
             await client.query(
               `UPDATE ${this._t('fleet_wave_targets')} SET state='rolling', healthy_since_ms=NULL, updated_at=NOW() WHERE wave_id=$1 AND installation_id=$2`,
               [waveId, t.installation_id],
             );
-            t.healthy_since_ms = null;
           }
           allSoaked = false;
           continue;
         }
-        // Anchor soak strictly to Hub-observed continuous_healthy_since_ms (never client-supplied lastVerifiedAt).
-        const continuousSinceMs = await this.getContinuousHealthySinceMs(t.installation_id, w.archive_digest, client);
-        const prevSinceMs = t.healthy_since_ms !== null && t.healthy_since_ms !== undefined ? Number(t.healthy_since_ms) : null;
-        const healthySinceMs = continuousSinceMs !== null
-          ? (prevSinceMs !== null ? Math.max(prevSinceMs, continuousSinceMs) : continuousSinceMs)
-          : (ADDON_PRODUCT_KINDS.has(releaseMeta?.kind) ? nowMs : prevSinceMs ?? nowMs);
-        if (prevSinceMs === null || prevSinceMs !== healthySinceMs) {
+        if (t.healthy_since_ms == null || Number(t.healthy_since_ms) !== healthySinceMs) {
           await client.query(
             `UPDATE ${this._t('fleet_wave_targets')} SET state='soaking', healthy_since_ms=$1, updated_at=NOW() WHERE wave_id=$2 AND installation_id=$3`,
             [healthySinceMs, waveId, t.installation_id],
           );
-          t.healthy_since_ms = healthySinceMs;
         }
         anySoaking = true;
         if ((nowMs - healthySinceMs) / 1000 >= w.soak_seconds) {
@@ -4336,8 +4335,8 @@ export class PgFleetRegistry {
 
       let sloEval = null;
       // A failure on an old release must not mask a breach on the wave release.
-      if (!failure?.tried && w.slo_policy_json && (anySoaking || readyToComplete.length > 0)) {
-        sloEval = await this._collectWaveSloEvaluation(client, w, batchTargets, { prometheusMetrics, nowDate, releaseMeta });
+      if (!failure?.tried && w.slo_policy_json && archiveStarts.size > 0) {
+        sloEval = await this._collectWaveSloEvaluation(client, w, batchTargets, { prometheusMetrics, nowDate, releaseMeta, archiveStarts });
         const sloEvalJson = JSON.stringify(sloEval);
         await client.query(
           `UPDATE ${this._t('fleet_waves')} SET slo_evaluation_json=$1::jsonb, updated_at=NOW() WHERE id=$2`,

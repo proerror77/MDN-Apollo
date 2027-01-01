@@ -260,6 +260,7 @@ a breach, the first remaining failure still halts the wave. With
 to the wave release or an SLO breach triggers recall in the first batch.
 
 A target without a current healthy interval contributes no canary samples.
+That interval belongs to the wave archive, so samples count regardless of the active candidate.
 The Hub counts reports only from the start of that interval. After
 report pruning, it uses the latest sample for the same site and digest
 only if its `last_reported_at` meets that cutoff. Without enough current
