@@ -379,6 +379,71 @@ for (const name of ['App3', 'App1']) {
 const withMetrics = s => ({ healthProbes: { http: [{ url: s.config.hubUrl + '/health' }] } });
 const withoutMetrics = { healthProbes: { commands: [{ command: process.execPath, args: ['-e', 'process.exit(0)'] }] } };
 
+const expectedCandidate = 'c'.repeat(64);
+const otherCandidate = 'd'.repeat(64);
+
+async function candidateWave(t, candidate, { errorRate = 0.9, blockedReason, firstCandidate = expectedCandidate } = {}) {
+  const provenance = {
+    candidate_digest: expectedCandidate, proposal_id: 'app-proposal', eval_run_id: 'app-eval',
+    delivery_mode: 'behavior_config_only',
+  };
+  const s = await onApp2(t, { metadata: { App3: { evolve_provenance: provenance } } });
+  const report = await secondSite(s, 'other');
+  await report('App2');
+  const wave = await s.registry.createWave({
+    solution: 'App', archiveDigest: s.digest('App3'), batchSizes: [2], soakSeconds: 0,
+    expected_candidate_digest: expectedCandidate, sloPolicy: { maxErrorRate: 0.1 },
+  });
+  const tick = () => s.registry.tickWave(wave.id);
+  assert.equal((await tick()).state, 'rolling');
+  await s.registry.ingestReport(buildFleetReport({
+    ...s.config, solutionVersion: '3.0.0', archiveDigest: s.digest('App3'), active_candidate_digest: firstCandidate,
+    healthStatus: 'healthy', metrics: { errorRate: 0 },
+  }), { requireSignature: true });
+  await report('App3', { active_candidate_digest: candidate, metrics: { errorRate }, blockedReason });
+  const before = await s.registry.getWave(wave.id);
+  const { liveEvaluation } = await s.registry.getWaveSloReport(wave.id);
+  assert.deepEqual(await s.registry.getWave(wave.id), before);
+  return { s, report, tick, liveEvaluation };
+}
+
+for (const [first, second] of [[expectedCandidate, otherCandidate], [expectedCandidate, expectedCandidate], [otherCandidate, otherCandidate]]) {
+  const matches = [first, second].filter(candidate => candidate === expectedCandidate).length;
+  test(`App 3 archive errors breach the SLO with ${matches} of 2 sites on the expected candidate`, async t => {
+    const { s, tick, liveEvaluation } = await candidateWave(t, second, { firstCandidate: first });
+    assert.equal(liveEvaluation.verdict, 'breach');
+    assert.equal(liveEvaluation.canary.sampleCount, 2);
+    const result = await tick();
+    assert.equal(result.sloEvaluation?.verdict, 'breach');
+    assert.equal(result.sloEvaluation.canary.sampleCount, 2);
+    assert.equal(result.state, 'halted');
+    assert.match(result.haltReason, /^batch_0_slo_breach:/);
+    assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, true);
+  });
+}
+
+test('App 3 archive metrics count while the other site waits for the expected candidate', async t => {
+  const { report, tick, liveEvaluation } = await candidateWave(t, otherCandidate, { errorRate: 0 });
+  assert.equal(liveEvaluation.canary.sampleCount, 2);
+  const result = await tick();
+  const other = result.targets.find(target => target.installationId === 'other');
+  assert.equal(other.state, 'rolling');
+  assert.equal(other.healthySinceMs, null);
+  assert.equal(result.sloEvaluation.verdict, 'pass');
+  assert.equal(result.sloEvaluation.canary.sampleCount, 2);
+  await report('App3', { active_candidate_digest: expectedCandidate, metrics: { errorRate: 0 } });
+  assert.equal((await tick()).state, 'completed');
+});
+
+test('App 3 archive metrics exclude a healthy but blocked site that halts the wave', async t => {
+  const { tick, liveEvaluation } = await candidateWave(t, expectedCandidate, { blockedReason: 'operator hold' });
+  assert.equal(liveEvaluation.verdict, 'pass');
+  assert.equal(liveEvaluation.canary.sampleCount, 1);
+  const result = await tick();
+  assert.equal(result.state, 'halted');
+  assert.match(result.haltReason, /^batch_0_failure:other:operator hold/);
+});
+
 for (const id of ['aaa', 'zzz']) {
   for (const priorPass of [false, true]) {
     for (const breach of [true, false]) {
