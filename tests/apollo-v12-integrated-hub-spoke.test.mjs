@@ -2003,7 +2003,7 @@ for (const mode of ['new siblings', 'only one named Worker', 'only one named App
   });
 }
 
-test('an older Spoke naming only a failed dependency halts the wave without recalling the App', async t => {
+test('an older Spoke failing the first dependency halts the App wave on its first rollback report', async t => {
   const { hub, hubUrl, installationId, node, main, release } =
     await productSite(t, { mainDependencies: { Engine: '<2.0.0' } });
   const { registry } = hub;
@@ -2035,7 +2035,7 @@ test('an older Spoke naming only a failed dependency halts the wave without reca
   const after = await registry.tickWave(wave.id);
   const target = await registry.getRelease(app.archiveDigest);
   assert.deepEqual([status.paused, status.failedTargetDigest, after.state, target.recalled],
-    [true, app.archiveDigest, 'halted', false]);
+    [true, app.archiveDigest, 'halted', true]);
 });
 
 for (const sibling of [false, true]) {

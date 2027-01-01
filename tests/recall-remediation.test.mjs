@@ -5,7 +5,7 @@ import test from 'node:test';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { generateLicenseKeyPair, issueLicense } from '../license.mjs';
 import { rolloutSite } from './rollout-site.mjs';
-import { failOnDigest } from './spoke-fixture.mjs';
+import { failOnDigest, keyPair } from './spoke-fixture.mjs';
 
 const plan = { metadata: { App3: { dependencies: { Engine: '3.0.0' } } } };
 
@@ -168,9 +168,9 @@ test('an expired license blocks the newer target and still permits the recall fa
   assert.deepEqual(s.calls(), ['App0.9 back']);
 });
 
-async function launchWave(s, sloPolicy) {
+async function launchWave(s, sloPolicy, batchSize = 1) {
   const wave = await s.registry.createWave({
-    solution: 'App', archiveDigest: s.digest('App3'), batchSizes: [1], soakSeconds: 0, sloPolicy,
+    solution: 'App', archiveDigest: s.digest('App3'), batchSizes: [batchSize], soakSeconds: 0, sloPolicy,
   });
   const tick = () => s.registry.tickWave(wave.id);
   assert.equal((await tick()).state, 'rolling');
@@ -186,6 +186,7 @@ async function halted(s, tick, recalled) {
   assert.equal(status.desired.archiveDigest, s.digest('App2'));
   assert.equal(status.paused, true);
   assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, recalled);
+  return result;
 }
 
 test('a wave replaces a recalled App without a fallback and completes', async t => {
@@ -235,6 +236,91 @@ for (const failure of ['App', 'Engine', 'download']) {
   });
 }
 
+async function failedReplacement(t, step) {
+  const s = await onApp2(t, step === 'Engine' ? plan : {});
+  const tick = await launchWave(s);
+  await s.recall('App2');
+  await s.tick(['fail']);
+  assert.equal(s.calls()[0], step + '3');
+  await fallbackToApp1(s);
+  const status = await s.status();
+  assert.equal(status.healthStatus, 'healthy');
+  assert.equal(status.failedTargetDigest, s.digest('App3'));
+  return { s, tick };
+}
+
+for (const step of ['App', 'Engine']) {
+  test(`a failed ${step} step recalls App 3 even after a healthy fallback before the wave tick`, async t => {
+    const { s, tick } = await failedReplacement(t, step);
+    const result = await halted(s, tick, true);
+    assert.match(result.haltReason, /failed_wave_release/);
+    assert.doesNotMatch(result.haltReason, /healthy/);
+  });
+}
+
+test('resume clears the failed replacement and lets a successful retry complete the wave', async t => {
+  const { s, tick } = await failedReplacement(t, 'App');
+  await s.resume();
+  assert.equal((await s.status()).failedTargetDigest, null);
+  await updateToApp3(s);
+  assert.equal((await tick()).state, 'completed');
+});
+
+for (const reason of ['auto_rolled_back: App failed', 'foundry_recovery_hold: FOUNDRY_RECOVERY_NOT_VERIFIED']) {
+  test(`the Hub records the failed wave target and recalls it for ${reason}`, async t => {
+    const s = await onApp2(t);
+    const tick = await launchWave(s);
+    const rollback = reason.startsWith('auto_rolled_back')
+      ? { fullRollback: true, steps: [{ product: 'App', targetArchiveDigest: s.digest('App3') }] }
+      : { targetArchiveDigest: s.digest('App3') };
+    await s.registry.ingestReport(buildFleetReport({
+      ...s.config, healthStatus: 'unhealthy', blockedReason: reason, checks: { rollback },
+    }), { requireSignature: true });
+    assert.equal((await s.status()).failedTargetDigest, s.digest('App3'));
+    await halted(s, tick, true);
+  });
+}
+
+test('a late failure naming App 2 leaves the App 3 wave rolling', async t => {
+  const s = await onApp2(t);
+  const tick = await launchWave(s);
+  await s.registry.ingestReport(buildFleetReport({
+    ...s.config, healthStatus: 'unhealthy', blockedReason: 'auto_rolled_back: previous rollout',
+    checks: { rollback: { targetArchiveDigest: s.digest('App2') } },
+  }), { requireSignature: true });
+  assert.equal((await s.status()).failedTargetDigest, null);
+  assert.equal((await tick()).state, 'rolling');
+  assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, false);
+});
+
+async function secondSite(s, installationId) {
+  const key = keyPair();
+  const site = { installationId, customer: 'acme', stage: 'production' };
+  await s.registry.registerInstallation({
+    ...site, channel: 'release', desiredSolution: 'App', desiredSolutionVersion: '2.0.0',
+    desiredArchiveDigest: s.digest('App2'), publicKeyPem: key.publicKey,
+  });
+  let time = Date.now() - 5000;
+  return (name, extra = {}) => s.registry.ingestReport(buildFleetReport({
+    ...site, solution: 'App', solutionVersion: s.releases[name].version, archiveDigest: s.digest(name),
+    reportedAt: new Date(++time).toISOString(), healthStatus: 'healthy', privateKeyPem: key.privateKey, ...extra,
+  }), { requireSignature: true });
+}
+
+for (const id of ['aaa', 'zzz']) {
+  test(`the wave recalls failed App 3 even when ${id} is unhealthy on App 2`, async t => {
+    const s = await onApp2(t);
+    const report = await secondSite(s, id);
+    await report('App2');
+    const tick = await launchWave(s, undefined, 2);
+    await report('App2', { healthStatus: 'unhealthy' });
+    await s.tick(['fail']);
+    const result = await halted(s, tick, true);
+    assert.match(result.haltReason, /^batch_0_failure:site:/);
+    assert.equal((await s.registry.statusOne(id)).desired.archiveDigest, s.digest('App2'));
+  });
+}
+
 test('an unhealthy site already running the canary release recalls it without a named failure', async t => {
   const s = await onApp2(t);
   const tick = await launchWave(s);
@@ -268,6 +354,33 @@ for (const name of ['App3', 'App1']) {
 
 const withMetrics = s => ({ healthProbes: { http: [{ url: s.config.hubUrl + '/health' }] } });
 const withoutMetrics = { healthProbes: { commands: [{ command: process.execPath, args: ['-e', 'process.exit(0)'] }] } };
+
+for (const departed of ['before launch', 'during the wave']) {
+  test(`canary samples expire when a site left App 3 ${departed}`, async t => {
+    const s = await onApp2(t);
+    const report = await secondSite(s, 'other');
+    const launch = () => launchWave(s, { maxErrorRate: 0.1 }, 2);
+    let tick;
+    if (departed === 'during the wave') {
+      await report('App2');
+      tick = await launch();
+      await report('App3', { metrics: { errorRate: 0 } });
+      assert.equal((await tick()).sloEvaluation.verdict, 'pass');
+    }
+    await report('App3', { metrics: { errorRate: 0.9 } });
+    await report('App2');
+    tick ??= await launch();
+    await s.tick([], withMetrics(s));
+    const partial = await tick();
+    assert.equal(partial.sloEvaluation.verdict, 'pass');
+    assert.equal(partial.sloEvaluation.canary.sampleCount, 1);
+    assert.equal((await s.registry.getRelease(s.digest('App3'))).recalled, false);
+    await report('App3', { metrics: { errorRate: 0 } });
+    const done = await tick();
+    assert.equal(done.sloEvaluation.canary.sampleCount, 2);
+    assert.equal(done.state, 'completed');
+  });
+}
 
 async function previousSample(t) {
   const s = await rolloutSite(t);
