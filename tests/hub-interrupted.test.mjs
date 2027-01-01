@@ -3,6 +3,7 @@ import { sign } from 'node:crypto';
 import test from 'node:test';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { rolloutSite } from './rollout-site.mjs';
+import { write } from './spoke-fixture.mjs';
 
 async function heartbeat(s, open, actual = {}, progress = {}) {
   const report = buildFleetReport({
@@ -137,19 +138,54 @@ test('identical waiting heartbeats share an audit event while running keepalives
   assert.equal(await count(), 5);
 });
 
-test('the signed open copy gives the order and the solve API the same dependency step', async t => {
-  const s = await rolloutSite(t, { initialDependency: '>=1.0.0' });
-  const order = await heartbeat(s, [{ ...engine, archiveDigest: s.digest('Engine2') }]);
+async function solve(s, name) {
   const res = await fetch(s.config.hubUrl + '/api/v1/solve', {
     method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + 'test'.repeat(10) },
     // A caller cannot replace the signed status used by the Hub.
-    body: JSON.stringify({ installationId: 'site', targetDigest: s.digest('App1'), entry: { components: {} } }),
+    body: JSON.stringify({ installationId: 'site', targetDigest: s.digest(name), entry: { components: {} } }),
   });
   assert.equal(res.status, 200);
-  const plan = await res.json();
+  return res.json();
+}
+
+test('the signed open copy gives the order and the solve API the same dependency step', async t => {
+  const s = await rolloutSite(t, { initialDependency: '>=1.0.0' });
+  const order = await heartbeat(s, [{ ...engine, archiveDigest: s.digest('Engine2') }]);
+  const plan = await solve(s, 'App1');
   assert.deepEqual(plan.steps.map(step => step.archiveDigest), [s.digest('Engine1')]);
   assert.equal(order.action, 'apply_plan');
   assert.equal(order.planDigest, plan.planDigest);
+});
+
+test('an open Engine cannot add a cycle through an installed Tool with no step', async t => {
+  const s = await rolloutSite(t, {
+    initialDependency: '*', dependency: '1.0.0', toolDependency: '*',
+    metadata: {
+      Engine1: { dependencies: { Tool: '1.0.0' } }, Tool1: { dependencies: { App: '*' } },
+      App3: { dependencies: { Engine: '2.0.0' } },
+    },
+  });
+  s.initial.components.Engine.dependencies = {};
+  write(s.config.receiptFile, s.initial);
+  await s.want('App3');
+  await s.cut(['cut-before']);
+  assert.deepEqual(s.calls(), ['Engine2']);
+  await s.want('App2');
+  await s.tick();
+  assert.deepEqual((await solve(s, 'App2')).steps, []);
+  assert.deepEqual(s.calls(), ['App2']);
+  assert.equal(s.installed().App, 'App2');
+  assert.equal((await s.status()).healthStatus, 'unknown');
+});
+
+test('a settings-only entity still inherits the product digest for a repeat', async t => {
+  const s = await rolloutSite(t, { initialDependency: '*' });
+  await s.entity('ea', null);
+  const actual = { entities: { ea: { product: 'Engine', configDigest: 'a'.repeat(64) } } };
+  const order = await heartbeat(s, [{ ...engine, entityId: 'ea' }], actual);
+  assert.equal(order.action, 'apply_plan');
+  assert.equal(order.steps[0].entityId, 'ea');
+  assert.equal(order.steps[0].archiveDigest, s.digest('Engine1'));
 });
 
 test('a sole registered sibling cannot take the order for a different open copy', async t => {

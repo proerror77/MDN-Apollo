@@ -89,6 +89,16 @@ test('a cycle introduced by a repeat leaves the ordinary plan and digest intact'
   assert.deepEqual(solveUpgradePlan(options), ordinary);
 });
 
+test('reported dependency ranges must match the catalog for a repeat regardless of key order', () => {
+  const engine = release('Engine', 1, { Tool: '1.0.0', Lib: '*' });
+  const options = scenario([app, engine, release('Tool', 1), release('Lib', 1)],
+    release('App', 2, { Engine: '*' }), [], [engine2]);
+  options.currentComponents.Engine.dependencies = { Lib: '*', Tool: '*' };
+  assert.deepEqual(digests(solveUpgradePlan(options)), ['App2']);
+  options.currentComponents.Engine.dependencies.Tool = '1.0.0';
+  assert.deepEqual(digests(solveUpgradePlan(options)), ['Engine1', 'App2']);
+});
+
 test('a cycle in the ordinary plan remains an error with an open Engine', () => {
   const engine = release('Engine', 1, { App: '*' });
   const options = scenario([app, engine], release('App', 2, { Engine: '*' }), [], [engine2]);

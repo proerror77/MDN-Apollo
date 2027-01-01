@@ -567,6 +567,52 @@ test('lifting a quarantine with App open takes one resume', async t => {
 
 const twoEngines = { ea: 'Engine1', eb: 'Engine1' };
 
+for (const product of ['App', 'Engine']) {
+  test(`a version-only ${product} entity cannot inherit the product digest for a repeat`, async t => {
+    const s = await rolloutSite(t, { initialDependency: '*', entities: { ea: product + '2' } });
+    delete s.initial.entities.ea.archiveDigest;
+    write(s.config.receiptFile, s.initial);
+    await s.entity('ea', product + '3');
+    await s.cut(['cut-before']);
+    assert.deepEqual(s.calls(), [product + '3/ea']);
+    await s.entity('ea', null);
+    await assertWaiting(s, ['ea']);
+    assert.equal(s.installed().ea, product + '2');
+    assert.equal(s.receipt().entities.ea.version, '2.0.0');
+  });
+}
+
+for (const reported of [true, false]) {
+  test(`open Tool and Engine with Engine dependencies ${reported ? 'reported as empty' : 'omitted'}`, async t => {
+    const s = await rolloutSite(t, {
+      initialDependency: '*', dependency: '*', toolDependency: '*',
+      metadata: {
+        Engine1: { dependencies: { Tool: '1.0.0' } }, Tool1: { dependencies: {} },
+        App3: { dependencies: { Tool: '2.0.0' } },
+      },
+    });
+    await s.release('App', 4, 'solution', { Engine: '2.0.0' });
+    s.initial.components.Engine.dependencies = {};
+    write(s.config.receiptFile, s.initial);
+    await s.want('App3');
+    await s.cut();
+    assert.deepEqual(s.calls(), ['Tool2']);
+    await s.want('App4');
+    await s.cut(['cut-before']);
+    assert.deepEqual(s.calls(), ['Engine2']);
+    if (!reported) {
+      const receipt = s.receipt();
+      delete receipt.components.Engine.dependencies;
+      write(s.config.receiptFile, receipt);
+    }
+    await s.want('App2');
+    await s.tick();
+    assert.deepEqual(s.calls(), reported ? ['App2'] : ['Tool1', 'Engine1', 'App2']);
+    assert.deepEqual(s.installed(), { App: 'App2', Engine: 'Engine1', Tool: reported ? 'Tool2' : 'Tool1' });
+    assert.equal((await s.status()).healthStatus, reported ? 'unknown' : 'healthy');
+  });
+}
+
 for (const duringSolve of [true, false]) {
   test(`removing eb ${duringSolve ? 'during solve' : 'before the tick'} keeps its own Engine release`, async t => {
     const s = await rolloutSite(t, { dependency: '*', entities: { ea: 'Engine1', eb: 'Engine2' } });
