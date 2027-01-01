@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { exportAirgapBundle } from '../airgap.mjs';
@@ -138,6 +139,35 @@ test('a recalled overlay no longer constrains a replacement Engine', async t => 
   await s.entity('ea', 'Engine2');
   await s.tick();
   assert.deepEqual(s.calls(), ['Engine2/ea']);
+});
+
+// With optional publisher signatures the Hub can order uncatalogued archives.
+function stageUncatalogued(s, name) {
+  s.registry.requireSignature = false;
+  s.config.requirePublisherSignature = false;
+  delete s.config.publisherPublicKeys;
+  const digest = createHash('sha256').update(name).digest('hex');
+  writeFileSync(join(s.artifactDir, digest + '.tar.gz'), name);
+  return digest;
+}
+
+test('an uncatalogued Engine uses its entity version for the App dependency', async t => {
+  const s = await rolloutSite(t, enginePlan);
+  await s.registry.upsertEntity('site', {
+    entityId: 'ea', product: 'Engine', kind: 'engine',
+    desiredDigest: stageUncatalogued(s, 'Engine4'), desiredVersion: '4.0.0',
+  });
+  await blocked(s, 'Engine', '4.0.0', 'App', '1.0.0');
+});
+
+test('an uncatalogued overlay settings order leaves the App copies alone', async t => {
+  const s = await rolloutSite(t, { entities: twoApps });
+  await s.registry.setDesiredOverlay({
+    installationId: 'site', overlayConfigDigest: stageUncatalogued(s, 'settings'),
+  });
+  await s.tick();
+  assert.deepEqual(s.calls(), ['settings']);
+  for (const id of ['ea', 'eb']) assert.equal(s.receipt().entities[id].archiveDigest, s.digest('App1'));
 });
 
 test('Engine 2 waits for App 2, then installs before it', async t => {
