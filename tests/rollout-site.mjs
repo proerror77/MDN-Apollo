@@ -11,7 +11,7 @@ import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixtu
 // One PostgreSQL schema, a real Hub and a new CLI process for each tick.
 // The adapter logs the installed versions independently of receipt publication.
 export async function rolloutSite(t, {
-  dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false, metadata = {},
+  dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false, metadata = {}, hubOptions,
   requireApproval = false,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
@@ -21,7 +21,7 @@ export async function rolloutSite(t, {
   const second = keyPair();
   const publisherPublicKeys = { ci: publisher.publicKey, next: second.publicKey };
   const hub = createApolloHubServer({
-    ...testDatabase(t), artifactDir: dir, operatorToken: 'test'.repeat(10), publisherPublicKeys, requireSignature: true,
+    ...hubOptions, ...testDatabase(t), artifactDir: dir, operatorToken: 'test'.repeat(10), publisherPublicKeys, requireSignature: true,
   });
   const { port } = await hub.start(0, '127.0.0.1');
   t.after(async () => {

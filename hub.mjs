@@ -31,6 +31,7 @@ export { verifyCandidateDeliveryConvergence };
 import { assertSafeWebhookUrl, dispatchEventWebhooks, logErrorCode, renderPrometheusMetrics } from './observability.mjs';
 import { PgFleetRegistry } from './pg-fleet.mjs';
 import { ApolloReconciler } from './reconciler.mjs';
+import { compareSemver, parseSemver } from './semver.mjs';
 import { defaultMigrationMode, fileSha256 } from './signing.mjs';
 import { computePlanDigest } from './solver.mjs';
 import { findPreparedConfirmationId, findPreparedRequestId, preparedUnlockFence, preparedUnlockMarker, samePreparedUnlock,
@@ -861,15 +862,22 @@ export function createApolloHubServer({
       }
     }
 
-    // Evaluate active recalls & revoked publisher keys on the currently running release
-    // BEFORE any `in_sync` noop early return or license block so compromised spokes always receive remediation.
     const installed = reportedReleases(entry.actual);
     const alerts = await registry.releaseAlerts(installed);
     const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
     const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
+    const release = desiredDigest && (desiredDigest === actualDigest ? actualRel : await registry.getRelease(desiredDigest));
     if (actualDigest) {
       const compromisedReason = alerts.get(actualDigest)?.reason;
       if (compromisedReason) {
+        // Only a permitted forward order can take priority over recall recovery.
+        const current = parseSemver(actualRel?.solutionVersion ?? entry.actual.solutionVersion);
+        const target = parseSemver(release?.solutionVersion);
+        if (current && target && compareSemver(target, current) > 0 &&
+            release.solution === (actualRel?.solution ?? entry.actual.solution) && !ADDON_PRODUCT_KINDS.has(release.kind)) {
+          const order = await evaluateDesiredDirective(entry, now, release, affected, alerts);
+          if (order.action === 'apply' || order.action === 'apply_plan') return order;
+        }
         const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
           excludeDigest: actualDigest,
         });
@@ -927,6 +935,12 @@ export function createApolloHubServer({
       }
     }
 
+    return evaluateDesiredDirective(entry, now, release, affected, alerts);
+  }
+
+  async function evaluateDesiredDirective(entry, now, release, affected, alerts) {
+    const { installationId } = entry;
+    const desiredDigest = entry.desired.archiveDigest;
     // Enforce optional fail-closed commercial license before authorizing rollouts.
     const licStatus = evaluateHubLicense(now);
     if (licStatus.enforced && !licStatus.valid) {
@@ -935,14 +949,13 @@ export function createApolloHubServer({
         reason: licStatus.readOnly
           ? `license_expired: ${licStatus.reason ?? 'read_only'}`
           : `license_invalid: ${licStatus.reason ?? licStatus.status}`,
-        archiveDigest: desiredDigest ?? actualDigest,
+        archiveDigest: desiredDigest ?? entry.actual?.archiveDigest ?? null,
       };
     }
 
     if (!desiredDigest) {
       return { action: 'noop', reason: 'no_desired_archive_digest' };
     }
-    const release = actualDigest === desiredDigest ? actualRel : await registry.getRelease(desiredDigest);
     const { uncertainProducts, coversEntity } = interruptedRollout(entry);
     const mainOpen = uncertainProducts.has(release?.solution ?? entry.desired.solution);
     let inSync = installedReleaseDigest(entry.actual, release) === desiredDigest;
