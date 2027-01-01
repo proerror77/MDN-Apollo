@@ -244,19 +244,23 @@ must be a JSON object.
 - **Hardened Change Requests**: server clamps `minApprovals = Math.max(1, installation.min_approvals, input.minApprovals)` and forces `preventSelfApproval = true` whenever `require_approval` is enabled; enforces distinct approvers and TTL expiration.
 - **Autonomous waves** progress from `pending` through `rolling` and `soaking` to `completed` or `halted`. The Hub measures `soakSeconds` from `continuous_healthy_since_ms` for the main release and `addon_healthy_since_ms` for a targeted add-on. Each wave target saves its previous desired version, digest and OCI image. A halt restores earlier targets while preserving later operator edits.
 
-A first-batch site failure halts the wave. With `autoRecallOnCanaryFailure`
-enabled (the default), the Hub recalls the wave release only if the
-failure names its digest, the site reports that digest installed or an
-open copy lists it. A failed dependency or download counts when the
-failure names the wave target. A site that fails on its old release
-while waiting for approval can halt a wave without recalling the new
-release. A first-batch SLO breach still triggers automatic recall.
+The Hub treats a matching `failedTargetDigest` as a failure of the wave
+release even after a healthy fallback. Before the wave halts, `resume`
+clears that record and allows a retry. A late failure report naming a
+different release does not by itself halt the wave.
 
-Canary samples must be at least as recent as the start of the target's
-current healthy interval. After report pruning, the Hub uses the latest
-sample for the same site and digest only if its `last_reported_at` meets
-that cutoff. Without enough current samples the verdict is
-`insufficient_data`. Baseline samples keep their own selection rules.
+The Hub prefers the first failing site whose failure record, reported
+target of a failed rollout, installed releases or open copies name the
+wave digest. If none do, the first failing site still halts the wave.
+With `autoRecallOnCanaryFailure` enabled (the default), a first-batch
+failure triggers recall only with that evidence. A first-batch SLO
+breach also triggers recall.
+
+A target without a current healthy interval contributes no canary samples.
+The Hub counts reports only from the start of that interval. After
+report pruning, it uses the latest sample for the same site and digest
+only if its `last_reported_at` meets that cutoff. Without enough current
+samples the verdict is `insufficient_data`. Baseline selection is unchanged.
 
 Wave eligibility checks copies of the wave's own product. The Hub checks
 dependency copies when it issues the plan. If a freeze or conflicting

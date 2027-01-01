@@ -4045,10 +4045,8 @@ export class PgFleetRegistry {
 
     const canarySamples = [];
     for (const t of batchTargets) {
-      if (!canaryIdSet.has(t.installation_id)) continue;
-      const sinceMs = t.healthy_since_ms !== null && t.healthy_since_ms !== undefined
-        ? Number(t.healthy_since_ms)
-        : null;
+      if (!canaryIdSet.has(t.installation_id) || t.healthy_since_ms == null) continue;
+      const sinceMs = Number(t.healthy_since_ms);
       const rRes = await client.query(
         `SELECT actual_json, health_metrics_json, reported_at_ms
          FROM ${this._t('fleet_reports')}
@@ -4060,14 +4058,14 @@ export class PgFleetRegistry {
       for (const r of rRes.rows) {
         const actual = parseMaybeJson(r.actual_json, null);
         if (installedReleaseDigest(actual, releaseMeta) !== wave.archive_digest) continue;
-        if (sinceMs !== null && Number(r.reported_at_ms) < sinceMs) continue;
+        if (Number(r.reported_at_ms) < sinceMs) continue;
         const m = parseMaybeJson(r.health_metrics_json, null);
         if (m) {
           canarySamples.push(m);
           found += 1;
         }
       }
-      if (found === 0 && sinceMs !== null) {
+      if (found === 0) {
         const rollRes = await client.query(
           `SELECT latest_metrics_json FROM ${this._t('fleet_digest_metrics')}
            WHERE installation_id=$1 AND archive_digest=$2 AND last_reported_at >= $3`,
@@ -4262,6 +4260,7 @@ export class PgFleetRegistry {
 
       let allSoaked = !missingPrometheus;
       let anySoaking = false;
+      let failure = null;
       const readyToComplete = [];
       for (const t of batchTargets) {
         if (t.state === 'skipped') continue;
@@ -4274,44 +4273,21 @@ export class PgFleetRegistry {
         // can still be rolling while the previous release is under recall.
         const failedDigest = failedRolloutDigest(status.blockedReason, status.healthChecks);
         const earlierFailure = failedDigest !== null && failedDigest !== w.archive_digest;
-        const failed = !earlierFailure && (status.healthStatus === 'unhealthy' || Boolean(status.blockedReason));
-        if (failed) {
-          const reason = `batch_${activeBatch}_failure:${t.installation_id}:${status.blockedReason ?? status.healthStatus}`;
-          await client.query(
-            `UPDATE ${this._t('fleet_wave_targets')} SET state='failed', detail=$1, updated_at=NOW() WHERE wave_id=$2 AND installation_id=$3`,
-            [reason, waveId, t.installation_id],
-          );
-          await client.query(`UPDATE ${this._t('fleet_waves')} SET state='halted', halt_reason=$1, updated_at=NOW() WHERE id=$2`, [reason, waveId]);
-          const restoredTargets = await this._restoreWaveTargetDesiredStates(client, w, { includeCompleted: false });
-          if (!status.paused) {
-            await client.query(
-              `UPDATE ${this._t('fleet_installations')} SET paused=TRUE, pause_reason=$1, updated_at=NOW() WHERE installation_id=$2`,
-              [`wave_halted: ${reason}`, t.installation_id],
-            );
-          }
-          await this._emitEvent(
-            client,
-            events,
-            '__wave__',
-            'wave_auto_halted',
-            { id: waveId, batch: activeBatch, installationId: t.installation_id, reason, restoredTargets },
-            'reconciler',
-          );
-          // A failure on the previous release can halt a wave before the first attempt.
-          const tried = failedDigest === w.archive_digest ||
+        // A healthy fallback can replace the failure report before the next wave tick.
+        const recordedFailure = status.failedTargetDigest === w.archive_digest;
+        const reportFailed = !earlierFailure && (status.healthStatus === 'unhealthy' || Boolean(status.blockedReason));
+        if (recordedFailure || reportFailed) {
+          const tried = recordedFailure || failedDigest === w.archive_digest ||
             reportedReleases(status.actual).some(release => release.archiveDigest === w.archive_digest) ||
             reportedOpenCopies(status.healthChecks).some(copy => copy.archiveDigest === w.archive_digest);
-          if (activeBatch === 0 && w.auto_recall_on_canary_failure && tried) {
-            await client.query(
-              `INSERT INTO ${this._t('fleet_recalls')} (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
-               VALUES ($1,$2,$3,$4,NOW(),NULL)
-               ON CONFLICT (archive_digest) DO UPDATE SET reason=EXCLUDED.reason, recalled_at=NOW(), cleared_at=NULL`,
-              [w.archive_digest, w.solution, w.solution_version, `canary_auto_recall: ${reason}`],
-            );
-            await this._emitEvent(client, events, '__catalog__', 'canary_auto_recalled', { waveId, archiveDigest: w.archive_digest, reason }, 'reconciler');
+          // Keep the first failure unless another site implicates the wave release.
+          if (!failure || tried) {
+            const detail = reportFailed ? status.blockedReason || status.healthStatus : `failed_wave_release:${w.archive_digest}`;
+            failure = { t, status, tried, reason: `batch_${activeBatch}_failure:${t.installation_id}:${detail}` };
           }
-          return;
+          if (tried) break;
         }
+        if (failure) continue;
         // The site's desired product may have changed since the wave began.
         const installed = installedReleaseRecord(status.actual, releaseMeta);
         const reached =
@@ -4320,11 +4296,12 @@ export class PgFleetRegistry {
           Boolean(status.lastVerifiedAt) &&
           (!w.expected_candidate_digest || installed.active_candidate_digest === w.expected_candidate_digest);
         if (!reached) {
-          if (t.healthy_since_ms) {
+          if (t.healthy_since_ms != null) {
             await client.query(
               `UPDATE ${this._t('fleet_wave_targets')} SET state='rolling', healthy_since_ms=NULL, updated_at=NOW() WHERE wave_id=$1 AND installation_id=$2`,
               [waveId, t.installation_id],
             );
+            t.healthy_since_ms = null;
           }
           allSoaked = false;
           continue;
@@ -4348,6 +4325,40 @@ export class PgFleetRegistry {
         } else {
           allSoaked = false;
         }
+      }
+
+      if (failure) {
+        const { t, status, tried, reason } = failure;
+        await client.query(
+          `UPDATE ${this._t('fleet_wave_targets')} SET state='failed', detail=$1, updated_at=NOW() WHERE wave_id=$2 AND installation_id=$3`,
+          [reason, waveId, t.installation_id],
+        );
+        await client.query(`UPDATE ${this._t('fleet_waves')} SET state='halted', halt_reason=$1, updated_at=NOW() WHERE id=$2`, [reason, waveId]);
+        const restoredTargets = await this._restoreWaveTargetDesiredStates(client, w, { includeCompleted: false });
+        if (!status.paused) {
+          await client.query(
+            `UPDATE ${this._t('fleet_installations')} SET paused=TRUE, pause_reason=$1, updated_at=NOW() WHERE installation_id=$2`,
+            [`wave_halted: ${reason}`, t.installation_id],
+          );
+        }
+        await this._emitEvent(
+          client,
+          events,
+          '__wave__',
+          'wave_auto_halted',
+          { id: waveId, batch: activeBatch, installationId: t.installation_id, reason, restoredTargets },
+          'reconciler',
+        );
+        if (activeBatch === 0 && w.auto_recall_on_canary_failure && tried) {
+          await client.query(
+            `INSERT INTO ${this._t('fleet_recalls')} (archive_digest, solution, solution_version, reason, recalled_at, cleared_at)
+             VALUES ($1,$2,$3,$4,NOW(),NULL)
+             ON CONFLICT (archive_digest) DO UPDATE SET reason=EXCLUDED.reason, recalled_at=NOW(), cleared_at=NULL`,
+            [w.archive_digest, w.solution, w.solution_version, `canary_auto_recall: ${reason}`],
+          );
+          await this._emitEvent(client, events, '__catalog__', 'canary_auto_recalled', { waveId, archiveDigest: w.archive_digest, reason }, 'reconciler');
+        }
+        return;
       }
 
       let sloEval = null;
