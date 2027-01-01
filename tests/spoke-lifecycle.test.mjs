@@ -1088,6 +1088,24 @@ test('an irreversible App retry that fails stays open until the same order succe
   assert.equal(s.receipt().digest, app.archiveDigest);
 });
 
+test('a failed irreversible replacement of an open App blocks restoration after resume', async t => {
+  const { s, old, app, cut, live } = await interruptedPlan(t);
+  s.live(apply(app));
+  await cut('returned App');
+  const next = s.release('App', 'online', '3.0.0');
+  failApply(s, next);
+  s.live({ ...apply(next), reversible: false });
+  await assert.rejects(s.tick(auto));
+  assert.match(s.receipt().blockedReason, /^irreversible_migration_blocked:/);
+  s.live({ ...noop, archiveDigest: old.archiveDigest, resumeGeneration: 1 });
+  await s.tick(auto);
+  assert.deepEqual(s.calls().map(c => c.digest), [app.archiveDigest, next.archiveDigest]);
+  assert.equal(read(live).App.archiveDigest, next.archiveDigest);
+  const [open] = s.receipt().rolloutProgress.open;
+  assert.equal(open.archiveDigest, next.archiveDigest);
+  assert.equal(open.reversible, false);
+});
+
 test('a recalled interrupted App waits until the Hub confirms App 1 is in sync', async t => {
   const { s, app, old, cut } = await interruptedPlan(t);
   s.live(apply(app));
