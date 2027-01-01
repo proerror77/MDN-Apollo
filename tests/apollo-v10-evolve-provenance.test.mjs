@@ -819,7 +819,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
   assert.ok(convWrongVer.reasons.includes('release_version_mismatch'));
 
   // (iv) Live Foundry adapter helper `verifyFoundryCandidateConvergence` hits real mock Foundry HTTP endpoints!
-  const convLiveFoundryOk = await verifyFoundryCandidateConvergence({
+  const liveOptions = {
     expectedCandidateDigest: v1Sha,
     expectedReleaseVersion: '2.0.0',
     expectedProposalId: 'prop-evolve-200',
@@ -831,11 +831,15 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(ontScript)} "$@"
       MDN_FOUNDRY_STATE_DIR: foundryStateDir,
       MDN_FOUNDRY_BASE_DIR: join(dir, 'foundry-base'),
     },
-  });
+  };
+  const convLiveFoundryOk = await verifyFoundryCandidateConvergence(liveOptions);
   assert.equal(convLiveFoundryOk.matched, true);
   assert.equal(convLiveFoundryOk.observed.active_candidate_digest, v1Sha);
   assert.equal(convLiveFoundryOk.observed.active_proposal_id, 'prop-evolve-200');
   assert.equal(convLiveFoundryOk.observed.active_eval_run_id, 'eval-evolve-200');
+  const blank = await verifyFoundryCandidateConvergence({ ...liveOptions, expectedArchiveDigest: '' });
+  assert.equal(blank.matched, false);
+  assert.ok(blank.reasons.some(reason => reason.endsWith('archive_digest_mismatch')));
 
   const convLiveFoundryWrong = await verifyFoundryCandidateConvergence({
     expectedCandidateDigest: v2Sha,
@@ -1591,6 +1595,28 @@ test('archive inspection rejects malformed, inconsistent and oversized release m
     writeFileSync(join(src, 'release.json'), content);
     const digest = createTarGz(src, archive);
     await assert.rejects(inspectReleaseArchiveProvenance(archive, digest), expected);
+  }
+});
+
+test('blank expectations never match a verified delivery', async () => {
+  const expectedCandidateDigest = sha('candidate');
+  const status = {
+    drift: 'in_sync', healthStatus: 'healthy', lastVerifiedAt: '2026-01-01T00:00:00Z',
+    actual: { solutionVersion: '1.0.0', archiveDigest: sha('release'), active_candidate_digest: expectedCandidateDigest,
+      active_proposal_id: 'proposal', active_eval_run_id: 'evaluation' },
+  };
+  assert.equal(verifyCandidateDeliveryConvergence({ status, expectedCandidateDigest }).matched, true);
+  for (const [field, reason] of [
+    ['expectedArchiveDigest', 'archive_digest_mismatch'], ['expectedReleaseVersion', 'release_version_mismatch'],
+    ['expectedProposalId', 'proposal_id_mismatch'], ['expectedEvalRunId', 'eval_run_id_mismatch'],
+  ]) {
+    for (const blank of ['', '   ']) {
+      const input = { status, expectedCandidateDigest, [field]: blank };
+      const result = verifyCandidateDeliveryConvergence(input);
+      assert.equal(result.matched, false, field);
+      assert.deepEqual(result.reasons, [reason]);
+      assert.deepEqual(await verifyFoundryCandidateConvergence(input), result);
+    }
   }
 });
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { connect } from 'node:net';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { verifyFleetReportSignature } from '../fleet-report.mjs';
 import { loadSpokeRuntimeConfig, reconcileOnce } from '../spoke.mjs';
+import { apply, site, write } from './spoke-fixture.mjs';
 
 const launcher = fileURLToPath(new URL('../deploy/apollo-spoke', import.meta.url));
 
@@ -131,6 +132,29 @@ test('boolean switches accept only explicit forms and an off switch overrides ot
   assert.throws(() => loadSpokeRuntimeConfig({ config, once: true, daemon: 'bad' }, {}), /--daemon/);
 });
 
+test('file switches reject quoted off values and name the setting to correct', t => {
+  const { config } = fixture(t);
+  const settings = JSON.parse(readFileSync(config));
+  for (const field of ['requirePublisherSignature', 'rollbackOnFailure', 'allowIrreversibleRollback',
+    'offlineReconcile', 'verbose', 'daemon']) {
+    for (const value of [true, 'true', 1, '1', false, 0]) {
+      write(config, { ...settings, [field]: value });
+      assert.equal(loadSpokeRuntimeConfig({ config }, {})[field], Boolean(value), field);
+    }
+    for (const value of ['false', '0']) {
+      write(config, { ...settings, [field]: value });
+      assert.throws(() => loadSpokeRuntimeConfig({ config }, {}), new RegExp(field + '.*write false without quotes', 'i'));
+    }
+  }
+});
+
+test('zero heartbeatKeepaliveMs keeps the interval-based default', t => {
+  for (const [intervalMs, expected] of [[30000, 15000], [3200, 1600], [100, 100]]) {
+    const { config } = fixture(t, { intervalMs, heartbeatKeepaliveMs: 0 });
+    assert.equal(loadSpokeRuntimeConfig({ config }, {}).heartbeatKeepaliveMs, expected);
+  }
+});
+
 test('trim environment inputs, retain the explicit signature policy and ignore blank overrides', t => {
   const { config, pem } = fixture(t);
   const runtime = loadSpokeRuntimeConfig({}, {
@@ -248,6 +272,63 @@ test('explicit offline opt-out wins and a migrated desired-state cache restores 
   assert.deepEqual(result.healedEntities, ['worker']);
   assert.deepEqual(JSON.parse(readFileSync(restored)), { concurrency: 3 });
   assert.equal(existsSync(receiptFile + '.desired-cache.json'), false);
+});
+
+async function runLauncher(config) {
+  const file = join(config.archiveCacheDir, 'spoke.json');
+  write(file, config);
+  try {
+    const result = await promisify(execFile)(launcher, ['--config', file, '--once'], { timeout: 15000 });
+    return { code: 0, ...result };
+  } catch (error) {
+    if (typeof error.code !== 'number') throw error;
+    return error;
+  }
+}
+
+function checkFailureOutput(s, result, expected) {
+  const report = s.reports.at(-1);
+  const key = createPublicKey(s.config.privateKeyPem).export({ type: 'spki', format: 'pem' });
+  assert.ok(verifyFleetReportSignature(report, key));
+  for (const text of [JSON.stringify(report), JSON.stringify(s.receipt()), result.stdout + result.stderr]) {
+    assert.doesNotMatch(text, /PRIVATE_OUTPUT_MARKER/);
+    assert.match(text, expected);
+  }
+}
+
+test('failed command probes report exit or signal and stderr without stdout', async t => {
+  const s = await site(t);
+  s.live({ action: 'noop', reason: 'in_sync' });
+  const commands = [
+    { name: 'worker', command: '/bin/sh', args: ['-c', 'echo PRIVATE_OUTPUT_MARKER; exit 9'] },
+    { name: 'other', command: '/bin/sh', args: ['-c', 'echo PRIVATE_OUTPUT_MARKER; echo diagnostic >&2; kill -TERM $$'] },
+  ];
+  const result = await runLauncher({ ...s.config, healthProbes: { commands } });
+  assert.equal(result.code, 0);
+  checkFailureOutput(s, result, /exit code 9/);
+  checkFailureOutput(s, result, /signal SIGTERM.*diagnostic/);
+  assert.equal(s.reports[0].health.status, 'unhealthy');
+});
+
+test('malformed adapter JSON gives a fixed error without stdout in the report, receipt or CLI', async t => {
+  const s = await site(t);
+  s.live(apply(s.release('App', 'online', '2.0.0')));
+  writeFileSync(s.config.adapter, '#!/bin/sh\necho PRIVATE_OUTPUT_MARKER\n');
+  const result = await runLauncher({ ...s.config, rollbackOnFailure: false });
+  assert.equal(result.code, 1);
+  assert.equal(s.reports.length, 2);
+  checkFailureOutput(s, result, /Invalid adapter receipt JSON/);
+  assert.equal(s.receipt().blockedReason, 'spoke_apply_failed: Invalid adapter receipt JSON');
+});
+
+test('null probe groups leave the configured checks active', async t => {
+  const s = await site(t);
+  s.live({ action: 'noop', reason: 'in_sync' });
+  const port = await listen(t, createServer((_req, res) => res.end('{"ok":true}')));
+  const healthProbes = { commands: null, foundry: null, http: [{ name: 'ready', url: `http://127.0.0.1:${port}` }] };
+  const result = await runLauncher({ ...s.config, healthProbes });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(s.reports[0].health.checks.ready.ok, true);
 });
 
 test('a migrated cache without a matching receipt waits for the Hub to confirm the settings', async t => {

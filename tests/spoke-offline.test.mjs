@@ -658,6 +658,59 @@ test('the current cached Hub target takes priority over a matching signed older 
   assert.equal(s.receipt().digest, step.archiveDigest);
 });
 
+for (const [kind, reason] of [
+  ['malformed', 'invalid_desired_state_cache'],
+  ['foreign', 'desired_state_cache_installation_mismatch'],
+  ['unreadable', 'unreadable_desired_state_cache'],
+]) {
+  function badCache(s) {
+    const file = s.config.desiredStateCacheFile;
+    if (kind === 'malformed') writeFileSync(file, '{broken');
+    else if (kind === 'unreadable') mkdirSync(file);
+    else s.cache(apply(s.release()), {
+      installationId: 'other', entities: { private: { configOverrides: { other: true } } },
+      suppressionWindows: [{ active: true }], lastArchiveDigest: 'b'.repeat(64),
+    });
+  }
+
+  test(`a ${kind} desired-state cache stops offline work even with a valid local bundle`, async t => {
+    const s = await site(t);
+    badCache(s);
+    s.bundle(oldDigest);
+    const before = s.receipt();
+    const result = await onceInNewProcess(s.config);
+    assert.equal(result.code, 1);
+    assert.equal(result.action, 'offline_failed');
+    assert.equal(result.reason, reason);
+    assert.deepEqual(s.calls(), []);
+    assert.deepEqual(s.receipt(), before);
+  });
+
+  test(`a ${kind} desired-state cache cannot supply data to the next Hub answer`, async t => {
+    const s = await site(t);
+    badCache(s);
+    s.live({ action: 'noop', reason: 'in_sync', archiveDigest: oldDigest });
+    const warnings = [];
+    t.mock.method(console, 'warn', text => warnings.push(text));
+    assert.equal((await s.tick()).action, 'noop');
+    const file = s.config.desiredStateCacheFile;
+    if (kind === 'unreadable') {
+      assert.ok(warnings.some(text => text.includes(file) && /writ/i.test(text)));
+      return;
+    }
+    const renewed = read(file);
+    assert.equal(renewed.installationId, s.config.installationId);
+    assert.equal(renewed.lastDirectiveAction, 'noop');
+    assert.deepEqual(renewed.directive, { action: 'noop', archiveDigest: oldDigest });
+    assert.equal(renewed.entities, undefined);
+    assert.deepEqual(renewed.suppressionWindows, []);
+    s.disconnect();
+    s.bundle(oldDigest);
+    assert.equal((await s.tick()).action, 'offline_noop');
+    assert.deepEqual(s.calls(), []);
+  });
+}
+
 test('without a cached target the offline tick checks the signed bundle predecessor before applying it', async t => {
   const s = await site(t);
   s.bundle('b'.repeat(64));
