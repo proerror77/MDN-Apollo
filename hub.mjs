@@ -818,7 +818,6 @@ export function createApolloHubServer({
   }
 
   async function _evaluateSpokeDirectiveCore(installationId, entry, now) {
-    const desiredDigest = entry.desired.archiveDigest;
     const actualDigest = entry.actual?.archiveDigest ?? null;
     // A guarded recovery hold also prevents a recall from applying a fallback archive.
     const recoveryHold = [entry.pauseReason, entry.blockedReason]
@@ -863,9 +862,27 @@ export function createApolloHubServer({
       }
     }
 
+    // A rollback can share the desired digest with an install. Only a signed
+    // apply or plan identifies an order the Hub can withdraw.
+    const marker = entry.signatureVerified && entry.healthChecks?._rolloutInProgress;
+    const progress = (marker?.action === 'apply' || marker?.action === 'apply_plan') &&
+      typeof marker.targetDigest === 'string' && sha256Regex.test(marker.targetDigest) ? marker : null;
     const installed = reportedReleases(entry.actual);
-    const alerts = await registry.releaseAlerts(installed, undefined, entry.paused ? [entry.desired.overlayDigest] : []);
+    const alerts = await registry.releaseAlerts(installed, undefined, [progress?.targetDigest]);
     const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
+    const order = await evaluateReleaseDirective(entry, now, affected, alerts, progress);
+    const alert = alerts.get(progress?.targetDigest);
+    if (!alert?.recalled) return order;
+    return {
+      action: 'recalled', archiveDigest: progress.targetDigest, reason: alert.reason,
+      refusedEntities: order.refusedEntities,
+    };
+  }
+
+  async function evaluateReleaseDirective(entry, now, affected, alerts, progress) {
+    const { installationId } = entry;
+    const actualDigest = entry.actual?.archiveDigest ?? null;
+    const desiredDigest = entry.desired.archiveDigest;
     const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
     const release = desiredDigest && (desiredDigest === actualDigest ? actualRel : await registry.getRelease(desiredDigest));
     if (actualDigest) {
@@ -877,9 +894,8 @@ export function createApolloHubServer({
         const target = parseSemver(release?.solutionVersion);
         if (current && target && compareSemver(target, current) > 0 &&
             release.solution === (actualRel?.solution ?? entry.actual.solution) && !ADDON_PRODUCT_KINDS.has(release.kind)) {
-          const order = await evaluateDesiredDirective(entry, now, release, affected, alerts);
-          if (order.action === 'apply' || order.action === 'apply_plan' ||
-              entry.healthChecks?._rolloutInProgress?.targetDigest === desiredDigest) return order;
+          const order = await evaluateDesiredDirective(entry, now, release, affected, alerts, progress);
+          if (order.action === 'apply' || order.action === 'apply_plan' || progress?.targetDigest === desiredDigest) return order;
         }
         const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
           excludeDigest: actualDigest,
@@ -938,10 +954,10 @@ export function createApolloHubServer({
       }
     }
 
-    return evaluateDesiredDirective(entry, now, release, affected, alerts);
+    return evaluateDesiredDirective(entry, now, release, affected, alerts, progress);
   }
 
-  async function evaluateDesiredDirective(entry, now, release, affected, alerts) {
+  async function evaluateDesiredDirective(entry, now, release, affected, alerts, progress) {
     const { installationId } = entry;
     const desiredDigest = entry.desired.archiveDigest;
     // Enforce optional fail-closed commercial license before authorizing rollouts.
@@ -981,10 +997,7 @@ export function createApolloHubServer({
       // Base solution is in sync; check if an independent customer overlay (or overlay config) hot-update is desired.
       const overlay = uncertainProducts.size && entry.desired.overlayDigest ? await registry.getRelease(entry.desired.overlayDigest) : null;
       const repeatOverlay = overlay && uncertainProducts.get(overlay.solution)?.recordedDigest === entry.desired.overlayDigest;
-      // A pause masks overlay_outdated in the site's drift status.
-      const pausedOverlayRecall = entry.paused && entry.desired.overlayDigest !== entry.actual?.overlayDigest &&
-        alerts.get(entry.desired.overlayDigest)?.recalled;
-      if ((entry.drift === 'overlay_outdated' || repeatOverlay || pausedOverlayRecall) &&
+      if ((entry.drift === 'overlay_outdated' || repeatOverlay) &&
           (entry.desired?.overlayDigest || entry.desired?.overlayConfigDigest)) {
         const hasOverlayDigest = Boolean(entry.desired.overlayDigest);
         const targetOvDigest = entry.desired.overlayDigest ?? entry.desired.overlayConfigDigest;
@@ -1179,7 +1192,7 @@ export function createApolloHubServer({
           };
         }
       }
-      if (orders.length) return selectEntityDirective(orders, entry.signatureVerified && entry.healthChecks?._rolloutInProgress);
+      if (orders.length) return selectEntityDirective(orders, progress);
 
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };

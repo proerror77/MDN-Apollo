@@ -431,10 +431,14 @@ After the first adapter starts, a block allows the plan to finish. A recall of a
 including a completed one, sends the touched steps through the ordinary
 reverse rollback. A different target waits for the next poll.
 The Hub uses recall records for order targets, plan steps and recalled
-candidates named in a solver conflict. After validating prepared recovery
-requests, the single-archive gate checks for an active recall before a
-pause or freeze. A pause, freeze or revoked key still returns `blocked`
-if its reason merely contains the word `recalled`.
+candidates named in a solver conflict. Only a signed report with action
+`apply` or `apply_plan` identifies `targetDigest` as the release under way.
+After the prepared recovery checks, a recall of that digest takes priority
+over other orders and holds. The Hub replies `recalled` with that digest
+and keeps the ordinary reply's `refusedEntities`. A pause or freeze cannot
+withdraw a rollback, even when it restores the desired release.
+A pause, freeze or revoked key still returns `blocked` if its reason
+merely contains the word `recalled`.
 
 A `noop` without an archive digest leaves a cached recall in force. A `noop`
 with a digest releases that cache hold. An installed release keeps its own

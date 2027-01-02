@@ -3182,16 +3182,7 @@ export class PgFleetRegistry {
     else if (options.preparedCompletion && !samePreparedUnlock(entry, options.preparedCompletion)) {
       throw Object.assign(new Error('Prepared completion scope changed'), { statusCode: 409 });
     }
-    // The Spoke needs the recall to roll back an apply already in progress.
-    const digest = options.archiveDigest ?? entry.desired.archiveDigest ?? null;
-    if (digest) {
-      requireDigest(digest);
-      const recall = await this._getActiveRecall(digest, client);
-      if (recall) {
-        throw Object.assign(new Error(`Promotion blocked: archive ${digest} is recalled (${recall.reason})`), { recalled: true });
-      }
-    }
-    if (!prepared && entry.paused) throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
+    else if (!options.preparedCompletion && entry.paused) throw new Error(`Promotion blocked: installation ${installationId} is paused (${entry.pauseReason})`);
     const activeFreezes = await this.listFreezes({}, client);
     const freezeTarget = freezeTargetFromEntry(entry, {
       product: options.entityProduct ?? options.solution ?? entry.desired.solution,
@@ -3201,10 +3192,16 @@ export class PgFleetRegistry {
     if (hitFreeze) throw new Error(`Promotion blocked: active ${hitFreeze.scope} freeze (${hitFreeze.reason})`);
 
     const expectedCandidateDigest = extractExpectedCandidateDigest(options);
+    const digest = options.archiveDigest ?? entry.desired.archiveDigest ?? null;
     if (expectedCandidateDigest && !digest) {
       assertExpectedCandidateDigestPrecondition(expectedCandidateDigest, null, null);
     }
     if (digest) {
+      requireDigest(digest);
+      const recall = await this._getActiveRecall(digest, client);
+      if (recall) {
+        throw Object.assign(new Error(`Promotion blocked: archive ${digest} is recalled (${recall.reason})`), { recalled: true });
+      }
       const catalogRelease = await this.getRelease(digest, client);
       if (prepared) {
         const keys = await this.getActivePublisherKeyring(client);
