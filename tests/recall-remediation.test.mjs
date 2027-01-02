@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { appendFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { buildFleetReport } from '../fleet-report.mjs';
 import { generateLicenseKeyPair, issueLicense } from '../license.mjs';
 import { rolloutSite } from './rollout-site.mjs';
@@ -122,6 +125,124 @@ test('a frozen newer target waits until after the recall fallback and the end of
   const freeze = await s.registry.createFreeze({ scope: 'product:App', reason: 'hold' });
   await fallbackToApp1(s);
   await s.registry.liftFreeze(freeze.id);
+  await updateToApp3(s);
+});
+
+// Hold the download before the Spoke consumes the body, or keep the adapter
+// running. All artifact requests and signed heartbeats still go to the Hub.
+async function changeDuring(s, phase, change, target = 'App3') {
+  const gate = createServer();
+  gate.listen(0, '127.0.0.1');
+  await once(gate, 'listening');
+  const url = `http://127.0.0.1:${gate.address().port}/`;
+  let preload;
+  if (phase === 'download') {
+    preload = `
+      const request = globalThis.fetch;
+      let first = true;
+      globalThis.fetch = async (...args) => {
+        const response = await request(...args);
+        if (first && response.ok && response.url.includes('/spoke/v1/artifacts/')) {
+          first = false;
+          await request('${url}', { signal: AbortSignal.timeout(15000) });
+        }
+        return response;
+      };`;
+  } else {
+    appendFileSync(s.config.adapter, `
+      if (name === '${target}') require('node:http').get('${url}', res => res.resume())
+        .setTimeout(15000, () => process.exit(5));`);
+  }
+  async function waitForDecision() {
+    const [, res] = await once(gate, 'request', { signal: AbortSignal.timeout(15000) });
+    try {
+      await change();
+      const start = s.reports().length;
+      const deadline = Date.now() + 10000;
+      const inProgress = r => r.health.checks?._rolloutInProgress?.targetDigest === s.digest(target);
+      // Keepalives are serial. The second proves the first answer was consumed.
+      while (s.reports().slice(start).filter(inProgress).length < 2) {
+        assert.ok(Date.now() < deadline, `missing keepalives for ${target} during ${phase}`);
+        await delay(10);
+      }
+    } finally {
+      res.end();
+    }
+  }
+  try {
+    const [, result] = await Promise.all([waitForDecision(), s.tick([], { heartbeatKeepaliveMs: 100 }, preload)]);
+    return result;
+  } finally {
+    gate.close();
+  }
+}
+
+function holdReplacement(s, event) {
+  if (event === 'freeze') return s.registry.createFreeze({ scope: 'product:App', reason: 'hold' });
+  if (event === 'pause') return s.registry.pause('site', 'operator hold');
+  return s.recall(event === 'Engine recall' ? 'Engine3' : 'App3');
+}
+
+for (const event of ['freeze', 'pause', 'recall', 'Engine recall']) {
+  test(`replacement download stops on ${event} before any adapter call, then recovers`, async t => {
+    const s = await onApp2(t, event === 'Engine recall' ? plan : {});
+    await s.recall('App2');
+    await s.want('App3');
+    const result = await changeDuring(s, 'download', () => holdReplacement(s, event));
+    assert.deepEqual(s.calls(), []);
+    assert.equal(result.postReport.health.checks.withdrawn.archiveDigest, s.digest('App3'));
+    assert.equal(s.installed().App, 'App2');
+    assert.equal(s.receipt().digest, s.digest('App2'));
+    await fallbackToApp1(s);
+  });
+}
+
+for (const event of ['freeze', 'pause', 'recall']) {
+  test(`replacement adapter ${event === 'recall' ? 'rolls back' : 'finishes'} on ${event}`, async t => {
+    const s = await onApp2(t);
+    await s.recall('App2');
+    await s.want('App3');
+    const result = await changeDuring(s, 'adapter', () => holdReplacement(s, event));
+    if (event === 'recall') {
+      assert.deepEqual(s.calls(), ['App3', 'App2 back']);
+      assert.equal(result.action, 'rolled_back');
+      assert.equal(s.installed().App, 'App2');
+      assert.equal(s.receipt().digest, s.digest('App2'));
+      await fallbackToApp1(s);
+    } else {
+      assert.deepEqual(s.calls(), ['App3']);
+      assert.equal(result.action, 'applied');
+      assert.equal(s.installed().App, 'App3');
+      assert.equal(s.receipt().digest, s.digest('App3'));
+    }
+  });
+}
+
+for (const frozen of [false, true]) {
+  test(`replacement download finishes after retargeting to App 4, frozen=${frozen}`, async t => {
+    const s = await onApp2(t);
+    await s.release('App', 4, 'solution');
+    await s.recall('App2');
+    await s.want('App3');
+    const result = await changeDuring(s, 'download', async () => {
+      await s.want('App4');
+      if (frozen) await holdReplacement(s, 'freeze');
+    });
+    assert.equal(result.action, 'applied');
+    assert.deepEqual(s.calls(), ['App3']);
+    assert.equal(s.receipt().digest, s.digest('App3'));
+  });
+}
+
+test('replacement becoming permitted during a rollback waits for the next poll', async t => {
+  const s = await onApp2(t);
+  await s.recall('App2');
+  await s.want('App3');
+  const freeze = await holdReplacement(s, 'freeze');
+  const result = await changeDuring(s, 'adapter', () => s.registry.liftFreeze(freeze.id), 'App1');
+  assert.equal(result.directive.action, 'rollback');
+  assert.deepEqual(s.calls(), ['App1 back']);
+  assert.equal(s.receipt().digest, s.digest('App1'));
   await updateToApp3(s);
 });
 
