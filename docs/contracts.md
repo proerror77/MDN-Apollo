@@ -431,12 +431,12 @@ After the first adapter starts, a block allows the plan to finish. A recall of a
 including a completed one, sends the touched steps through the ordinary
 reverse rollback. A different target waits for the next poll.
 The Hub uses recall records for order targets, plan steps and recalled
-candidates named in a solver conflict. Only a signed report with action
-`apply` or `apply_plan` identifies `targetDigest` as the release under way.
-After the prepared recovery checks, a recall of that digest takes priority
-over other orders and holds. The Hub replies `recalled` with that digest
-and keeps the ordinary reply's `refusedEntities`. A pause or freeze cannot
-withdraw a rollback, even when it restores the desired release.
+candidates named in a solver conflict. A signed report with action
+`apply`, `apply_plan` or `rollback` identifies the release under way by
+`targetDigest`. A recall (`recalled`) or publisher key revocation (`blocked`)
+withdraws that destination even during a rollback download, while ordinary
+holds never withdraw a rollback. Prepared recovery checks still come first.
+The reply keeps the ordinary decision's `refusedEntities`.
 A pause, freeze or revoked key still returns `blocked` if its reason
 merely contains the word `recalled`.
 

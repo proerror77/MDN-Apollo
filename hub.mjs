@@ -862,19 +862,20 @@ export function createApolloHubServer({
       }
     }
 
-    // A rollback can share the desired digest with an install. Only a signed
-    // apply or plan identifies an order the Hub can withdraw.
+    // Check the destination of every signed rollout. Ordinary start holds
+    // apply only to installs, even when a rollback has the same target.
     const marker = entry.signatureVerified && entry.healthChecks?._rolloutInProgress;
-    const progress = (marker?.action === 'apply' || marker?.action === 'apply_plan') &&
+    const activeRollout = ['apply', 'apply_plan', 'rollback'].includes(marker?.action) &&
       typeof marker.targetDigest === 'string' && sha256Regex.test(marker.targetDigest) ? marker : null;
+    const progress = activeRollout?.action === 'rollback' ? null : activeRollout;
     const installed = reportedReleases(entry.actual);
-    const alerts = await registry.releaseAlerts(installed, undefined, [progress?.targetDigest]);
+    const alerts = await registry.releaseAlerts(installed, undefined, [activeRollout?.targetDigest]);
     const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
     const order = await evaluateReleaseDirective(entry, now, affected, alerts, progress);
-    const alert = alerts.get(progress?.targetDigest);
-    if (!alert?.recalled) return order;
+    const alert = alerts.get(activeRollout?.targetDigest);
+    if (!alert) return order;
     return {
-      action: 'recalled', archiveDigest: progress.targetDigest, reason: alert.reason,
+      action: alert.recalled ? 'recalled' : 'blocked', archiveDigest: activeRollout.targetDigest, reason: alert.reason,
       refusedEntities: order.refusedEntities,
     };
   }
