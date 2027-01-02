@@ -183,6 +183,100 @@ function holdReplacement(s, event) {
   return s.recall(event === 'Engine recall' ? 'Engine3' : 'App3');
 }
 
+async function heldRollback(t, event, noFallback = false) {
+  // Revoking App 3's key must leave App 1 available as a fallback.
+  const s = await rolloutSite(t, { nextKeyVersion: 3 });
+  await s.want('App3');
+  await updateToApp3(s);
+  await s.want('App2');
+  assert.equal((await s.tick()).action, 'applied');
+  if (noFallback) await recallWithoutFallback(s);
+  else await s.recall('App2');
+  await s.want('App3');
+  const hold = await holdReplacement(s, event);
+  rmSync(join(s.config.archiveCacheDir, s.digest('App3') + '.tar.gz'));
+  return { s, lift: () => event === 'freeze' ? s.registry.liftFreeze(hold.id) : s.resume() };
+}
+
+async function withdrawnRollback(s, target, change, action) {
+  const result = await changeDuring(s, 'download', change, target);
+  assert.ok(s.reports().some(r => r.health.checks?._rolloutInProgress?.action === 'rollback'));
+  assert.deepEqual(s.calls(), []);
+  assert.equal(result.action, action);
+  assert.equal(result.directive.archiveDigest, s.digest(target));
+  assert.equal(s.installed().App, 'App2');
+  assert.equal(s.receipt().digest, s.digest('App2'));
+}
+
+for (const event of ['freeze', 'pause']) {
+  test('a rollback to the desired App survives a slow download under ' + event, async t => {
+    const { s } = await heldRollback(t, event);
+    const result = await changeDuring(s, 'download', () => {});
+    assert.ok(s.reports().some(r => r.health.checks?._rolloutInProgress?.action === 'rollback'));
+    assert.equal(result.directive.action, 'rollback');
+    assert.deepEqual(s.calls(), ['App3 back']);
+    assert.equal(s.installed().App, 'App3');
+    assert.equal(s.receipt().digest, s.digest('App3'));
+  });
+
+  test('a replacement adapter finishes when the ' + event + ' reason mentions the old recall', async t => {
+    const s = await onApp2(t);
+    await s.recall('App2');
+    await s.want('App3');
+    const reason = 'App 2 was recalled';
+    const result = await changeDuring(s, 'adapter', () => event === 'pause'
+      ? s.registry.pause('site', reason)
+      : s.registry.createFreeze({ scope: 'product:App', reason }));
+    assert.equal(result.action, 'applied');
+    assert.deepEqual(s.calls(), ['App3']);
+    assert.equal(s.installed().App, 'App3');
+    assert.equal(s.receipt().digest, s.digest('App3'));
+  });
+}
+
+for (const withdrawal of ['recall', 'key revocation']) {
+  for (const [event, liftHold, noFallback] of [
+    ['freeze', false, false],
+    ['pause', true, false],
+    ['freeze', true, true],
+    ['pause', false, true],
+  ]) {
+    const scenario = `${withdrawal}, ${event} ${liftHold ? 'lifted' : 'held'}, ${noFallback ? 'no fallback' : 'fallback'}`;
+    test('a rollback download stops on ' + scenario, async t => {
+      const { s, lift } = await heldRollback(t, event, noFallback);
+      const recall = withdrawal === 'recall';
+      if (!recall) await s.registry.addPublisherKey({ keyId: 'next', publicKeyPem: s.config.publisherPublicKeys.next });
+      await withdrawnRollback(s, 'App3', async () => {
+        if (recall) await s.recall('App3');
+        else await s.registry.revokePublisherKey('next');
+        if (liftHold) await lift();
+      }, recall ? 'recalled' : 'blocked');
+      if (noFallback) {
+        const next = await s.tick();
+        assert.equal(next.quarantined, true);
+        assert.equal(next.directive.archiveDigest, s.digest('App2'));
+        assert.deepEqual(s.calls(), []);
+        assert.equal(s.installed().App, 'App2');
+      } else {
+        await fallbackToApp1(s);
+        assert.equal(s.installed().App, 'App1');
+      }
+    });
+  }
+}
+
+test('a rollback download stops on recall of a fallback different from the desired release', async t => {
+  const s = await onApp2(t);
+  await s.recall('App2');
+  rmSync(join(s.config.archiveCacheDir, s.digest('App1') + '.tar.gz'));
+  await withdrawnRollback(s, 'App1', () => s.recall('App1'), 'recalled');
+  const next = await s.tick();
+  assert.equal(next.directive.action, 'rollback');
+  assert.deepEqual(s.calls(), ['App0.9 back']);
+  assert.equal(s.installed().App, 'App0.9');
+  assert.equal(s.receipt().digest, s.digest('App0.9'));
+});
+
 for (const event of ['freeze', 'pause', 'recall', 'Engine recall']) {
   test(`replacement download stops on ${event} before any adapter call, then recovers`, async t => {
     const s = await onApp2(t, event === 'Engine recall' ? plan : {});

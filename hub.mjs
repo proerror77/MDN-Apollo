@@ -281,6 +281,41 @@ export function classifyHubError(error) {
   };
 }
 
+function selectEntityDirective(orders, progress) {
+  const refused = ({ directive }) => directive.action === 'blocked' || directive.action === 'recalled';
+  const firstRefusal = orders.find(refused);
+  const held = orders.filter(order => order.isArchive && refused(order));
+  // Walk the chain in both directions. Each newly held archive joins the
+  // queue once. Settings can wait for an archive but never hold another order.
+  for (const source of held) {
+    for (const order of orders) {
+      if (refused(order)) continue;
+      const { entityId, product, archiveDigest } = order.directive;
+      if (!Object.hasOwn(order.dependencies, source.directive.product) &&
+          !Object.hasOwn(source.dependencies, product)) continue;
+      order.directive = {
+        action: 'blocked', entityId, product, archiveDigest,
+        reason: `Promotion blocked: entity ${entityId} is waiting for entity ${source.directive.entityId}`,
+      };
+      if (order.isArchive) held.push(order);
+    }
+  }
+
+  const refusedEntities = orders.filter(refused).map(order => order.directive.entityId);
+  let choice = orders.find(order => !refused(order)) ?? firstRefusal;
+  if (progress?.targetDigest) {
+    const active = orders.filter(({ isArchive, directive }) => isArchive &&
+      directive.archiveDigest === progress.targetDigest &&
+      (!progress.entityId || directive.entityId === progress.entityId));
+    choice = active.find(refused) ?? active[0] ??
+      held.find(order => order.directive.archiveDigest === progress.targetDigest) ?? held[0] ?? choice;
+    // Even a single remaining match can be a different copy after a retarget.
+    // Address a withdrawal only to a copy named by the Spoke and still active.
+    if ((!progress.entityId || !active.length) && choice.isArchive && refused(choice)) delete choice.directive.entityId;
+  }
+  return { ...choice.directive, refusedEntities };
+}
+
 export function createApolloHubServer({
   dbPath,
   databaseUrl = null,
@@ -773,8 +808,7 @@ export function createApolloHubServer({
   }
 
   function blockedAction(error) {
-    // Entity names and freeze reasons can themselves contain "recalled".
-    return error.code !== 'ORDER_BLOCKED' && /recalled/i.test(error.message) ? 'recalled' : 'blocked';
+    return error.recalled ? 'recalled' : 'blocked';
   }
 
   async function evaluateSpokeDirective(installationId, now) {
@@ -784,7 +818,6 @@ export function createApolloHubServer({
   }
 
   async function _evaluateSpokeDirectiveCore(installationId, entry, now) {
-    const desiredDigest = entry.desired.archiveDigest;
     const actualDigest = entry.actual?.archiveDigest ?? null;
     // A guarded recovery hold also prevents a recall from applying a fallback archive.
     const recoveryHold = [entry.pauseReason, entry.blockedReason]
@@ -829,9 +862,28 @@ export function createApolloHubServer({
       }
     }
 
+    // Check the destination of every signed rollout. Ordinary start holds
+    // apply only to installs, even when a rollback has the same target.
+    const marker = entry.signatureVerified && entry.healthChecks?._rolloutInProgress;
+    const activeRollout = ['apply', 'apply_plan', 'rollback'].includes(marker?.action) &&
+      typeof marker.targetDigest === 'string' && sha256Regex.test(marker.targetDigest) ? marker : null;
+    const progress = activeRollout?.action === 'rollback' ? null : activeRollout;
     const installed = reportedReleases(entry.actual);
-    const alerts = await registry.releaseAlerts(installed);
+    const alerts = await registry.releaseAlerts(installed, undefined, [activeRollout?.targetDigest]);
     const affected = installed.filter(r => r.archiveDigest !== actualDigest && alerts.has(r.archiveDigest));
+    const order = await evaluateReleaseDirective(entry, now, affected, alerts, progress);
+    const alert = alerts.get(activeRollout?.targetDigest);
+    if (!alert) return order;
+    return {
+      action: alert.recalled ? 'recalled' : 'blocked', archiveDigest: activeRollout.targetDigest, reason: alert.reason,
+      refusedEntities: order.refusedEntities,
+    };
+  }
+
+  async function evaluateReleaseDirective(entry, now, affected, alerts, progress) {
+    const { installationId } = entry;
+    const actualDigest = entry.actual?.archiveDigest ?? null;
+    const desiredDigest = entry.desired.archiveDigest;
     const actualRel = actualDigest ? await registry.getRelease(actualDigest) : null;
     const release = desiredDigest && (desiredDigest === actualDigest ? actualRel : await registry.getRelease(desiredDigest));
     if (actualDigest) {
@@ -843,9 +895,8 @@ export function createApolloHubServer({
         const target = parseSemver(release?.solutionVersion);
         if (current && target && compareSemver(target, current) > 0 &&
             release.solution === (actualRel?.solution ?? entry.actual.solution) && !ADDON_PRODUCT_KINDS.has(release.kind)) {
-          const order = await evaluateDesiredDirective(entry, now, release, affected, alerts);
-          if (order.action === 'apply' || order.action === 'apply_plan' ||
-              entry.healthChecks?._rolloutInProgress?.targetDigest === desiredDigest) return order;
+          const order = await evaluateDesiredDirective(entry, now, release, affected, alerts, progress);
+          if (order.action === 'apply' || order.action === 'apply_plan' || progress?.targetDigest === desiredDigest) return order;
         }
         const safeCandidates = await registry.listSafeFallbackReleases(installationId, {
           excludeDigest: actualDigest,
@@ -904,10 +955,10 @@ export function createApolloHubServer({
       }
     }
 
-    return evaluateDesiredDirective(entry, now, release, affected, alerts);
+    return evaluateDesiredDirective(entry, now, release, affected, alerts, progress);
   }
 
-  async function evaluateDesiredDirective(entry, now, release, affected, alerts) {
+  async function evaluateDesiredDirective(entry, now, release, affected, alerts, progress) {
     const { installationId } = entry;
     const desiredDigest = entry.desired.archiveDigest;
     // Enforce optional fail-closed commercial license before authorizing rollouts.
@@ -1018,6 +1069,7 @@ export function createApolloHubServer({
 
       // Check for drifted co-located entities (archive drift OR config/secret-only drift).
       const readEntity = reportedEntityLookup(entry, entry.desired.solution);
+      const orders = [];
       for (const ent of entry.entities ?? []) {
         const actualEnt = readEntity(ent);
         const actualEntDigest = actualEnt.archiveDigest;
@@ -1046,9 +1098,14 @@ export function createApolloHubServer({
 
         if (!digestDrifted && !configDrifted) continue;
 
-        if (!digestDrifted && configDrifted) {
-          const targetDigest = ent.desiredDigest ?? actualEntDigest ?? desiredDigest;
-          try {
+        const entityDigest = ent.desiredDigest ?? actualEntDigest;
+        const target = { entityId: ent.entityId, product: ent.product, archiveDigest: entityDigest ?? desiredDigest };
+        const order = { isArchive: digestDrifted, dependencies: {} };
+        orders.push(order);
+        try {
+          const entRel = entityDigest ? await registry.getRelease(entityDigest) : null;
+          order.dependencies = entRel?.dependencies ?? {};
+          if (!digestDrifted) {
             await registry.checkEntityConfigGate(installationId, ent.entityId, {
               effectiveConfigDigest: desiredEffectiveDigest,
               configDigest: ent.configDigest,
@@ -1056,16 +1113,14 @@ export function createApolloHubServer({
               channel: ent.channel,
               now,
             });
-            return {
+            order.directive = {
+              ...target,
               action: 'apply_config',
               reason: 'entity_config_update_permitted',
-              entityId: ent.entityId,
               kind: ent.kind ?? 'solution',
-              product: ent.product,
               productVersion: ent.desiredVersion ?? null,
               solution: entry.desired.solution,
               solutionVersion: entry.desired.solutionVersion,
-              archiveDigest: targetDigest,
               configOverrides: ent.configOverrides ?? null,
               configDigest: ent.configDigest ?? null,
               secretRefs: ent.secretRefs ?? [],
@@ -1073,21 +1128,9 @@ export function createApolloHubServer({
               effectiveConfigDigest: desiredEffectiveDigest,
               ...((ent.secretRefs?.length ?? 0) > 0 ? { secretsResolvePath: '/spoke/v1/secrets/resolve' } : {}),
             };
-          } catch (error) {
-            return {
-              action: 'blocked',
-              reason: error.message,
-              entityId: ent.entityId,
-              product: ent.product,
-              archiveDigest: targetDigest,
-              effectiveConfigDigest: desiredEffectiveDigest,
-            };
+            continue;
           }
-        }
 
-        if (!ent.desiredDigest) continue;
-        try {
-          const entRel = await registry.getRelease(ent.desiredDigest);
           const entKind = entRel?.kind ?? ent.kind ?? 'solution';
           const entOciImage = entRel?.ociImage ?? null;
           const entMigMode = entRel?.migration?.mode ?? defaultMigrationMode(entKind);
@@ -1117,16 +1160,14 @@ export function createApolloHubServer({
           }
           const hasEntArtifact = hasDeliverableArtifact(ent.desiredDigest);
           const canDeliverEnt = hasEntArtifact || Boolean(entOciImage);
-          return {
+          order.directive = {
+            ...target,
             action: canDeliverEnt ? 'apply' : 'blocked',
             reason: canDeliverEnt ? 'entity_rollout_permitted' : 'entity_artifact_not_staged_on_hub',
-            entityId: ent.entityId,
             kind: entKind,
-            product: ent.product,
             productVersion: entRel?.solutionVersion ?? ent.desiredVersion ?? null,
             solution: entry.desired.solution,
             solutionVersion: entry.desired.solutionVersion,
-            archiveDigest: ent.desiredDigest,
             ...(entOciImage ? { ociImage: entOciImage } : {}),
             ...(entRel?.evolve_provenance ? { evolve_provenance: entRel.evolve_provenance } : {}),
             ...resolveSealedDirectiveFields(ent.desiredDigest, entRel),
@@ -1142,17 +1183,17 @@ export function createApolloHubServer({
             releaseSignature: entRel?.signature ?? null,
           };
         } catch (error) {
-          return {
-            action: blockedAction(error),
+          order.directive = {
+            ...target,
+            action: digestDrifted ? blockedAction(error) : 'blocked',
             reason: error instanceof PromotionBlocked
               ? `platform_baseline_gate_blocked: ${error.message}`
               : error.message,
-            entityId: ent.entityId,
-            product: ent.product,
-            archiveDigest: ent.desiredDigest,
+            ...(!digestDrifted && { effectiveConfigDigest: desiredEffectiveDigest }),
           };
         }
       }
+      if (orders.length) return selectEntityDirective(orders, progress);
 
       if (isOfflineSecretDriftHeal) {
         return { action: 'noop', reason: 'unhealthy_on_desired_digest', archiveDigest: desiredDigest };

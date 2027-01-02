@@ -1174,13 +1174,14 @@ function persistDesiredStateCache(config, { installationId, directive, hbBody = 
 
     // Cache authorized settings and digests only. Never persist secret plaintext.
     const cachedEntities = isPlainObject(existing.entities) ? cloneJson(existing.entities) : {};
+    const refused = new Set(Array.isArray(directive.refusedEntities) ? directive.refusedEntities : []);
+    if (action === 'blocked' && directive.entityId) refused.add(directive.entityId);
     // Each answer replaces all rollout settings. The incoming specs below
     // grant them again only for the entities and settings still requested.
     for (const [id, entity] of Object.entries(cachedEntities)) {
       if (!isPlainObject(entity)) continue;
       const grant = cachedConfigAction(existing, id, entity);
-      const blocked = action === 'blocked' && directive.entityId === id;
-      entity.configAction = !blocked && (grant === 'apply_config' || grant === 'noop') ? grant : 'blocked';
+      entity.configAction = !refused.has(id) && (grant === 'apply_config' || grant === 'noop') ? grant : 'blocked';
     }
     const incomingSpecs = isAuthorizedForEntityCache(directive)
       ? scopeDirectiveEntitySpecs(directive, extractDirectiveEntitySpecs(directive, null))
@@ -5050,6 +5051,7 @@ export async function reconcileOnce(config) {
           ...(interrupted.length && { open: interrupted }),
           action: directive.action,
           targetDigest: directive.archiveDigest,
+          ...(directive.entityId && { entityId: directive.entityId }),
         },
       }, effectiveBlockedReason, state.lastResumeGeneration ?? 0),
       metrics: effectiveMetrics ?? undefined,

@@ -118,6 +118,30 @@ for (const frozen of [false, true]) {
   });
 }
 
+test('recover restores a frozen add-on but still honors the main product freeze', async t => {
+  const { registry, path, cli, sha, plan } = await fleetController(t);
+  for (const version of ['3.0.0', '4.0.0']) {
+    writeFileSync(path(version), version);
+    await registry.registerRelease({
+      solution: 'Pack', kind: 'agent-pack', solutionVersion: version, archiveDigest: sha(version), channel: 'release',
+    });
+  }
+  cli('apply', plan('3.0.0'));
+  const next = plan('4.0.0');
+  writeFileSync(path('fail-after'), '');
+  assert.throws(() => cli('apply', next));
+  rmSync(path('fail-after'));
+  assert.equal(readFileSync(path('customer-dev'), 'utf8'), sha('4.0.0'));
+  await registry.createFreeze({ scope: 'product:Pack', reason: 'hold Pack' });
+  const main = await registry.createFreeze({ scope: 'product:demo', reason: 'hold site' });
+  assert.throws(() => cli('recover', next), /active product:demo freeze/);
+  await registry.liftFreeze(main.id);
+  assert.equal(cli('recover', next).digest, sha('3.0.0'));
+  assert.equal(readFileSync(path('customer-dev'), 'utf8'), sha('3.0.0'));
+  assert.equal(cli('history').at(-1).state, 'recovered');
+  assert.throws(() => plan('4.0.0'), /active product:Pack freeze/);
+});
+
 test('recover completes an interrupted first deployment despite a frozen copy', async t => {
   const { registry, path, cli, sha, plan, pin } = await fleetController(t);
   await pin('1.0.0');

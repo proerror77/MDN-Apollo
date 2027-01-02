@@ -23,6 +23,14 @@ export class TargetUnavailable extends Error {}
 const KIND_RANK = Object.fromEntries(PRODUCT_KIND_ORDER.map((kind, idx) => [kind, idx]));
 const CHANNEL_RANK = { dev: 0, rc: 1, release: 2 };
 
+// An explicit step may tighten a catalog release's migration policy.
+export function stepMigrationMode(step, release) {
+  const fallback = defaultMigrationMode(release?.kind ?? step.kind);
+  if (!release) return step.migrationMode ?? fallback;
+  if (step.migrationMode === 'maintenance') return 'maintenance';
+  return release.migration?.mode ?? fallback;
+}
+
 export function computePlanDigest(steps) {
   return createHash('sha256')
     .update(
@@ -136,13 +144,15 @@ function describeCandidateRejections(product, constraints, catalog, channel, min
 
   if (allForProduct.length === 0) {
     return {
-      candidates: [],
+      recalled: false,
       summary: `no versions of ${product} exist in catalog`,
     };
   }
 
+  let recalled = false;
   const details = allForProduct.slice(0, 6).map(r => {
     if (r.recalled || recalls.has(r.archiveDigest)) {
+      recalled = true;
       return `${product}@${r.solutionVersion} (recalled)`;
     }
     if ((CHANNEL_RANK[r.channel] ?? 0) < minRank) {
@@ -157,7 +167,7 @@ function describeCandidateRejections(product, constraints, catalog, channel, min
   });
 
   return {
-    candidates: allForProduct.map(r => r.solutionVersion),
+    recalled,
     summary: `available candidates: ${details.join('; ')}`,
   };
 }
@@ -166,7 +176,7 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
   const reqSummary = conflict.constraints
     .map(c => `${c.by} requires "${c.range}"`)
     .join(' AND ');
-  const { summary } = describeCandidateRejections(
+  const { summary, recalled } = describeCandidateRejections(
     conflict.product,
     conflict.constraints,
     catalog,
@@ -174,16 +184,12 @@ function formatConflictAttribution(conflict, catalog, channel, minRank, recalls)
     minRank,
     recalls,
   );
-  if (conflict.kind === 'assigned_conflict') {
-    return (
-      `Dependency conflict for ${conflict.product} on ${channel} channel: ` +
+  const message = conflict.kind === 'assigned_conflict'
+    ? `Dependency conflict for ${conflict.product} on ${channel} channel: ` +
       `${conflict.product}@${conflict.assignedVersion} conflicts with ${reqSummary} (${summary})`
-    );
-  }
-  return (
-    `Unsatisfiable dependency conflict for ${conflict.product} on ${channel} channel: ` +
-    `${reqSummary} (${summary})`
-  );
+    : `Unsatisfiable dependency conflict for ${conflict.product} on ${channel} channel: ` +
+      `${reqSummary} (${summary})`;
+  return { message, recalled };
 }
 
 /**
@@ -228,7 +234,7 @@ export function solveUpgradePlan({
     const exact = catalog.find(r => r.archiveDigest === targetDigest && r.solution === targetProduct) ?? null;
     if (!exact) throw new TargetUnavailable(`Target release ${targetProduct}@${targetDigest} not found in catalog`);
     if (exact.recalled || recalls.has(exact.archiveDigest)) {
-      throw new TargetUnavailable(`Target release ${targetProduct}@${exact.solutionVersion} is recalled`);
+      throw Object.assign(new TargetUnavailable(`Target release ${targetProduct}@${exact.solutionVersion} is recalled`), { recalled: true });
     }
     if ((CHANNEL_RANK[exact.channel] ?? 0) < minRank) {
       throw new TargetUnavailable(`Target release channel ${exact.channel} cannot promote to ${channel} channel`);
@@ -275,7 +281,7 @@ export function solveUpgradePlan({
         const exact = catalog.find(r => r.archiveDigest === rawTarget.digest && r.solution === prod) ?? null;
         if (!exact) throw new Error(`Target release ${prod}@${rawTarget.digest} not found in catalog`);
         if (exact.recalled || recalls.has(exact.archiveDigest)) {
-          throw new Error(`Target release ${prod}@${exact.solutionVersion} is recalled`);
+          throw Object.assign(new Error(`Target release ${prod}@${exact.solutionVersion} is recalled`), { recalled: true });
         }
         if ((CHANNEL_RANK[exact.channel] ?? 0) < tMinRank) {
           throw new Error(`Target release channel ${exact.channel} cannot promote to ${tChannel} channel`);
@@ -594,13 +600,13 @@ export function solveUpgradePlan({
       const primary = recordedConflicts.length > 0
         ? recordedConflicts.sort((a, b) => (b.constraints.length - a.constraints.length) || (b.depth - a.depth))[0]
         : null;
-      const detail = primary
-        ? ` Last conflict: ${formatConflictAttribution(primary, catalog, channel, minRank, recalls)}`
-        : '';
+      const conflict = primary && formatConflictAttribution(primary, catalog, channel, minRank, recalls);
+      const detail = conflict ? ` Last conflict: ${conflict.message}` : '';
       const err = new Error(
         `Dependency solver exceeded max backtracking steps (${maxSteps}) while resolving ${targetProduct} on ${channel} channel.${detail}`,
       );
       err.code = 'SOLVER_STEP_LIMIT';
+      if (conflict?.recalled) err.recalled = true;
       err.maxSteps = maxSteps;
       err.conflicts = recordedConflicts;
       throw err;
@@ -631,10 +637,9 @@ export function solveUpgradePlan({
         a.product.localeCompare(b.product),
     );
     const primary = rankedConflicts[0];
-    const message = primary
-      ? formatConflictAttribution(primary, catalog, channel, minRank, recalls)
-      : `Unsatisfiable dependency graph for ${targetProduct} on ${channel} channel`;
-    const err = new Error(message);
+    const conflict = primary && formatConflictAttribution(primary, catalog, channel, minRank, recalls);
+    const err = new Error(conflict?.message ?? `Unsatisfiable dependency graph for ${targetProduct} on ${channel} channel`);
+    if (conflict?.recalled) err.recalled = true;
     err.code = 'SOLVER_CONFLICT';
     err.conflicts = rankedConflicts.map(c => ({
       product: c.product,

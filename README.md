@@ -29,7 +29,7 @@ MDN Apollo operates strictly through versioned, content-addressed JSON, HTTP, an
 - **Fail-Closed Compatibility Gates**: Evaluates `compatibility` (`foundry`, `agents`, `node`, `postgres`, `apollo`) strictly against planned or reported installation component versions (never trusting `releaseMeta.foundryVersion` self-attestation) and fails closed whenever a declared constraint lacks a known or planned version.
 - **Bounded Backtracking Dependency Solver**: Topologically solves upgrades across `engine`, `solution`, `agent`, `overlay`, `function`, `agent-pack`, and `bundle` products while honoring channels, skipping recalls, and detecting cycles/conflicts.
 - **Autonomous waves** roll out in batches. A site failure halts the wave and restores prior targets unless an operator has since changed them. Automatic recall is on by default. A first-batch failure triggers recall only if the Hub or a failing site names the wave digest as a failed target, or a failing site reports it installed or in an open copy. A healthy fallback preserves the Hub's failure record. A first-batch SLO breach also triggers recall. Canary metrics must come from the current healthy interval.
-- **Maintenance Windows & Scoped Freezes**: Timezone-aware maintenance windows (including cross-midnight wrap and `online` vs `maintenance` migration differentiation) and time-bounded freezes (`global`, `customer:<id>`, `installation:<id>`).
+- **Maintenance Windows & Scoped Freezes** support local time zones, windows across midnight and separate rules for `online` and `maintenance` migrations. Freezes can be time-bound and scoped to `global`, `customer:<id>`, `installation:<id>`, `product:<name>` or `channel:<name>`. A product freeze holds an overlay if it covers the site's main product or the overlay's own product. Without a catalog record the Hub uses `overlay:<customer>` as the product, so `product:overlay:acme` holds an uncatalogued overlay for `acme`.
 
 ### 3. Recall, rollback and the Spoke pull agent (`spoke.mjs`)
 - **Node.js pull agent**. `spoke.mjs` makes outbound connections from customer networks. It authenticates with Ed25519 and supports dual-key rotation. Background heartbeats continue during rollout. The Spoke bounds the archive cache, suppresses repeated `noop` messages unless verbose, strips `x-apollo-*` headers on redirects and drains on `SIGTERM` or `SIGINT`.
@@ -118,7 +118,9 @@ Even a formatting change prevents verification and recovery of an old plan.
 2. Settle every row in `applying`, `uncertain` or `verifying`. Use
    `node deploy.mjs verify CONFIG PLAN_ID` to verify the attempted deployment or
    `node deploy.mjs recover CONFIG PLAN_ID` to reconcile the prior state. Recovery
-   may reapply an archive. Keep the old fleet authoritative until this is done.
+   may reapply an archive. An add-on's own product freeze holds a new
+   deployment but allows recovery. A main product freeze still holds
+   recovery. Keep the old fleet authoritative until this is done.
 3. Run `history` again. Stop if any of those rows remain open. **Before editing
    the configuration**, compare the latest verified digest of each stage with
    its predecessor. If you need `status` immediately for every stage, use the
@@ -227,6 +229,23 @@ site's main and overlay targets for its product and satisfy their
 dependency ranges. When comparing targets, the Hub ignores recalled
 releases and releases signed by revoked keys. If targets conflict,
 remove the entity target or use a separate installation for that copy.
+
+The Hub checks the main release and its plan first, then the overlay,
+then individual entities. For an entity order, only a product freeze on
+that entity's product applies. The Hub checks every pending entity
+before it answers. A refused archive holds related orders along the
+dependency chain in both directions, regardless of entity ID order.
+A refused settings change holds no other entity.
+
+A poll gets the first order that can run or, if none can, the first
+gate refusal. A keepalive gets the decision for the active order.
+With an older Spoke that sends only a digest, pending copies with that
+digest wait together. If that order is gone, an archive refusal can
+still stop the download before the first adapter call.
+
+The Hub lists every held entity in `refusedEntities`, including in
+keepalive replies. Upgrade the Spoke to cancel pending offline settings for
+those entities while keeping other grants and repairs of applied settings.
 
 For a repeat, every copy reached must be open, have no target of its
 own and match the product's recorded release. An entity with a version
@@ -366,6 +385,18 @@ node adapters/foundry/mdn-ontology-rollout.mjs apply local-mac "$ARCHIVE_SHA256"
 
 ### Air-gapped transfer
 
+Before writing any files, `airgap.mjs export` checks every step of a solved
+or explicit plan for freezes, maintenance windows and approvals. Both
+single-archive and plan exports check the site's platform baseline for
+the main release. An overlay on its own needs no baseline check.
+
+The gate and signed bundle use `maintenance` if either the explicit step
+or the catalog release requires it, including the release kind's default.
+Without a catalog record, the explicit mode wins, then the kind's default.
+For `minFromVersion`, the gate uses the preceding step for that product,
+then the running version for the main product, then the retained component
+version and finally the step's `fromVersion`.
+
 Use `airgap.mjs apply` to install a signed bundle while the Hub is unavailable.
 During automatic offline reconciliation, the Node Spoke gives the cached Hub
 target priority, even when it is already installed. A local bundle is a fallback
@@ -386,7 +417,8 @@ offline installation and repair because older caches may omit which product
 a block or setting belongs to.
 
 Once the first adapter starts, a closed window, a freeze or another
-`blocked` reply lets the full plan finish. A dependency can be incompatible
+`blocked` reply lets the full plan finish. Mentioning a recall in a pause
+or freeze reason does not trigger rollback. A dependency can be incompatible
 with the old application until its next step runs. A `recalled` reply for
 any step stops further installs and requests rollback in reverse order.
 Entity settings stay at the values requested by the Hub.
