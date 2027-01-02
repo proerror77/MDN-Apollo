@@ -217,20 +217,6 @@ for (const event of ['freeze', 'pause']) {
   });
 }
 
-test('a retargeted plan still sees a recall of the archive under way', async t => {
-  const s = await onApp2(t, plan);
-  await s.want('App3');
-  const result = await changeDuring(s, 'download', async () => {
-    await s.want('App1');
-    await s.recall('App3');
-  });
-  assert.ok(s.reports().some(r => r.health.checks?._rolloutInProgress?.action === 'apply_plan'));
-  assert.equal(result.action, 'recalled');
-  assert.equal(result.directive.archiveDigest, s.digest('App3'));
-  assert.deepEqual(s.calls(), []);
-  assert.equal(s.installed().App, 'App2');
-});
-
 for (const event of ['freeze', 'pause', 'recall', 'Engine recall']) {
   test(`replacement download stops on ${event} before any adapter call, then recovers`, async t => {
     const s = await onApp2(t, event === 'Engine recall' ? plan : {});

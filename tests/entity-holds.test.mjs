@@ -158,6 +158,20 @@ test('a paused overlay download named only by overlayConfigDigest sees its recal
   assert.equal(s.receipt().overlayConfigDigest, undefined);
 });
 
+test('a retargeted plan still sees a recall of the archive under way', async t => {
+  const s = await rolloutSite(t, { dependency: '2.0.0' });
+  await s.want('App2');
+  const { result, decision } = await duringRollout(t, s, async () => {
+    await s.want('App1');
+    await s.recall('App2');
+  }, { download: 'App2' });
+  assert.ok(s.reports().some(r => r.health.checks?._rolloutInProgress?.action === 'apply_plan'));
+  assert.deepEqual(s.calls(), []);
+  assert.equal(result.action, 'recalled');
+  assert.equal(decision.archiveDigest, s.digest('App2'));
+  assert.equal(s.receipt().digest, s.digest('App1'));
+});
+
 test('the active recall keeps other refusals after the last matching order disappears', async t => {
   const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Pack1' } });
   await s.entity('ea', 'Engine2');
