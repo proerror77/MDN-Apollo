@@ -12,7 +12,7 @@ import { keyPair, onceInNewProcess, publisher, read, write } from './spoke-fixtu
 // The adapter logs the installed versions independently of receipt publication.
 export async function rolloutSite(t, {
   dependency, initialDependency, toolDependency, irreversible, entities = {}, autoPause = false, metadata = {}, hubOptions,
-  requireApproval = false,
+  requireApproval = false, nextKeyVersion = 2,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'apollo-restart-'));
   const archiveCacheDir = join(dir, 'cache');
@@ -42,12 +42,13 @@ export async function rolloutSite(t, {
     const name = product + version;
     const archiveDigest = createHash('sha256').update(name).digest('hex');
     const solutionVersion = version.toString().split('.').concat('0', '0').slice(0, 3).join('.');
+    const useNextKey = version === nextKeyVersion;
     const signatureEnvelope = signReleaseAttestation({
       solution: product, solutionVersion, archiveDigest, kind, channel: 'release',
       migration: { mode: 'online', reversible: name !== irreversible },
       ...(dependencies && { dependencies }),
       ...metadata[name],
-    }, version === 2 ? second.privateKey : publisher.privateKey, version === 2 ? 'next' : 'ci');
+    }, useNextKey ? second.privateKey : publisher.privateKey, useNextKey ? 'next' : 'ci');
     writeFileSync(join(dir, archiveDigest + '.tar.gz'), name);
     if (version < 2) writeFileSync(join(archiveCacheDir, archiveDigest + '.tar.gz'), name);
     await registry.registerRelease({ signatureEnvelope });
