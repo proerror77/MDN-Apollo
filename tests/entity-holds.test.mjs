@@ -78,7 +78,41 @@ console.log(`));
   }
 }
 
+for (const recallEngine of [false, true]) {
+  test('a recalled overlay cannot hide a pause during an Engine download, recalled=' + recallEngine, async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1' } });
+    await s.entity('ea', 'Engine2');
+    const { result, decision } = await duringRollout(t, s, async () => {
+      await s.registry.pause('site', 'wait');
+      await s.overlay('Pack2');
+      await s.recall('Pack2');
+      if (recallEngine) await s.recall('Engine2');
+    });
+    assert.deepEqual(s.calls(), []);
+    assert.equal(result.action, recallEngine ? 'recalled' : 'blocked');
+    assert.equal(decision.archiveDigest, s.digest('Engine2'));
+    assert.deepEqual(decision.refusedEntities, ['ea']);
+    assert.equal(s.installed().ea, 'Engine1');
+  });
+}
+
 for (const hold of ['pause', 'global', 'product:Engine']) {
+  test('a recalled replacement for the only copy cannot mask ' + hold, async t => {
+    const s = await rolloutSite(t, { entities: { ea: 'Engine1' } });
+    await s.entity('ea', 'Engine2');
+    const { result, decision } = await duringRollout(t, s, async () => {
+      await s.entity('ea', 'Engine3');
+      await s.recall('Engine3');
+      if (hold === 'pause') await s.registry.pause('site', 'wait');
+      else await s.registry.createFreeze({ scope: hold, reason: 'wait' });
+    });
+    assert.deepEqual(s.calls(), []);
+    assert.equal(result.action, 'blocked');
+    assert.equal(decision.entityId, undefined);
+    assert.deepEqual(decision.refusedEntities, ['ea']);
+    assert.equal(s.installed().ea, 'Engine1');
+  });
+
   test('a digest-only keepalive with one remaining match honors ' + hold, async t => {
     const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Engine1' } });
     await s.entity('ea', 'Engine2');
@@ -97,6 +131,51 @@ for (const hold of ['pause', 'global', 'product:Engine']) {
   });
 }
 
+test('a recalled overlay replacement cannot mask a global freeze', async t => {
+  const s = await rolloutSite(t);
+  await s.release('Pack', 3, 'agent-pack');
+  await s.overlay('Pack2');
+  const { result } = await duringRollout(t, s, async () => {
+    await s.overlay('Pack3');
+    await s.recall('Pack3');
+    await s.registry.createFreeze({ scope: 'global', reason: 'wait' });
+  }, { download: 'Pack2' });
+  assert.deepEqual(s.calls(), []);
+  assert.equal(result.action, 'blocked');
+  assert.equal(s.receipt().overlayDigest, undefined);
+});
+
+test('a paused overlay download named only by overlayConfigDigest sees its recall', async t => {
+  const s = await rolloutSite(t);
+  await s.registry.setDesiredOverlay({ installationId: 'site', overlayConfigDigest: s.digest('Pack2') });
+  const { result, decision } = await duringRollout(t, s, async () => {
+    await s.registry.pause('site', 'wait');
+    await s.recall('Pack2');
+  }, { download: 'Pack2' });
+  assert.deepEqual(s.calls(), []);
+  assert.equal(result.action, 'recalled');
+  assert.equal(decision.archiveDigest, s.digest('Pack2'));
+  assert.equal(s.receipt().overlayConfigDigest, undefined);
+});
+
+test('the active recall keeps other refusals after the last matching order disappears', async t => {
+  const s = await rolloutSite(t, { entities: { ea: 'Engine1', eb: 'Pack1' } });
+  await s.entity('ea', 'Engine2');
+  const { result, decision } = await duringRollout(t, s, async () => {
+    await s.entity('ea', 'Engine3');
+    await devTarget(s, 'eb', 'Pack2');
+    await freeze(s);
+    await s.recall('Engine2');
+  }, { adapter: true, legacy: true });
+  assert.equal(result.action, 'rolled_back');
+  assert.equal(decision.action, 'recalled');
+  assert.equal(decision.archiveDigest, s.digest('Engine2'));
+  assert.equal(decision.entityId, undefined);
+  assert.deepEqual(decision.refusedEntities, ['eb']);
+  assert.deepEqual(s.calls(), ['Engine2/ea', 'Engine1/ea back']);
+  assert.equal(s.installed().ea, 'Engine1');
+});
+
 for (const shared of [false, true]) {
   for (const adapter of [false, true]) {
     const phase = adapter ? 'apply' : 'download';
@@ -110,7 +189,8 @@ for (const shared of [false, true]) {
       }, { adapter });
       assert.equal(result.action, adapter ? 'rolled_back' : 'recalled');
       assert.equal(decision.action, 'recalled');
-      assert.equal(decision.entityId, 'eb');
+      assert.equal(decision.entityId, undefined);
+      assert.deepEqual(decision.refusedEntities, shared ? ['ea', 'eb'] : ['eb']);
       assert.equal(decision.archiveDigest, s.digest('Engine2'));
       assert.deepEqual(s.calls(), adapter ? ['Engine2/eb', 'Engine1/eb back'] : []);
       assert.equal(s.installed().eb, 'Engine1');
@@ -233,7 +313,7 @@ for (const [event, expected] of [
     };
     const { decision, result } = await duringRollout(t, s, change, { adapter: event.endsWith('apply') });
     assert.equal(result.action, expected);
-    assert.equal(decision.entityId, active);
+    assert.equal(decision.entityId, event.startsWith('recall') ? undefined : active);
     assert.equal(decision.action, event.startsWith('recall') ? 'recalled' : 'blocked');
     assert.deepEqual(s.calls(), expected === 'rolled_back' ? ['Engine2/ea', 'Engine1/ea back'] : []);
     assert.equal(s.receipt().entities[active].archiveDigest, s.digest('Engine1'));
